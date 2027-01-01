@@ -77,7 +77,7 @@ type RowKind = keyof typeof ROWS;
 //   already captured (arm (i) only for reactRouterLinkEdges) turned green with
 //   ReplayWork.synthesis.passes (C3Activity, Job c3-act-table-1).
 /** c3 passes with no partitioner at this head: every sync refuses them by name. */
-const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'ginEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'celeryEdges', 'goframeEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'tanstackLinkEdges', 'angularTemplateEdges'];
+const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'ginEdges', 'celeryEdges', 'goframeEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'tanstackLinkEdges', 'angularTemplateEdges'];
 
 const EXPECTED_RED: ExpectedRedTable = {
   ...c3Entries(),

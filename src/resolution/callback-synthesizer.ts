@@ -61,14 +61,16 @@ import {
   JSX_SYNTHESIS_PASS, JSX_SYNTHESIS_RECEIPT, type JsxSynthesisScope,
 } from '../shared/scoped-jsx-synthesis';
 import { SYNTHESIS_MEMBER, SYNTHESIS_MEMBERSHIP, type SynthesisInputFile } from '../shared/scoped-synthesis-membership';
-import type { SynthesisReads } from './synthesis-reads';
+import { SynthesisReads } from './synthesis-reads';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
 import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
 import { compareSynthesisPaths, EMITTER_PASS, eventEmitterEdges } from './event-emitter-synthesizer';
 import {
   recordSynthPassGate, runSynthPassEvaluator, synthPassEvaluators,
-  type SynthPassCapture, type SynthPassEnvironment, type SynthPassRun,
+  type CapturedView, type SynthesisEmit, type SynthPassCapture, type SynthPassEnvironment, type SynthPassEvaluator, type SynthPassRun,
 } from './synthesis-pass-evaluators';
+import { DOMAIN_PARTITION, SYNTH_PASS_BOUNDARY } from './synthesis-pass-constants';
+import { requirePatch } from '../shared/replay-patch-proof';
 import { resolveImportPath } from './import-resolver';
 import { cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
@@ -2583,6 +2585,16 @@ const RN_JS_LISTEN_CONST_RE = /\.(?:on|once|addListener)\(\s*((?:[A-Za-z_$][\w$]
 
 const CONSTANT_KINDS = new Set<NodeKind>(['constant', 'variable', 'field', 'property', 'enum_member']);
 
+/** The literal a declaration of `name` at `n`'s first line gives it, or null. */
+function declaredLiteral(n: Node, name: string, ctx: ResolutionContext): string | null {
+  const line = (ctx.getFileLines?.(n.filePath) ?? ctx.readFile(n.filePath)?.split(/\r?\n/))?.[n.startLine - 1] ?? '';
+  const at = line.indexOf(name);
+  if (at < 0) return null;
+  const rest = line.slice(at + name.length);
+  const m = /^\s*(?::[^=;]*)?[=:]\s*@?(["'`])([^"'`]+)\1/.exec(rest) ?? /^\s+@?(")([^"]+)"/.exec(rest);
+  return m ? m[2]! : null;
+}
+
 /**
  * The string an event-name constant holds, read off its declaration line:
  * `export const DEVICE_CONNECTIVITY_EVENT = 'netInfo.networkStatusDidChange'`,
@@ -2606,14 +2618,6 @@ function constantEventName(expr: string, file: string, ctx: ResolutionContext, m
   const owner = parts.length > 1 ? parts[parts.length - 2]! : null;
   let value: string | null = null;
   if (/^[A-Za-z_$][\w$]*$/.test(name) && name !== 'this' && (parts.length <= 2 || parts[0] !== 'this')) {
-    const read = (n: Node): string | null => {
-      const line = (ctx.getFileLines?.(n.filePath) ?? ctx.readFile(n.filePath)?.split(/\r?\n/))?.[n.startLine - 1] ?? '';
-      const at = line.indexOf(name);
-      if (at < 0) return null;
-      const rest = line.slice(at + name.length);
-      const m = /^\s*(?::[^=;]*)?[=:]\s*@?(["'`])([^"'`]+)\1/.exec(rest) ?? /^\s+@?(")([^"]+)"/.exec(rest);
-      return m ? m[2]! : null;
-    };
     const declaredIn = (f: string) => nodesNamed(ctx, f, name).filter((n) => n.name === name && CONSTANT_KINDS.has(n.kind));
     const js = /\.(?:[cm]?[jt]sx?)$/.test(file);
     const language: Language = /\.tsx$/.test(file) ? 'tsx' : /\.[cm]?ts$/.test(file) ? 'typescript' : file.endsWith('.jsx') ? 'jsx' : 'javascript';
@@ -2635,7 +2639,7 @@ function constantEventName(expr: string, file: string, ctx: ResolutionContext, m
         ? declaredIn(from)
         : ctx.getNodesByName(name).filter((n) => CONSTANT_KINDS.has(n.kind) && new RegExp(`(?:^|[.:])${escapeRegExp(owner)}(?:[.:]|$)`).test(n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf(name))));
     }
-    const values = new Set(decls.map(read).filter((v): v is string => v !== null));
+    const values = new Set(decls.map((n) => declaredLiteral(n, name, ctx)).filter((v): v is string => v !== null));
     value = values.size === 1 ? [...values][0]! : null;
   }
   memo.set(key, value);
@@ -2646,205 +2650,234 @@ const RN_LISTENER_EXTENSIONS: Readonly<Record<string, true>> = {
   '.js': true, '.jsx': true, '.ts': true, '.tsx': true, '.mjs': true, '.cjs': true,
 };
 
-async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  const constants = new Map<string, string | null>();
-  // Native dispatchers (source = the native method whose body sends the
-  // event) and JS handlers (target = the function/method registered as
-  // the listener) keyed by event name.
-  const nativeDispatchersByEvent = new Map<string, Set<string>>();
-  const jsHandlersByEvent = new Map<string, Map<string, string>>();
+/**
+ * A synthesis pass evaluated as partitions (INFRA-6812 R9 c3, D6): `evaluateAll`
+ * runs the partition code over every partition of the pass's domain, and the
+ * partitioner runs the same code over a scoped sync's selection.
+ */
+type PartitionedSynthPass = Required<Pick<SynthPassEvaluator, 'evaluateAll' | 'partitioner'>>;
 
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    const extension = file.slice(file.lastIndexOf('.'));
-    const objc = extension === '.m' || extension === '.mm';
-    const swift = extension === '.swift';
-    const jvm = extension === '.java' || extension === '.kt';
-    const listener = Object.hasOwn(RN_LISTENER_EXTENSIONS, extension);
-    if (!objc && !swift && !jvm && !listener) continue;
-
-    const content = ctx.readFile(file);
-    if (!content) continue;
-
-    const nodesInFile = ctx.getNodesInFile(file);
-    const lineOf = makeLineAt(content, 1);
-    const addDispatcher = (event: string, line: number) => {
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) return;
-      const set = nativeDispatchersByEvent.get(event) ?? new Set<string>();
-      set.add(disp.id);
-      nativeDispatchersByEvent.set(event, set);
-    };
-
-    // ObjC side: `sendEventWithName:@"X"` only fires inside `.m`/`.mm`
-    // files (RCTEventEmitter subclasses).
-    if (objc) {
-      RN_OBJC_SEND_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = RN_OBJC_SEND_RE.exec(content))) {
-        if (m[1]) addDispatcher(m[1], lineOf(m.index));
-      }
-      RN_OBJC_SEND_CONST_RE.lastIndex = 0;
-      while ((m = RN_OBJC_SEND_CONST_RE.exec(content))) {
-        const event = constantEventName(m[1]!, file, ctx, constants);
-        if (event) addDispatcher(event, lineOf(m.index));
-      }
-    }
-
-    // Swift side: same RCTEventEmitter method, parens/named-args syntax.
-    if (swift) {
-      RN_SWIFT_SEND_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = RN_SWIFT_SEND_RE.exec(content))) {
-        if (m[1]) addDispatcher(m[1], lineOf(m.index));
-      }
-      RN_NATIVE_SENDEVENT_RE.lastIndex = 0;
-      while ((m = RN_NATIVE_SENDEVENT_RE.exec(content))) {
-        if (m[1]) addDispatcher(m[1], lineOf(m.index));
-      }
-      RN_SWIFT_SEND_CONST_RE.lastIndex = 0;
-      while ((m = RN_SWIFT_SEND_CONST_RE.exec(content))) {
-        const event = constantEventName(m[1]!, file, ctx, constants);
-        if (event) addDispatcher(event, lineOf(m.index));
-      }
-    }
-
-    // JVM side: `.emit("X", …)` in Java/Kotlin, plus the common
-    // `sendEvent(ctx, "X", body)` wrapper. (We pattern-match anywhere in the
-    // file; the JS in-language path uses a separate emitter object pattern and
-    // is already handled by eventEmitterEdges.)
-    if (jvm) {
-      let m: RegExpExecArray | null;
-      RN_JVM_EMIT_RE.lastIndex = 0;
-      while ((m = RN_JVM_EMIT_RE.exec(content))) {
-        if (m[1]) addDispatcher(m[1], lineOf(m.index));
-      }
-      RN_NATIVE_SENDEVENT_RE.lastIndex = 0;
-      while ((m = RN_NATIVE_SENDEVENT_RE.exec(content))) {
-        if (m[1]) addDispatcher(m[1], lineOf(m.index));
-      }
-      for (const re of [RN_JVM_EMIT_CONST_RE, RN_NATIVE_SENDEVENT_CONST_RE]) {
-        re.lastIndex = 0;
-        while ((m = re.exec(content))) {
-          const event = constantEventName(m[1]!, file, ctx, constants);
-          if (event) addDispatcher(event, lineOf(m.index));
-        }
-      }
-    }
-
-    // JS subscribers (.addListener("X", handler)). Restrict to JS-family
-    // files so a native file's `addListener:` (the ObjC method) doesn't
-    // get mistaken for a JS subscription — they're entirely different
-    // things despite sharing a name.
-    if (listener) {
-      // Match BOTH the named-handler form (`.addListener('x', fn)`) and
-      // an unnamed-handler form (`.addListener('x', listener)` where
-      // `listener` is a parameter — common in RN wrapper APIs like
-      // RNFirebase's `messaging().onMessageReceived(listener)`). For the
-      // unnamed case we attribute the subscription to the ENCLOSING JS
-      // function (the abstraction layer), giving a reachability-correct
-      // hop even when the actual user-side handler lives one call up.
-      const ADDLISTENER_ANY = /\.(?:on|once|addListener)\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_][\w.]*)/g;
-      // The inline form: `.addListener('x', (data) => {…})` / `function () {…}`.
-      const ADDLISTENER_INLINE =
-        /\.(?:on|once|addListener)\(\s*['"]([^'"]+)['"]\s*,\s*(?:async\s*)?(?:\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\s*\()/g;
-      ADDLISTENER_ANY.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = ADDLISTENER_ANY.exec(content))) {
-        const event = m[1];
-        const arg = m[2];
-        if (!event || !arg) continue;
-        const bareName = arg.includes('.') ? arg.slice(arg.lastIndexOf('.') + 1) : arg;
-        // Try a named-symbol match first (matches the in-language semantic).
-        const namedHandler = ctx
-          .getNodesByName(bareName)
-          .find((n) => n.kind === 'function' || n.kind === 'method');
-        let targetId: string | null = namedHandler?.id ?? null;
-        if (!targetId) {
-          // Fall back to the enclosing function — the subscribe-wrapper
-          // pattern means the event fires THROUGH this function on its
-          // way to user code. Reachability-correct attribution.
-          const enclosing = enclosingFn(nodesInFile, lineOf(m.index));
-          targetId = enclosing?.id ?? null;
-        }
-        if (!targetId) {
-          // Broader fallback for JS object-literal API shape
-          // (`const Foo = { watchX(...) { … addListener(...) … } }`):
-          // method shorthand inside an object literal isn't extracted
-          // as a method node, so enclosingFn returns null. Attribute to
-          // the smallest enclosing `constant` / `variable` node — that's
-          // the API surface a downstream caller would `import` and
-          // invoke. Reachability-correct.
-          const line = lineOf(m.index);
-          let smallest: typeof nodesInFile[number] | null = null;
-          for (const n of nodesInFile) {
-            if (n.kind !== 'constant' && n.kind !== 'variable') continue;
-            const end = n.endLine ?? n.startLine;
-            if (n.startLine <= line && end >= line) {
-              if (!smallest || n.startLine >= smallest.startLine) smallest = n;
-            }
-          }
-          targetId = smallest?.id ?? null;
-        }
-        if (!targetId) continue;
-        const map = jsHandlersByEvent.get(event) ?? new Map<string, string>();
-        map.set(targetId, `${file}:${lineOf(m.index)}`);
-        jsHandlersByEvent.set(event, map);
-      }
-      // Inline listeners — the shape a React component registers inside a
-      // `useEffect`: `nativeEmitter.addListener('onCaptureComplete', (data) =>
-      // { … router.push('/review') })`. There is no handler symbol to name,
-      // so the subscription is attributed to the enclosing function exactly
-      // as the unnamed-argument form above is: the native event lands in that
-      // component, and its body is where a reader looks next. This channel
-      // only — the in-language synthesizer keeps its named-handler policy.
-      ADDLISTENER_INLINE.lastIndex = 0;
-      while ((m = ADDLISTENER_INLINE.exec(content))) {
-        const event = m[1];
-        if (!event) continue;
-        const enclosing = enclosingFn(nodesInFile, lineOf(m.index));
-        if (!enclosing) continue;
-        const map = jsHandlersByEvent.get(event) ?? new Map<string, string>();
-        if (!map.has(enclosing.id)) map.set(enclosing.id, `${file}:${lineOf(m.index)}`);
-        jsHandlersByEvent.set(event, map);
-      }
-      // A constant event name: the listener lands where a literal one would —
-      // the named handler when it is a node, else the enclosing function.
-      RN_JS_LISTEN_CONST_RE.lastIndex = 0;
-      while ((m = RN_JS_LISTEN_CONST_RE.exec(content))) {
-        const event = constantEventName(m[1]!, file, ctx, constants);
-        if (!event) continue;
-        const arg = m[2]!;
-        const bare = /^[A-Za-z_$][\w$.]*$/.test(arg) ? arg.slice(arg.lastIndexOf('.') + 1) : null;
-        const line = lineOf(m.index);
-        // The handler this file names — never a same-named function elsewhere.
-        const named = bare ? nodesNamed(ctx, file, bare).find((n) => (n.kind === 'function' || n.kind === 'method') && n.name === bare) : undefined;
-        const target = named ?? enclosingFn(nodesInFile, line);
-        if (!target) continue;
-        const map = jsHandlersByEvent.get(event) ?? new Map<string, string>();
-        if (!map.has(target.id)) map.set(target.id, `${file}:${line}`);
-        jsHandlersByEvent.set(event, map);
-      }
-    }
-  }
-
+/**
+ * A partitioned pass's edges in one run with no reads recorded (the
+ * `SYNTH_PASSES` entry's `run`), in emit order. A pass that reads only its
+ * context, or only its QueryBuilder, is handed no other.
+ */
+async function partitionedEdges(
+  pass: PartitionedSynthPass, name: string, onYield: MaybeYield, ctx?: ResolutionContext, queries?: QueryBuilder,
+): Promise<Edge[]> {
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const [event, dispatchers] of nativeDispatchersByEvent) {
-    const handlers = jsHandlersByEvent.get(event);
-    if (!handlers) continue;
+  const view = { reads: new SynthesisReads(SYNTH_PASS_BOUNDARY, name, false), ctx, queries } as CapturedView;
+  await pass.evaluateAll(view, (proposal) => { edges.push(proposal.edge); }, onYield);
+  return edges;
+}
+
+/** Emit a partition's edges unordered, with run-order ordinals. */
+function unorderedEmits(emit: SynthesisEmit): (partition: string, edge: Edge) => void {
+  let ordinal = 0;
+  return (partition, edge) => emit({ partition, source: edge.source, target: edge.target, edge, ordered: false, ordinal: ordinal++ });
+}
+
+/**
+ * rnEventEdgesList's partitions: one per event name (`event:<name>`), holding the
+ * reads of every site that sends or listens to it, and one per file whose
+ * constant event names resolve to no single literal (`pending:<file>`), holding
+ * those resolutions' reads so a later declaration re-runs them. Each partition's
+ * site files are in its stored `source` reads; a scoped run adds the changed files.
+ */
+const RN_EVENT_PASS = 'rnEventEdgesList';
+const RN_EVENT_PREFIX = 'event:';
+const RN_PENDING_PREFIX = 'pending:';
+/**
+ * The marker of a constant-named site, key `JSON[file, offset]`, in the partition
+ * its name resolved to. No edit touches it: a scoped run reads it to tell a site
+ * of an unchanged file that stayed in an unselected partition from one whose
+ * constant now names another event.
+ */
+const RN_EVENT_SITE = 'rn-event-site';
+
+/** One send or listen site of a file, in the order the pass visits a file's sites. */
+interface RnEventSite {
+  readonly role: 'dispatch' | 'named' | 'inline' | 'constant-listener';
+  /** The match offset in the file's text. */
+  readonly index: number;
+  /** The event: a literal, or a constant's value; null for a constant with no single literal. */
+  readonly event: string | null;
+  /** The expression of a constant-named site. */
+  readonly constant?: string;
+  /** The handler argument of a named or constant-named listener. */
+  readonly arg?: string;
+}
+
+interface RnEventFile {
+  readonly file: string;
+  readonly sites: readonly RnEventSite[];
+}
+
+// `.addListener('x', fn)` (a handler symbol, or a wrapper's parameter) and the inline form
+// `.addListener('x', (data) => {…})` / `function () {…}`.
+const RN_ADDLISTENER_ANY = /\.(?:on|once|addListener)\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_][\w.]*)/g;
+const RN_ADDLISTENER_INLINE =
+  /\.(?:on|once|addListener)\(\s*['"]([^'"]+)['"]\s*,\s*(?:async\s*)?(?:\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\s*\()/g;
+
+/** The file's side of the channel, by extension; undefined for a file the pass never reads. */
+function rnEventFileKind(file: string): 'objc' | 'swift' | 'jvm' | 'listener' | undefined {
+  const extension = file.slice(file.lastIndexOf('.'));
+  if (extension === '.m' || extension === '.mm') return 'objc';
+  if (extension === '.swift') return 'swift';
+  if (extension === '.java' || extension === '.kt') return 'jvm';
+  return Object.hasOwn(RN_LISTENER_EXTENSIONS, extension) ? 'listener' : undefined;
+}
+
+/**
+ * A file's sites in the pass's order: native sends (ObjC `sendEventWithName:`
+ * only in `.m`/`.mm`; Swift `sendEvent(withName:)` and the `sendEvent(…, "X")`
+ * wrapper; JVM `.emit("X", …)` and the wrapper), then JS subscriptions, only in
+ * JS-family files (a native `addListener:` is another thing): named handlers,
+ * inline listeners, constant-named listeners. `resolve` names a constant's event.
+ */
+function rnEventSites(file: string, content: string, resolve: (expr: string) => string | null): RnEventSite[] {
+  const sites: RnEventSite[] = [];
+  const literal = (role: RnEventSite['role'], re: RegExp) => {
+    for (const m of content.matchAll(re)) if (m[1]) sites.push({ role, index: m.index!, event: m[1], arg: m[2] });
+  };
+  const constant = (role: RnEventSite['role'], re: RegExp) => {
+    for (const m of content.matchAll(re)) sites.push({ role, index: m.index!, event: resolve(m[1]!), constant: m[1]!, arg: m[2] });
+  };
+  switch (rnEventFileKind(file)) {
+    case 'objc':
+      literal('dispatch', RN_OBJC_SEND_RE);
+      constant('dispatch', RN_OBJC_SEND_CONST_RE);
+      break;
+    case 'swift':
+      literal('dispatch', RN_SWIFT_SEND_RE);
+      literal('dispatch', RN_NATIVE_SENDEVENT_RE);
+      constant('dispatch', RN_SWIFT_SEND_CONST_RE);
+      break;
+    case 'jvm':
+      literal('dispatch', RN_JVM_EMIT_RE);
+      literal('dispatch', RN_NATIVE_SENDEVENT_RE);
+      constant('dispatch', RN_JVM_EMIT_CONST_RE);
+      constant('dispatch', RN_NATIVE_SENDEVENT_CONST_RE);
+      break;
+    case 'listener':
+      literal('named', RN_ADDLISTENER_ANY);
+      literal('inline', RN_ADDLISTENER_INLINE);
+      constant('constant-listener', RN_JS_LISTEN_CONST_RE);
+      break;
+  }
+  return sites;
+}
+
+/**
+ * One evaluation's file texts and constant resolutions, each read once: the read
+ * is saved with the memo entry and recorded in every partition that uses it.
+ */
+function rnEventSession(view: CapturedView) {
+  const texts = new Map<string, string | null>();
+  const constants = new Map<string, string | null>();
+  const session = {
+    text: (file: string) => view.reads.memo(texts, file, () => view.ctx.readFile(file)),
+    resolve: (file: string, expr: string) =>
+      view.reads.memo(constants, JSON.stringify([file, expr]), () => constantEventName(expr, file, view.ctx, new Map())),
+    sites(file: string): RnEventSite[] {
+      const content = session.text(file);
+      return content ? rnEventSites(file, content, (expr) => session.resolve(file, expr)) : [];
+    },
+  };
+  return session;
+}
+
+/** Group `file`'s kept sites by partition (its event, or the file when it names none), files in the order given. */
+function rnEventGroup(groups: Map<string, RnEventFile[]>, file: string, sites: readonly RnEventSite[], keep: (site: RnEventSite, partition: string) => boolean): void {
+  const byPartition = new Map<string, RnEventSite[]>();
+  for (const site of sites) {
+    const partition = site.event === null ? RN_PENDING_PREFIX + file : RN_EVENT_PREFIX + site.event;
+    if (!keep(site, partition)) continue;
+    const kept = byPartition.get(partition);
+    if (kept) kept.push(site);
+    else byPartition.set(partition, [site]);
+  }
+  for (const [partition, kept] of byPartition) {
+    const files = groups.get(partition);
+    if (files) files.push({ file, sites: kept });
+    else groups.set(partition, [{ file, sites: kept }]);
+  }
+}
+
+/**
+ * Evaluate rnEventEdgesList's partitions, in name order, each over its files in
+ * path order. A partition records only its sites' reads: each file's text and
+ * nodes, a constant's resolution and marker, the handler lookups.
+ */
+function rnEventPartitions(view: CapturedView, session: ReturnType<typeof rnEventSession>, groups: ReadonlyMap<string, readonly RnEventFile[]>, emit: SynthesisEmit): void {
+  const { reads, ctx } = view;
+  const out = unorderedEmits(emit);
+  for (const partition of [...groups.keys()].sort()) {
+    const event = partition.startsWith(RN_EVENT_PREFIX) ? partition.slice(RN_EVENT_PREFIX.length) : null;
+    // Native dispatchers (the native method whose body sends the event) and JS
+    // handlers (the function or method registered as the listener, with where).
+    const dispatchers = new Set<string>();
+    const handlers = new Map<string, string>();
+    reads.inPartition(partition, () => {
+      for (const { file, sites } of groups.get(partition)!) {
+        const content = session.text(file) ?? '';
+        const nodesInFile = ctx.getNodesInFile(file);
+        const lineOf = makeLineAt(content, 1);
+        for (const site of sites) {
+          if (site.constant !== undefined) {
+            session.resolve(file, site.constant);
+            reads.read(RN_EVENT_SITE, JSON.stringify([file, site.index]));
+          }
+          if (event === null) continue;
+          const line = lineOf(site.index);
+          if (site.role === 'dispatch') {
+            const disp = enclosingFn(nodesInFile, line);
+            if (disp) dispatchers.add(disp.id);
+          } else if (site.role === 'named') {
+            // A named handler symbol first (the in-language semantic); else the
+            // enclosing function, since a subscribe wrapper's parameter fires
+            // through it on its way to user code; else, for the JS object-literal
+            // API shape (`const Foo = { watchX(…) { … addListener(…) … } }`,
+            // whose method shorthand is no method node), the smallest enclosing
+            // `constant`/`variable`, the surface a caller imports.
+            const arg = site.arg!;
+            const bareName = arg.includes('.') ? arg.slice(arg.lastIndexOf('.') + 1) : arg;
+            let targetId = ctx.getNodesByName(bareName).find((n) => n.kind === 'function' || n.kind === 'method')?.id ?? null;
+            if (!targetId) targetId = enclosingFn(nodesInFile, line)?.id ?? null;
+            if (!targetId) {
+              let smallest: Node | null = null;
+              for (const n of nodesInFile) {
+                if (n.kind !== 'constant' && n.kind !== 'variable') continue;
+                const end = n.endLine ?? n.startLine;
+                if (n.startLine <= line && end >= line && (!smallest || n.startLine >= smallest.startLine)) smallest = n;
+              }
+              targetId = smallest?.id ?? null;
+            }
+            if (targetId) handlers.set(targetId, `${file}:${line}`);
+          } else if (site.role === 'inline') {
+            // An inline listener (a component's `useEffect`) lands in its enclosing function.
+            const enclosing = enclosingFn(nodesInFile, line);
+            if (enclosing && !handlers.has(enclosing.id)) handlers.set(enclosing.id, `${file}:${line}`);
+          } else {
+            // A constant event name: the handler this file names, never a same-named
+            // function elsewhere, else the enclosing function.
+            const arg = site.arg!;
+            const bare = /^[A-Za-z_$][\w$.]*$/.test(arg) ? arg.slice(arg.lastIndexOf('.') + 1) : null;
+            const named = bare ? nodesNamed(ctx, file, bare).find((n) => (n.kind === 'function' || n.kind === 'method') && n.name === bare) : undefined;
+            const target = named ?? enclosingFn(nodesInFile, line);
+            if (target && !handlers.has(target.id)) handlers.set(target.id, `${file}:${line}`);
+          }
+        }
+      }
+    });
     // Same fan-out guard as the in-language channel: generic event names
-    // (e.g. 'change', 'error', 'data') with many handlers/dispatchers
-    // can't be matched precisely without receiver-type info.
-    if (dispatchers.size > EVENT_FANOUT_CAP || handlers.size > EVENT_FANOUT_CAP) continue;
+    // ('change', 'error', 'data') with many handlers or dispatchers cannot be
+    // matched precisely without receiver-type info.
+    if (event === null || dispatchers.size > EVENT_FANOUT_CAP || handlers.size > EVENT_FANOUT_CAP) continue;
     for (const d of dispatchers) {
       for (const [h, registeredAt] of handlers) {
         if (d === h) continue;
-        const key = `${d}>${h}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+        out(partition, {
           source: d,
           target: h,
           kind: 'calls',
@@ -2854,7 +2887,77 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
       }
     }
   }
-  return edges;
+}
+
+const rnEventPartitioned: PartitionedSynthPass = {
+  async evaluateAll(view, emit, onYield) {
+    const files = view.reads.inPartition(DOMAIN_PARTITION, () => view.ctx.getAllFiles());
+    const session = rnEventSession(view);
+    const groups = new Map<string, RnEventFile[]>();
+    let scannedFiles = 0;
+    for (const file of files.filter((f) => rnEventFileKind(f) !== undefined).sort(compareSynthesisPaths)) {
+      if ((++scannedFiles & 15) === 0) await onYield();
+      rnEventGroup(groups, file, session.sites(file), () => true);
+    }
+    rnEventPartitions(view, session, groups, emit);
+  },
+  partitioner: {
+    candidates(change, view) {
+      const session = rnEventSession(view);
+      const groups = new Map<string, RnEventFile[]>();
+      for (const file of change.changedFiles) {
+        if (rnEventFileKind(file) === undefined || view.ctx.isIndexedFile?.(file) === false) continue;
+        rnEventGroup(groups, file, session.sites(file), () => true);
+      }
+      const partitions = new Set(groups.keys());
+      // A changed constant may name the event of a site in an unchanged file (a
+      // declaration added after its listener, a value edited): that event joins.
+      for (const node of change.changedNodes) {
+        const value = CONSTANT_KINDS.has(node.kind) ? declaredLiteral(node, node.name, view.ctx) : null;
+        if (value !== null) partitions.add(RN_EVENT_PREFIX + value);
+      }
+      return partitions;
+    },
+    async evaluate(selection, view, emit, onYield) {
+      const session = rnEventSession(view);
+      const changed = new Set(selection.change.changedFiles);
+      const files = new Set<string>();
+      for (const file of changed) if (rnEventFileKind(file) !== undefined) files.add(file);
+      for (const partition of selection.partitions) {
+        if (partition.startsWith(RN_PENDING_PREFIX)) files.add(partition.slice(RN_PENDING_PREFIX.length));
+        for (const { kind, key } of selection.priorReads(partition)) if (kind === 'source' && rnEventFileKind(key) !== undefined) files.add(key);
+      }
+      const markers = new Map<string, ReadonlySet<string>>();
+      const markedIn = (partition: string, marker: string) => {
+        let marked = markers.get(partition);
+        if (!marked) {
+          marked = new Set(selection.priorReads(partition).filter(({ kind }) => kind === RN_EVENT_SITE).map(({ key }) => key));
+          markers.set(partition, marked);
+        }
+        return marked.has(marker);
+      };
+      const groups = new Map<string, RnEventFile[]>();
+      let scannedFiles = 0;
+      for (const file of [...files].sort(compareSynthesisPaths)) {
+        if ((++scannedFiles & 15) === 0) await onYield();
+        if (view.ctx.isIndexedFile?.(file) === false) continue;
+        rnEventGroup(groups, file, session.sites(file), (site, partition) => {
+          if (selection.partitions.has(partition)) return true;
+          // A site of a partition this run does not re-run. A literal of an unchanged
+          // file is where it was; a constant's marker says whether it was there. A
+          // constant that now names an event this run does not re-run falls back.
+          const stayed = !changed.has(file) && (site.constant === undefined || markedIn(partition, JSON.stringify([file, site.index])));
+          requirePatch(stayed, `unselected-synthesis-partition: ${RN_EVENT_PASS}`);
+          return false;
+        });
+      }
+      rnEventPartitions(view, session, groups, emit);
+    },
+  },
+};
+
+async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return partitionedEdges(rnEventPartitioned, RN_EVENT_PASS, onYield, ctx);
 }
 
 /**
@@ -2942,106 +3045,187 @@ async function expoCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield
  * `getFreeDiskStorage`) — that's the JS-visible name, and how the iOS selector
  * lines up with the bare Android method name.
  */
-async function rnCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const NATIVE = new Set(['java', 'kotlin', 'objc', 'cpp']);
-  const JS = new Set(['typescript', 'tsx', 'javascript', 'jsx']);
-  // RN module INFRASTRUCTURE methods exist on every native module (called by the
-  // RN runtime, not user JS), so pairing them by name would cross-link unrelated
-  // modules in a multi-module repo. Skip them — they aren't user-facing methods.
-  const RN_INFRA = new Set([
-    'addListener', 'removeListeners', 'getConstants', 'constantsToExport', 'getName',
-    'invalidate', 'initialize', 'getDefaultEventTypes', 'supportedEvents',
-    'requiresMainQueueSetup', 'methodQueue',
-  ]);
-  const norm = (name: string): string => {
-    const i = name.indexOf(':');
-    return i >= 0 ? name.slice(0, i) : name;
-  };
+const RN_XPLAT_PASS = 'rnXPlatEdges';
+const RN_XPLAT_NATIVE: ReadonlySet<string> = new Set(['java', 'kotlin', 'objc', 'cpp']);
+const RN_XPLAT_JS: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'jsx']);
+// RN module INFRASTRUCTURE methods exist on every native module (called by the
+// RN runtime, not user JS), so pairing them by name would cross-link unrelated
+// modules in a multi-module repo. Skip them — they aren't user-facing methods.
+const RN_XPLAT_INFRA: ReadonlySet<string> = new Set([
+  'addListener', 'removeListeners', 'getConstants', 'constantsToExport', 'getName',
+  'invalidate', 'initialize', 'getDefaultEventTypes', 'supportedEvents',
+  'requiresMainQueueSetup', 'methodQueue',
+]);
 
-  // Index native methods by their JS-visible (normalized) name. Only names with
-  // impls in ≥2 native languages can pair, so the per-method JS-caller check
-  // below only runs for genuine cross-platform candidates.
-  const byName = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKindIn('method', [...NATIVE])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const key = norm(m.name);
-    const arr = byName.get(key);
-    if (arr) arr.push(m);
-    else byName.set(key, [m]);
-  }
-
-  for (const [groupName, group] of byName) {
-    if (RN_INFRA.has(groupName)) continue;
-    const langs = new Set(group.map((m) => m.language));
-    if (langs.size < 2) continue; // single-platform — nothing to pair
-    for (const m of group) {
-      // Is m a bridge method? (a JS-language `calls` edge points at it)
-      const incoming = queries.getIncomingEdges(m.id, ['calls']);
-      if (incoming.length === 0) continue;
-      const sources = queries.getNodesByIds(incoming.map((e) => e.source));
-      const isBridge = incoming.some((e) => {
-        const s = sources.get(e.source);
-        return !!s && JS.has(s.language);
-      });
-      if (!isBridge) continue;
-      // Link to the other-platform impls (both directions).
-      for (const sib of group) {
-        if (sib.id === m.id || sib.language === m.language) continue;
-        for (const [a, b] of [[m, sib], [sib, m]] as const) {
-          const key = `${a.id}>${b.id}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          edges.push({
-            source: a.id,
-            target: b.id,
-            kind: 'calls',
-            line: a.startLine,
-            provenance: 'heuristic',
-            metadata: { synthesizedBy: 'rn-cross-platform', via: norm(m.name) },
-          });
-        }
-      }
-    }
-  }
-  return edges;
+/** A method's JS-visible name: its first selector keyword. */
+function rnXPlatName(name: string): string {
+  const i = name.indexOf(':');
+  return i >= 0 ? name.slice(0, i) : name;
 }
 
-async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+/** Whether a node is a native method that can pair, by its row alone. */
+function rnXPlatMember(node: Node): boolean {
+  const name = rnXPlatName(node.name);
+  return node.kind === 'method' && RN_XPLAT_NATIVE.has(node.language) && name !== '' && !RN_XPLAT_INFRA.has(name);
+}
+
+/**
+ * Evaluate rnXPlatEdges's partitions, one per JS-visible name (INFRA-6812 R9 c3,
+ * D6), each from the ids that can be its members: a partition records its
+ * members' node reads, and the JS `calls` edges and callers that make a member a
+ * bridge method. Only names with impls in ≥2 native languages can pair, so the
+ * per-method JS-caller check only runs for genuine cross-platform candidates.
+ */
+async function rnXPlatPartitions(
+  view: CapturedView, groups: ReadonlyMap<string, Iterable<string>>, known: ReadonlyMap<string, Node>, emit: SynthesisEmit, onYield: MaybeYield,
+): Promise<void> {
+  const { reads, queries } = view;
+  const out = unorderedEmits(emit);
   let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-
-  // The Fabric extractor IDs are prefixed `fabric-component:` so we can
-  // filter to just those while streaming — never materializing the whole
-  // `component` kind (#1212).
-  const components: Node[] = [];
-  for (const n of (ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'))) {
+  for (const [name, ids] of groups) {
     if ((++scanned255 & 63) === 0) await onYield();
-    if (n.id.startsWith('fabric-component:')) components.push(n);
+    const group: Node[] = [];
+    for (const id of [...new Set(ids)].sort()) {
+      const node = known.get(id) ?? queries.getNodeById(id);
+      if (node && rnXPlatMember(node) && rnXPlatName(node.name) === name) group.push(node);
+    }
+    if (group.length === 0) continue;
+    reads.inPartition(name, () => {
+      for (const m of group) reads.read('node', m.id);
+      if (new Set(group.map((m) => m.language)).size < 2) return; // single-platform — nothing to pair
+      const seen = new Set<string>();
+      for (const m of group) {
+        // Is m a bridge method? (a JS-language `calls` edge points at it)
+        const incoming = queries.getIncomingEdges(m.id, ['calls']);
+        if (incoming.length === 0) continue;
+        const sources = queries.getNodesByIds(incoming.map((e) => e.source));
+        if (!incoming.some((e) => RN_XPLAT_JS.has(sources.get(e.source)?.language ?? ''))) continue;
+        // Link to the other-platform impls (both directions).
+        for (const sib of group) {
+          if (sib.id === m.id || sib.language === m.language) continue;
+          for (const [a, b] of [[m, sib], [sib, m]] as const) {
+            const key = `${a.id}>${b.id}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out(name, {
+              source: a.id,
+              target: b.id,
+              kind: 'calls',
+              line: a.startLine,
+              provenance: 'heuristic',
+              metadata: { synthesizedBy: 'rn-cross-platform', via: name },
+            });
+          }
+        }
+      }
+    });
   }
-  if (components.length === 0) return edges;
+}
 
-  // Pre-index native classes by name for O(1) lookup.
-  const nativeClassesByName = new Map<string, Node[]>();
-  for (const n of (ctx.iterateNodesByKind?.('class') ?? ctx.getNodesByKind('class'))) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    if (n.language !== 'objc' && n.language !== 'kotlin' && n.language !== 'java' && n.language !== 'cpp') continue;
-    const arr = nativeClassesByName.get(n.name);
-    if (arr) arr.push(n);
-    else nativeClassesByName.set(n.name, [n]);
-  }
+const rnXPlatPartitioned: PartitionedSynthPass = {
+  async evaluateAll(view, emit, onYield) {
+    const groups = new Map<string, string[]>();
+    const known = new Map<string, Node>();
+    let scanned255 = 0;
+    for (const m of view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('method', [...RN_XPLAT_NATIVE]))) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      if (!rnXPlatMember(m)) continue;
+      known.set(m.id, m);
+      const name = rnXPlatName(m.name);
+      const ids = groups.get(name);
+      if (ids) ids.push(m.id);
+      else groups.set(name, [m.id]);
+    }
+    await rnXPlatPartitions(view, groups, known, emit, onYield);
+  },
+  partitioner: {
+    candidates: (change) => new Set(change.changedNodes.filter(rnXPlatMember).map((node) => rnXPlatName(node.name))),
+    async evaluate(selection, view, emit, onYield) {
+      // A member now is a member before (its node read is in the partition) or a changed node.
+      const groups = new Map<string, string[]>();
+      for (const name of [...selection.partitions].sort()) {
+        groups.set(name, selection.priorReads(name).filter(({ kind }) => kind === 'node').map(({ key }) => key));
+      }
+      for (const node of selection.change.changedNodes) {
+        if (rnXPlatMember(node)) groups.get(rnXPlatName(node.name))?.push(node.id);
+      }
+      await rnXPlatPartitions(view, groups, new Map(), emit, onYield);
+    },
+  },
+};
 
-  for (const component of components) {
+async function rnCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
+  return partitionedEdges(rnXPlatPartitioned, RN_XPLAT_PASS, onYield, undefined, queries);
+}
+
+/** A pass whose partitions are nodes of its domain, one per node id (INFRA-6812 R9 c3, D6). */
+interface NodePartitionSpec {
+  /** The domain enumeration, read in `DOMAIN_PARTITION`. */
+  domain(view: CapturedView): Iterable<Node>;
+  /** Whether a node opens a partition, by its row alone. */
+  member(node: Node): boolean;
+  /** A member's edges: every read they make lands in the member's partition, with its node read. */
+  edges(node: Node, view: CapturedView): Edge[];
+}
+
+/**
+ * A node-partitioned pass: the base build runs every member of the domain, a
+ * scoped sync the selected ids. A member's partition records its node read, so a
+ * changed or deleted member meets it; a new member is a changed node, so
+ * `candidates` names it.
+ */
+function nodePartitioned(spec: NodePartitionSpec): PartitionedSynthPass {
+  const run = async (view: CapturedView, members: Iterable<readonly [string, Node | undefined]>, emit: SynthesisEmit, onYield: MaybeYield) => {
+    const out = unorderedEmits(emit);
+    let scanned255 = 0;
+    for (const [id, known] of members) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      const node = known ?? view.queries.getNodeById(id);
+      if (!node || !spec.member(node)) continue;
+      view.reads.inPartition(id, () => {
+        view.reads.read('node', id);
+        for (const edge of spec.edges(node, view)) out(id, edge);
+      });
+    }
+  };
+  return {
+    async evaluateAll(view, emit, onYield) {
+      const members: [string, Node][] = [];
+      let scanned255 = 0;
+      for (const node of view.reads.inPartition(DOMAIN_PARTITION, () => spec.domain(view))) {
+        if ((++scanned255 & 63) === 0) await onYield();
+        if (spec.member(node)) members.push([node.id, node]);
+      }
+      await run(view, members, emit, onYield);
+    },
+    partitioner: {
+      candidates: (change) => new Set(change.changedNodes.filter((node) => spec.member(node)).map((node) => node.id)),
+      evaluate: (selection, view, emit, onYield) =>
+        run(view, [...selection.partitions].sort().map((id) => [id, undefined] as const), emit, onYield),
+    },
+  };
+}
+
+const FABRIC_NATIVE_LANGUAGES: ReadonlySet<string> = new Set(['objc', 'kotlin', 'java', 'cpp']);
+
+/**
+ * fabricNativeEdges, one partition per Fabric component: the Fabric extractor
+ * IDs are prefixed `fabric-component:` so the domain filters to just those
+ * while streaming — never materializing the whole `component` kind (#1212). A
+ * component reads each native class by the names its suffixes give, so a native
+ * class that appears or goes meets its name read.
+ */
+const fabricNativePartitioned: PartitionedSynthPass = nodePartitioned({
+  domain: ({ ctx }) => ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'),
+  member: (node) => node.kind === 'component' && node.id.startsWith('fabric-component:'),
+  edges(component, { ctx }) {
+    const edges: Edge[] = [];
+    const seen = new Set<string>();
     for (const suffix of FABRIC_NATIVE_SUFFIXES) {
       const candidate = component.name + suffix;
-      const matches = nativeClassesByName.get(candidate);
-      if (!matches || matches.length === 0) continue;
-      // Link the component node to every matching native class (iOS +
-      // Android each have one).
-      for (const native of matches) {
+      // Link the component node to every matching native class (iOS + Android each have one).
+      for (const native of ctx.getNodesByName(candidate)) {
+        if (native.kind !== 'class' || native.name !== candidate || !FABRIC_NATIVE_LANGUAGES.has(native.language)) continue;
         const key = `${component.id}>${native.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -3058,9 +3242,12 @@ async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield
         });
       }
     }
-  }
+    return edges;
+  },
+});
 
-  return edges;
+async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return partitionedEdges(fabricNativePartitioned, 'fabricNativeEdges', onYield, ctx);
 }
 
 /**
@@ -3368,18 +3555,18 @@ const THUNK_DECL_RE = /create(?:Async)?Thunk/;
 const THUNK_DISPATCH_RE = /\bdispatch\s*\(\s*([A-Za-z_]\w*)\s*[(),]/g;
 const THUNK_FANOUT_CAP = 24;
 
-async function reduxThunkEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const node of queries.iterateNodesByKind('constant')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    // Cheap gate: the initializer (captured in `signature`) must be a create(Async)Thunk call —
-    // avoids reading every constant's body on a large repo.
-    if (!node.signature || !THUNK_DECL_RE.test(node.signature)) continue;
+/** reduxThunkEdges, one partition per thunk constant (INFRA-6812 R9 c3, D6). */
+const thunkPartitioned: PartitionedSynthPass = nodePartitioned({
+  domain: ({ queries }) => queries.iterateNodesByKind('constant'),
+  // Cheap gate: the initializer (captured in `signature`) must be a create(Async)Thunk call —
+  // avoids reading every constant's body on a large repo.
+  member: (node) => node.kind === 'constant' && !!node.signature && THUNK_DECL_RE.test(node.signature),
+  edges(node, { ctx }) {
+    const edges: Edge[] = [];
     const content = ctx.readFile(node.filePath);
     const src = content && sliceLines(content, node.startLine, node.endLine);
-    if (!src) continue;
+    if (!src) return edges;
+    const seen = new Set<string>();
     // Thunks are TS/JS-family (same // and /* */ comment syntax); map to a CommentLang.
     const safe = stripCommentsForRegex(src, node.language === 'javascript' || node.language === 'jsx' ? 'javascript' : 'typescript');
     THUNK_DISPATCH_RE.lastIndex = 0;
@@ -3417,8 +3604,12 @@ async function reduxThunkEdges(queries: QueryBuilder, ctx: ResolutionContext, on
       });
       added++;
     }
-  }
-  return edges;
+    return edges;
+  },
+});
+
+async function reduxThunkEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return partitionedEdges(thunkPartitioned, 'thunkEdges', onYield, ctx, queries);
 }
 
 // ── RTK Query generated-hook → endpoint ──────────────────────────────────────
@@ -3448,35 +3639,32 @@ function rtkEndpointNameFromHook(hook: string): string | null {
   return mid.charAt(0).toLowerCase() + mid.slice(1);
 }
 
-async function rtkQueryEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const hook of queries.iterateNodesByKind('function')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    // Only our extracted generated-hook bindings (sentinel) — not a real hook fn.
-    if (hook.signature !== RTK_GENERATED_HOOK_SIGNATURE) continue;
-    const endpointName = rtkEndpointNameFromHook(hook.name);
-    if (!endpointName) continue;
+/** rtkQueryEdges, one partition per generated hook (INFRA-6812 R9 c3, D6). */
+const rtkPartitioned: PartitionedSynthPass = nodePartitioned({
+  domain: ({ queries }) => queries.iterateNodesByKind('function'),
+  // Only our extracted generated-hook bindings (sentinel) — not a real hook fn.
+  member: (node) => node.kind === 'function' && node.signature === RTK_GENERATED_HOOK_SIGNATURE && rtkEndpointNameFromHook(node.name) !== null,
+  edges(hook, { ctx }) {
+    const endpointName = rtkEndpointNameFromHook(hook.name)!;
     // The endpoint is a same-file function by the derived name (RTK colocates the
     // api definition and its generated-hook exports in one module).
     const target = ctx
       .getNodesByName(endpointName)
       .find((n) => n.kind === 'function' && n.filePath === hook.filePath);
-    if (!target || target.id === hook.id) continue;
-    const key = `${hook.id}>${target.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    edges.push({
+    if (!target || target.id === hook.id) return [];
+    return [{
       source: hook.id,
       target: target.id,
       kind: 'calls',
       line: hook.startLine,
       provenance: 'heuristic',
       metadata: { synthesizedBy: 'rtk-query', via: endpointName, registeredAt: `${hook.filePath}:${hook.startLine}` },
-    });
-  }
-  return edges;
+    }];
+  },
+});
+
+async function rtkQueryEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return partitionedEdges(rtkPartitioned, 'rtkEdges', onYield, ctx, queries);
 }
 
 // ── Pinia useStore().action() dispatch bridge ────────────────────────────────
@@ -3490,77 +3678,150 @@ async function rtkQueryEdges(queries: QueryBuilder, ctx: ResolutionContext, onYi
 // same-named method resolves to nothing). Covers both the options and setup store
 // forms uniformly (the action is a function node in the store file either way).
 const PINIA_CONSUMER_EXT = /\.(?:ts|tsx|js|jsx|mjs|cjs|vue)$/;
-const PINIA_FACTORY_RE = /\b(?:export\s+)?const\s+(\w+)\s*=\s*defineStore\s*\(/g;
+// A factory constant's signature: `= ` and its initializer (extraction's initSignature).
+const PINIA_FACTORY_SIGNATURE = /^= defineStore\s*\(/;
 const PINIA_BIND_RE = /\bconst\s+(\w+)\s*=\s*(?:await\s+)?(\w+)\s*\(/g;
 const PINIA_CALL_RE = /(\w+)\s*\.\s*(\w+)\s*\(/g;
 const PINIA_FANOUT_CAP = 80;
 
-async function piniaStoreEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+/**
+ * The store file of a Pinia factory name: the file of a `const <factory> =
+ * defineStore(` constant (its signature is its initializer), the last in path
+ * order as `getAllFiles` gives them. Read by name (INFRA-6812 R9 c3, D6), so a
+ * consumer re-runs when a factory of a name it binds appears, moves or goes.
+ */
+function piniaStoreFile(ctx: ResolutionContext, factory: string): string | undefined {
+  let found: string | undefined;
+  for (const node of ctx.getNodesByName(factory)) {
+    if (node.kind !== 'constant' || node.name !== factory || !PINIA_CONSUMER_EXT.test(node.filePath) ||
+        !PINIA_FACTORY_SIGNATURE.test(node.signature ?? '')) continue;
+    if (found === undefined || compareSynthesisPaths(node.filePath, found) > 0) found = node.filePath;
+  }
+  return found;
+}
+
+/**
+ * One evaluation's consumer texts (each read once, the read saved with the memo
+ * entry and recorded in every partition that uses it), their comment-free text,
+ * and the store file of each factory name.
+ */
+function piniaSession(view: CapturedView) {
+  const texts = new Map<string, string | null>();
+  const stripped = new Map<string, string>();
+  const stores = new Map<string, string | undefined>();
+  const session = {
+    text: (file: string) => view.reads.memo(texts, file, () => view.ctx.readFile(file)),
+    /** The comment-free text of a consumer: a file that can bind a store (`Store` in its text, one `const <var> = <callee>(`). */
+    consumer(file: string): string | undefined {
+      if (!PINIA_CONSUMER_EXT.test(file)) return undefined;
+      const content = session.text(file);
+      if (!content || !content.includes('Store')) return undefined;
+      let safe = stripped.get(file);
+      if (safe === undefined) {
+        safe = stripCommentsForRegex(content, /\.(?:jsx?|mjs|cjs)$/.test(file) ? 'javascript' : 'typescript');
+        stripped.set(file, safe);
+      }
+      PINIA_BIND_RE.lastIndex = 0;
+      return PINIA_BIND_RE.test(safe) ? safe : undefined;
+    },
+    storeFile: (factory: string) => view.reads.memo(stores, factory, () => piniaStoreFile(view.ctx, factory)),
+  };
+  return session;
+}
+
+/**
+ * Evaluate piniaEdges's partitions, one per consumer file, in path order. A
+ * partition records its file's text and nodes, the factory names it binds and
+ * the action names it calls.
+ */
+async function piniaPartitions(view: CapturedView, files: Iterable<string>, emit: SynthesisEmit, onYield: MaybeYield): Promise<void> {
+  const session = piniaSession(view);
+  const out = unorderedEmits(emit);
   let scannedFiles = 0;
-  // 1. Map each `const useXStore = defineStore(...)` factory → its store file.
-  const factoryFile = new Map<string, string>();
-  for (const file of ctx.getAllFiles()) {
+  for (const file of [...files].sort(compareSynthesisPaths)) {
     if ((++scannedFiles & 15) === 0) await onYield();
-    if (!PINIA_CONSUMER_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('defineStore')) continue;
-    PINIA_FACTORY_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = PINIA_FACTORY_RE.exec(content))) factoryFile.set(m[1]!, file);
+    if (session.consumer(file) === undefined) continue;
+    view.reads.inPartition(file, () => {
+      const safe = session.consumer(file)!;
+      // 2. Bind store vars in this file: `const <var> = <known-factory>(...)`.
+      const varStore = new Map<string, string>();
+      for (const bm of safe.matchAll(PINIA_BIND_RE)) {
+        const sf = session.storeFile(bm[2]!);
+        if (sf) varStore.set(bm[1]!, sf);
+      }
+      if (!varStore.size) return;
+
+      // 3. Link `<var>.<method>(` → the action function node in the store's file.
+      const nodesInFile = view.ctx.getNodesInFile(file);
+      const fallbackDispatcher = nodesInFile.find((n) => n.kind === 'component'); // .vue top-level setup
+      const seen = new Set<string>();
+      let added = 0;
+      for (const cm of safe.matchAll(PINIA_CALL_RE)) {
+        if (added >= PINIA_FANOUT_CAP) break;
+        const storeFile = varStore.get(cm[1]!);
+        if (!storeFile) continue;
+        const method = cm[2]!;
+        const line = lineOf(safe, cm.index!);
+        const disp = enclosingFn(nodesInFile, line) ?? fallbackDispatcher;
+        if (!disp) continue;
+        const target = view.ctx
+          .getNodesByName(method)
+          .find((n) => n.kind === 'function' && n.filePath === storeFile);
+        if (!target || target.id === disp.id) continue;
+        const key = `${disp.id}>${target.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out(file, {
+          source: disp.id,
+          target: target.id,
+          kind: 'calls',
+          line,
+          provenance: 'heuristic',
+          metadata: { synthesizedBy: 'pinia-store', via: method, registeredAt: `${file}:${line}` },
+        });
+        added++;
+      }
+    });
   }
-  if (!factoryFile.size) return [];
+}
 
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!PINIA_CONSUMER_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('Store')) continue;
-    const safe = stripCommentsForRegex(content, /\.(?:jsx?|mjs|cjs)$/.test(file) ? 'javascript' : 'typescript');
+/**
+ * piniaEdges, one partition per consumer file (INFRA-6812 R9 c3, D6). Whether a
+ * file is a consumer is its own text, so a changed file is a candidate; a
+ * consumer's partition meets a changed factory or action through its name reads.
+ */
+const piniaPartitioned: PartitionedSynthPass = {
+  async evaluateAll(view, emit, onYield) {
+    await piniaPartitions(view, view.reads.inPartition(DOMAIN_PARTITION, () => view.ctx.getAllFiles()), emit, onYield);
+  },
+  partitioner: {
+    candidates(change, view) {
+      const session = piniaSession(view);
+      return new Set(change.changedFiles.filter((file) => view.ctx.isIndexedFile?.(file) !== false && session.consumer(file) !== undefined));
+    },
+    evaluate: (selection, view, emit, onYield) => piniaPartitions(view, selection.partitions, emit, onYield),
+  },
+};
 
-    // 2. Bind store vars in this file: `const <var> = <known-factory>(...)`.
-    const varStore = new Map<string, string>();
-    PINIA_BIND_RE.lastIndex = 0;
-    let bm: RegExpExecArray | null;
-    while ((bm = PINIA_BIND_RE.exec(safe))) {
-      const sf = factoryFile.get(bm[2]!);
-      if (sf) varStore.set(bm[1]!, sf);
-    }
-    if (!varStore.size) continue;
+async function piniaStoreEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return partitionedEdges(piniaPartitioned, 'piniaEdges', onYield, ctx);
+}
 
-    // 3. Link `<var>.<method>(` → the action function node in the store's file.
-    const nodesInFile = ctx.getNodesInFile(file);
-    const fallbackDispatcher = nodesInFile.find((n) => n.kind === 'component'); // .vue top-level setup
-    PINIA_CALL_RE.lastIndex = 0;
-    let cm: RegExpExecArray | null;
-    let added = 0;
-    while ((cm = PINIA_CALL_RE.exec(safe)) && added < PINIA_FANOUT_CAP) {
-      const storeFile = varStore.get(cm[1]!);
-      if (!storeFile) continue;
-      const method = cm[2]!;
-      const line = lineOf(safe, cm.index);
-      const disp = enclosingFn(nodesInFile, line) ?? fallbackDispatcher;
-      if (!disp) continue;
-      const target = ctx
-        .getNodesByName(method)
-        .find((n) => n.kind === 'function' && n.filePath === storeFile);
-      if (!target || target.id === disp.id) continue;
-      const key = `${disp.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'pinia-store', via: method, registeredAt: `${file}:${line}` },
-      });
-      added++;
-    }
-  }
-  return edges;
+/** The receipt version of the React Native bridge and JS store passes' partitioned evaluators (the default evaluator's is 1). */
+const RN_STORE_PARTITIONED_VERSION = 2;
+
+/**
+ * The partitioned evaluators of the React Native bridge and JS store passes
+ * (INFRA-6812 R9 c3, D6), by pass name, for the registry's partitioned table.
+ */
+export function rnAndStorePartitionedEvaluators(): Record<string, SynthPassEvaluator> {
+  const passes: Record<string, PartitionedSynthPass> = {
+    [RN_EVENT_PASS]: rnEventPartitioned, fabricNativeEdges: fabricNativePartitioned, [RN_XPLAT_PASS]: rnXPlatPartitioned,
+    thunkEdges: thunkPartitioned, rtkEdges: rtkPartitioned, piniaEdges: piniaPartitioned,
+  };
+  return Object.fromEntries(Object.entries(passes).map(([pass, { evaluateAll, partitioner }]) => [pass, {
+    pass, boundary: SYNTH_PASS_BOUNDARY, version: RN_STORE_PARTITIONED_VERSION, evaluateAll, partitioner,
+  }]));
 }
 
 // ── Celery task dispatch (Python) ─────────────────────────────────────────────
