@@ -37,7 +37,9 @@ import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, beforeAll, describe, expect, vi } from 'vitest';
-import { checkOrigins, compareRows, compareSearchIndexes } from '../scripts/shared-graph/rows.mjs';
+import { isCheckFailure } from '../scripts/shared-graph/check-failure.mjs';
+import { isCheckUnknown } from '../scripts/shared-graph/check-unknown.mjs';
+import { checkOrigins, compareProjectMetadata, compareRows, compareSearchIndexes } from '../scripts/shared-graph/rows.mjs';
 import * as cliCompare from '../scripts/shared-graph/cli-compare.mjs';
 import CodeGraph, { getDatabasePath } from '../src';
 import type { DatabaseConnection } from '../src/db';
@@ -528,6 +530,35 @@ class StepChecks {
     this.record('parity', `${event} origins`, () => checkOrigins(observed, schema, event));
   }
 }
+
+/** The error `run` throws; a test input, so it must throw. */
+function thrown(run: () => unknown): unknown {
+  try { run(); } catch (error) { return error; }
+  throw new Error('UNKNOWN: the planted rows error was not thrown');
+}
+
+// StepChecks files a rows.mjs error as UNKNOWN by its type, never by the
+// words of its message: a CheckFailure whose label or value holds the word
+// UNKNOWN is a parity failure. The matrix's own untyped errors still name
+// their category as the first word of the message.
+describe('step checks file a rows error by its type, not its message', () => {
+  test('a CheckFailure whose value holds UNKNOWN is parity; a CheckUnknown and the matrix\'s own UNKNOWN are UNKNOWN', () => {
+    const fresh = { index_state: 'complete' };
+    const failure = thrown(() => compareProjectMetadata(fresh, { index_state: 'UNKNOWN' }, 'reopened'));
+    expect(isCheckFailure(failure, 'ROW_MISMATCH') && message(failure).includes('UNKNOWN'),
+      `UNKNOWN: the planted failure is not a CheckFailure holding the word: ${message(failure)}`).toBe(true);
+    const unknown = thrown(() => compareProjectMetadata({}, fresh, 'reopened'));
+    expect(isCheckUnknown(unknown), `UNKNOWN: the planted UNKNOWN is not a CheckUnknown: ${message(unknown)}`).toBe(true);
+    const checks = new StepChecks('classification');
+    checks.record('parity', 'rows failure', () => { throw failure; });
+    checks.record('parity', 'rows unknown', () => { throw unknown; });
+    checks.record('fixture', 'own unknown', () => { throw new Error('UNKNOWN: fixture did not bind to the shared store'); });
+    checks.record('fixture', 'own failure', () => { throw new Error('fresh graph witness: UNKNOWN_SYMBOL is missing'); });
+    const filed = (entries: string[]) => entries.map(entry => entry.split(': ').slice(0, 2).join(': '));
+    expect(filed(checks.parity)).toEqual(['parity: rows failure', 'UNKNOWN: rows unknown']);
+    expect(filed(checks.fixture)).toEqual(['UNKNOWN: own unknown', 'fixture: own failure']);
+  });
+});
 
 function differences(before: Map<string, string>, after: Map<string, string>): string[] {
   return [...new Set([...before.keys(), ...after.keys()])].filter(file => before.get(file) !== after.get(file)).sort();
