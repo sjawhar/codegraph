@@ -101,7 +101,7 @@ async function settleInterfaceOverride(input: SynthesisSettlerInput): Promise<Sy
   const activePass = wasActive || ifaceActive;
   const { capture, derivedPartitions } = collectInterfaceOverrideCapture();
 
-  const selected = new Set<string>([...input.met.get(BOUNDARY) ?? [], ...input.candidates]);
+  const selected = new Set<string>([...input.met.get(BOUNDARY) ?? []]); // CONTROL: the candidates are dropped
   const lookedUp = new Set<string>();
   function select(kind: string, key: string): void {
     const address = JSON.stringify([kind, key]);
