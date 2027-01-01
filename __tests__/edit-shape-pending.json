@@ -130,5 +130,11 @@
     "testFile": "__tests__/shared-react-router-synthesis.test.ts",
     "testName": "publishes ordered React Router links through keyed sync after an unrelated Go edit",
     "closedBy": "c3"
+  },
+  {
+    "reason": "changed-post-extract-scope",
+    "testFile": "__tests__/shared-selection-sources.test.ts",
+    "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
+    "closedBy": "b3"
   }
 ]
