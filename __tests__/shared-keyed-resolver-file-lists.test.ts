@@ -10,10 +10,22 @@
  *   depends on selects the reader, moves the fresh graph, and publishes a fresh index's graph.
  * Every sync must take the keyed route and publish a fresh index's graph.
  */
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, vi } from 'vitest';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import * as selection from '../src/shared/replay-dependency-selection';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptions, type MemoRun } from './shared-memo-fixture';
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this file, the pull request
+// that turns it green, and the failure it shows until then. `expectedRedTest` checks the reason on every
+// run; the PR that turns a test green deletes its entry.
+// The Go add adds a file over the source limit. Until b1's 7987bff8c ("sync a file over the source limit
+// like a fresh index") gives such a file a raw extraction receipt, the keyed sync throws before it selects.
+const EXPECTED_RED: ExpectedRedTable = {
+  'go goUnreadPackageFiles: an add it depends on': { pr: 'b1', reason: /^Missing raw extraction receipt for api\/generated\.pb\.go$/ },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 afterEach(() => {
   vi.restoreAllMocks();
