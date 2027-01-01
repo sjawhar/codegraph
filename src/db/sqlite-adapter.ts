@@ -11,7 +11,7 @@
  */
 
 import { pathToFileURL } from 'node:url';
-import { loadNodeSqlite, type NodeSqliteModule } from './node-sqlite';
+import { loadNodeSqlite } from './node-sqlite';
 import { hasLegacyFileExtension, legacyDatabaseUri, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
@@ -298,22 +298,6 @@ export function registerReplayFunction<Args extends (number | string | null)[]>(
 ): void {
   if (!(db instanceof NodeSqliteAdapter)) throw new Error('Replay functions require a physical SQLite connection');
   db.registerReplayFunction(name, fn);
-}
-
-function nativeBackup(): NativeBackup | undefined {
-  const sqlite: NodeSqliteModule & { backup?: NativeBackup } = loadNodeSqlite();
-  return sqlite.backup;
-}
-
-export function canBackupDatabase(): boolean {
-  return typeof nativeBackup() === 'function';
-}
-
-export async function backupDatabase(source: string, destination: string): Promise<void> {
-  const backup = nativeBackup();
-  if (!backup) throw new Error('This SQLite runtime cannot replace a WAL overlay. Use a bundled CodeGraph release.');
-  const db = new NodeSqliteAdapter(source, { readOnly: true });
-  try { await db.backupTo(backup, destination); } finally { db.close(); }
 }
 
 /**
