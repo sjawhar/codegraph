@@ -21,6 +21,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared, uninitShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as dependencyPatch from '../src/shared/replay-dependency-patch';
 import * as dependencySelection from '../src/shared/replay-dependency-selection';
 import * as predecessorProof from '../src/shared/replay-predecessor-proof';
 import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
@@ -426,10 +427,15 @@ const COVERAGE = 'resolution_dependency_schedule_coverage';
 
 interface ReceiptRebuild {
   /** How the predecessor's receipt is damaged. */
-  damage: (db: SqliteDatabase) => void;
+  damage?: (db: SqliteDatabase) => void;
+  /** A refusal no real check raises at its step: installed before the rebuild's sync; returns how often it fired. */
+  inject?: () => () => number;
   reason: IntactReason;
   condition: IntactCondition;
-  /** The keyed route refuses the prior overlay itself (a replay from it throws); otherwise the sync refuses it before any replay. */
+  /**
+   * A replay from the prior overlay runs first and the refusal follows (the keyed route or its publication refuses the
+   * prior overlay); otherwise the sync refuses it before any replay.
+   */
   refusedByKeyedReplay: boolean;
   /** The edit that reaches the refusal: [file, source]. Default: the provider gains new_action. */
   edit?: readonly [string, string];
@@ -477,14 +483,47 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
     edit: ['established0.go', 'package background\nfunc unrelatedTarget0() {}\nfunc addedTarget0() {}\n'],
     reason: 'missing-prior-extraction-receipt', condition: 'receipt-format', refusedByKeyedReplay: true,
   },
+  // The keyed route patches a prior overlay in place, which only its WAL mode allows (b1 F10). A runtime without SQLite
+  // backup publishes in rollback-journal mode, so its overlay is refused as `prior-overlay-not-wal` (engine-format): how
+  // the predecessor was published, not the edit. This runtime can back up, so the rebuild publishes in WAL mode.
+  'prior overlay without WAL': {
+    damage: db => expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toMatchObject({ journal_mode: 'delete' }),
+    reason: 'prior-overlay-not-wal', condition: 'engine-format', refusedByKeyedReplay: true,
+  },
+  // HIGH-2 of the b2 review, the publication half (publishOverlay's catch): damage that refuses the keyed patch's
+  // publication over the prior overlay. No real check at the publication's validate raises a typed refusal (the
+  // dependency patch's own validate throws a plain Error), so the arm injects a damaged dependency receipt there, once.
+  'publication refused by a damaged receipt': {
+    inject: () => {
+      let fired = 0;
+      const original = dependencyPatch.tryDependencyPatch;
+      vi.spyOn(dependencyPatch, 'tryDependencyPatch').mockImplementation(async options => {
+        const keyed = await original(options);
+        const publication = keyed?.publication;
+        if (publication && options.previousOverlayPath !== undefined && fired === 0) {
+          const validate = publication.validate.bind(publication);
+          publication.validate = candidate => {
+            validate(candidate);
+            fired++;
+            throw new IncompatibleOrDamaged('damaged-dependency-receipt');
+          };
+        }
+        return keyed;
+      });
+      return () => fired;
+    },
+    reason: 'damaged-dependency-receipt', condition: 'verified-corruption', refusedByKeyedReplay: true,
+  },
 };
 
 test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.3 receipt rebuild: %s', async arm => {
-  const { damage, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)] } = RECEIPT_REBUILDS[arm]!;
+  const { damage, inject, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)] } = RECEIPT_REBUILDS[arm]!;
   const { checkout, generation, directory } = await fixture(4, listener);
-  changeOverlay(checkout, damage);
+  if (damage) changeOverlay(checkout, damage);
+  const fired = inject?.();
   write(checkout.root, ...edit);
   const rebuilt = await censusSync(checkout, directory);
+  if (fired) expect(fired(), `${arm}: the injected refusal never fired`).toBe(1);
   ready(rebuilt.step);
   await expectFreshParity(checkout, generation, directory, `${arm}: rebuild`);
   write(checkout.root, 'extra.py', unrelatedEdits[0]!);
