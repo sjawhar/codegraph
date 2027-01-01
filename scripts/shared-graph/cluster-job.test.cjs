@@ -355,8 +355,12 @@ for (const mode of allModes) {
     const commands = joinedHarnessCommands(script);
     const parts = commands.map(command => /--part (\S+)/.exec(command)?.[1]);
     assert.deepEqual(parts, { performance: [undefined], 'measure-first': [undefined], 'c-r3': ['seal', 'init'] }[mode] ?? [mode]);
+    // O1 (ruling 212): the harness takes the fixture pair from the decrypted pins file, so no command names a commit.
+    // Boolean checks with fixed messages: a failure must not print the script.
+    const fromOnly = mode === 'seal' || mode === 'c-r3';
     for (const command of commands) {
-      assert.match(command, /--fixture full --repo 'agent-infra\.git' --from '3af40b0261f54a0ce197bf202792a33acae53064'/);
+      assert(command.includes(`--fixture full --repo 'agent-infra.git' --from "$route_from"`), `${mode}: --from is not the pins file's`);
+      assert.equal(command.includes('--to "$route_to"'), !fromOnly, `${mode}: --to from the pins file`);
     }
     if (perCheckModes.includes(mode)) {
       assert(Number.isSafeInteger(job.spec.activeDeadlineSeconds) && job.spec.activeDeadlineSeconds > 0);
@@ -364,6 +368,40 @@ for (const mode of allModes) {
     }
   });
 }
+
+// O1 (ruling 212): generated Agent Infrastructure pins (never a real value), in the shape of the harness's pins
+// file (fixtures.mjs privatePins), keyed by the repository and written with whitespace.
+const hex = bytes => randomBytes(bytes).toString('hex');
+const generatedPins = {
+  from: hex(20), to: hex(20),
+  manifest: { base: hex(20), historySha256: hex(32), sha256: hex(32), old: { base: hex(20), sha256: hex(32) } },
+};
+const pinValues = [generatedPins.from, generatedPins.to, generatedPins.manifest.base, generatedPins.manifest.historySha256,
+  generatedPins.manifest.sha256, generatedPins.manifest.old.base, generatedPins.manifest.old.sha256];
+const pinsJson = `${JSON.stringify({ 'github.com/theorem-labs/agent-infra': generatedPins }, null, 2)}\n`;
+const heldPins = text => pinValues.filter(value => text.includes(value)).length;
+
+test('agent-infra Jobs name no fixture commit, from source or from a pins file in the generator environment', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codegraph-generator-pins-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'agent-infra.pins.json');
+  writeFileSync(file, pinsJson);
+  for (const mode of allModes) {
+    const result = spawnSync(process.execPath, [generator, 'agent-infra', mode, head, 'a'.repeat(64), '16', ...route], {
+      input: JSON.stringify(template), encoding: 'utf8',
+      env: { PATH: fakeBin, FIXTURE_REPOSITORY: JSON.stringify(repository), CODEGRAPH_PRIVATE_PINS: file },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    // Every 40-hex word of the Job is its head (the control: the search finds the head), so it names no fixture commit.
+    const commits = result.stdout.match(/(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g) ?? [];
+    assert(commits.includes(head), `${mode}: control: the 40-hex search did not find the head`);
+    assert.equal(commits.filter(commit => commit !== head).length, 0, `${mode}: the Job names a commit other than its head`);
+    assert.equal(heldPins(result.stdout), 0, `${mode}: the Job holds a value of the pins file`);
+    // The pins file is one more encrypted input of every agent-infra Job.
+    assert(/^route_files=\([^)]*'agent-infra\.pins\.json'[^)]*\)$/m.test(JSON.parse(result.stdout).spec.template.spec.containers[0].args[0]),
+      `${mode}: agent-infra.pins.json is not among the encrypted inputs`);
+  }
+});
 
 test('codegraph rehearsal emits a seal Job on the template account with the envelope', () => {
   const job = emitted('codegraph', 'seal', rehearsal, null);
@@ -610,6 +648,8 @@ function inputNames(target, mode) {
   }
   // D7: the private c-r3 Job gets the pinned strace archive as one more encrypted input file.
   if (target === 'agent-infra' && mode === 'c-r3') names.push('strace-debian-amd64.tar.gz');
+  // O1: every agent-infra Job takes its fixture pins from one more encrypted input file.
+  if (target === 'agent-infra') names.push('agent-infra.pins.json');
   return [...names, 'canary.txt'];
 }
 
@@ -730,17 +770,20 @@ respond(200, {
 `;
 
 // The fake harness checks that extraction happened, writes observations and a phase database, prints the
-// canary and a private path on both streams, and leaves a marker that it ran.
+// canary and a private path on both streams, and leaves a marker that it ran. Into run.log it also prints the pins
+// file CODEGRAPH_PRIVATE_PINS names (which must exist) and the --from and --to it got.
 const fakeHarness = `#!/bin/sh
 [ "$1" = scripts/test-shared-graph.mjs ] && [ -f harness-marker ] || exit 90
 shift
-scratch= repo= part=performance scenario= edits= old= strace=
+scratch= repo= part=performance scenario= edits= old= strace= from= to=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --scratch) scratch=$2; shift ;;
     --repo) repo=$2; shift ;;
     --part) part=$2; shift ;;
     --scenario) scenario=$2; shift ;;
+    --from) from=$2; shift ;;
+    --to) to=$2; shift ;;
     --edit-sample) edits=$2; shift ;;
     --old-edit-sample) old=$2; shift ;;
     --cli|--stock-cli|--legacy-cli) [ -f "$2" ] || exit 91; shift ;;
@@ -750,6 +793,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ -f "$repo/HEAD" ] || exit 92
 for file in "$scenario" "$edits" "$old"; do [ -z "$file" ] || [ -f "$file" ] || exit 93; done
+[ -z "\${CODEGRAPH_PRIVATE_PINS:-}" ] || [ -f "$CODEGRAPH_PRIVATE_PINS" ] || exit 96
+printf 'harness pins %s %s %s\\n' "\${CODEGRAPH_PRIVATE_PINS:--}" "\${from:--}" "\${to:--}"
 : > harness-ran
 mkdir -p "$scratch/a-phases"
 printf '{"part":"%s"}\\n' "$part" > "$scratch/observation-$part.json"
@@ -820,6 +865,7 @@ before(() => {
   writeFileSync(join(fixtures, 'agent-infra.edits-v1.json'), '[]\n');
   writeFileSync(join(fixtures, 'agent-infra.old-edits-v1.json'), '[]\n');
   writeFileSync(join(fixtures, 'canary.txt'), `${canary}\n`);
+  writeFileSync(join(fixtures, 'agent-infra.pins.json'), pinsJson);
   archiveSha = sha256(readFileSync(join(fixtures, 'codegraph-linux-x64.tar.gz')));
 });
 after(() => {
@@ -844,6 +890,8 @@ function stageInputs(line, pod, tamper) {
   writeFileSync(join(session, 'pod.pem'), pem);
   const names = tamper.names?.(inputNames(pod.target, pod.mode)) ?? inputNames(pod.target, pod.mode);
   for (const name of names) copyFileSync(join(fixtures, name), join(staged, name));
+  // content: change a staged file before the manifest lists it (its size and digest stay consistent).
+  tamper.content?.(staged);
   const listed = Object.fromEntries(names.map(name => {
     const data = readFileSync(join(staged, name));
     return [name, { size: data.length, sha256: sha256(data) }];
@@ -1012,6 +1060,17 @@ describe('private route, end to end', { concurrency: 4 }, () => {
       // The harness output reached run.log inside the ciphertext, and nowhere else.
       assert(results.read('run.log').includes(canary) && results.read('run.log').includes(privatePath));
       assert(existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')));
+      // O1: the harness got the pair of the decrypted pins file, through CODEGRAPH_PRIVATE_PINS (agent-infra), or the
+      // rehearsal's --rehearsal-from (codegraph); no pin value reached the pod's streams. The same search finds the
+      // pins in run.log, so a zero on the streams is not a blind search.
+      const pinsLine = target === 'agent-infra'
+        ? `harness pins ${join(pod.work, 'scratch', 'private', 'inputs', 'agent-infra.pins.json')} ${generatedPins.from} ${['seal', 'c-r3'].includes(mode) ? '-' : generatedPins.to}`
+        : `harness pins - ${rehearsalFrom} -`;
+      const pinsLines = results.read('run.log').split('\n').filter(line => line.startsWith('harness pins '));
+      assert.equal(pinsLines.length, mode === 'c-r3' ? 2 : 1, 'one pins line per harness command');
+      assert(pinsLines.every(line => line === pinsLine), `${target} ${mode}: the harness did not get the pins file's pair`);
+      assert.equal(heldPins(pod.stdout + pod.stderr), 0, 'the pod streams hold a pin value');
+      if (target === 'agent-infra') assert(heldPins(results.read('run.log')) >= 1, 'control: the pin search finds the pins in run.log');
       if (mode === 'c-r3') {
         // D7: the pinned tracer came in the encrypted inputs, was installed under tracer/, and its trace is packaged.
         assert(existsSync(join(pod.work, 'scratch', 'work', 'tracer', 'bin', 'strace')));
@@ -1059,12 +1118,19 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     assert(results.read('run.log').includes(canary));
   });
 
+  const pinsWith = entry => dir => writeFileSync(join(dir, 'agent-infra.pins.json'), JSON.stringify({ 'github.com/theorem-labs/agent-infra': entry }));
   const refusals = [
     ['plain EnvelopedData (AES-256-CBC) input', 'input-envelope', { tamper: { cipher: '-aes-256-cbc' } }],
     ['one flipped ciphertext byte', 'input-decrypt', { tamper: { flip: true } }],
     ['a manifest for another pod UID', 'input-manifest', { tamper: { podUid: randomUUID() } }],
     ['a codegraph archive that is not the archive sha256 argument', 'input-manifest', { sha: 'b'.repeat(64) }],
     ['a missing input file', 'input-manifest', { tamper: { names: names => names.filter(name => name !== 'harness.tgz') } }],
+    // O1: without its pins file an agent-infra Job stops before any harness step.
+    ['an agent-infra input set without its pins file', 'input-manifest', { tamper: { names: names => names.filter(name => name !== 'agent-infra.pins.json') } }],
+    // A pins file the pod cannot read one 40-hex from and to out of: the harness step stops before the harness runs.
+    ['a pins file whose from is not 40 hex', 'harness', { tamper: { content: pinsWith({ ...generatedPins, from: generatedPins.from.slice(1) }) } }],
+    ['a pins file with a second from', 'harness', { tamper: { content: pinsWith({ ...generatedPins, manifest: { ...generatedPins.manifest, from: hex(20) } }) } }],
+    ['a pins file with a second to', 'harness', { tamper: { content: pinsWith({ ...generatedPins, old: { to: hex(20) } }) } }],
     ['an extra input file', 'input-manifest', { tamper: { members: ['extra.txt'], files: dir => writeFileSync(join(dir, 'extra.txt'), 'x\n') } }],
     // A link under an expected name, to a file with the manifest's size and digest: only the link guards refuse it.
     ['a symbolic link member', 'input-manifest', { tamper: { files: dir => {

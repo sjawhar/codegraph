@@ -1047,9 +1047,10 @@ test('cluster-job.cjs accepts the input and output prefixes of profileRoute for 
   const rehearsalRoute = lib().profileRoute('rehearsal', RUN);
   const privateArgs = (output) => ['--service-account', privateRoute.account, '--input', gs(privateRoute.input), '--output', output, '--collector-cert', cert];
   const rehearsalArgs = (output) => ['--rehearsal', '--input', gs(rehearsalRoute.input), '--output', output, '--collector-cert', cert, '--rehearsal-from', '426559e2'.padEnd(40, '0')];
-  const pinnedAgentInfraHead = '3af40b0261f54a0ce197bf202792a33acae53064';
+  // Any candidate head: a generated one (public source names no Agent Infrastructure commit, ruling 212).
+  const agentInfraHead = randomBytes(20).toString('hex');
   for (const [target, head, args] of [
-    ['agent-infra', pinnedAgentInfraHead, privateArgs(gs(privateRoute.output))],
+    ['agent-infra', agentInfraHead, privateArgs(gs(privateRoute.output))],
     ['codegraph', HEAD, rehearsalArgs(gs(rehearsalRoute.output))],
   ]) {
     const made = await generate(target, head, args);
@@ -1057,7 +1058,7 @@ test('cluster-job.cjs accepts the input and output prefixes of profileRoute for 
     assert.equal(JSON.parse(made.stdout).kind, 'Job');
   }
   for (const [target, head, args] of [
-    ['agent-infra', pinnedAgentInfraHead, privateArgs(gs(privateRoute.output).replace('/123456789/', '/123456780/'))],
+    ['agent-infra', agentInfraHead, privateArgs(gs(privateRoute.output).replace('/123456789/', '/123456780/'))],
     ['codegraph', HEAD, rehearsalArgs(gs(rehearsalRoute.output).replace('/run-1/', '/run-2/'))],
   ]) {
     const refused = await generate(target, head, args);
@@ -1257,6 +1258,36 @@ async function runCase(storage, { world: options = {}, deleteJobs = false } = {}
 // Every byte under a directory, for the plaintext checks.
 const treeBytes = (dir) => fs.readdirSync(dir, { recursive: true }).map((name) => path.join(dir, name))
   .filter((file) => fs.lstatSync(file).isFile()).map((file) => [file, fs.readFileSync(file)]);
+
+// O1 (ruling 212): agent-infra's fixture pins reach the pod only as the encrypted input agent-infra.pins.json, so a run
+// without that file is refused before keygen, before any Job is generated or created.
+test('run refuses agent-infra without agent-infra.pins.json among its inputs, before keygen or any Job', () => withStorage(async (storage) => {
+  const data = inputs();
+  const calls = [];
+  const exec = (command) => {
+    calls.push(command);
+    return { status: 1, stdout: '', stderr: 'no cluster in this test' };
+  };
+  const attempt = (files) => {
+    const dir = privateDir();
+    const promise = lib().run({
+      privateDir: dir, sessionDir: plainDir('session'), profile: 'private', run: RUN, repositoryId: 123456789, target: 'agent-infra',
+      mode: 'seal', head: HEAD, archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files, canary: data.canary,
+      exec, storage: storage.client(),
+    });
+    return { dir, promise };
+  };
+  const refused = attempt(Object.values(data.files));
+  await assert.rejects(refused.promise, (error) => error instanceof lib().RouteError && error.step === 'run' && error.message.includes('agent-infra.pins.json'));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(fs.readdirSync(refused.dir), []);
+  // Control: the same run with a pins file among its inputs starts: keygen, then the generator is called.
+  const pinsFile = path.join(plainDir('pins'), 'agent-infra.pins.json');
+  fs.writeFileSync(pinsFile, '{}\n');
+  const record = await attempt([...Object.values(data.files), pinsFile]).promise;
+  assert.deepEqual(record.steps.slice(0, 2).map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'failed']]);
+  assert.deepEqual(calls, [process.execPath]);
+}));
 
 test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect-job, collect, delete, summary, canary-check, in that order', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage);
@@ -1544,21 +1575,25 @@ printf '%s\n' '{"id":123456789,"full_name":"theorem-labs/agent-infra","private":
 `;
 
 // A stand-in harness: it checks its arguments and the extracted archives, writes an observation, and prints the
-// staged canary it finds in the pod's decrypted inputs, so run.log (inside the results ciphertext) holds it.
+// staged canary it finds in the pod's decrypted inputs, so run.log (inside the results ciphertext) holds it. It also
+// prints the pins file CODEGRAPH_PRIVATE_PINS names (which must exist) and the --from it got.
 const fakeHarness = String.raw`#!/bin/sh
 [ "$1" = scripts/test-shared-graph.mjs ] && [ -f harness-marker ] || exit 90
 shift
-scratch= repo= part=
+scratch= repo= part= from=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --scratch) scratch=$2; shift ;;
     --repo) repo=$2; shift ;;
     --part) part=$2; shift ;;
+    --from) from=$2; shift ;;
     --cli) [ -f "$2" ] || exit 91; shift ;;
   esac
   shift
 done
 [ -f "$repo/HEAD" ] && [ "$part" = seal ] || exit 92
+[ -f "$CODEGRAPH_PRIVATE_PINS" ] || exit 96
+printf 'harness pins %s %s\n' "$CODEGRAPH_PRIVATE_PINS" "$from"
 mkdir -p "$scratch"
 printf '{"part":"%s"}\n' "$part" > "$scratch/observation-$part.json"
 cat ../private/inputs/canary.txt
@@ -1593,8 +1628,14 @@ function podWorld() {
     ['agent-infra.git.tgz', ['agent-infra.git']]]) {
     execFileSync('tar', ['-czf', path.join(archives, archive), '-C', tree, ...members]);
   }
-  const inputs = ['codegraph-linux-x64.tar.gz', 'harness.tgz', 'agent-infra.git.tgz'].map((name) => path.join(archives, name));
-  podWorldCache = { bin, ghBin, inputs };
+  // O1 (ruling 212): generated Agent Infrastructure pins, never a real value; the pins file is one more input.
+  const hex = (bytes) => randomBytes(bytes).toString('hex');
+  const pins = { from: hex(20), to: hex(20), manifest: { base: hex(20), historySha256: hex(32), sha256: hex(32), old: { base: hex(20), sha256: hex(32) } } };
+  const pinValues = [pins.from, pins.to, pins.manifest.base, pins.manifest.historySha256, pins.manifest.sha256, pins.manifest.old.base, pins.manifest.old.sha256];
+  const pinsFile = path.join(plainDir('pins'), 'agent-infra.pins.json');
+  fs.writeFileSync(pinsFile, `${JSON.stringify({ 'github.com/theorem-labs/agent-infra': pins }, null, 2)}\n`);
+  const inputs = [...['codegraph-linux-x64.tar.gz', 'harness.tgz', 'agent-infra.git.tgz'].map((name) => path.join(archives, name)), pinsFile];
+  podWorldCache = { bin, ghBin, inputs, pins, pinValues };
   return podWorldCache;
 }
 
@@ -1607,7 +1648,7 @@ function startPod(job, storage) {
   for (const entry of build.env) {
     env[entry.name] = entry.valueFrom ? { 'metadata.name': podName, 'metadata.uid': podUid }[entry.valueFrom.fieldRef.fieldPath] : entry.value;
   }
-  return watch(spawn(build.command[0], [...build.command.slice(1), build.args[0].replaceAll('/scratch', root)], { cwd: root, env }));
+  return Object.assign(watch(spawn(build.command[0], [...build.command.slice(1), build.args[0].replaceAll('/scratch', root)], { cwd: root, env })), { root });
 }
 
 test('end to end: the generated Job\'s pod, stage, collect and route-canary meet at the contract interfaces', () => withStorage(async (storage) => {
@@ -1633,6 +1674,8 @@ test('end to end: the generated Job\'s pod, stage, collect and route-canary meet
     '--service-account', 'codegraph-bases-acceptance', '--input', privateInput, '--output', privateOutput,
     '--collector-cert', path.join(dir, 'collector.pem')], { input: JSON.stringify(jobTemplate), encoding: 'utf8', env: { PATH: world.ghBin } });
   assert.equal(generated.status, 0, generated.stderr);
+  // O1: the Job names no pin; the pod reads the pair from the staged pins file (checked in run.log below).
+  assert.equal(world.pinValues.filter((value) => generated.stdout.includes(value)).length, 0, 'the agent-infra Job holds a pin value');
   const pod = startPod(JSON.parse(generated.stdout), storage);
   let server;
   try {
@@ -1663,6 +1706,7 @@ test('end to end: the generated Job\'s pod, stage, collect and route-canary meet
     assert.deepEqual(pod.stdout.split('\n').slice(1), [resultLine, 'Harness exit: 0', '']);
     assert.equal(pod.stderr, '');
     for (const bytes of [Buffer.from(pod.stdout), output.data]) assert.equal(bytes.includes(Buffer.from(canaryValue)), false);
+    assert.equal(world.pinValues.filter((value) => pod.stdout.includes(value)).length, 0, 'the pod stdout holds a pin value');
 
     // collect-job and collect: the collect pod serves that generation; collect authenticates it, then has it deleted.
     const port = await freePort();
@@ -1687,6 +1731,11 @@ test('end to end: the generated Job\'s pod, stage, collect and route-canary meet
     assert.deepEqual(receipt.input, { object: record.object, generation: record.generation, sha256: record.sha256, plainSha256: record.plainSha256 });
     // The staged canary crossed the route: the harness printed it, and it came back only inside the ciphertext.
     assert.equal(fs.readFileSync(path.join(dir, 'results', 'run.log'), 'utf8').includes(canaryValue), true);
+    // The pins crossed the route the same way: the harness got CODEGRAPH_PRIVATE_PINS naming the decrypted pins file
+    // and the --from read from it (the control for the two zero counts above: the same values are found here).
+    const runLog = fs.readFileSync(path.join(dir, 'results', 'run.log'), 'utf8');
+    assert.equal(runLog.split('\n').filter((line) => line === `harness pins ${pod.root}/private/inputs/agent-infra.pins.json ${world.pins.from}`).length, 1,
+      'the harness did not get the pins file and its from');
 
     // delete and summary, then the canary check over every public source.
     const cleanup = await lib().deleteObjects({ objects: [lib().routeTarget(route, `${privateInput}${podUid}/inputs.p7m#${record.generation}`, 'delete')], storage: storage.client() });

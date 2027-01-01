@@ -4,10 +4,13 @@ const { X509Certificate } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { parseArgs } = require('node:util');
 
+// Public fixture pins. Agent Infrastructure has none here (decision O1, ruling 212): its pair travels only as the
+// encrypted input agent-infra.pins.json, which the envelope reads inside the pod (CODEGRAPH_PRIVATE_PINS).
 const pins = {
-  'agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
   legion: ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
 };
+const privatePinsTarget = 'agent-infra';
+const privatePinsFile = 'agent-infra.pins.json';
 // One Job per acceptance check (ruling 166; ruling 184 item 5). Each deadline is
 // above the longest run of that check measured at bae8a709, or above an estimate
 // where none was measured: c-r1 15,647 s; c-r6 8,966 s; seal about 5,600 s;
@@ -49,7 +52,7 @@ if (require.main === module) main(process.argv.slice(2));
 function main(argv) {
   const [target, mode, head, archiveSha256, scratchGiB, ...routeArgs] = argv;
   const perCheck = Object.hasOwn(perCheckDeadlines, mode);
-  assert(Object.hasOwn(pins, target) || target === rehearsalTarget);
+  assert(Object.hasOwn(pins, target) || target === privatePinsTarget || target === rehearsalTarget);
   assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
   assert(target !== rehearsalTarget || mode === 'seal', 'the codegraph rehearsal target runs mode seal only');
   assert.match(head, /^[a-f0-9]{40}$/);
@@ -78,7 +81,12 @@ function main(argv) {
     job.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
     pod.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
   }
-  const [a, b] = route.from ? [route.from] : pins[target];
+  // Agent Infrastructure's pair is not in this Job: the envelope reads it from the decrypted pins file into
+  // route_from and route_to, so the commands name those shell variables instead of commits.
+  const privatePins = target === privatePinsTarget;
+  const [a, b] = privatePins ? [] : route.from ? [route.from] : pins[target];
+  const fromArgument = privatePins ? '"$route_from"' : `'${a}'`;
+  const toArgument = privatePins ? '"$route_to"' : `'${b}'`;
   const legacy = target === 'agent-infra' && mode === 'graph';
   const privateSample = target === 'agent-infra' && mode === 'performance';
   // Ruling 112 finding 1: on the private route no harness output reaches pod stdout.
@@ -88,8 +96,8 @@ function main(argv) {
   const scenario = mode === 'graph' || ['c-r2', 'allocation', 'read-timing'].includes(mode);
   const phaseSnapshots = mode === 'graph' || mode === 'c-r2';
   const stock = !perCheck || mode === 'c-r2';
-  const harness = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results --fixture full --repo '${target}.git' --from '${a}'`;
-  const pair = `${harness} --to '${b}'`;
+  const harness = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results --fixture full --repo '${target}.git' --from ${fromArgument}`;
+  const pair = `${harness} --to ${toArgument}`;
   const sealedStore = '/scratch/work/sealed-store';
   // The c-r3 init measures one seal built in this Job from the verified archive.
   // Its write meter needs a mapping trace: the image has python3 but no strace, so
@@ -118,7 +126,7 @@ python3 -V`;
   };
   const legacyCommand = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
   --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results \\
-  --fixture full --repo '${target}.git' --from '${a}' --to '${b}' \\
+  --fixture full --repo '${target}.git' --from ${fromArgument} --to ${toArgument} \\
   --stock-cli ./stock-1.6.7/bin/codegraph \\
   ${mode === 'graph' ? `--part graph --scenario ./scenario.json${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''}` : `--performance${mode === 'measure-first' ? ' --measure-first' : ''}${privateSample ? ' --edit-sample ./agent-infra.edits-v1.json --old-edit-sample ./agent-infra.old-edits-v1.json' : ''}`} \\
   ${harnessOutput} || status=$?`;
@@ -149,8 +157,11 @@ python3 -V`;
     const tracerInput = mode === 'c-r3' ? tracer : null;
     const files = [...archives, ...(scenario ? [`${target}.scenario.json`] : []),
       ...(privateSample ? ['agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json'] : []),
-      ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), 'canary.txt'];
-    build.args = [envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer: tracerInput })];
+      ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), ...(privatePins ? [privatePinsFile] : []), 'canary.txt'];
+    build.args = [envelopeScript({
+      target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer: tracerInput,
+      pinsFile: privatePins ? privatePinsFile : null,
+    })];
   } else {
     build.args = [`set -euo pipefail
 mkdir -p /scratch/work /scratch/tmp /scratch/results
@@ -182,7 +193,8 @@ exit "$status"
 // The pod side of the private route (contract, Pod side). Every private step runs inside a block whose stdout
 // and stderr go only to /scratch/private/route.log; the pod prints only INPUT_CERT, PRIVATE_STEP_FAILED <step>,
 // RESULT_OBJECT and Harness exit. No plaintext object is written to any bucket.
-function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer }) {
+// Agent Infrastructure (pinsFile): the fixture pair comes only from the decrypted pins file (decision O1, ruling 212).
+function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile }) {
   const quoted = names => names.map(name => `'${name}'`).join(' ');
   return `set -euo pipefail
 umask 077
@@ -326,11 +338,11 @@ route_manifest() {
   (( \${#listed[@]} == \${#expected[@]} - 1 ))
   [[ $(route_sha256 /scratch/private/inputs/codegraph-linux-x64.tar.gz) == "$route_archive_sha256" ]]
 ${tracer ? `  [[ $(route_sha256 /scratch/private/inputs/strace-debian-amd64.tar.gz) == '${tracer.sha256}' ]]\n` : ''}}
-# canary.txt stays in /scratch/private/inputs: the pod never reads it.
+# canary.txt stays in /scratch/private/inputs: the pod never reads it.${pinsFile ? ` The pins file stays there too.` : ''}
 route_extract() {
   local name archive
   for name in "\${route_files[@]}"; do
-    if [[ $name != canary.txt ]]; then mv "/scratch/private/inputs/$name" "/scratch/work/$name"; fi
+    if [[ $name != canary.txt${pinsFile ? ` && $name != '${pinsFile}'` : ''} ]]; then mv "/scratch/private/inputs/$name" "/scratch/work/$name"; fi
   done
   for archive in "\${route_archives[@]}"; do tar -xzf "$archive"; done
 ${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}${tracer ? `  # c-r3 mapping tracer: the pinned archive, checked in route_manifest
@@ -339,10 +351,25 @@ ${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}${tracer ? 
   ./tracer/bin/strace -V
   python3 -V
 ` : ''}}
-route_harness() {
-  local status=0
+${pinsFile ? `# The fixture pair: exactly one "from" and one "to" in the pins file, each 40 lowercase hex. They stay in shell
+# variables and reach only the harness arguments; the harness checks them against the same file.
+route_pins() {
+  local pins re_from='"from":"([0-9a-f]{40})"' re_to='"to":"([0-9a-f]{40})"'
+  pins=$(< "$CODEGRAPH_PRIVATE_PINS")
+  pins=\${pins//[[:space:]]/}
+  [[ $pins =~ $re_from ]]
+  route_from=\${BASH_REMATCH[1]}
+  [[ \${pins/"\${BASH_REMATCH[0]}"/} != *'"from":'* ]]
+  [[ $pins =~ $re_to ]]
+  route_to=\${BASH_REMATCH[1]}
+  [[ \${pins/"\${BASH_REMATCH[0]}"/} != *'"to":'* ]]
+}
+` : ''}route_harness() {
+  local status=0${pinsFile ? ' route_from route_to' : ''}
   for tool in git tar flock du sha256sum; do command -v "$tool"; done
-${command}
+${pinsFile ? `  export CODEGRAPH_PRIVATE_PINS='/scratch/private/inputs/${pinsFile}'
+  route_pins
+` : ''}${command}
   printf '%s' "$status" > "$route_state/harness-exit"
   (( status == 0 ))
 }
@@ -401,7 +428,9 @@ route_upload() {
   mkdir -p /scratch/work /scratch/tmp /scratch/results
   cd /scratch/work
   export TMPDIR=/scratch/tmp HOME=/scratch/work
-  printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b ?? '-'}' '${mode}'
+  ${pinsFile
+    ? `printf 'Candidate %s; fixture %s: pins in %s; mode %s\\n' '${head}' '${target}' '${pinsFile}' '${mode}'`
+    : `printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b ?? '-'}' '${mode}'`}
   route_input input-key route_keygen
 } >> /scratch/private/route.log 2>&1
 if [ -z "$route_input_failed" ]; then
