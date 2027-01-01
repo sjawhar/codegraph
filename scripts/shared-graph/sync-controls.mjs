@@ -64,12 +64,10 @@ const CASES = Object.freeze({
   'kill-after-pending': { window: 'initial-verification', at: 'start' },
   'kill-initial-verification': { window: 'initial-verification', at: 12 },
   'kill-late-wal': { window: 'late-revalidation', route: 'wal', publish: 'commit', at: 3, warm: true },
-  'rearm-fallback': { window: 'late-revalidation', route: 'private-swap', publish: 'backup', at: 1, warm: true, fallback: true },
-  'kill-late-private-swap': { window: 'late-revalidation', route: 'private-swap', publish: 'backup', at: 3, warm: true, fallback: true },
+  'rearm-fallback': { window: 'late-revalidation', route: 'private-swap', publish: 'rename', at: 1, warm: true, fallback: true },
+  'kill-late-private-swap': { window: 'late-revalidation', route: 'private-swap', publish: 'rename', at: 3, warm: true, fallback: true },
   'kill-pre-commit': { window: 'publication', route: 'wal', publish: 'commit', at: 'start', warm: true },
-  'kill-pre-backup': { window: 'publication', route: 'private-swap', publish: 'backup', at: 'start', warm: true, fallback: true },
   'kill-pre-rename': { window: 'publication', route: 'private-swap', publish: 'rename', rename: true },
-  'kill-mid-backup': { window: 'publication', route: 'private-swap', publish: 'backup', at: 'backup', warm: true, fallback: true },
   'older-reader': { older: true },
 });
 
@@ -77,9 +75,10 @@ const sweepRoutes = Object.freeze({
   initial: { window: 'initial-verification' },
   'late-wal': { window: 'late-revalidation', route: 'wal', publish: 'commit', warm: true },
   'late-private-swap': { window: 'late-revalidation', route: 'private-swap', publish: 'rename' },
-  'late-backup': { window: 'late-revalidation', route: 'private-swap', publish: 'backup', warm: true, fallback: true },
+  // The private-swap late revalidation that a forced WAL fallback reaches.
+  'late-fallback': { window: 'late-revalidation', route: 'private-swap', publish: 'rename', warm: true, fallback: true },
 });
-const sweepCase = /^fault-sweep-(initial|late-wal|late-private-swap|late-backup)-(census|EACCES|ELOOP|EIO|EMFILE|Error)(?:-([1-9]\d*)-([1-9]\d*))?$/;
+const sweepCase = /^fault-sweep-(initial|late-wal|late-private-swap|late-fallback)-(census|EACCES|ELOOP|EIO|EMFILE|Error)(?:-([1-9]\d*)-([1-9]\d*))?$/;
 
 const packaged = (cli, file) => join(dirname(realpathSync(cli)), '..', 'lib', 'dist', file);
 const query = (symbol) => ['query', symbol, '--json'];
@@ -278,11 +277,6 @@ function verifyPause(fixture, pair, spec, ready, windows, pid) {
       (Number.isInteger(at) && (typeof ready.op !== 'string' || !Number.isInteger(ready.ordinal) || ready.ordinal < at))) {
     throw new Unknown(`writer ${pid} did not reach the expected ${window}/${route ?? '-'}/${publish ?? '-'} receipt`, fixture);
   }
-  if (at === 'backup' && (ready.op !== 'sqlite.backup' || ready.path !== pair.overlay ||
-      !Number.isInteger(ready.remainingPages) || !Number.isInteger(ready.totalPages) ||
-      !(0 < ready.remainingPages && ready.remainingPages < ready.totalPages))) {
-    throw new Unknown('SQLite backup did not report pages copied and pages remaining for the live overlay', fixture);
-  }
   const insideVerification = Number.isInteger(at) && at > 1;
   if (!insideVerification && !spec.fallback) return;
   const records = captures(join(fixture.root, `faults.${pid}.jsonl`)).filter(({ thread }) => thread === 0);
@@ -300,7 +294,7 @@ function assertFallback(fixture, pair, records) {
     r.edge === 'start' && r.publish === 'commit');
   const transitions = records.flatMap((r, i) => r.kind === 'transition' && r.transition === 'unproved-patch' ? [i] : []);
   const staged = records.findIndex((r) => r.kind === 'window' && r.window === 'late-revalidation' && r.route === 'private-swap' &&
-    r.edge === 'start' && r.publish === 'backup');
+    r.edge === 'start' && r.publish === 'rename');
   if (wal < 0 || transitions.length !== 1 || !(wal < transitions[0] && transitions[0] < staged)) {
     throw new Unknown('the first WAL late receipt did not trigger one packaged fallback into private-swap verification', fixture);
   }

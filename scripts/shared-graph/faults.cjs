@@ -8,7 +8,7 @@
 // CODEGRAPH_FAULT_PLAN acts on the calls a verification window reaches:
 //   {mode:'inventory', dir}                         one JSON line per call to <dir>/faults.<pid>.jsonl
 //   {mode:'throw', window, at:N, error, route?, dir?}
-//   {mode:'pause', window, at:N|'start'|'end'|'backup', ready, release, route?, timeoutMs?, rate?, dir?}
+//   {mode:'pause', window, at:N|'start'|'end', ready, release, route?, timeoutMs?, dir?}
 // Every mode takes exclude:[paths]; the receipts file and CODEGRAPH_INPUT_TRACE
 // are always excluded.
 // Calls are every `fs` method (sync, callback and promises) and every Git child
@@ -90,7 +90,9 @@ if (plan) installPlan(plan);
 function installPlan(plan) {
   const WINDOWS = ['initial-verification', 'late-revalidation', 'publication'];
   const ROUTES = ['wal', 'private-swap'];
-  const PUBLISH = ['commit', 'backup', 'rename'];
+  // Ruling 144 removed the private swap's online backup step: a receipt or plan
+  // that names it stops the preload.
+  const PUBLISH = ['commit', 'rename'];
   const ERRORS = { EACCES: 'permission denied', ELOOP: 'too many symbolic links encountered', EIO: 'i/o error',
     EMFILE: 'too many open files', Error: null };
   const { mode } = plan;
@@ -103,9 +105,9 @@ function installPlan(plan) {
   if (mode === 'throw' && (!Number.isSafeInteger(plan.at) || plan.at < 1 || !(plan.error in ERRORS))) {
     throw new Error('A throw plan needs a positive ordinal `at` and a known `error`');
   }
-  if (mode === 'pause' && ((!Number.isSafeInteger(plan.at) || plan.at < 1) && !['start', 'end', 'backup'].includes(plan.at) ||
+  if (mode === 'pause' && ((!Number.isSafeInteger(plan.at) || plan.at < 1) && !['start', 'end'].includes(plan.at) ||
       typeof plan.ready !== 'string' || typeof plan.release !== 'string')) {
-    throw new Error('A pause plan needs `at` (ordinal, start, end or backup), `ready` and `release`');
+    throw new Error('A pause plan needs `at` (ordinal, start or end), `ready` and `release`');
   }
 
   const main = workerThreads.isMainThread;
@@ -557,27 +559,6 @@ function installPlan(plan) {
         throw error;
       } finally { depth--; }
     }, fn);
-  }
-
-  // `at:'backup'` pauses inside SQLite's online backup between page steps,
-  // after a progress report that still has pages remaining.
-  if (mode === 'pause' && plan.at === 'backup') {
-    const sqlite = require('node:sqlite');
-    const backup = sqlite.backup;
-    sqlite.backup = function (db, destination, options = {}) {
-      const state = current();
-      if (!matchesPlan(state) || pausedOnce) return backup.call(this, db, destination, options);
-      return backup.call(this, db, destination, {
-        ...options,
-        rate: plan.rate ?? 1,
-        progress: (progress) => {
-          options.progress?.(progress);
-          if (!pausedOnce && progress.remainingPages > 0) {
-            block({ ...state, op: 'sqlite.backup', path: asPath(destination), ...progress });
-          }
-        },
-      });
-    };
   }
   require('node:module').syncBuiltinESMExports();
 }

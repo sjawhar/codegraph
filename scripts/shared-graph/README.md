@@ -270,9 +270,10 @@ error. A log with no line for the intended control proves nothing.
 The product reports each verification window only while `CODEGRAPH_HARNESS_FAULT`
 is set (`reportVerificationWindow` in `src/shared/phases.ts`):
 `initial-verification` (route `null`), `late-revalidation` and `publication` on
-route `wal` (publish `commit`) or `private-swap` (publish `backup` or `rename`).
-`{"receipts":"<file>"}` in that variable appends one JSON line per edge. These
-are product receipts. They are not harness records.
+route `wal` (publish `commit`) or `private-swap` (publish `rename`). Ruling 144
+removed the private swap's `backup` step; the preload stops on a receipt or a
+plan that names it. `{"receipts":"<file>"}` in that variable appends one JSON
+line per edge. These are product receipts. They are not harness records.
 
 The preload keeps the c-r2 publication pauses (`{kind, ready, release}`) as
 they were. `CODEGRAPH_FAULT_PLAN` adds:
@@ -286,10 +287,8 @@ they were. `CODEGRAPH_FAULT_PLAN` adds:
   wrapped call is not recorded.
 - `{mode:'throw', window, route?, at:N, error}`: the N-th call fails the way
   that API fails, with `EACCES`, `ELOOP`, `EIO`, `EMFILE` or a plain `Error`.
-- `{mode:'pause', window, route?, at:N|'start'|'end'|'backup', ready, release,
+- `{mode:'pause', window, route?, at:N|'start'|'end', ready, release,
   timeoutMs?}`: writes `ready` (JSON) and blocks until `release` exists.
-  `at:'backup'` stops inside SQLite's online backup at a progress step that
-  still has pages left.
 - `transition:'unproved-patch'` (any mode): at the first WAL late-revalidation
   start, the preload throws the product's own `UnprovedOverlayPatch`, so the
   writer takes the private-swap fallback. A `{kind:'transition'}` line marks
@@ -316,9 +315,10 @@ case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
   inventories verification calls for the sweep. Use
   `fault-sweep-<route>-<error>` for an entire error and route, or append
   `-<first>-<last>` for an inclusive ordinal range. Routes are `initial`,
-  `late-wal`, `late-private-swap` and `late-backup`. Errors are `EACCES`,
-  `ELOOP`, `EIO`, `EMFILE` and `Error`. Use `fault-sweep-<route>-census`
-  to obtain the expected population for each route.
+  `late-wal`, `late-private-swap` and `late-fallback` (the private-swap late
+  revalidation after a forced WAL fallback). Errors are `EACCES`, `ELOOP`,
+  `EIO`, `EMFILE` and `Error`. Use `fault-sweep-<route>-census` to obtain the
+  expected population for each route.
 - C `order`: runs `order-baseline.cjs` (Task 3's fixture and reads) on
   `--cli` and `--baseline`, and compares both with `decision-65-pinned.json`.
   The subject must give one answer on its fresh, synced and shared arms, equal

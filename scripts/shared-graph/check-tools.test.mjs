@@ -403,38 +403,34 @@ test('pause blocks at a call ordinal and at a window edge until release exists',
   assert.deepEqual([atEdge.state.window, atEdge.state.route, atEdge.state.at], ['publication', 'wal', 'start']);
 });
 
-test('pause at a backup progress step leaves pages remaining', async () => {
+// Ruling 144 removed the private swap's online backup: the product publishes by
+// `commit` on the WAL route and by `rename` on the private-swap route. A plan or
+// receipt naming the backup step must stop the preload, so a control that
+// waits for that step cannot run blind. Each refusal has an accepted twin.
+test('the preload refuses the retired backup step in a pause plan and in a receipt', () => {
   const dir = cell();
-  const ready = join(dir, 'ready');
-  const release = join(dir, 'release');
-  const script = join(dir, 'backup.mjs');
-  writeFileSync(script, `
-    import { DatabaseSync, backup } from 'node:sqlite';
-    const [source, destination] = process.argv.slice(2);
-    const db = new DatabaseSync(source);
-    db.exec('CREATE TABLE t(x BLOB)');
-    const insert = db.prepare('INSERT INTO t VALUES (zeroblob(4096))');
-    for (let i = 0; i < 40; i++) insert.run();
-    const hook = globalThis[Symbol.for('codegraph.harness.verification-window')];
-    hook({ pid: process.pid, window: 'publication', route: 'private-swap', edge: 'start', publish: 'backup' });
-    await backup(db, destination);
-    hook({ pid: process.pid, window: 'publication', route: 'private-swap', edge: 'end', publish: 'backup' });
-  `);
-  const child = spawn(process.execPath, [script, join(dir, 'a.db'), join(dir, 'b.db')], {
-    env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
-      CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'pause', window: 'publication', at: 'backup', ready, release }) },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
-  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
-  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert(existsSync(ready), stderr);
-  const state = JSON.parse(readFileSync(ready, 'utf8'));
-  assert(state.remainingPages > 0 && state.totalPages > state.remainingPages, JSON.stringify(state));
-  assert.equal(state.publish, 'backup');
-  writeFileSync(release, '');
-  assert.equal(await exited, 0, stderr);
+  const load = (plan, source = '0') => spawnSync(process.execPath, ['-e', source], { encoding: 'utf8', env: {
+    ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`, CODEGRAPH_HARNESS_FAULT: '',
+    CODEGRAPH_FAULT_PLAN: JSON.stringify(plan) } });
+  const pause = (at) => load({ mode: 'pause', window: 'publication', at, ready: join(dir, `ready-${at}`), release: join(dir, 'release') });
+  const start = pause('start');
+  assert.equal(start.status, 0, start.stderr);
+  assert.notEqual(pause('backup').status, 0, 'a pause plan at the backup step loaded');
+
+  const report = (publish, log) => load({ mode: 'inventory', dir: log },
+    `globalThis[Symbol.for('codegraph.harness.verification-window')]({ pid: process.pid, window: 'publication', ` +
+    `route: 'private-swap', edge: 'start', publish: ${JSON.stringify(publish)} })`);
+  const windows = (log) => readdirSync(log).filter((name) => /^faults\.\d+\.jsonl$/.test(name))
+    .flatMap((name) => lines(join(log, name))).filter(({ kind }) => kind === 'window').map(({ publish }) => publish);
+  const renamed = join(dir, 'rename');
+  const backedUp = join(dir, 'backup');
+  mkdirSync(renamed);
+  mkdirSync(backedUp);
+  const rename = report('rename', renamed);
+  assert.equal(rename.status, 0, rename.stderr);
+  assert.deepEqual(windows(renamed), ['rename']);
+  assert.notEqual(report('backup', backedUp).status, 0, 'a backup receipt was accepted');
+  assert.deepEqual(windows(backedUp), []);
 });
 
 test('the existing publication hooks keep their shape', async () => {
