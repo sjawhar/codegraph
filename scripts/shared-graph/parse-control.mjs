@@ -8,6 +8,7 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { expectParses } from './acceptance.mjs';
+import { expectCheckFailure } from './check-failure.mjs';
 
 const [dist, receipt] = process.argv.slice(2);
 assert(dist && receipt, 'usage: parse-control.mjs DIST RECEIPT');
@@ -32,7 +33,7 @@ assert(raw.endsWith('\n'), 'the packaged parser did not record its control parse
 const actual = raw.slice(0, -1).split('\n').map(decodeURIComponent);
 assert.deepEqual(actual, [absolute]);
 expectParses(checkout, actual, [chosen], 'positive control for the exact parse comparison');
-assert.throws(() => expectParses(checkout, actual, [], 'unchanged-file parse control'),
-  error => error.code === 'PARSED_FILES' && error.check === 'acceptance.parse-trace');
+expectCheckFailure(() => expectParses(checkout, actual, [], 'unchanged-file parse control'), 'PARSED_FILES',
+  { check: 'acceptance.parse-trace' });
 writeFileSync(receipt, `${JSON.stringify({ path: chosen, language, expected: [], actual: [chosen],
   code: 'PARSED_FILES', check: 'acceptance.parse-trace' })}\n`, { flag: 'wx' });
