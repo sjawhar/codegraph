@@ -56,7 +56,7 @@ before(() => {
   [ -n "$FIXTURE_REPOSITORY" ] || exit 1
 printf '%s\\n' "$FIXTURE_REPOSITORY"
 `, { mode: 0o700 });
-  for (const tool of ['find', 'gzip', 'tar', 'tee']) {
+  for (const tool of ['date', 'find', 'gzip', 'tar', 'tee']) {
     symlinkSync(`/bin/${tool}`, join(fakeBin, tool));
   }
   writeFileSync(join(fakeBin, 'gcloud'), `#!/bin/sh
@@ -176,17 +176,17 @@ process.stdout.write(JSON.stringify({ exports: Object.keys(m), harnessPrefix: ty
 const perCheckModes = ['c-r2', 'allocation', 'read-timing', 'seal', 'c-r3'];
 const allModes = ['graph', 'performance', 'measure-first', ...perCheckModes];
 
-// sha256 of the Job that the harness head 9f32ec8aceafa1be005ffcdcf6c8f28cb69ff90a (the base of the private route)
-// emits for Legion with `generate('legion', mode, [], null)` on `template`: the Legion path must not change.
+// sha256 of the Job that the harness head fd78c91d090ed0e0ecc012f8be3b92afca0aebca (the harness merged into the
+// private route) emits for Legion with `generate('legion', mode, [], null)` on `template`: the Legion path must not change.
 const legionJobDigestsAtBase = {
-  graph: 'a71b0b255a56a23e2e5dfe3f7122d2c2463685b4d9e8c3ac240240235ea1ad78',
-  performance: '2a92001409540e476b431cb1683e4306cfe2d305eaf37fd845d3399f8fe708e5',
-  'measure-first': '6e65d0e1d3606bdf4d00e97e781c64e086bf74d214b5e9077251ab25fc55e376',
-  'c-r2': '8246d35da2b7dd054299a51cdc5e1556eb5f61aa5d31ca0d3194071f171c6ee9',
-  allocation: 'bc36908fcc60b36bb2e6d8cd6175d8d9181c45c770e02a606d065f4b80a14786',
-  'read-timing': 'af947e3d3840e3b29c50798ef6d412af08b21ece808cb1e50d925ee0771c8150',
-  seal: '61a057f1e2a5ad934e736fceda21481b0056688c1c7fdcb26d4ba91066617436',
-  'c-r3': '1d6f864574870d6fffb3f06cd349ca53a1390196c893ec9d4b2444d635cbcc36',
+  graph: '5ebe6c08e5c9b40104a8e153a72594be353ac28a06a1636c474e4e6639a94452',
+  performance: '3643cee058dac3137c04ab11ad87d0a8229055399b49df3e9f5457d523a38977',
+  'measure-first': '4643e694254528d73746c3303594b4a895361a07557ad03155709e07410e9399',
+  'c-r2': '9fd6fcc9b3db09c1d1edddefb1d10bdef058f269b9df53fcc1dd3187ea66349d',
+  allocation: 'e7bc194aceb9574c419dcf9200c56b3eb44b2cb07664204adb7fcb33b118a91c',
+  'read-timing': 'b56a232169c4bef827b2615a00dbbfac74b7b16f588f088b1ccd3eabb59c1201',
+  seal: '7666a20382016f4846460b2b1d3ac888800ae80ced110694788701664c6ae491',
+  'c-r3': 'c60d306621e68e82da7f47009e03a7b897c1c9ea788ecad18214548ca5e4fda2',
 };
 
 test('every Legion Job is byte-identical to the one the base generator emits', () => {
@@ -227,6 +227,25 @@ test('Legion refuses private route flags', () => {
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /only for agent-infra/);
+});
+
+// abd4a77e's test, adapted to the envelope (61123928): the Job holds no pair. The pod exports
+// CODEGRAPH_PRIVATE_PINS to its decrypted pins file, and every command takes the pair from route_from and route_to.
+test('an Agent Infrastructure Job takes its pair from CODEGRAPH_PRIVATE_PINS', () => {
+  for (const mode of ['graph', 'performance', 'measure-first']) {
+    const script = manifest('agent-infra', mode, route, repository).containers[0].args[0];
+    const froms = [...script.matchAll(/--from (\S+)/g)].map(match => match[1]);
+    const tos = [...script.matchAll(/--to (\S+)/g)].map(match => match[1]);
+    assert(froms.length > 0 && tos.length > 0, `${mode}: no fixture pair in the Job`);
+    assert(froms.every(from => from === '"$route_from"') && tos.every(to => to === '"$route_to"'),
+      `${mode}: the Job does not take the pins file's pair`);
+    assert(script.includes(`--fixture full --repo 'agent-infra.git' --from "$route_from" --to "$route_to"`), mode);
+    const exported = [...script.matchAll(/^ *export CODEGRAPH_PRIVATE_PINS=(.*)$/gm)].map(match => match[1]);
+    assert.deepEqual(exported, ["'/scratch/private/inputs/agent-infra.pins.json'"], `${mode}: CODEGRAPH_PRIVATE_PINS`);
+    assert(script.indexOf('export CODEGRAPH_PRIVATE_PINS=') < script.indexOf('scripts/test-shared-graph.mjs'),
+      `${mode}: CODEGRAPH_PRIVATE_PINS is set after the harness command`);
+    assert(script.includes(`'agent-infra' 'agent-infra.pins.json'`), `${mode}: the Job's first line names another pair`);
+  }
 });
 
 test('private route requires the exact account, run, and repository-scoped output prefix', () => {
@@ -466,7 +485,7 @@ for (const mode of perCheckModes) {
     assert.equal(commands.every(command => command.includes('--scenario ./scenario.json')), !fromOnly);
     if (mode === 'c-r3') {
       assert.match(commands[0], /--seal-output \/scratch\/work\/sealed-store --sealed-release-sha a{64}/);
-      assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --strace \/scratch\/work\/tracer\/bin\/strace(?:\s|;|$)/);
+      assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --strace \/scratch\/work\/tracer\/bin\/strace --init-deadline "\$\(\( c_r3_end - \$\(date \+%s\) \)\)"(?:\s|;|$)/);
       assert.doesNotMatch(script, /cgroup/);
     }
     assert.equal(script.includes('strace-debian-amd64.tar.gz'), mode === 'c-r3', 'only the c-r3 Job installs the mapping tracer');
@@ -490,6 +509,14 @@ test('the per-check Jobs keep each check on its own measured deadline', () => {
   // c-r1 ran 15,647 s and c-r6 8,966 s at bae8a709; each deadline must exceed its measured run.
   assert(deadlines.allocation > 15_647, JSON.stringify(deadlines));
   assert(deadlines['read-timing'] > 8_966, JSON.stringify(deadlines));
+  // c-r3 builds a cold base (6,553 s in Job b70530d1) and then measures its inits;
+  // the sealed init took 2,964 s unmetered and more than 1,800 s metered. The
+  // init part gets the time left until the Job's deadline less a margin for
+  // pod start, setup and the upload, so it must keep three times that init.
+  const script = JSON.parse(generate('legion', 'c-r3', [], null).stdout).spec.template.spec.containers[0].args[0];
+  const budget = Number(/c_r3_end=\$\(\( \$\(date \+%s\) \+ (\d+) \)\)/.exec(script)?.[1]);
+  assert(budget <= deadlines['c-r3'] - 1_800, `c-r3 budget ${budget} of ${deadlines['c-r3']} s`);
+  assert(budget - 6_553 >= 3 * 2_964, `c-r3 budget ${budget} of ${deadlines['c-r3']} s`);
   for (const mode of ['graph', 'performance', 'measure-first']) {
     assert.equal(JSON.parse(generate('legion', mode, [], null).stdout).spec.activeDeadlineSeconds, undefined,
       `${mode} keeps the template's deadline`);
@@ -538,6 +565,8 @@ for (const mode of perCheckModes) {
     writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
 case "$*" in
   *'--part seal'*) printf '%s\\n' 'seal stdout'; printf '%s\\n' 'seal stderr' >&2; exit "\${SEAL_EXIT:-0}" ;;
+  *'--part init'*'--init-deadline '[1-9]*) ;;
+  *'--part init'*) printf '%s\\n' "no positive --init-deadline: $*" >&2; exit 64 ;;
 esac
 /bin/mkdir -p ./results/codegraph-shared-x/c-r3-meter && printf 'trace\\n' > ./results/codegraph-shared-x/c-r3-meter/sealed-unchanged.strace
 printf '%s\\n' 'part stdout'
@@ -817,9 +846,10 @@ before(() => {
   podBin = mkdtempSync(join(tmpdir(), 'codegraph-pod-bin-'));
   // Real tools the pod script and the fake harness use; cloud tools are fakes.
   // tee is in the image too: a tee put back must fail on where the output goes, not on a missing command.
-  // findmnt is not in the image any more (the harness head dropped it); python3 is, for the c-r3 write meter.
+  // findmnt is not in the image any more (the harness head dropped it); python3 is, for the c-r3 write meter,
+  // and date, for the c-r3 init deadline.
   for (const tool of ['mkdir', 'openssl', 'base64', 'sha256sum', 'tar', 'gzip', 'find', 'od', 'stat', 'mv', 'cp',
-    'rm', 'sleep', 'cat', 'tee', 'git', 'flock', 'du', 'python3']) {
+    'rm', 'sleep', 'cat', 'tee', 'git', 'flock', 'du', 'python3', 'date']) {
     const path = run('/bin/sh', ['-c', 'command -v "$1"', 'sh', tool], { env: { PATH: process.env.PATH } }).trim();
     assert.match(path, /^\//, `${tool} is not on PATH`);
     symlinkSync(path, join(podBin, tool));
@@ -917,7 +947,8 @@ function stageInputs(line, pod, tamper) {
 
 // tracer 'fixture': the emitted script's pinned tracer sha256 becomes the stand-in archive's digest, so the
 // stand-in passes the pod's pinned-digest check; 'pinned' keeps the real pin, which the stand-in fails.
-async function runPod(t, { target = 'agent-infra', mode, args, sha = archiveSha, tamper = {}, stage = true, env = {}, tracer = 'fixture' }) {
+// plant: called with the pod's scratch directory before the pod starts (files the harness would leave there).
+async function runPod(t, { target = 'agent-infra', mode, args, sha = archiveSha, tamper = {}, stage = true, env = {}, tracer = 'fixture', plant }) {
   const profile = target === 'agent-infra' ? 'private' : 'rehearsal';
   const job = emitted(target, mode, args ?? (profile === 'private' ? route : rehearsal), repository, sha);
   const build = job.spec.template.spec.containers[0];
@@ -928,6 +959,7 @@ async function runPod(t, { target = 'agent-infra', mode, args, sha = archiveSha,
     name: `infra-6812-t2b-${target}-${mode}-x7k2p`, uid: randomUUID(),
   };
   mkdirSync(join(work, 'scratch'));
+  plant?.(join(work, 'scratch'));
   mkdirSync(pod.storage);
   writeFileSync(join(pod.storage, 'token'), `fake-token-${randomBytes(8).toString('hex')}`);
   const podEnv = {};
@@ -1164,6 +1196,34 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     });
   }
 
+  // abd4a77e's refusal test, adapted to the envelope (61123928): cluster-job.cjs does not read the pins, so the
+  // refusals are the pod's. Without its pins file the pod stops at input-manifest; with a from of 39 hex it stops at
+  // the harness step, before the harness runs. No refusal repeats a pin value: not the pod's streams, not route.log.
+  test('without its private pins an Agent Infrastructure Job is UNKNOWN and Legion is unchanged', async t => {
+    const short = generatedPins.from.slice(0, 39);
+    for (const [name, step, tamper] of [
+      ['without its pins file', 'input-manifest', { names: names => names.filter(name => name !== 'agent-infra.pins.json') }],
+      ['with a from of 39 hex', 'harness', { content: pinsWith({ ...generatedPins, from: short }) }],
+    ]) {
+      const pod = await runPod(t, { mode: 'graph', tamper });
+      assert.equal(pod.stderr, '', name);
+      assert.equal(pod.status, 1, `${name}: an Agent Infrastructure pod passed`);
+      assert(!existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')), `${name}: the harness ran`);
+      const results = collect(pod);
+      assert.deepEqual(pod.lines.slice(1), [
+        `PRIVATE_STEP_FAILED ${step}`,
+        `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+        'Harness exit: 1',
+      ], name);
+      for (const [where, text] of [['the pod streams', pod.stdout + pod.stderr], ['route.log', results.read('route.log')]]) {
+        assert(!text.includes(short.slice(0, 8)) && !text.includes(generatedPins.to.slice(0, 8)), `${name}: ${where} repeat a value`);
+      }
+    }
+    const script = manifest('legion', 'graph', [], null).containers[0].args[0];
+    assert(script.includes("--fixture full --repo 'legion.git' --from '629b2dfbb7c3309774e30eceecefb4d4df1e81eb' --to '854c264ee3aa8477c7c4077acd9e76796c06094d'"),
+      'Legion keeps its public pair without CODEGRAPH_PRIVATE_PINS');
+  });
+
   test('an input that never arrives: PRIVATE_STEP_FAILED input-wait, results still sealed and uploaded', { timeout: 120_000 }, async t => {
     const pod = await runPod(t, { mode: 'seal', stage: false, env: { ROUTE_WAIT_SECONDS: '1' } });
     assert.equal(pod.stderr, '');
@@ -1223,4 +1283,97 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     // The same check the envelope tests use fires on this output.
     assert.throws(() => assertNoLeak(pod.stdout), /pod streams carry private text/);
   });
+});
+
+// The observation archive takes the harness's observation files, not the private
+// scratch the run keeps beside them ("Private scratch retained at ..."): the
+// target's checkout, its source clone, the stores with their bases and manifests.
+// For Agent Infrastructure that scratch is plaintext private source (rulings 102, 145).
+// Each observation name below is one that a harness writer puts in the run's scratch:
+const observations = [
+  'run.log', // cluster-job.cjs tees the harness output here
+  'codegraph-shared-x/shared.parse', // run.mjs index(): `${label}.parse` parser trace
+  'codegraph-shared-x/sealed-thirty.parse', // acceptance.mjs checkInitWithSealedBase, through index()
+  'codegraph-shared-x/c-r2-stages.json', // stages.mjs stageLedger: `${part}-stages.json`
+  'codegraph-shared-x/parity-differences.json', // run.mjs
+  'codegraph-shared-x/unchanged-control.json', // acceptance.mjs parse control result
+  'codegraph-shared-x/unchanged-control.stderr', // acceptance.mjs
+  'codegraph-shared-x/stock-diagnostic.stdout', // run.mjs stock A->B sync
+  'codegraph-shared-x/seal-base-build.stderr', // run.mjs buildBase captureTrace
+  'codegraph-shared-x/shared-newest.phases.jsonl', // performance.mjs `${label}.phases.jsonl`
+  'codegraph-shared-x/shared-newest.io', // performance.mjs `${label}.io`
+  'codegraph-shared-x/r6-timing.trials.jsonl', // test-shared-graph.mjs timeReads
+  'codegraph-shared-x/r6-timing.result.json', // test-shared-graph.mjs timeReads
+  'codegraph-shared-x/c-r3-meter/sealed-unchanged.strace', // write-meter.mjs `${label}.strace`
+  'codegraph-shared-x/c-r3-meter/sealed-unchanged.process-io.json', // write-meter.mjs receipt
+  'codegraph-shared-x/c-r3-meter/instrument.stdout', // write-meter.mjs qualification
+];
+// Repository content the same scratch holds, in the places run.mjs and the
+// fixture put it: the checkout, the source clone, a store's base and source.
+const privateFiles = [
+  'codegraph-shared-x/checkout/package.json',
+  'codegraph-shared-x/checkout/config/settings.jsonl',
+  'codegraph-shared-x/checkout/.codegraph-shared/overlay.json',
+  'codegraph-shared-x/source/tsconfig.json',
+  'codegraph-shared-x/store-newest/a/source/data.jsonl',
+  'codegraph-shared-x/store-newest/github.com/theorem-labs/agent-infra/bases/0000/manifest.json',
+  'codegraph-shared-x/public-controls/src/fixture.json',
+  'codegraph-shared-x/home-builder/.config/codegraph/shared.json',
+];
+
+// Legion keeps the public Job: its observation archive is the one the harness tests. Agent Infrastructure
+// observations leave the pod only inside the envelope: see the test after this one.
+for (const [target, args] of [['legion', []]]) {
+  test(`the ${target} observation archive keeps observations and no private scratch`, t => {
+    const work = mkdtempSync(join(tmpdir(), 'codegraph-observations-'));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    mkdirSync(join(work, 'codegraph-linux-x64'));
+    writeFileSync(join(work, 'codegraph-linux-x64', 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    for (const file of [...observations, ...privateFiles]) {
+      mkdirSync(join(work, 'results', file, '..'), { recursive: true });
+      writeFileSync(join(work, 'results', file), `${file}\n`);
+    }
+    const build = manifest(target, 'performance', args, repository).containers[0];
+    const script = build.args[0];
+    const harness = script.indexOf('\nstatus=0\n');
+    assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
+    const command = script.slice(0, script.indexOf('\n') + 1)
+      + script.slice(harness + 1).replaceAll('/scratch/results', './results');
+    const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
+      cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8').trim().split('\n').length, 1, 'one observation archive');
+    const members = readFileSync(join(work, 'archive-members'), 'utf8').split('\n').filter(Boolean)
+      .map(member => member.replace(/^\.\/results\//, ''));
+    const leaked = privateFiles.filter(file => members.includes(file));
+    assert.deepEqual(leaked, [], `private scratch in the observation archive: ${leaked.join(', ')}`);
+    const lost = observations.filter(file => file !== 'run.log' && !members.includes(file));
+    assert.deepEqual(lost, [], `observation files missing from the archive: ${lost.join(', ')}`);
+  });
+}
+
+// c585b765's agent-infra case, adapted to the envelope (61123928): the same observation and private files are
+// planted in the pod's scratch/results, the pod script runs (harness, package, encrypt, upload), and the members
+// of the decrypted observations.tgz are checked.
+test('the agent-infra observation archive keeps observations and no private scratch', async t => {
+  const plant = scratch => {
+    for (const file of [...observations, ...privateFiles]) {
+      mkdirSync(join(scratch, 'results', file, '..'), { recursive: true });
+      writeFileSync(join(scratch, 'results', file), `${file}\n`);
+    }
+  };
+  const pod = await runPod(t, { mode: 'performance', plant });
+  assert.equal(pod.stderr, '');
+  assert.equal(pod.status, 0, pod.stdout);
+  const results = collect(pod);
+  assert.equal(results.members.filter(member => member === 'observations.tgz').length, 1, 'one observation archive');
+  const root = `${join(pod.work, 'scratch', 'results').slice(1)}/`;
+  const members = run('tar', ['-tzf', join(pod.work, 'collected', 'observations.tgz')]).split('\n').filter(Boolean)
+    .map(member => (member.startsWith(root) ? member.slice(root.length) : member));
+  const leaked = privateFiles.filter(file => members.includes(file));
+  assert.deepEqual(leaked, [], `private scratch in the observation archive: ${leaked.join(', ')}`);
+  const lost = observations.filter(file => file !== 'run.log' && !members.includes(file));
+  assert.deepEqual(lost, [], `observation files missing from the archive: ${lost.join(', ')}`);
 });

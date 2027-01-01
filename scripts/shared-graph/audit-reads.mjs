@@ -68,7 +68,16 @@ export function auditReads({
   root, snapshot, inventory, trace, manifest, subjectWithoutTrace = false, allow = [], exclude = ['.codegraph'],
 }) {
   const absoluteRoot = resolve(root);
-  const relativePath = (path) => relative(absoluteRoot, path).split(sep).join('/') || '.';
+  // A root named through a symlink is also read under its canonical path (a
+  // shared checkout resolves its root with realpath), so a path under either
+  // spelling is inside the root. Locations are relative to the canonical one.
+  let realRoot = absoluteRoot;
+  try { realRoot = realpathSync(absoluteRoot); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const roots = [...new Set([realRoot, absoluteRoot])];
+  const inRoot = (path) => roots.map((base) => relative(base, path))
+    // `..kit` is a directory name inside the root; only `..` and `../…` leave it.
+    .find((rel) => !(rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)));
+  const relativePath = (path) => (inRoot(path) ?? relative(realRoot, path)).split(sep).join('/') || '.';
   const files = snapshot?.files ?? {};
   const trackedDirs = new Set(['.']);
   for (const file of Object.keys(files)) {
@@ -160,9 +169,8 @@ export function auditReads({
     const kind = op === 'fstat' && (observed !== undefined || prefix) ? 'content' : READ_OPS.get(op);
     if (kind === undefined) { ignored.writes++; continue; }
     if (typeof record.path !== 'string') { ignored.fd++; continue; }
-    const rel = relative(absoluteRoot, record.path);
-    // `..kit` is a directory name inside the root; only `..` and `../…` leave it.
-    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) { ignored.outside++; continue; }
+    const rel = inRoot(record.path);
+    if (rel === undefined) { ignored.outside++; continue; }
     const path = rel === '' ? '.' : rel.split(sep).join('/');
     if (exclude.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) { ignored.excluded++; continue; }
     population++;

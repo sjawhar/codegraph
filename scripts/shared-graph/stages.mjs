@@ -44,9 +44,11 @@ export function stageLedger(part, declared, { log = console.log, file } = {}) {
   const write = () => {
     if (file) writeFileSync(file, `${JSON.stringify({ part, stages: ledger }, null, 2)}\n`);
   };
+  // A stage record keeps the peak RSS of each sync and init run in that stage.
+  const measured = ({ peakRss }) => peakRss ? { peakRss } : {};
   const passCurrent = () => {
     if (current < 0 || ledger[current].status !== 'RUNNING') return;
-    ledger[current] = { name: ledger[current].name, status: 'PASS' };
+    ledger[current] = { name: ledger[current].name, status: 'PASS', ...measured(ledger[current]) };
     log(describe(ledger[current]));
   };
   const finish = () => {
@@ -67,6 +69,11 @@ export function stageLedger(part, declared, { log = console.log, file } = {}) {
       log(`${part} stage ${name}: start`);
       write();
     },
+    note(entry) {
+      if (current < 0 || ledger[current].status !== 'RUNNING') return;
+      ledger[current] = { ...ledger[current], peakRss: [...(ledger[current].peakRss ?? []), entry] };
+      write();
+    },
     complete() {
       passCurrent();
       current = -1;
@@ -80,8 +87,9 @@ export function stageLedger(part, declared, { log = console.log, file } = {}) {
       if (failed) {
         const reason = firstLine(error);
         ledger[current] = isCheckFailure(error)
-          ? { name: failed.name, status: 'FAIL', code: error.code, check: error.check, reason }
-          : { name: failed.name, status: /^UNKNOWN\b/.test(String(error?.message ?? '')) ? 'UNKNOWN' : 'ERROR', reason };
+          ? { name: failed.name, status: 'FAIL', code: error.code, check: error.check, reason, ...measured(failed) }
+          : { name: failed.name, status: /^UNKNOWN\b/.test(String(error?.message ?? '')) ? 'UNKNOWN' : 'ERROR', reason,
+            ...measured(failed) };
       }
       const blocker = failed?.name ?? 'setup';
       for (const [index, stage] of ledger.entries()) {

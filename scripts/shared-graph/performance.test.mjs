@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { isCheckFailure } from './check-failure.mjs';
@@ -18,7 +19,10 @@ const fileRows = (db, schema) => new Map(db.prepare(`SELECT path, content_hash F
 const hashFile = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const median = times => [...times].sort((a, b) => a - b)[2];
 
-function performanceFixture(t) {
+// `editSizes` adds one c-r9 sample edit per size: a commit off the fixture
+// base whose tree changes that many indexed files, in the shape
+// `loadEditSample` returns (edit-sample.mjs).
+function performanceFixture(t, { editSizes = [] } = {}) {
   assert(process.env.CODEGRAPH_TEST_CLI && process.env.CODEGRAPH_TEST_STOCK_CLI,
     'provide paths to the candidate and unmodified stock 1.6.7 executables');
   const cli = realpathSync(process.env.CODEGRAPH_TEST_CLI);
@@ -47,6 +51,22 @@ function performanceFixture(t) {
   git('add', '--', ...paths);
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Performance fixture');
   const from = git('rev-parse', 'HEAD');
+  const sample = [];
+  let nextPath = 0;
+  for (const [i, size] of editSizes.entries()) {
+    const edited = priorPaths.slice(nextPath, nextPath += size);
+    git('switch', '-q', '-c', `sample-edit-${i}`);
+    for (const path of edited) {
+      const n = paths.indexOf(path);
+      appendFileSync(join(checkout, path), `export function edited${n}() { return fixture${n}(); }\n`);
+    }
+    git('add', '--', ...edited);
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', `Sample edit ${i}`);
+    sample.push({ number: 1000 + i, parent: git('rev-parse', 'HEAD'), pullRequestPaths: edited, paths: edited,
+      differences: edited.map(path => [path, 'M']) });
+    git('switch', '-q', 'main');
+  }
+  assert.equal(git('rev-parse', 'HEAD'), from);
   const originalHashes = new Map(paths.map(path => [path, hashFile(join(checkout, path))]));
   const store = join(scratch, 'store');
   const config = join(env.XDG_CONFIG_HOME, 'codegraph');
@@ -89,15 +109,17 @@ function performanceFixture(t) {
     const connection = DatabaseConnection.openShared(join(stateDir, overlays[0]), base.database);
     try { return fileRows(connection.getDb(), 'temp'); } finally { connection.close(); }
   };
+  const { compareSnapshot } = require(join(dirname(dirname(cli)), 'lib', 'dist', 'shared', 'snapshot.js'));
   const context = {
-    run, cli, stockCli, DatabaseConnection, checkout, scratch, from, repo, arm, buildBase, readShared,
+    run, cli, stockCli, DatabaseConnection, checkout, scratch, from, repo, arm, buildBase, readShared, git, compareSnapshot,
+    blob: oid => run('git', ['cat-file', 'blob', oid], { cwd: checkout, env }).stdout,
     setRevision: commit => {
       assert.equal(commit, from);
-      git('restore', '--source=HEAD', '--worktree', '--', '.');
+      git('restore', '--source=HEAD', '--staged', '--worktree', '--', '.');
     },
     measureFirst: false, syncGeneration: 'newest',
   };
-  return { context, git, indexedFiles, originalHashes, paths, trialPath };
+  return { context, git, indexedFiles, originalHashes, paths, trialPath, sample, baseFiles: () => base.manifest.files };
 }
 
 test('c-r9 rejects a same-count wrong-path overlay in the first ordinary pair', t => {
@@ -223,14 +245,269 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
     assert.deepEqual(failure, [label]);
     assert(timingDiagnostics.includes(`${label}: c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`));
   }
+  const delaySeconds = Math.max(0, stockMedian - sharedMedian) + 0.1 * stockMedian;
   for (const { name, delay, seconds } of delayed) {
-    assert.equal(delay, name === 'shared' ? Number(stockMedian.toFixed(6)) : null);
+    assert.equal(delay, name === 'shared' ? Number(delaySeconds.toFixed(6)) : null);
     if (delay !== null) assert(seconds >= delay, 'the command timer did not see the added delay');
   }
   const control = samples(delayed);
-  assert.deepEqual(caseReports(`c-r9 ${label} measured delay control: `), [{ delaySeconds: stockMedian, ...control }]);
-  assert(logs.includes(`c-r9 ${label}: measured added-stock-median control rejected`));
-  assert(median(control.shared) > median(control.stock), 'the added-stock-median control must exceed the stock median');
+  assert.deepEqual(caseReports(`c-r9 ${label} measured delay control: `), [{ delaySeconds, ...control }]);
+  assert(logs.includes(`c-r9 ${label}: margin control rejected`));
+  assert(median(control.shared) > median(control.stock), 'the margin control must exceed the stock median');
+});
+
+// The c-r9 acceptance timings come only from the pinned edit sample
+// (`measureEditSample`). These tests drive it on the fixture with a small
+// sample shape and the real candidate and stock 1.6.7 executables.
+const sampleShape = { sizes: [1, 2], perSize: 1 };
+const decisions = logs => logs.filter(line => line.startsWith('performance decision '))
+  .map(line => JSON.parse(line.slice('performance decision '.length)));
+
+function editSampleRun(fixture, { shape = sampleShape, plant } = {}) {
+  const { context, git, indexedFiles, originalHashes, sample } = fixture;
+  const { cli, stockCli, checkout } = context;
+  const logs = [];
+  const syncs = [];
+  const finished = new Error('the edit sample finished its delay control');
+  const observe = (program, args, options, flags) => {
+    const delayed = program === 'sh' && args.at(-2) === cli && args.at(-1) === 'sync';
+    const stock = program === stockCli && args[0] === 'sync';
+    if (!delayed && !stock && !(program === cli && args[0] === 'sync')) return run(program, args, options, flags);
+    // The sample ends with its delay control; the next sync belongs to the
+    // 100-difference case, which other tests cover.
+    if (decisions(logs).some(({ controlRejected }) => controlRejected)) throw finished;
+    assert.equal(options.cwd, checkout);
+    const status = git('status', '--porcelain=v1', '-z', '--untracked-files=all').split('\0').filter(Boolean).sort();
+    const edit = sample.find(({ paths }) => isDeepStrictEqual(status, paths.map(path => `M  ${path}`)));
+    assert(edit, `a timed sync ran without exactly one sample edit in the checkout: ${JSON.stringify(status)}`);
+    assert.deepEqual(indexedFiles(options, stock), originalHashes, 'a timed sync did not start from the restored indexes');
+    const bytes = edit.paths.map(path => hashFile(join(checkout, path))).join(',');
+    const sync = { name: stock ? 'stock' : 'shared', number: edit.number, bytes, delay: delayed ? Number(args.at(-3)) : null };
+    const result = plant ? plant(sync, () => run(program, args, options, flags), options) : run(program, args, options, flags);
+    syncs.push({ ...sync, seconds: result.seconds });
+    return result;
+  };
+  const ctx = { ...context, run: observe, selectedEdits: { newest: sample }, sampleShape: shape };
+  return { ctx, logs, syncs, finished };
+}
+
+test('c-r9 times the pinned edit sample in alternating pairs from restored indexes', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { ctx, logs, syncs, finished } = editSampleRun(fixture);
+  t.mock.method(console, 'log', line => logs.push(line));
+  assert.throws(() => runPerformance(ctx), error => error === finished);
+
+  const { sample } = fixture;
+  const pairsPerPass = sample.length * 5;
+  assert.equal(syncs.length, 2 * 2 * pairsPerPass, 'c-r9 must time five pairs per edit, then the same pairs with the delay');
+  const passes = [syncs.slice(0, 2 * pairsPerPass), syncs.slice(2 * pairsPerPass)];
+  for (const pass of passes) {
+    for (let i = 0; i < pass.length; i += 2) {
+      const [first, second] = pass.slice(i, i + 2);
+      assert.notEqual(first.name, second.name, 'each pair must run both commands');
+      assert.equal(first.number, second.number, 'each pair must sync the same edit');
+      assert.equal(first.bytes, second.bytes, 'each pair must index the same edited bytes');
+      assert.equal(first.number, sample[Math.floor(i / 10)].number, 'each edit must be timed five times in sample order');
+      if (i > 0) assert.notEqual(first.name, pass[i - 2].name, 'alternate which command runs first');
+    }
+  }
+  const seconds = (entries, name) => entries.filter(sync => sync.name === name).map(sync => sync.seconds);
+  const middle = values => {
+    const ordered = values.toSorted((a, b) => a - b);
+    return (ordered[ordered.length / 2 - 1] + ordered[ordered.length / 2]) / 2;
+  };
+  const [ordinary, delayed] = passes;
+  assert(ordinary.every(({ delay }) => delay === null), 'the ordinary pass must not delay a command');
+  const [summary] = decisions(logs).filter(decision => decision.trialsPerArm !== undefined);
+  const stockMedian = middle(seconds(ordinary, 'stock'));
+  const sharedMedian = middle(seconds(ordinary, 'shared'));
+  assert.deepEqual({ trialsPerArm: summary.trialsPerArm, stockMedian: summary.stockMedian, sharedMedian: summary.sharedMedian },
+    { trialsPerArm: pairsPerPass, stockMedian, sharedMedian });
+  assert.deepEqual(Object.keys(summary.bySize), sampleShape.sizes.map(String));
+  // The margin control (a-F12): the shared arm made slower than stock by a
+  // tenth of the stock median, whatever the measured margin was.
+  const delaySeconds = Math.max(0, stockMedian - sharedMedian) + 0.1 * stockMedian;
+  for (const { name, delay, seconds: elapsed } of delayed) {
+    assert.equal(delay, name === 'shared' ? Number(delaySeconds.toFixed(6)) : null);
+    if (delay !== null) assert(elapsed >= delay, 'the command timer did not see the added delay');
+  }
+  assert(decisions(logs).some(decision => decision.controlRejected && decision.delaySeconds === delaySeconds));
+});
+
+test('c-r9 edit sample rejects a same-count wrong-path shared overlay', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { context, git, sample, paths } = fixture;
+  const { checkout, readShared } = context;
+  const [edited] = sample[0].paths;
+  const wrong = paths.find(path => !sample.some(edit => edit.paths.includes(path)));
+  let planted = 0;
+  const { ctx, logs } = editSampleRun(fixture, { plant(sync, runSync, options) {
+    if (sync.name !== 'shared' || planted++) return runSync();
+    const editedFile = join(checkout, edited);
+    const wrongFile = join(checkout, wrong);
+    const intendedBytes = readFileSync(editedFile);
+    const wrongBytes = readFileSync(wrongFile);
+    try {
+      git('restore', '--source=HEAD', '--worktree', '--', edited);
+      appendFileSync(wrongFile, '\n// wrong-path control\n');
+      const result = runSync();
+      assert.equal(readShared(options).differences, 1);
+      return result;
+    } finally {
+      writeFileSync(wrongFile, wrongBytes);
+      writeFileSync(editedFile, intendedBytes);
+    }
+  } });
+  t.mock.method(console, 'log', line => logs.push(line));
+  assert.throws(() => runPerformance(ctx), {
+    code: 'ERR_ASSERTION',
+    message: new RegExp(`^newest PR ${sample[0].number}: shared indexed the wrong edits`),
+    actual: new Map([[wrong, 'M']]),
+    expected: new Map([[edited, 'M']]),
+  });
+  assert.equal(planted, 1);
+});
+
+function plantInOverlay(options, change) {
+  const stateDir = join(options.cwd, options.env.CODEGRAPH_DIR);
+  const overlays = readdirSync(stateDir).filter(name => /^overlay-.+\.db$/.test(name));
+  assert.equal(overlays.length, 1);
+  const db = new DatabaseSync(join(stateDir, overlays[0]));
+  try { return change(db); } finally { db.close(); }
+}
+
+test('c-r9 edit sample rejects a shared graph that lost one edge', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { sample } = fixture;
+  let removed;
+  const { ctx, logs } = editSampleRun(fixture, { plant(sync, runSync, options) {
+    const result = runSync();
+    if (sync.name === 'shared' && !removed) {
+      removed = plantInOverlay(options, db => {
+        const edge = db.prepare(`SELECT e.rowid AS rowid, e.kind FROM edges e JOIN nodes n ON n.id = e.source
+          WHERE n.file_path = ? AND e.kind = 'calls' ORDER BY e.rowid LIMIT 1`).get(sample[0].paths[0]);
+        assert(edge, 'the sample edit must add a calls edge to the overlay');
+        assert.equal(db.prepare('DELETE FROM edges WHERE rowid = ?').run(edge.rowid).changes, 1);
+        return edge;
+      });
+    }
+    return result;
+  } });
+  t.mock.method(console, 'log', line => logs.push(line));
+  assert.throws(() => runPerformance(ctx), error => isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.payload' &&
+    error.detail.table === 'edges' && error.message.startsWith(`newest PR ${sample[0].number}: shared vs fresh: `));
+  assert(removed);
+});
+
+// Plants a fault in the shared overlay after the first timed shared sync. The
+// harness checks a trial after both of its syncs, so a third sync means the
+// planted graph passed those checks.
+function plantAfterFirstSharedSync(context, change) {
+  const accepted = new Error('the planted shared graph passed its trial checks');
+  const planted = [];
+  let later = 0;
+  const observe = (program, args, options, flags) => {
+    const shared = program === context.cli && args[0] === 'sync';
+    if (!shared && !(program === context.stockCli && args[0] === 'sync')) return run(program, args, options, flags);
+    if (planted.length && ++later > 1) throw accepted;
+    const result = run(program, args, options, flags);
+    if (shared && !planted.length) planted.push(plantInOverlay(options, change));
+    return result;
+  };
+  return { observe, accepted, planted };
+}
+
+const removeOneEdge = file => db => {
+  const edge = db.prepare(`SELECT e.rowid AS rowid, e.kind FROM edges e JOIN nodes n ON n.id = e.source
+    WHERE n.file_path = ? ORDER BY e.rowid LIMIT 1`).get(file);
+  assert(edge, `the overlay must hold an edge from ${file}`);
+  assert.equal(db.prepare('DELETE FROM edges WHERE rowid = ?').run(edge.rowid).changes, 1);
+  return edge;
+};
+
+// A vocabulary row for a name the graph still holds, under a segment a fresh
+// index does not derive from it: the shape a stale shared vocabulary leaves.
+const staleVocabulary = db => {
+  assert(db.prepare("SELECT 1 FROM nodes WHERE name = 'fixture50'").get() === undefined, 'fixture50 must come from the base');
+  assert.equal(db.prepare("INSERT INTO name_segment_vocab (segment, name) VALUES ('stalevocab', 'fixture50')").run().changes, 1);
+  return 'stalevocab';
+};
+
+test('c-r9 synthetic timed trials compare the shared graph with a fresh index', t => {
+  const { context, git } = performanceFixture(t);
+  let edited;
+  const { observe, accepted, planted } = plantAfterFirstSharedSync(context, db => {
+    edited = git('diff', '--name-only');
+    return removeOneEdge(edited)(db);
+  });
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe }), error => {
+    if (error === accepted) return false;
+    return isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.payload' && error.detail.table === 'edges' &&
+      error.message.startsWith('newest 1 files: shared vs fresh: ');
+  });
+  assert.equal(planted.length, 1);
+  assert.match(edited, /^prior-\d+\.ts$/);
+});
+
+test('c-r9 edit sample compares the shared search vocabulary with a fresh index', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { context, sample } = fixture;
+  const { observe, accepted, planted } = plantAfterFirstSharedSync(context, staleVocabulary);
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe, selectedEdits: { newest: sample }, sampleShape }), error => {
+    if (error === accepted) return false;
+    return isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.search-index' &&
+      error.detail.table === 'name_segment_vocab' && error.message.startsWith(`newest PR ${sample[0].number}: shared vs fresh: `);
+  });
+  assert.deepEqual(planted, ['stalevocab']);
+});
+
+test('c-r9 synthetic timed trials compare the shared search vocabulary with a fresh index', t => {
+  const { context } = performanceFixture(t);
+  const { observe, accepted, planted } = plantAfterFirstSharedSync(context, staleVocabulary);
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe }), error => {
+    if (error === accepted) return false;
+    return isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.search-index' &&
+      error.detail.table === 'name_segment_vocab' && error.message.startsWith('newest 1 files: shared vs fresh: ');
+  });
+  assert.deepEqual(planted, ['stalevocab']);
+});
+
+// A timer that reads whole multiples of `step` seconds cannot resolve a
+// margin smaller than `step`; every sync below reads as `step`. A control
+// that adds a whole stock median still sees that delay (a-F12).
+const coarse = (result, step) => ({ ...result, seconds: Math.ceil(result.seconds / step) * step });
+const coarseStep = 20;
+
+test('c-r9 edit sample reports UNKNOWN when the timer cannot resolve the margin', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { ctx, logs, syncs, finished } = editSampleRun(fixture, { plant(sync, runSync) {
+    const result = runSync();
+    if (sync.delay === null) assert(result.seconds < 0.9 * coarseStep, `a sync took ${result.seconds}s; the coarse timer needs a larger step`);
+    return coarse(result, coarseStep);
+  } });
+  t.mock.method(console, 'log', line => logs.push(line));
+  assert.throws(() => runPerformance(ctx), error => error !== finished && error.code === 'ERR_ASSERTION' &&
+    error.message.startsWith('UNKNOWN: c-r9 newest all edits: '));
+  assert(syncs.every(({ seconds }) => seconds === coarseStep), 'every sync, delayed or not, must read as one step');
+});
+
+test('c-r9 synthetic trials report UNKNOWN when the timer cannot resolve the margin', t => {
+  const { context, git } = performanceFixture(t);
+  const nextCase = new Error('the 1-file case finished its delay control');
+  const observe = (program, args, options, flags) => {
+    const delayed = program === 'sh' && args.at(-2) === context.cli && args.at(-1) === 'sync';
+    if (!delayed && !([context.cli, context.stockCli].includes(program) && args[0] === 'sync')) return run(program, args, options, flags);
+    if (git('diff', '--name-only').split('\n').filter(Boolean).length > 1) throw nextCase;
+    const result = run(program, args, options, flags);
+    if (!delayed) assert(result.seconds < 0.9 * coarseStep, `a sync took ${result.seconds}s; the coarse timer needs a larger step`);
+    return coarse(result, coarseStep);
+  };
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe }), error => error !== nextCase && error.code === 'ERR_ASSERTION' &&
+    error.message.startsWith('UNKNOWN: c-r9 newest 1: '));
 });
 
 function oldPinnedFixture(t) {

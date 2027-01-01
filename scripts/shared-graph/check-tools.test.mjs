@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -15,7 +15,7 @@ import {
 } from './check-failure.mjs';
 import { windowPopulation } from './check-repair.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
-import { compareReadStreams } from './standalone-parity.mjs';
+import { Unknown as StandaloneUnknown, compareReadStreams, graphRows } from './standalone-parity.mjs';
 import { sweepOperation } from './sync-controls.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -37,8 +37,8 @@ const lines = (file) => existsSync(file)
 test('CheckFailure accepts only the planned codes and detail keys', () => {
   assert.deepEqual([...CHECK_CODES].sort(), [
     'ALLOCATION_BUDGET', 'BYTE_MISMATCH', 'CONFIG_ACCESS', 'FALSE_REFUSAL', 'FORK_PATCH_MISSING', 'MISSING_DEFINITION',
-    'NOT_INDEXED', 'PARSED_FILES', 'PHYSICAL_ID_MISMATCH', 'READ_BUDGET', 'ROW_MISMATCH', 'STALE_READ',
-    'STANDALONE_DIFF', 'SYNC_BUDGET', 'UNRECORDED_READ', 'WRITE_BUDGET', 'WRONG_DATABASE',
+    'MISSING_REFUSAL', 'NOT_INDEXED', 'PARSED_FILES', 'PHYSICAL_ID_MISMATCH', 'READ_BUDGET', 'ROW_MISMATCH', 'STALE_READ',
+    'STANDALONE_DIFF', 'SYNC_ABORTED', 'SYNC_BUDGET', 'UNRECORDED_READ', 'WRITE_BUDGET', 'WRONG_DATABASE',
   ]);
   const failure = new CheckFailure('ROW_MISMATCH', { table: 'nodes' }, 'rows differ');
   assert(failure instanceof Error && failure instanceof CheckFailure);
@@ -119,6 +119,17 @@ test('the projected comparison still fails on every other byte, stderr and statu
   assert.throws(() => project('status', run(base, '', 1)), byteMismatch);
   assert.throws(() => compareReadStreams(run(base), run(pretty([result(7), result(9, 0.5)])), { label: 'raw', updatedAt: 'raw' }),
     byteMismatch);
+});
+
+// R5 a-F16: a dump section holds as many rows as its header declares, or the
+// dump is not a graph both arms can be compared on.
+test('standalone parity reads a dump section only with the rows its header declares', () => {
+  const row = JSON.stringify({ id: 'a' });
+  assert.deepEqual(graphRows(`== nodes (1)\n${row}\n== edges (0)\n`), { nodes: [row], edges: [] });
+  for (const dump of [`== nodes (2)\n${row}\n== edges (0)\n`, `== nodes (1)\n${row}\n== edges (1)\n`,
+    `== nodes (0)\n${row}\n== edges (0)\n`]) {
+    assert.throws(() => graphRows(dump), StandaloneUnknown, dump);
+  }
 });
 
 test('compareForkPatchedQueryJson requires the fork to omit only node.updatedAt', () => {
@@ -226,9 +237,12 @@ function product(dir, plan, harness = {}) {
   const script = join(dir, 'product.cjs');
   writeFileSync(script, syntheticProduct);
   const receipts = join(dir, 'windows.jsonl');
+  // The product stands in for the release CLI, whose Node 24 prints no warning when faults.cjs
+  // loads node:sqlite. Node 22 prints an ExperimentalWarning on stderr, which the tests below read;
+  // the harness itself runs with the same flag (package.json test:shared-graph).
   const env = {
     ...process.env,
-    NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
+    NODE_OPTIONS: `--disable-warning=ExperimentalWarning --require ${JSON.stringify(faults)}`,
     CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipts, ...harness }),
     CODEGRAPH_FAULT_PLAN: JSON.stringify(plan),
   };
@@ -376,23 +390,32 @@ test('a git call fails the way execFileSync fails', () => {
   assert.deepEqual(injected.argv, ['git', '--version']);
 });
 
+// A failed assertion while a child is paused must not leave it blocked until
+// its pause times out: release it and stop it.
+function releaseOnExit(child, release) {
+  if (!existsSync(release)) writeFileSync(release, '');
+  if (child.exitCode === null && child.signalCode === null) child.kill();
+}
+
 async function paused(dir, plan) {
   const ready = join(dir, 'ready');
   const release = join(dir, 'release');
   const { root, script, env } = product(dir, { ...plan, ready, release });
   const child = spawn(process.execPath, [script, root], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
-  const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
-  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert(existsSync(ready), `pause never became ready: ${stderr}`);
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.equal(child.exitCode, null, 'the paused child did not wait for release');
-  const state = JSON.parse(readFileSync(ready, 'utf8'));
-  writeFileSync(release, '');
-  const { code } = await exited;
-  assert.equal(code, 0, stderr);
-  return { state, pid: child.pid };
+  try {
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert(existsSync(ready), `pause never became ready: ${stderr}`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(child.exitCode, null, 'the paused child did not wait for release');
+    const state = JSON.parse(readFileSync(ready, 'utf8'));
+    writeFileSync(release, '');
+    const { code } = await exited;
+    assert.equal(code, 0, stderr);
+    return { state, pid: child.pid };
+  } finally { releaseOnExit(child, release); }
 }
 
 test('pause blocks at a call ordinal and at a window edge until release exists', async () => {
@@ -425,16 +448,18 @@ test('pause at a backup progress step leaves pages remaining', async () => {
       CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'pause', window: 'publication', at: 'backup', ready, release }) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
-  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
-  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert(existsSync(ready), stderr);
-  const state = JSON.parse(readFileSync(ready, 'utf8'));
-  assert(state.remainingPages > 0 && state.totalPages > state.remainingPages, JSON.stringify(state));
-  assert.equal(state.publish, 'backup');
-  writeFileSync(release, '');
-  assert.equal(await exited, 0, stderr);
+  try {
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert(existsSync(ready), stderr);
+    const state = JSON.parse(readFileSync(ready, 'utf8'));
+    assert(state.remainingPages > 0 && state.totalPages > state.remainingPages, JSON.stringify(state));
+    assert.equal(state.publish, 'backup');
+    writeFileSync(release, '');
+    assert.equal(await exited, 0, stderr);
+  } finally { releaseOnExit(child, release); }
 });
 
 test('the existing publication hooks keep their shape', async () => {
@@ -452,20 +477,30 @@ test('the existing publication hooks keep their shape', async () => {
     env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
       CODEGRAPH_HARNESS_FAULT: JSON.stringify({ kind: 'overlay', ready, release }) },
   });
-  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
-  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(readFileSync(ready, 'utf8'), String(child.pid));
-  assert(!existsSync(join(dir, 'overlay-x.db')), 'rename ran before release');
-  writeFileSync(release, '');
-  assert.equal(await exited, 0);
-  assert(existsSync(join(dir, 'overlay-x.db')));
+  try {
+    const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readFileSync(ready, 'utf8'), String(child.pid));
+    assert(!existsSync(join(dir, 'overlay-x.db')), 'rename ran before release');
+    writeFileSync(release, '');
+    assert.equal(await exited, 0);
+    assert(existsSync(join(dir, 'overlay-x.db')));
+  } finally { releaseOnExit(child, release); }
 });
 
 test('the preload refuses to load with no plan, so a blind run cannot pass', () => {
-  const result = spawnSync(process.execPath, ['--require', faults, '-e', '0'], {
+  // The refusal is told from a preload that never loaded (MODULE_NOT_FOUND)
+  // or any other failure at load by the preload's own refusal text.
+  const refusal = /faults\.cjs needs a CODEGRAPH_HARNESS_FAULT kind or CODEGRAPH_FAULT_PLAN/;
+  const load = (preload) => spawnSync(process.execPath, ['--require', preload, '-e', '0'], {
     env: { ...process.env, CODEGRAPH_HARNESS_FAULT: '', CODEGRAPH_FAULT_PLAN: '' }, encoding: 'utf8',
   });
+  const result = load(faults);
   assert.notEqual(result.status, 0);
+  assert.match(result.stderr, refusal);
+  const missing = load(join(cell(), 'missing-faults.cjs'));
+  assert.notEqual(missing.status, 0);
+  assert.doesNotMatch(missing.stderr, refusal);
 });
 
 test('the forced fallback throws the product class once at the WAL late-revalidation start', () => {
@@ -825,4 +860,37 @@ test('the read audit reports UNKNOWN for an empty inventory or trace', () => {
   assert.equal(auditReads(noTrace).result, 'unknown');
   noTrace.subjectWithoutTrace = true;
   assert.throws(() => auditReads(noTrace), (error) => isCheckFailure(error, 'UNRECORDED_READ'));
+});
+
+test('the read audit is UNKNOWN, not a pass, when every recorded read lies outside the root or is excluded', () => {
+  const outside = auditFixture();
+  outside.inventory = outside.inventory.filter(({ path }) => !path.startsWith('/checkout/') || path.startsWith('/checkout/.codegraph/'));
+  outside.inventory.push({ kind: 'call', pid: 1, thread: 0, op: 'readFileSync', path: '/checkout/.codegraph/codegraph.db', threw: false },
+    { kind: 'call', pid: 1, thread: 0, op: 'statSync', path: '/checkout-other/src/a.ts', threw: false });
+  assert(outside.inventory.length >= 3);
+  const report = auditReads(outside);
+  assert.equal(report.result, 'unknown', JSON.stringify(report));
+  assert.equal(report.population, 0);
+  assert.equal(report.ignored.outside, 2);
+  assert.equal(report.ignored.excluded, 1);
+});
+
+test('the read audit keeps reads under the canonical path of a root named through a symlink', () => {
+  const dir = cell();
+  const real = join(dir, 'real');
+  const link = join(dir, 'link');
+  mkdirSync(join(real, 'src'), { recursive: true });
+  symlinkSync(real, link);
+  const call = (op, path, extra = {}) => ({ kind: 'call', pid: 1, thread: 0, op, path, threw: false, ...extra });
+  const input = (root, inventory) => ({ root, snapshot: { files: { 'src/a.ts': 'aa' } }, inventory, trace: [], manifest: [],
+    subjectWithoutTrace: true });
+  const tracked = call('readFileSync', join(link, 'src/a.ts'), { sha256: 'aa' });
+  assert.equal(auditReads(input(link, [tracked])).result, 'pass');
+  for (const root of [link, real]) {
+    for (const seeded of [join(real, '.env.seed'), join(link, '.env.seed')]) {
+      if (root === real && seeded.startsWith(link)) continue;
+      assert.throws(() => auditReads(input(root, [tracked, call('readFileSync', seeded)])), (error) =>
+        isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === '.env.seed', `root ${root}, read ${seeded}`);
+    }
+  }
 });

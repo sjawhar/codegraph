@@ -15,6 +15,7 @@ import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs'
 import { checkCliControls, checkSampleRoles, runPublicControls } from './controls.mjs';
 import { checkSealStage } from './seal.mjs';
 import { declaredStages, stageLedger } from './stages.mjs';
+import { syncMemory } from './sync-memory.mjs';
 import { processIoMeter } from './write-meter.mjs';
 import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
 
@@ -64,7 +65,8 @@ async function runPart(deps, ledger) {
   const { values: options } = parseArgs({ options: {
     cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' },
     fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
-    quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, strace: { type: 'string' }, help: { type: 'boolean' },
+    quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, strace: { type: 'string' }, 'init-deadline': { type: 'string' },
+    help: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' }, 'seal-output': { type: 'string' },
@@ -79,11 +81,12 @@ async function runPart(deps, ledger) {
       + '  --part physical-ids\n'
       + '  --part status\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
-      + '    [--strace PATH | --part graph] [--legacy-cli PATH]\n'
+      + '    [--strace PATH --init-deadline SECONDS | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH --part c-r2 [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part allocation | --part read-timing\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part seal [--seal-output NEW_DIR [--sealed-release-sha SHA256]]\n'
-      + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --strace PATH\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --strace PATH --init-deadline SECONDS\n'
+      + '  --init-deadline: seconds from the start that the measured inits other than unchanged may use\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON] [--old-edit-sample PRIVATE_JSON]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance\n'
@@ -132,6 +135,10 @@ async function runPart(deps, ledger) {
     '--part must be all, graph, init, parity, physical-ids, status, c-r2, allocation, read-timing or seal (alias seal-input)');
   assert(!perCheck || !options.performance && !options['c-r6'], `--part ${part} runs one check alone`);
   assert(!options.strace || ['all', 'init'].includes(part), '--strace measures c-r3 writes in --part init or all');
+  assert(!options.strace || /^[1-9][0-9]*$/.test(options['init-deadline'] ?? ''),
+    'UNKNOWN: c-r3 requires --init-deadline SECONDS with --strace: a measured init that is not unchanged gets the time left of it');
+  assert(!options['init-deadline'] || options.strace, '--init-deadline bounds the c-r3 measured inits: it needs --strace');
+  const initDeadlineEnd = options.strace ? Date.now() / 1000 + Number(options['init-deadline']) : null;
   const sealOnly = part === 'seal';
   assert(!options['seal-output'] || sealOnly, '--seal-output requires --part seal');
   if (sealOnly) {
@@ -203,10 +210,16 @@ async function runPart(deps, ledger) {
   if (historical) assert(options['legacy-cli'], 'UNKNOWN: c-r2 requires --legacy-cli for the historical Agent Infrastructure control');
   const declared = declaredStages(part, { full, historical, pullRequests: scenario?.pullRequests });
   if (declared) ledger.current = stageLedger(part, declared, { file: join(scratch, `${part}-stages.json`) });
-  const stage = name => ledger.current?.enter(name);
+  let currentStage = null;
+  const stage = name => {
+    ledger.current?.enter(name);
+    currentStage = name;
+  };
   const legacyCli = options['legacy-cli'] && executable(options['legacy-cli']);
   const stockCli = options['stock-cli'] && executable(options['stock-cli']);
   if (stockCli) assert(stockCli !== cli, 'stock and candidate CLI must be distinct');
+  // Each candidate and stock sync and init runs under the peak RSS wrapper (C26).
+  const memory = syncMemory({ run, cli, stockCli, stage: () => currentStage, note: entry => ledger.current?.note(entry) });
   console.log(`Fixture: ${options.fixture}; repo=${repo}; from=${from}; to=${to}; checkout=${checkout}`);
   const arm = (label, store) => {
     const environment = isolatedEnv(scratch, label);
@@ -306,7 +319,7 @@ async function runPart(deps, ledger) {
       mkdirSync(snapshotDir);
       opts.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS = snapshotDir;
     }
-    const result = io ? meter.measure(label, cli, args, opts) : run(cli, args, opts);
+    const result = io ? meter.measure(label, cli, args, opts, { deadline: io }) : memory.run(cli, args, opts);
     assert(!result.stderr.includes('CODEGRAPH_TRACE_PARSE is incomplete'), `UNKNOWN: ${label} parser trace is incomplete`);
     const paths = parsePaths(trace, target.cwd);
     console.log(`${label} ${args[0]}: ${result.seconds.toFixed(3)} s; ${paths.length} parses`
@@ -330,8 +343,13 @@ async function runPart(deps, ledger) {
   };
   const ctx = {
     arm, checkout, scratch, source, from, to, repo, git, blob, env, scenario, init, allocated, meter, setRevision,
-    buildBase, readShared, publishNewest, run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
-    stage,
+    buildBase, readShared, publishNewest, run: memory.run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
+    stage, syncMemory: memory,
+    changedInitDeadline() {
+      const left = Math.floor(initDeadlineEnd - Date.now() / 1000);
+      assert(left > 0, 'UNKNOWN: c-r3 --init-deadline passed before a changed init started');
+      return left;
+    },
   };
   if (options.performance) {
     if (sampleOutput || !measureFirst) {

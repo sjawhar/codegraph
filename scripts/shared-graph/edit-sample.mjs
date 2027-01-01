@@ -171,9 +171,12 @@ export function prepareEditSample(ctx, base, historyFile, historySha256, output)
     }
     if (edits.length === editsPerSize * editSizes.length) break;
   }
-  const sample = { version: 1, repo, base: start, historySha256, edits };
-  const bytes = `${JSON.stringify(sample, null, 2)}\n`;
-  writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 });
-  console.log(`c-r9 sample preparation ${JSON.stringify({ repo, base: start, historySha256, examined, sha256: sha256(bytes) })}`);
+  console.log(`c-r9 sample preparation ${JSON.stringify({ repo, base: start, historySha256, examined,
+    selected: edits.map(({ number }) => number) })}`);
+  // Refuse an incomplete sample before writing it: a file left at the output
+  // path would block the next preparation to that path.
   checkComplete(edits);
+  const bytes = `${JSON.stringify({ version: 1, repo, base: start, historySha256, edits }, null, 2)}\n`;
+  writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 });
+  console.log(`c-r9 sample written ${JSON.stringify({ output, sha256: sha256(bytes) })}`);
 }

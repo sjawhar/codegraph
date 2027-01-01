@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,8 +10,11 @@ import { DatabaseSync } from 'node:sqlite';
 import * as acceptanceChecks from './acceptance.mjs';
 import { CheckFailure, expectCheckFailure } from './check-failure.mjs';
 import { run } from './command.mjs';
-import { fullScenario } from './fixtures.mjs';
+import { fullScenario, writeRevisionPaths } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
+import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
+import { Fixture } from './repair-fixture.mjs';
+import { orderReport } from './check-repair.mjs';
 import * as rowChecks from './rows.mjs';
 import * as harnessChecks from '../test-shared-graph.mjs';
 
@@ -556,12 +559,100 @@ test('--part init needs the strace mapping tracer and no longer takes a cgroup d
   assert.match(harnessRefusal([...base, '--cgroup-parent', '/sys/fs/cgroup']), /Unknown option '--cgroup-parent'/);
   assert.match(harnessRefusal(['--fixture', 'full', '--part', 'c-r2', '--strace', '/x']),
     /--strace measures c-r3 writes in --part init or all/);
-  const opened = harnessRefusal([...base, '--strace', '/not-opened-strace']);
-  assert.doesNotMatch(opened, /requires --strace/);
+  // A measured init other than an unchanged one gets the time left of --init-deadline.
+  for (const deadline of [[], ['--init-deadline', '0'], ['--init-deadline', '1.5']]) {
+    assert.match(harnessRefusal([...base, '--strace', '/not-opened-strace', ...deadline]),
+      /UNKNOWN: c-r3 requires --init-deadline SECONDS with --strace/, deadline.join(' '));
+  }
+  assert.match(harnessRefusal([...base, '--init-deadline', '3600']), /--init-deadline bounds the c-r3 measured inits: it needs --strace/);
+  const opened = harnessRefusal([...base, '--strace', '/not-opened-strace', '--init-deadline', '3600']);
+  assert.doesNotMatch(opened, /requires --strace|requires --init-deadline/);
   assert.match(opened, /ENOENT.*not-opened/);
 });
 
 const MiB = 1024 * 1024;
+
+// A stand-in for the c-r1/c-r3 allocation flow. Each init writes a real
+// codegraph.db into its state directory; `writes` sets each measured init's
+// write bound, and `sizes` (path to bytes) overrides an allocation reading.
+function allocationContext(t, { fixture = 'sparse', meter = true, writes = {} } = {}) {
+  const checkout = scratchDir(t, 'c-r1-allocation-');
+  const scratch = scratchDir(t, 'c-r1-allocation-scratch-');
+  const database = join(scratch, 'base.db');
+  writeFileSync(database, Buffer.alloc(MiB, 1));
+  const du = path => Number(/^(\d+)\s/.exec(spawnSync('du', ['-s', '-B1', '--', path], { encoding: 'utf8' }).stdout)[1]);
+  const sizes = {};
+  const events = [];
+  const databaseBytes = { unchanged: 64 * 1024, 'allocation-control': 256 * 1024 };
+  const bound = { unchanged: BigInt(MiB), 'allocation-control': 4n * BigInt(MiB), ...writes };
+  const ctx = {
+    checkout, scratch, fixture, meter: meter ? {} : null, scenario: { highFanIn: 'src/hub.ts', pullRequests: [] },
+    changedInitDeadline: () => 7200,
+    arm: (label, store) => ({ cwd: checkout, env: { CODEGRAPH_DIR: `.codegraph-${label}` }, store }),
+    init(target, label, io) {
+      events.push(`init ${label}${io ? ` measured within ${io} s` : ''}`);
+      const state = join(checkout, target.env.CODEGRAPH_DIR);
+      mkdirSync(state);
+      writeFileSync(join(state, 'codegraph.db'), Buffer.alloc(databaseBytes[label], 1));
+      const paths = label === 'allocation-control' ? [join(checkout, 'src', 'a.ts')] : [];
+      return { paths, seconds: 1, ...(io ? { writes: bound[label] } : {}) };
+    },
+    readShared: target => ({ differences: 0, generation: 'g', indexPath: join(checkout, target.env.CODEGRAPH_DIR) }),
+    allocated: path => sizes[path] ?? du(path),
+    setRevision: () => events.push('restore'),
+    stage: name => events.push(`stage ${name}`),
+  };
+  const base = { manifest: { generation: 'g', files: [] }, database, store: join(scratch, 'store') };
+  const zero = ctx.arm('unchanged', base.store);
+  const control = join(checkout, '.codegraph-allocation-control');
+  return { run: () => acceptanceChecks.checkAllocationAndParsing(ctx, base, zero), events, sizes, database, control };
+}
+
+test('c-r3 checks the fresh control\'s write bound against its database on every fixture, before the write limit', t => {
+  const blind = /UNKNOWN: c-r3 the fresh control's write bound of \d+ bytes is below its \d+-byte database/;
+  const wrong = [];
+  for (const [label, options] of [
+    ['sparse, blind meter', { writes: { unchanged: 0n, 'allocation-control': 0n } }],
+    ['sparse, fresh control below its database', { writes: { 'allocation-control': 4096n } }],
+    ['full, fresh control below its database', { fixture: 'full', writes: { 'allocation-control': 1n } }],
+    ['full, blind fresh control and an unchanged arm over the limit',
+      { fixture: 'full', writes: { unchanged: 65n * BigInt(MiB), 'allocation-control': 0n } }],
+  ]) {
+    try {
+      allocationContext(t, options).run();
+      wrong.push(`${label}: accepted`);
+    } catch (error) {
+      if (!blind.test(error.message)) wrong.push(`${label}: ${error.code ?? error.constructor.name}: ${error.message.split('\n')[0]}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+  // A fresh control that wrote at least its database lets the limit decide.
+  const { run, events } = allocationContext(t);
+  run();
+  assert.deepEqual(events, ['init unchanged measured within 600 s', 'init allocation-control measured within 7200 s']);
+  expectCheckFailure(allocationContext(t, { writes: { unchanged: 65n * BigInt(MiB) } }).run, 'WRITE_BUDGET',
+    { check: 'acceptance.write-budget' });
+  // Without a meter there is no write bound to check.
+  allocationContext(t, { meter: false }).run();
+});
+
+test('c-r1 allocation self-control measures the fresh control against the 100-difference limit', t => {
+  const full = controlBytes => {
+    const context = allocationContext(t, { fixture: 'full' });
+    context.sizes[context.database] = 400 * MiB;
+    context.sizes[context.control] = controlBytes;
+    return context;
+  };
+  // A control directory read as 10 MiB against a 400 MiB base is over the
+  // 8 MiB limit but inside the 20 MiB limit at 100 differences: a partial
+  // reading of a fresh full index.
+  assert.throws(full(10 * MiB).run,
+    /Expected CheckFailure ALLOCATION_BUDGET from acceptance\.allocation-budget; nothing was thrown/);
+  // A control directory above both limits lets the check go on to the edited fixtures.
+  const { run, events } = full(30 * MiB);
+  assert.throws(run, /UNKNOWN: fewer than 100 editable indexed source paths/);
+  assert(events.includes('stage high-fan-in-census'), JSON.stringify(events));
+});
 
 function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 0, blindIncomplete = false, meter = true } = {}) {
   const checkout = scratchDir(t, 'c-r3-flow-');
@@ -569,6 +660,7 @@ function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 
   mkdirSync(join(checkout, 'src'));
   for (const file of files) writeFileSync(join(checkout, file), 'export const x = 1;\n');
   const events = [];
+  const deadlines = {};
   const bound = { 'sealed-write-control': 70n * BigInt(MiB), 'sealed-unchanged': BigInt(MiB), 'sealed-thirty': 2n * BigInt(MiB), ...bounds };
   const fakeMeter = {
     qualify: () => events.push('qualify'),
@@ -585,9 +677,10 @@ function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 
   const ctx = {
     checkout, scratch: scratchDir(t, 'c-r3-flow-scratch-'), dist: '/not-opened-dist', meter: meter ? fakeMeter : null,
     arm: label => ({ cwd: checkout, env: { CODEGRAPH_DIR: `.codegraph-${label}` }, label }),
+    changedInitDeadline: () => 7200,
     init(target, label, io) {
       events.push(`init ${label}${target.forced ? ' forced' : ''}`);
-      assert.equal(io, true, `${label} was not measured`);
+      deadlines[label] = io;
       const paths = label === 'sealed-thirty'
         ? files.filter(file => existsSync(join(checkout, file)) && readFileSync(join(checkout, file), 'utf8').includes('fixture'))
           .map(file => join(checkout, file))
@@ -603,12 +696,12 @@ function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 
     stage: name => events.push(`stage ${name}`),
   };
   const base = { store: '/not-opened-store', manifest: { files: files.map(path => ({ path })), generation: 'g', commit: 'c'.repeat(40) } };
-  return { ctx, events, base };
+  return { ctx, events, base, deadlines };
 }
 
 test('c-r3 qualifies the meter, runs each control and measures both sealed arms', async t => {
   const { declaredStages, stageLedger } = await import('./stages.mjs');
-  const { ctx, events, base } = sealedInitContext(t);
+  const { ctx, events, base, deadlines } = sealedInitContext(t);
   const ledger = stageLedger('init', declaredStages('init'), { log() {} });
   ctx.stage = name => {
     events.push(`stage ${name}`);
@@ -627,6 +720,14 @@ test('c-r3 qualifies the meter, runs each control and measures both sealed arms'
     'restore',
   ]);
   assert.equal(JSON.parse(readFileSync(join(ctx.scratch, 'sealed-thirty.differences.json'), 'utf8')).length, 30);
+  // Each measured init has a meter deadline: a short one for the unchanged
+  // inits (their 60 s bound is checked on their seconds), and the time left of
+  // --init-deadline for the 30-difference init.
+  assert.deepEqual(deadlines, {
+    'sealed-write-control': acceptanceChecks.UNCHANGED_INIT_DEADLINE, 'sealed-unchanged': acceptanceChecks.UNCHANGED_INIT_DEADLINE,
+    'sealed-thirty': 7200,
+  });
+  assert.equal(acceptanceChecks.UNCHANGED_INIT_DEADLINE, 600);
 });
 
 test('c-r3 refuses a blind control and fails an unchanged init over the bound or the time limit', t => {
@@ -642,4 +743,286 @@ test('c-r3 refuses a blind control and fails an unchanged init over the bound or
   assert.throws(run({ parseControlStatus: 1 }), /UNKNOWN: c-r3 unchanged-file parse control/);
   assert.throws(run({ blindIncomplete: true }), /UNKNOWN: c-r3 incomplete-trace control did not fire/);
   assert.throws(run({ bounds: { 'sealed-thirty': 0n } }), /UNKNOWN: c-r3 the 30-difference arm measured no writes/);
+});
+
+// writeRevisionPaths (fixtures.mjs) materializes a revision's files in the checkout.
+
+function revisionRepo(t, prefix) {
+  const checkout = scratchDir(t, prefix);
+  const gitBytes = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]);
+  const git = (...args) => gitBytes(...args).toString().replace(/\n$/, '');
+  const commit = label => {
+    git('add', '-A');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', label);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '--initial-branch=main');
+  return { checkout, git, commit, blob: oid => gitBytes('cat-file', 'blob', oid) };
+}
+
+test('writing revision paths ends its symlink walk for a checkout named with a trailing slash or ..', t => {
+  const { checkout, commit } = revisionRepo(t, 'revision-walk-');
+  mkdirSync(join(checkout, 'src'));
+  writeFileSync(join(checkout, 'src', 'a.ts'), 'export const a = 0;\n');
+  const base = commit('base');
+  writeFileSync(join(checkout, 'src', 'a.ts'), 'export const a = 1;\n');
+  const revision = commit('revision');
+  const fixtures = new URL('./fixtures.mjs', import.meta.url).href;
+  // The walk is synchronous, so a walk that never ends is seen as the child's timeout.
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { execFileSync } from 'node:child_process';
+    import { readFileSync } from 'node:fs';
+    import { writeRevisionPaths } from ${JSON.stringify(fixtures)};
+    const [checkout, base, revision, name] = process.argv.slice(1);
+    const git = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]).toString().replace(/\\n$/, '');
+    const blob = oid => execFileSync('git', ['-C', checkout, 'cat-file', 'blob', oid]);
+    const contents = [];
+    for (const spelling of [checkout + '/', checkout + '/../' + name]) {
+      git('checkout', '-q', '--detach', base);
+      writeRevisionPaths(revision, ['src/a.ts'], spelling, git, blob);
+      contents.push(readFileSync(checkout + '/src/a.ts', 'utf8'));
+      git('reset', '-q', '--hard');
+    }
+    console.log(JSON.stringify(contents));
+  `, checkout, base, revision, checkout.split('/').at(-1)], { encoding: 'utf8', timeout: 60_000 });
+  assert.ifError(child.error?.code === 'ETIMEDOUT' ? new Error('writeRevisionPaths did not return in 60 s') : child.error);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), ['export const a = 1;\n', 'export const a = 1;\n']);
+});
+
+test('writing revision paths replaces a directory that the revision holds as a file, and only an empty one', t => {
+  const { checkout, git, commit, blob } = revisionRepo(t, 'revision-dir-');
+  mkdirSync(join(checkout, 'a', 'nested'), { recursive: true });
+  writeFileSync(join(checkout, 'a', 'b.ts'), 'export const b = 0;\n');
+  writeFileSync(join(checkout, 'a', 'nested', 'c.ts'), 'export const c = 0;\n');
+  const base = commit('a is a directory');
+  git('rm', '-q', '-r', 'a');
+  writeFileSync(join(checkout, 'a'), 'export const a = 1;\n');
+  const revision = commit('a is a file');
+  git('checkout', '-q', '--detach', base);
+  const names = ['a', 'a/b.ts', 'a/nested/c.ts'];
+  writeRevisionPaths(revision, names, checkout, git, blob);
+  assert.equal(readFileSync(join(checkout, 'a'), 'utf8'), 'export const a = 1;\n');
+  assert.deepEqual(git('diff', '--cached', '--no-renames', '--name-status').split('\n'),
+    ['A\ta', 'D\ta/b.ts', 'D\ta/nested/c.ts']);
+  // A file the revision does not list is not this revision's to delete.
+  git('reset', '-q', '--hard');
+  git('checkout', '-q', '--detach', base);
+  writeFileSync(join(checkout, 'a', 'nested', 'untracked.txt'), 'kept\n');
+  assert.throws(() => writeRevisionPaths(revision, names, checkout, git, blob),
+    /refusing to replace a directory that still holds a\/nested\/untracked\.txt with a file/);
+  assert.equal(readFileSync(join(checkout, 'a', 'nested', 'untracked.txt'), 'utf8'), 'kept\n');
+});
+
+// project-query-json.mjs removes node.updatedAt from `query --json` output.
+
+test('removing node.updatedAt decodes each byte of the output a bounded number of times', t => {
+  const results = Array.from({ length: 400 }, (_, i) => ({ node: { id: `n${i}`, updatedAt: 1767225600000 + i, startLine: i },
+    score: i / 7 }));
+  const stdout = Buffer.from(JSON.stringify(results, null, 2));
+  let decoded = 0;
+  const { toString } = Buffer.prototype;
+  t.mock.method(Buffer.prototype, 'toString', function counted(...args) {
+    decoded += this.length;
+    return toString.apply(this, args);
+  });
+  const projected = removeNodeUpdatedAt(stdout);
+  t.mock.restoreAll();
+  // The scanner reads its strings and numbers once and the meaning check parses
+  // each buffer once; a scanner that decodes the rest of the output for every
+  // number decodes a multiple of the output that grows with the output.
+  assert(decoded <= 8 * stdout.length, `decoded ${decoded} bytes for a ${stdout.length}-byte output`);
+  assert.deepEqual(JSON.parse(projected), results.map(({ node: { updatedAt, ...node }, score }) => ({ node, score })));
+});
+
+test('removing node.updatedAt as the first member of a node gives the bytes printed without it', () => {
+  for (const indent of [0, 2]) {
+    const print = node => Buffer.from(JSON.stringify([{ node, score: 1 }], null, indent));
+    const pristine = print({ updatedAt: 1767225600000, id: 'n1', name: 'first' });
+    const fork = print({ id: 'n1', name: 'first' });
+    assert.equal(removeNodeUpdatedAt(pristine).toString(), fork.toString(), `indent ${indent}`);
+    compareForkPatchedQueryJson(fork, pristine);
+  }
+});
+
+test('each class-check fixture gives its CLI children a temporary directory of its own', t => {
+  const cell = scratchDir(t, 'fixture-tmpdir-');
+  const saved = process.env.TMPDIR;
+  t.after(() => { if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved; });
+  const childTmpdir = fixture => fixture.codegraph(fixture.checkout,
+    ['-e', 'process.stdout.write(require("node:os").tmpdir())'], { cli: process.execPath }).stdout;
+  // Without TMPDIR, and with a TMPDIR that every fixture of the run would share.
+  for (const [name, tmpdir] of [['unset', undefined], ['shared', cell]]) {
+    if (tmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmpdir;
+    const fixture = new Fixture(cell, name, { 'src/a.ts': 'export const a = 1;\n' }, { cli: '/not-opened' });
+    const dir = childTmpdir(fixture);
+    assert(dir.startsWith(`${fixture.root}/`), `${name}: the CLI child's temporary directory is ${dir}`);
+    assert(existsSync(dir), `${name}: ${dir} does not exist`);
+  }
+});
+
+test('the decision 65 order driver gets a temporary directory of its own in the cell', t => {
+  const cell = scratchDir(t, 'order-tmpdir-');
+  const pkg = join(cell, 'package');
+  mkdirSync(join(pkg, 'bin'), { recursive: true });
+  writeFileSync(join(pkg, 'bin', 'codegraph'), '');
+  symlinkSync(process.execPath, join(pkg, 'node'));
+  const driver = join(cell, 'driver.cjs');
+  writeFileSync(driver, 'process.stdout.write(JSON.stringify({ tmpdir: require("node:os").tmpdir() }));\n');
+  const saved = process.env.TMPDIR;
+  t.after(() => { if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved; });
+  for (const [name, tmpdir] of [['unset', undefined], ['shared', cell]]) {
+    if (tmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmpdir;
+    const { tmp, report } = orderReport(join(pkg, 'bin', 'codegraph'), driver, cell, name);
+    assert.equal(report.tmpdir, tmp, `${name}: the order driver's temporary directory is ${report.tmpdir}`);
+    assert(tmp.startsWith(`${cell}/`) && existsSync(tmp), `${name}: ${tmp} is not a directory in the cell`);
+  }
+});
+
+// prepare-scenario.mjs chooses the c-r1 and c-r2 samples from the A base and a fresh index of B.
+
+const prepareScenario = fileURLToPath(new URL('./prepare-scenario.mjs', import.meta.url));
+
+function scenarioInputs(t) {
+  const dir = scratchDir(t, 'prepare-scenario-');
+  const clone = join(dir, 'clone');
+  mkdirSync(clone);
+  const git = (...args) => execFileSync('git', ['-C', clone, '-c', 'core.hooksPath=/dev/null', ...args]).toString().replace(/\n$/, '');
+  const commit = label => {
+    git('add', '-A');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', label);
+    return git('rev-parse', 'HEAD');
+  };
+  const put = (path, text) => writeFileSync(join(clone, path), text);
+  git('init', '-q', '--initial-branch=main');
+  put('hub.ts', 'export function unchangedFunction() { return 0; }\n');
+  put('caller.ts', 'export function callerFunction() { return 0; }\n');
+  for (let i = 0; i < 10; i++) put(`imp${i}.ts`, `import { unchangedFunction } from './hub';\nexport const v${i} = unchangedFunction();\n`);
+  const from = commit('A');
+  const pullRequests = [];
+  for (let number = 1; number <= 5; number++) {
+    put(`pr${number}.ts`, number === 1 ? 'export function changedFunction() { return 1; }\n' : `export const pr${number} = 1;\n`);
+    if (number === 5) put('caller.ts', 'import { changedFunction } from "./pr1";\nexport function callerFunction() { return changedFunction(); }\n');
+    pullRequests.push({ number, mergedAt: `2026-01-0${number}T00:00:00Z`, mergeCommit: { oid: commit(`pull request ${number}`) } });
+  }
+  const to = git('rev-parse', 'HEAD');
+  const blobs = revision => new Map(git('ls-tree', '-r', '-z', '--full-tree', revision).split('\0').filter(Boolean)
+    .map(entry => [entry.slice(entry.indexOf('\t') + 1), entry.split(' ')[2].split('\t')[0]]));
+  // Stand-ins for the index's content hashes: one value per file content.
+  const contentHash = oid => `content-${oid}`;
+  const atFrom = blobs(from);
+  const atTo = blobs(to);
+  const manifestFiles = [...atFrom].map(([path, blob]) => ({ path, size: 1, contentHash: contentHash(blob), blob, language: 'typescript' }));
+  const prs = join(dir, 'pulls.json');
+  writeFileSync(prs, JSON.stringify(pullRequests));
+
+  const database = (path, files, nodes, edges, generated) => {
+    mkdirSync(join(path, '..'), { recursive: true });
+    const db = new DatabaseSync(path);
+    db.exec(`CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT${generated ? ', generated INTEGER' : ''});
+      CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT, kind TEXT, file_path TEXT, start_line INTEGER);
+      CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, provenance TEXT, metadata TEXT);`);
+    for (const [file, hash] of files) db.prepare(`INSERT INTO files VALUES (?, ?${generated ? ', 0' : ''})`).run(file, hash);
+    for (const [id, name, file] of nodes) db.prepare("INSERT INTO nodes VALUES (?, ?, 'function', ?, 1)").run(id, name, file);
+    for (const edge of edges) db.prepare('INSERT INTO edges VALUES (?, ?, ?, ?, ?)').run(...edge);
+    db.close();
+    return path;
+  };
+  const importers = Array.from({ length: 10 }, (_, i) => [`imp${i}`, `importer${i}`, `imp${i}.ts`]);
+  const baseNodes = [['u1', 'unchangedFunction', 'hub.ts'], ['k1', 'callerFunction', 'caller.ts'], ...importers];
+  const baseEdges = importers.map(([id]) => [id, 'u1', 'imports', 'static', null]);
+  const freshNodes = [['u1', 'unchangedFunction', 'hub.ts'], ['k1', 'callerFunction', 'caller.ts'], ['c1', 'changedFunction', 'pr1.ts']];
+  const freshEdges = [['k1', 'c1', 'calls', 'static', null], ['k1', 'c1', 'calls', 'heuristic', '{"registeredAt":"hub.ts:1"}']];
+  const base = (name, { commit = from, files = manifestFiles, rows = manifestFiles } = {}) => {
+    const path = database(join(dir, name, 'codegraph.db'), rows.map(file => [file.path, file.contentHash]), baseNodes, baseEdges, false);
+    writeFileSync(join(dir, name, 'manifest.json'), JSON.stringify({ commit, files }));
+    return path;
+  };
+  const fresh = (name, hashes = atTo) => database(join(dir, name, 'codegraph.db'),
+    [...hashes].map(([path, blob]) => [path, contentHash(blob)]), freshNodes, freshEdges, true);
+  let outputs = 0;
+  const prepare = (baseDb, freshDb) => {
+    const output = join(dir, `scenario-${++outputs}.json`);
+    const run = spawnSync(process.execPath, [prepareScenario, clone, from, baseDb, freshDb, prs, output, to], { encoding: 'utf8' });
+    assert.ifError(run.error);
+    return { ...run, output, scenario: existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : null };
+  };
+  return { from, to, atFrom, atTo, manifestFiles, base, fresh, prepare };
+}
+
+test('scenario preparation selects the samples from a base built at FROM and a fresh index of B', t => {
+  const { base, fresh, prepare } = scenarioInputs(t);
+  const { status, stderr, scenario } = prepare(base('a'), fresh('b'));
+  assert.equal(status, 0, stderr);
+  assert.equal(scenario.highFanIn, 'hub.ts');
+  assert.deepEqual(scenario.samples.map(({ role, symbol }) => [role, symbol]), [['changed', 'changedFunction'],
+    ['caller', 'callerFunction'], ['third-file', 'callerFunction'], ['unchanged', 'unchangedFunction']]);
+});
+
+test('scenario preparation refuses databases that are not the base at FROM and a fresh index of B', t => {
+  const { to, atFrom, atTo, manifestFiles, base, fresh, prepare } = scenarioInputs(t);
+  const good = { a: base('a'), b: fresh('b') };
+  // B_COMMIT changed caller.ts; this "B" index holds its FROM content.
+  const stale = fresh('b-with-from-caller', new Map([...atTo, ['caller.ts', atFrom.get('caller.ts')]]));
+  // The manifest and database of a base built at B_COMMIT, not at FROM.
+  const wrongCommit = base('a-at-b', { commit: to });
+  // A manifest beside a database whose rows are another tree's.
+  const otherRows = base('a-other-rows', { rows: manifestFiles.map(file => file.path === 'imp3.ts' ? { ...file, contentHash: 'content-other' } : file) });
+  // An index of a file that B_COMMIT does not hold.
+  const extraPath = fresh('b-with-extra-path', new Map([...atTo, ['untracked.ts', 'e'.repeat(40)]]));
+  // An index of only the files B added shares no file with FROM, so nothing binds it to B.
+  const onlyAdded = fresh('b-only-added', new Map([...atTo].filter(([path]) => !atFrom.has(path))));
+  const wrong = [];
+  for (const [label, baseDb, freshDb, reason] of [
+    ['B index holds FROM content', good.a, stale, /UNKNOWN: B_FRESH_DB holds the FROM content of caller\.ts, which B_COMMIT changed/],
+    ['base built at another commit', wrongCommit, good.b, /UNKNOWN: BASE_DB was built at [0-9a-f]{40}, not at FROM/],
+    ['base rows differ from its manifest', otherRows, good.b, /UNKNOWN: BASE_DB is not the database of its manifest: imp3\.ts differs/],
+    ['B index holds a path B lacks', good.a, extraPath, /UNKNOWN: B_FRESH_DB indexes untracked\.ts, which is not a file of B_COMMIT/],
+    ['B index shares no file with FROM', good.a, onlyAdded, /UNKNOWN: B_FRESH_DB cannot be told from another tree/],
+  ]) {
+    const run = prepare(baseDb, freshDb);
+    if (run.status === 0 || !reason.test(run.stderr) || run.scenario !== null) {
+      wrong.push(`${label}: exit ${run.status}, ${run.scenario ? 'wrote a scenario' : 'no scenario'}, stderr ${run.stderr.trim().split('\n').at(-1)}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('the historical 1.6.4 control removes its donor worktree whether or not it finishes', t => {
+  const dir = scratchDir(t, 'historical-donor-');
+  const source = join(dir, 'source');
+  const checkout = join(dir, 'checkout');
+  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const git = (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: source, env }).stdout.toString().trimEnd();
+  mkdirSync(source);
+  git('init', '-q', '--initial-branch=main');
+  writeFileSync(join(source, 'a.ts'), 'export const a = 1;\n');
+  git('add', '-A');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'A');
+  const from = git('rev-parse', 'HEAD');
+  git('worktree', 'add', '-q', '--detach', checkout, from);
+  // A stand-in for upstream 1.6.4: it reports the version, and its init leaves
+  // either no database (the donor check fails) or an empty closed one (the
+  // control goes on past the copy and fails at the row comparison).
+  const legacyCli = join(dir, 'codegraph-1.6.4');
+  writeFileSync(legacyCli, ['#!/bin/sh', 'case "$1" in', "  --version) echo 'codegraph 1.6.4' ;;",
+    '  init) mkdir -p "$CODEGRAPH_DIR" && if [ "$FAKE_LEGACY_DB" = closed ]; then : > "$CODEGRAPH_DIR/codegraph.db"; fi ;;',
+    'esac', ''].join('\n'), { mode: 0o700 });
+  const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree '))
+    .map(line => line.slice('worktree '.length));
+  const left = [];
+  for (const [database, reason] of [['none', /UNKNOWN: historical donor has no closed database/], ['closed', /no such table/]]) {
+    const scratch = join(dir, `scratch-${database}`);
+    mkdirSync(scratch);
+    const ctx = {
+      run, legacyCli, scratch, checkout, source, env, from, setRevision() {},
+      arm: label => ({ cwd: checkout, env: { ...env, CODEGRAPH_DIR: `.codegraph-${database}-${label}`, FAKE_LEGACY_DB: database } }),
+    };
+    assert.throws(() => acceptanceChecks.historicalControl(ctx, from), reason, database);
+    const donor = join(scratch, 'legacy-donor');
+    if (worktrees().includes(donor)) left.push(`${database}: ${donor} is still a registered worktree`);
+    if (existsSync(donor)) left.push(`${database}: ${donor} is still there`);
+  }
+  assert.deepEqual(left, []);
+  assert.deepEqual(worktrees(), [source, checkout]);
 });

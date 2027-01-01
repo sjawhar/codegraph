@@ -14,15 +14,20 @@ const privatePinsFile = 'agent-infra.pins.json';
 // One Job per acceptance check (ruling 166; ruling 184 item 5). Each deadline is
 // above the longest run of that check measured at bae8a709, or above an estimate
 // where none was measured: c-r1 15,647 s; c-r6 8,966 s; seal about 5,600 s;
-// c-r3 a cold base (about 5,220 s) and the sealed init (2,964 s); c-r2 a restored
-// run of 9,845 s plus a second cold base build (estimate, not measured).
+// c-r3 a cold base (6,553 s in Job b70530d1) and its measured inits (the sealed
+// init took 2,964 s unmetered, and more than 1,800 s metered in b70530d1);
+// c-r2 a restored run of 9,845 s plus a second cold base build (estimate, not measured).
 const perCheckDeadlines = {
   'c-r2': 21_600,
   allocation: 21_600,
   'read-timing': 14_400,
   seal: 10_800,
-  'c-r3': 14_400,
+  'c-r3': 21_600,
 };
+// The c-r3 init part may use the time left until the Job deadline less this
+// margin: pod start and setup before the clock is read, the checks after the
+// 30-difference init, and the upload of the log and observations.
+const cR3CollectionMargin = 1_800;
 // The private data route (t2b; rulings 102, 112, 145). agent-infra runs only as the private profile;
 // codegraph (this public fork, mode seal) is the rehearsal profile that proves the route with public data.
 const rehearsalTarget = 'codegraph';
@@ -120,8 +125,9 @@ python3 -V`;
     allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
     'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
     seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
-    'c-r3': `{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
-  && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path}; \\
+    'c-r3': `c_r3_end=$(( $(date +%s) + ${perCheckDeadlines['c-r3'] - cR3CollectionMargin} ))
+{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
+  && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path} --init-deadline "$(( c_r3_end - $(date +%s) ))"; \\
   } ${harnessOutput} || status=$?`,
   };
   const legacyCommand = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
@@ -180,7 +186,10 @@ status=0
 ${command}
 printf 'Harness exit: %s\\n' "$status"
 gcloud storage cp /scratch/results/run.log '${output}/run.log'
-find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.strace' \\) -print0 \\
+# Observation files sit at the top of the harness's scratch (and the c-r3 meter's
+# folder); the checkout, source clone, stores and bases beside them are private scratch.
+find /scratch/results -regextype posix-extended -type f \\
+  -regex '/scratch/results/([^/]+|codegraph-shared-[^/]+/([^/]+|c-r3-meter/[^/]+))' \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.strace' \\) -print0 \\
   | tar -czf - --null -T - | gcloud storage cp - '${output}/observations.tgz'
 ${phaseSnapshots ? `find /scratch/results -type f -path '*-phases/*.db' -print0 \\
   | tar -cf - --null -T - | gzip -1 | gcloud storage cp - '${output}/phase-snapshots.tgz'` : ''}
@@ -378,7 +387,10 @@ route_package() {
   local generation=null cipher=null plain=null failed=null status=1
   cp /scratch/private/route.log "$out/route.log"
   if [ -f /scratch/results/run.log ]; then cp /scratch/results/run.log "$out/run.log"; fi
-  find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.strace' \\) -print0 \\
+  # Observation files sit at the top of the harness's scratch (and the c-r3 meter's
+  # folder); the checkout, source clone, stores and bases beside them are private scratch.
+  find /scratch/results -regextype posix-extended -type f \\
+    -regex '/scratch/results/([^/]+|codegraph-shared-[^/]+/([^/]+|c-r3-meter/[^/]+))' \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.strace' \\) -print0 \\
     | tar -czf "$out/observations.tgz" --null -T -
 ${phaseSnapshots ? `  find /scratch/results -type f -path '*-phases/*.db' -print0 | tar -cf - --null -T - | gzip -1 > "$out/phase-snapshots.tgz"\n` : ''}  for name in route.log run.log observations.tgz phase-snapshots.tgz; do
     if [ ! -f "$out/$name" ]; then continue; fi

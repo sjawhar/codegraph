@@ -18,8 +18,10 @@
 // exit status equal. Nothing else is ever explained: no reorder or reparse
 // exemption. Graph rows are always strict and keep their multiplicity.
 // Prints the row accounting as JSON. Exit 0 all rows strict, explained or not
-// applicable, 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, a failed native
-// parser probe, subjects not distinct, or a dump with no nodes or files rows).
+// applicable, 1 STANDALONE_DIFF or SYNC_ABORTED (an --after init that ended by a
+// signal or with V8 heap text, C26), 2 UNKNOWN (no parser evidence, a failed native
+// parser probe, subjects not distinct, a dump with no nodes or files rows or a
+// section cut short, or a --before read that exits nonzero or prints nothing).
 // Admission: a graph table the dump lists with 0 rows is compared like any
 // other. In native mode a project may hold languages the kernel does not parse
 // (fewer native bundles than bundles; the built-in fixture must be all native),
@@ -44,6 +46,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CheckFailure, defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
+import { assertRunFinished } from './sync-memory.mjs';
 
 const standaloneReadBytes = defineCheck('standalone.read-bytes', 'BYTE_MISMATCH');
 
@@ -115,7 +118,15 @@ const FIXTURE_READS = [
 const dumpGraph = fileURLToPath(new URL('../dump-graph.mjs', import.meta.url));
 const TABLES = ['nodes', 'edges', 'refs', 'files'];
 
-class Unknown extends Error {}
+// UNKNOWN is a result, not a failure. `fields` name the measurement that could
+// not be made (`reason`) and its arm and counts, so a control matches them and
+// never the message.
+export class Unknown extends Error {
+  constructor(message, fields = {}) {
+    super(message);
+    this.fields = fields;
+  }
+}
 
 function sameFile(a, b) {
   return a.dev === b.dev && a.ino === b.ino;
@@ -140,10 +151,12 @@ function distinctSubjects(before, after) {
 
 function runner({ scratch, wasm }) {
   const home = join(scratch, 'home');
-  mkdirSync(join(home, '.config'), { recursive: true });
+  const tmp = join(scratch, 'tmp');
+  for (const dir of [join(home, '.config'), tmp]) mkdirSync(dir, { recursive: true });
   const env = {
     PATH: process.env.PATH,
     HOME: home,
+    TMPDIR: tmp,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     GIT_CONFIG_NOSYSTEM: '1',
@@ -165,23 +178,44 @@ function runner({ scratch, wasm }) {
   return { run, cli, env };
 }
 
-function graphRows(text) {
+// Reads a dump-graph.mjs dump: each section must hold the rows its header
+// declares, or the dump was cut short and cannot stand for the graph.
+export function graphRows(text) {
   const tables = {};
-  let table = null;
+  let table = null, declared = 0;
+  const close = () => {
+    if (table !== null && tables[table].length !== declared) {
+      throw new Unknown(`graph dump section ${table} declares ${declared} rows and holds ${tables[table].length}`);
+    }
+  };
   for (const line of text.split('\n')) {
     const header = /^== (\w+) \((\d+)\)$/.exec(line);
-    if (header) { table = header[1]; tables[table] = []; continue; }
+    if (header) {
+      close();
+      [table, declared] = [header[1], Number(header[2])];
+      tables[table] = [];
+      continue;
+    }
     if (line && table) tables[table].push(line);
   }
+  close();
   return tables;
 }
 
 // Runs one arm's init in a checkout and reads its parser evidence: the bundles
 // it stored and how many of them the native kernel parsed.
-function initEvidence({ cli }, arm, checkout, out, prefix = arm.name) {
-  const init = cli(arm.cli, ['init', '--yes', '--local-only'], checkout, { CODEGRAPH_SYNTH_TIMINGS: '1' });
+function initEvidence({ cli, env }, arm, checkout, out, prefix = arm.name) {
+  const args = ['init', '--yes', '--local-only'];
+  const extra = { CODEGRAPH_SYNTH_TIMINGS: '1' };
+  const init = cli(arm.cli, args, checkout, extra);
   writeFileSync(join(out, `${arm.name}.init.stdout`), init.stdout);
   writeFileSync(join(out, `${arm.name}.init.stderr`), init.stderr);
+  // The --after CLI is the subject, so its init dying is FAIL SYNC_ABORTED
+  // (C26); the --before arm's stays UNKNOWN.
+  if (arm.name === 'after') {
+    assertRunFinished(args, { cwd: checkout, env: { ...env, ...extra } }, init,
+      { at: prefix === arm.name ? basename(out) : prefix, arm: arm.name, anyArm: true });
+  }
   if (init.status !== 0) throw new Unknown(`${prefix} init exited ${init.status}`);
   const evidence = /^\[store-timing\] bundles=(\d+) \(kernel=(\d+)\)(?: |$)/m.exec(init.stderr.toString());
   if (!evidence) throw new Unknown(`${prefix} init printed no parser evidence`);
@@ -197,7 +231,10 @@ function capture(tools, arm, checkout, out, { wasm, reads, expectFiles, allNativ
   // The kernel leaves languages it does not parse to wasm, so a project may hold
   // fewer native bundles than bundles; main compares the arms' counts.
   const native = wasm ? kernel === 0 : kernel <= bundles && (!allNative || kernel === bundles);
-  if (!native) throw new Unknown(`${arm.name} init used ${kernel} native bundles of ${bundles}`);
+  if (!native) {
+    throw new Unknown(`${arm.name} init used ${kernel} native bundles of ${bundles}`,
+      { reason: wasm ? 'init-not-wasm' : 'init-not-native', arm: arm.name, bundles, kernel });
+  }
   const dump = run(process.execPath, [dumpGraph, join(checkout, '.codegraph', 'codegraph.db')], checkout);
   if (dump.status !== 0) throw new Unknown(`${arm.name} graph dump exited ${dump.status}: ${dump.stderr}`);
   writeFileSync(join(out, `${arm.name}.graph`), dump.stdout);
@@ -300,21 +337,32 @@ function forkRowFor(forkRows, caseName, answer, other) {
     digestOf(answer.stdout) === row.before.stdoutSha256 && digestOf(other.stdout) === row.after.stdoutSha256);
 }
 
+// A read the baseline cannot answer compares equal to the same failure on the
+// other arm and shows nothing: every read must exit 0 and print something.
+function assertAnswered(capture) {
+  const silent = capture.answers.find(({ status, stdout }) => status !== 0 || stdout.length === 0);
+  if (silent) {
+    throw new Unknown(`before read "${silent.args.join(' ')}" exited ${silent.status} with ${silent.stdout.length} ` +
+      'stdout bytes, so it gives no answer to compare');
+  }
+}
+
 function account(base, candidate, { updatedAt, forkRows, caseName }) {
   const rows = TABLES.map((table) => graphRow(table, base.graph[table], candidate.graph[table]));
   base.answers.forEach((answer, index) => {
     const other = candidate.answers[index];
     const label = answer.args.join(' ');
     const rule = isQueryJson(answer.args) ? updatedAt : 'raw';
+    const exit = { before: answer.status, after: other.status };
     try {
       compareReadStreams(answer, other, { label, updatedAt: rule });
-      rows.push({ kind: 'read', label, status: 'strict', updatedAt: rule });
+      rows.push({ kind: 'read', label, status: 'strict', updatedAt: rule, exit });
     } catch (error) {
       if (!isCheckFailure(error)) throw error;
       const named = forkRowFor(forkRows, caseName, answer, other);
       rows.push(named
-        ? { kind: 'read', label, status: 'explained', row: named.name, updatedAt: rule }
-        : { kind: 'read', label, status: 'unexplained', code: error.code, reason: error.message, updatedAt: rule,
+        ? { kind: 'read', label, status: 'explained', row: named.name, updatedAt: rule, exit }
+        : { kind: 'read', label, status: 'unexplained', code: error.code, reason: error.message, updatedAt: rule, exit,
           stdoutSha256: { before: digestOf(answer.stdout), after: digestOf(other.stdout) } });
     }
   });
@@ -338,7 +386,8 @@ function nativeProbe(tools, arms, scratch, report) {
     report.nativeProbe[arm.name] = counts;
     if (counts.bundles !== expected || counts.kernel !== expected) {
       throw new Unknown(`${prefix} the built-in fixture used ${counts.kernel} native bundles of ${counts.bundles}, ` +
-        `expected ${expected} of ${expected}, so this arm's native parser did not load`);
+        `expected ${expected} of ${expected}, so this arm's native parser did not load`,
+      { reason: 'native-probe', arm: arm.name, bundles: counts.bundles, kernel: counts.kernel });
     }
   }
 }
@@ -454,6 +503,7 @@ function main(argv) {
       }
       const captureOptions = { wasm: values.wasm, reads: FIXTURE_READS, expectFiles: entry.project ? undefined : 3, allNative: !entry.project };
       const base = capture(tools, arms[0], checkout, out, entry.project ? { ...captureOptions, reads: projectReads } : captureOptions);
+      assertAnswered(base);
       const reads = base.answers.map(({ args }) => args);
       const candidate = capture(tools, arms[1], checkout, out, { ...captureOptions, reads });
       const result = { name: entry.name, project: entry.project ?? null,
@@ -474,8 +524,12 @@ function main(argv) {
     print('pass');
     return 0;
   } catch (error) {
+    if (isCheckFailure(error, 'SYNC_ABORTED')) {
+      print({ code: error.code, check: error.check, detail: error.detail, message: error.message });
+      return 1;
+    }
     if (!(error instanceof Unknown)) throw error;
-    print({ unknown: error.message });
+    print({ unknown: error.message, ...error.fields });
     return 2;
   }
 }

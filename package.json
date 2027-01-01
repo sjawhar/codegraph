@@ -38,6 +38,7 @@
     "cli": "npm run build && node dist/bin/codegraph.js",
     "test": "vitest run",
     "test:shared-graph": "node --disable-warning=ExperimentalWarning scripts/test-shared-graph.mjs",
+    "test:shared-graph:self": "node scripts/shared-graph/self-test.mjs",
     "test:watch": "vitest",
     "test:eval": "vitest run __tests__/evaluation/",
     "gate": "node scripts/regression/gate.mjs dist",

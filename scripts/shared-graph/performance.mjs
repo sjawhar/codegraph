@@ -4,11 +4,13 @@ import { constants, cpSync, readFileSync, readdirSync, rmSync, writeFileSync } f
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
+import { defineCheck, isCheckFailure } from './check-failure.mjs';
 import { applyMergeEdit, editSizes, editsPerSize, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { applyEdits, editableFiles, fileDifferences, freshFileDifferenceCensus } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
+import { createRequire } from 'node:module';
 import { assertEffectiveStatusDifferences } from './status.mjs';
+import { withSyncMemory } from './sync-memory.mjs';
 import { runWithDelay } from './timed-control.mjs';
 
 const init = ['init', '--yes', '--local-only'];
@@ -78,7 +80,7 @@ function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = 
   // Linux folds waited children's I/O into the shell's counters. Read after the
   // wait, while the PID still exists; nothing else in this shell writes files.
   const result = run('sh', ['-c', 'output=$1; shift; "$@"; rc=$?; cat /proc/$$/io > "$output"; exit "$rc"',
-    'measure-codegraph', io, cli, 'sync'], { ...arm, env });
+    'measure-codegraph', io, cli, 'sync'], { ...arm, env }, { where: label });
   if (traceWitnesses) {
     for (const line of result.stderr.toString().split('\n')) {
       if (line.startsWith('[reference-witness] ')) console.log(`${label} ${line}`);
@@ -117,6 +119,28 @@ function saveIndexes(scratch, label, dirs) {
       cpSync(copy, dir, { recursive: true, mode: constants.COPYFILE_FICLONE });
     }
   };
+}
+
+// A shared graph is compared with a fresh index as published (rows.mjs): the
+// search tables and the logical edge and reference order too, read through
+// the CLI's own readers.
+const requireBundle = createRequire(import.meta.url);
+const publishedRows = ({ cli, dist }) => ({ published: true,
+  readers: requireBundle(join(dist ?? join(cli, '..', '..', 'lib', 'dist'), 'db', 'queries.js')).QueryBuilder });
+
+// Margin control (a-F12): delay each shared sync by the measured margin plus a
+// tenth of the stock median. A timer that resolves the margin the verdict
+// rests on then reads the shared arm as slower; one that cannot is UNKNOWN.
+const marginDelay = (stockMedian, sharedMedian) => Math.max(0, stockMedian - sharedMedian) + 0.1 * stockMedian;
+function assertMarginResolved(judge, label, delaySeconds) {
+  try {
+    judge();
+  } catch (error) {
+    if (isCheckFailure(error, 'SYNC_BUDGET') && error.check === syncTiming.check) return;
+    throw error;
+  }
+  assert.fail(`UNKNOWN: c-r9 ${label}: each shared sync delayed by ${delaySeconds}s (the margin plus a tenth of the stock ` +
+    'median) did not read as slower than stock; the timer does not resolve the margin');
 }
 
 export function measureAgeWitness(ctx, oldBase, newestBase, freshDatabasePath, freshArm) {
@@ -168,6 +192,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
           reset();
           assert.deepEqual(applyMergeEdit(ctx, edit, start), paths);
           const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
+          ctx.syncMemory.mark(`${label} trial ${trial + 1}${delaySeconds === undefined ? '' : ' delay control'}`);
           for (const name of (index * trialsPerEdit + trial) % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
             const program = name === 'shared' ? cli : stockCli;
             const result = name === 'shared' && delaySeconds !== undefined
@@ -216,7 +241,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
               assert.deepEqual(fileDifferences(base.manifest.files, graph, 'temp'), expected, `${label}: shared indexed the wrong edits`);
               if (oracle) {
                 const rowOptions = { zero: ['unresolved_refs'] };
-                compareRows(oracle, graph, 'temp', `${label}: shared vs fresh`, rowOptions);
+                compareRows(oracle, graph, 'temp', `${label}: shared vs fresh`, { ...rowOptions, ...publishedRows(ctx) });
                 compareRows(oracle, stockDb, 'main', `${label}: stock vs fresh`, rowOptions);
               }
             } finally {
@@ -243,23 +268,27 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
     assert(witnessedAge, 'UNKNOWN: the newest base gives none of the old-pinned edits more effective indexed differences');
   }
   const combine = (timings, name) => timings.flatMap(edit => edit[name]);
-  const count = editSizes.length * editsPerSize * trialsPerEdit;
+  // Self-tests time a smaller sample; acceptance uses the pinned shape.
+  const { sizes = editSizes, perSize = editsPerSize } = ctx.sampleShape ?? {};
+  const count = sizes.length * perSize * trialsPerEdit;
   const stockMedian = median(combine(measured, 'stock'), count);
   const sharedMedian = median(combine(measured, 'shared'), count);
-  const bySize = Object.fromEntries(editSizes.map(size => {
+  const bySize = Object.fromEntries(sizes.map(size => {
     const group = measured.filter(edit => edit.size === size);
-    const n = editsPerSize * trialsPerEdit;
+    const n = perSize * trialsPerEdit;
     return [size, { stockMedian: median(combine(group, 'stock'), n), sharedMedian: median(combine(group, 'shared'), n) }];
   }));
   record({ kind, trialsPerArm: count, stockMedian, sharedMedian, bySize });
-  const control = measure(stockMedian);
-  expectCheckFailure(() => syncBudget(combine(control, 'stock'), combine(control, 'shared'), count),
-    'SYNC_BUDGET', { check: 'performance.sync-budget' });
-  record({ kind, delaySeconds: stockMedian, controlRejected: true });
+  const delaySeconds = marginDelay(stockMedian, sharedMedian);
+  const control = measure(delaySeconds);
+  assertMarginResolved(() => syncBudget(combine(control, 'stock'), combine(control, 'shared'), count),
+    `${kind} all edits`, delaySeconds);
+  record({ kind, delaySeconds, controlRejected: true });
   return [`${kind} all edits`, { stock: combine(measured, 'stock'), shared: combine(measured, 'shared') }, count];
 }
 
 export function runPerformance(ctx) {
+  ctx = withSyncMemory(ctx);
   const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared,
     measureFirst, requireReuse, selectedEdits: editsByGeneration, syncGeneration } = ctx;
   const stockVersion = run(stockCli, ['--version'], arm('stock-version')).stdout.toString().trim();
@@ -277,7 +306,8 @@ export function runPerformance(ctx) {
     const start = base.manifest.commit;
     const selectedEdits = editsByGeneration?.[kind];
     const record = summary => {
-      const result = { repo: ctx.repo, base: start, ...summary };
+      const peakRss = ctx.syncMemory.drain();
+      const result = { repo: ctx.repo, base: start, ...summary, ...(peakRss.length ? { peakRss } : {}) };
       summaries.push(result);
       console.log(`performance decision ${JSON.stringify(result)}`);
       if (measureFirst) writeFileSync(join(scratch, 'measure-first-summary.json'), JSON.stringify(summaries));
@@ -322,12 +352,18 @@ export function runPerformance(ctx) {
       const different = base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) !== contentHash).length;
       assert(different > 0 || latestFiles.size > unchanged.size, 'UNKNOWN: newest would not add differences to old-pinned checkout');
     }
-    const freshCensus = () => {
+    // `withOracle(census, db)` runs while the fresh index is still open.
+    const freshCensus = withOracle => {
       const oracle = arm(`performance-${kind}-status-oracle`);
       const dir = join(checkout, oracle.env.CODEGRAPH_DIR);
       try {
         run(cli, init, oracle);
-        return freshFileDifferenceCensus(ctx, base, join(dir, 'codegraph.db'), oracle);
+        const census = freshFileDifferenceCensus(ctx, base, join(dir, 'codegraph.db'), oracle);
+        if (withOracle) {
+          const db = new DatabaseSync(join(dir, 'codegraph.db'), { readOnly: true });
+          try { withOracle(census, db); } finally { db.close(); }
+        }
+        return census;
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -363,8 +399,8 @@ export function runPerformance(ctx) {
         }
         if (oracle) {
           const rowOptions = { zero: ['unresolved_refs'] };
-          compareRows(oracle, actual, 'temp', `${kind}: established shared vs fresh`, rowOptions);
-          compareRows(oracle, expected, 'main', `${kind}: established stock vs fresh`, rowOptions);
+          compareRows(oracle, actual, 'temp', `${kind} ${edited.length} files: shared vs fresh`, { ...rowOptions, ...publishedRows(ctx) });
+          compareRows(oracle, expected, 'main', `${kind} ${edited.length} files: stock vs fresh`, rowOptions);
         }
       } finally {
         connection.close();
@@ -449,6 +485,7 @@ export function runPerformance(ctx) {
           ? () => run(cli, ['sync'], shared)
           : () => runWithDelay(run, cli, ['sync'], shared, delaySeconds);
         for (let trial = 0; trial < 5; trial++) {
+          ctx.syncMemory.mark(`${label} trial ${trial + 1}${delaySeconds === undefined ? '' : ' delay control'}`);
           if (restoreEstablished) {
             writeFileSync(trialFile, originalBytes);
             restoreEstablished();
@@ -464,6 +501,8 @@ export function runPerformance(ctx) {
           // Established trials repeat the same bytes. Other trials repeat
           // only between the ordinary pair and its delayed control.
           const censusKey = restoreEstablished ? 0 : trial;
+          const timed = [...prior, ...edited];
+          let compared = false;
           if (!trialCensuses.has(censusKey)) {
             assert(delaySeconds === undefined, `UNKNOWN: ${label} has no ordinary fresh census for trial ${trial}`);
             let census;
@@ -473,24 +512,28 @@ export function runPerformance(ctx) {
               census = freshFileDifferenceCensus(ctx, base, file, establishedFresh);
               establishedOracle = new DatabaseSync(file, { readOnly: true });
             } else {
-              census = freshCensus();
+              // Each ordinary trial's graph is compared with a fresh index of its tree.
+              census = freshCensus((fresh, oracle) => {
+                checkIndexedEdits(timed, sourceHashes, fresh, oracle);
+                compared = true;
+              });
             }
             trialCensuses.set(censusKey, census);
           }
-          checkIndexedEdits([...prior, ...edited], sourceHashes, trialCensuses.get(censusKey), establishedOracle);
+          if (!compared) checkIndexedEdits(timed, sourceHashes, trialCensuses.get(censusKey), establishedOracle);
           if (!priorCount) reset();
         }
+        ctx.syncMemory.mark(null);
         return samples;
       };
       try {
         const times = timeTrials();
         console.log(`c-r9 ${label}: ${JSON.stringify(times)}`);
-        const delaySeconds = median(times.stock);
+        const delaySeconds = marginDelay(median(times.stock), median(times.shared));
         const control = timeTrials(delaySeconds);
         console.log(`c-r9 ${label} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
-        expectCheckFailure(() => syncBudget(control.stock, control.shared),
-          'SYNC_BUDGET', { check: 'performance.sync-budget' });
-        console.log(`c-r9 ${label}: measured added-stock-median control rejected`);
+        assertMarginResolved(() => syncBudget(control.stock, control.shared), label, delaySeconds);
+        console.log(`c-r9 ${label}: margin control rejected`);
         if (priorCount) reset();
         thresholds.push([label, times]);
       } finally {

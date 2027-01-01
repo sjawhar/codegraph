@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync,
-  writeSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync,
+  writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,10 @@ const olderOverlay = defineCheck('acceptance.older-engine-overlay', 'ALLOCATION_
 const writeLimit = defineCheck('acceptance.write-budget', 'WRITE_BUDGET');
 const parseControlScript = fileURLToPath(new URL('./parse-control.mjs', import.meta.url));
 export const WRITE_LIMIT = 64n * BigInt(MiB);
+// The meter deadline of an unchanged init. It only stops a stuck init: the 60 s
+// bound is checked on the measured seconds. A changed init gets the time its
+// run has left (ctx.changedInitDeadline, from --init-deadline).
+export const UNCHANGED_INIT_DEADLINE = 600;
 
 // c-r3: the write bound of an unchanged init (wchar plus the full allowance for
 // each verified writable mapping) is at most 64 MiB.
@@ -91,7 +95,7 @@ export function checkInitWithSealedBase(ctx, base) {
   // Negative control: an extra 65 MiB write inside init must fail the write bound.
   stage('write-limit-control');
   const forced = meter.extraWrite(arm('sealed-write-control', base.store), join(dist, 'bin', 'codegraph.js'));
-  const measured = init(forced.target, 'sealed-write-control', true);
+  const measured = init(forced.target, 'sealed-write-control', UNCHANGED_INIT_DEADLINE);
   const witness = forced.check(measured);
   let rejected = false;
   try {
@@ -106,7 +110,7 @@ export function checkInitWithSealedBase(ctx, base) {
 
   stage('unchanged');
   const unchanged = arm('sealed-unchanged', base.store);
-  const zero = init(unchanged, 'sealed-unchanged', true);
+  const zero = init(unchanged, 'sealed-unchanged', UNCHANGED_INIT_DEADLINE);
   const status = readShared(unchanged);
   assert.equal(status.generation, base.manifest.generation);
   assert.equal(status.differences, 0);
@@ -120,7 +124,7 @@ export function checkInitWithSealedBase(ctx, base) {
   stage('thirty');
   const differences = editThirty(base.manifest, checkout);
   const target = arm('sealed-thirty', base.store);
-  const changed = init(target, 'sealed-thirty', true);
+  const changed = init(target, 'sealed-thirty', ctx.changedInitDeadline());
   assert(changed.writes > 0n, 'UNKNOWN: c-r3 the 30-difference arm measured no writes');
   assert.equal(readShared(target).differences, 30);
   const paths = [...differences].filter(([, type]) => type !== 'D').map(([path]) => path);
@@ -144,13 +148,21 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     allocationBudget(bytes, size, differenceCount);
     console.log(`c-r1 ${label}: differences=${differenceCount} localAllocated=${bytes} baseAllocated=${size}`);
   };
-  const zeroInit = init(zero, 'unchanged', Boolean(meter));
+  const zeroInit = init(zero, 'unchanged', meter ? UNCHANGED_INIT_DEADLINE : false);
   const zeroStatus = readShared(zero);
   assert.equal(zeroStatus.differences, 0);
   if (fixture === 'full') assert.equal(zeroStatus.generation, manifest.generation);
-  if (meter) writeBudget(zeroInit.writes);
   const planted = arm('allocation-control');
-  const full = init(planted, 'allocation-control', Boolean(meter));
+  const full = init(planted, 'allocation-control', meter ? ctx.changedInitDeadline() : false);
+  if (meter) {
+    // Positive arm, on every fixture and before the limit: the fresh control
+    // writes its whole database with write calls, so a meter that reads less
+    // than that database cannot bound the unchanged init.
+    const controlDatabase = statSync(join(checkout, planted.env.CODEGRAPH_DIR, 'codegraph.db')).size;
+    assert(typeof full.writes === 'bigint' && full.writes >= BigInt(controlDatabase),
+      `UNKNOWN: c-r3 the fresh control's write bound of ${full.writes} bytes is below its ${controlDatabase}-byte database`);
+    writeBudget(zeroInit.writes);
+  }
   assert(full.paths.length > 0, 'UNKNOWN: standalone parser control parsed no files');
   expectCheckFailure(() => expectParses(checkout, full.paths, [], 'full-parse control'),
     'PARSED_FILES', { check: 'acceptance.parse-trace' });
@@ -158,10 +170,10 @@ export function checkAllocationAndParsing(ctx, base, zero) {
   assert(zeroInit.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
   if (fixture === 'full') {
     const controlBytes = allocated(join(checkout, planted.env.CODEGRAPH_DIR), planted);
+    // A fresh full index exceeds the limit even at 100 differences (5% of the base).
     expectCheckFailure(() => allocationBudget(controlBytes, size, 0), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
-    expectCheckFailure(() => allocationBudget(size, size, 100), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
-    if (meter) assert(full.writes > 0n, 'UNKNOWN: c-r3 the fresh control measured no writes');
-    else console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
+    expectCheckFailure(() => allocationBudget(controlBytes, size, 100), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
+    if (!meter) console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
   }
   verifyAllocation(zeroStatus, 0, 'unchanged');
   const plantedBytes = checkPlantedAllocation(zeroStatus.indexPath, size, path => allocated(path, zero));
@@ -199,7 +211,7 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     ctx.stage?.(`fixture-${label}`);
     const candidate = arm(`accept-${label}`, base.store);
     const expected = mutate();
-    const changed = init(candidate, label, label === 'thirty' && Boolean(meter));
+    const changed = init(candidate, label, label === 'thirty' && meter ? ctx.changedInitDeadline() : false);
     const status = readShared(candidate);
     const oracle = arm(`oracle-${label}`);
     const oracleDir = join(checkout, oracle.env.CODEGRAPH_DIR);
@@ -286,11 +298,17 @@ export function historicalControl(ctx, expectedTo) {
   assert.match(run(legacyCli, ['--version'], legacy).stdout.toString().trim(), /^(?:codegraph(?: version)?\s+)?v?1\.6\.4$/i);
   const donor = join(scratch, 'legacy-donor');
   run('git', ['worktree', 'add', '--detach', donor, from], { cwd: source, env });
-  run(legacyCli, ['init', '--yes', '--local-only'], { ...legacy, cwd: donor });
-  const oldState = join(donor, legacy.env.CODEGRAPH_DIR);
-  assert(existsSync(join(oldState, 'codegraph.db')) && !existsSync(join(oldState, 'codegraph.db-wal')),
-    'UNKNOWN: historical donor has no closed database');
-  run('cp', ['-a', '--reflink=auto', '--', oldState, join(checkout, legacy.env.CODEGRAPH_DIR)], legacy);
+  // The donor is needed until its state is copied; its registration must not
+  // outlive the control in the fixture clone.
+  try {
+    run(legacyCli, ['init', '--yes', '--local-only'], { ...legacy, cwd: donor });
+    const oldState = join(donor, legacy.env.CODEGRAPH_DIR);
+    assert(existsSync(join(oldState, 'codegraph.db')) && !existsSync(join(oldState, 'codegraph.db-wal')),
+      'UNKNOWN: historical donor has no closed database');
+    run('cp', ['-a', '--reflink=auto', '--', oldState, join(checkout, legacy.env.CODEGRAPH_DIR)], legacy);
+  } finally {
+    run('git', ['worktree', 'remove', '--force', donor], { cwd: source, env });
+  }
   setRevision(expectedTo);
   run(legacyCli, ['sync'], legacy);
   run(legacyCli, ['init', '--yes', '--local-only'], oracle);

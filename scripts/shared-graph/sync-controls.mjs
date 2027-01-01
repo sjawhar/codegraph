@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { PUBLIC_FIXTURE, REPO, Fixture, Unknown, sweepFile } from './repair-fixture.mjs';
 import { defineCheck, isCheckFailure } from './check-failure.mjs';
+import { finishedFixture } from './sync-memory.mjs';
 import { compareRows } from './rows.mjs';
 
 const require = createRequire(import.meta.url);
@@ -56,7 +57,6 @@ const stopped = defineCheck('sync.failed-marker-write', 'STALE_READ');
 const beforePublish = defineCheck('sync.previous-reader', 'FALSE_REFUSAL');
 const unchangedGraph = defineCheck('sync.previous-graph', 'ROW_MISMATCH');
 const recovery = defineCheck('sync.retry', 'FALSE_REFUSAL');
-const recoveredGraph = defineCheck('sync.retry-graph', 'ROW_MISMATCH');
 const older = defineCheck('sync.older-reader', 'STALE_READ');
 
 const CASES = Object.freeze({
@@ -99,8 +99,12 @@ function captures(file) {
   }
 }
 const outcome = ({ status, signal }) => signal ?? status;
+// What a control reports as UNKNOWN: the instrument could not see. Every other
+// error that is not a CheckFailure is the harness's own and is rethrown.
+const couldNotSee = (error) => error instanceof Unknown ||
+  ['ETIMEDOUT', 'ENOENT', 'ENOTDIR', 'EACCES', 'MODULE_NOT_FOUND'].includes(error?.code);
 
-function locatePair(fixture) {
+export function locatePair(fixture) {
   const local = join(fixture.checkout, '.codegraph');
   const overlays = readdirSync(local).filter((entry) => /^overlay-.+\.db$/.test(entry));
   if (overlays.length !== 1) throw new Unknown(`expected one attached overlay in ${local}, saw ${overlays.length}`, fixture);
@@ -349,18 +353,26 @@ function assertSibling(read, sibling, expected, when, detail) {
 
 const sameStreams = (a, b) => a.status === b.status && a.stdout === b.stdout && a.stderr === b.stderr;
 
-function assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, label) {
+export function assertPublishedRows(fixture, spec, pair, DatabaseConnection, label) {
   const current = openReader(DatabaseConnection, pair);
   try {
     const oracle = new DatabaseSync(join(fixture.fresh, '.codegraph', 'codegraph.db'), { readOnly: true });
     try {
+      // published compares the search tables (postings, member lists and the
+      // name vocabulary of each shard) and the logical edge and reference
+      // order, with JSON payloads as written. Neither fixture indexes an object
+      // member, so no shard population is required: the member tables may be
+      // empty on both sides, and the counts written below show each shard's rows.
       const counts = compareRows(oracle, current.getDb(), 'temp', fixture.caseName, {
-        zero: spec.warm ? ['unresolved_refs'] : [],
+        zero: spec.warm ? ['unresolved_refs'] : [], published: true,
       });
       writeFileSync(join(fixture.root, `${label}-rows.json`), JSON.stringify(counts));
     } catch (error) {
-      if (isCheckFailure(error)) throw error;
-      throw recoveredGraph.fail(detail, error.message);
+      // A graph difference is a CheckFailure. compareRows reports what it
+      // could not read as a plain assertion starting UNKNOWN:, which is not a
+      // difference. Any other error is the harness's own and stays itself.
+      if (!isCheckFailure(error) && error?.message?.startsWith('UNKNOWN:')) throw new Unknown(error.message, fixture);
+      throw error;
     } finally { oracle.close(); }
   } finally { current.close(); }
 }
@@ -411,7 +423,7 @@ async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
     recovery.assert(retry.status === 0 && !existsSync(pair.marker) &&
       resultNames(published)?.includes(`${added}@${path}`) && isDeepStrictEqual(resultNames(stillAbsent), []),
     detail, 'healthy retry did not publish the edit and remove the refusal marker');
-    assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, 'retry');
+    assertPublishedRows(fixture, spec, pair, DatabaseConnection, 'retry');
     unchangedGraph.assert(isDeepStrictEqual(graphRows(reader), previous), detail, 'healthy retry changed the held graph');
   } finally { reader.close(); }
 }
@@ -464,8 +476,9 @@ export async function runSyncControls({ cli, baseline, source, scratch, caseName
     let verdict;
     try {
       const subject = spec.warm ? walSubject : publicSubject;
-      fixture = new Fixture(cell, 'fixture', subject.files, { cli: spec.older ? baseline : cli,
-        extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } });
+      // A shared sync or init that dies is FAIL SYNC_ABORTED (C26), not UNKNOWN.
+      fixture = finishedFixture(new Fixture(cell, 'fixture', subject.files, { cli: spec.older ? baseline : cli,
+        extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } }), { cli });
       fixture.caseName = name;
       fixture.setUp();
       if (spec.older) checkOlderReader(fixture, cli);
@@ -478,7 +491,7 @@ export async function runSyncControls({ cli, baseline, source, scratch, caseName
         verdict = { result: 'fail', code: error.code, check: error.check, detail: error.detail, message: error.message };
         throw error;
       }
-      if (error instanceof Unknown || ['ETIMEDOUT', 'ENOENT', 'ENOTDIR', 'EACCES', 'MODULE_NOT_FOUND'].includes(error.code)) {
+      if (couldNotSee(error)) {
         unknown.push(`${name}: ${error.message} (${fixture?.root ?? cell})`);
         verdict = { result: 'unknown', message: error.message };
         continue;
@@ -574,7 +587,7 @@ function readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, when
     resultNames(queries[1])?.includes(`${added}@${path}`) && isDeepStrictEqual(resultNames(queries[2]), []) &&
     status.status === 0 && state?.mode === 'shared' && state.state === 'ready' && state.generation === pair.generation,
   detail, `${when}: the shared checkout did not publish the expected graph`);
-  assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, when);
+  assertPublishedRows(fixture, spec, pair, DatabaseConnection, when);
   return queries;
 }
 
@@ -592,14 +605,9 @@ function censusSweep(fixture, spec, subject, setup, DatabaseConnection) {
   }
   const { pair, detail, read, sibling, siblingCli } = setup;
   if (spec.fallback) assertFallback(fixture, pair, writer.records.filter((record) => record.thread === 0));
-  let queries;
-  try {
-    queries = readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, 'census');
-    assertSibling(read, sibling, siblingCli, 'census', detail);
-  } catch (error) {
-    if (isCheckFailure(error)) throw new Unknown(`unfaulted control could not establish the expected graph: ${error.message}`, fixture);
-    throw error;
-  }
+  // A failure here is a defect of the unfaulted shared sync on this route.
+  const queries = readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, 'census');
+  assertSibling(read, sibling, siblingCli, 'census', detail);
   const ordinals = calls.map((call) => sweepOperation(call, fixture, pair));
   writeFileSync(join(fixture.root, 'census.json'), JSON.stringify({
     writer: writer.sync.pid, window: spec.window, route: spec.route ?? null, publish: spec.publish ?? null,
@@ -653,7 +661,7 @@ function recordSweepCase({ cli, source, scratch }, spec, name, run) {
   const subject = spec.warm ? walSubject : publicSubject;
   let fixture, verdict;
   try {
-    fixture = new Fixture(cell, 'fixture', subject.files, { cli, extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } });
+    fixture = finishedFixture(new Fixture(cell, 'fixture', subject.files, { cli, extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } }));
     fixture.caseName = name;
     fixture.setUp();
     const { DatabaseConnection } = require(packaged(cli, 'db/index.js'));
@@ -667,11 +675,13 @@ function recordSweepCase({ cli, source, scratch }, spec, name, run) {
       verdict = { result: 'fail', code: error.code, check: error.check, detail: error.detail, message: error.message };
       throw error;
     }
+    if (!couldNotSee(error)) throw error;
     verdict = { result: 'unknown', message: error.message };
     return { unknown: `${name}: ${error.message} (${cell})`, path: cell };
   } finally {
     writeFileSync(join(cell, 'case-result.json'), JSON.stringify({
-      case: name, source, cli, ...verdict, evidence: fixture?.evidence, streams: fixture?.streams ?? [],
+      case: name, source, cli, ...(verdict ?? { result: 'unknown', message: 'control did not finish' }),
+      evidence: fixture?.evidence, streams: fixture?.streams ?? [],
     }, null, 2));
   }
 }

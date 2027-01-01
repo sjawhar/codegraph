@@ -11,7 +11,7 @@
 //   STANDALONE_PARITY_BEFORE=<a>/bin/codegraph STANDALONE_PARITY_AFTER=<b>/bin/codegraph \
 //     [STANDALONE_PARITY_UPDATED_AT=raw|project|fork] node --test scripts/shared-graph/standalone-parity.test.mjs
 //
-// Without both CLIs every case is skipped. A skip is not a pass.
+// Without both CLIs every case is skipped and the run fails: a skip is not a pass.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync,
@@ -20,13 +20,20 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { dyingCli } from './dying-cli.mjs';
 
 const tool = fileURLToPath(new URL('./standalone-parity.mjs', import.meta.url));
 const BEFORE = process.env.STANDALONE_PARITY_BEFORE;
 const AFTER = process.env.STANDALONE_PARITY_AFTER;
 const UPDATED_AT = process.env.STANDALONE_PARITY_UPDATED_AT || 'fork';
-const skip = BEFORE && AFTER ? false
-  : 'set STANDALONE_PARITY_BEFORE and STANDALONE_PARITY_AFTER to two built CLIs (<archive>/bin/codegraph)';
+const missing = [['STANDALONE_PARITY_BEFORE', BEFORE], ['STANDALONE_PARITY_AFTER', AFTER]]
+  .filter(([, value]) => !value).map(([name]) => name);
+const skip = missing.length ? `UNKNOWN: ${missing.join(' and ')} not set` : false;
+// A run that compares nothing must not exit 0: node --test counts skips as
+// passes, so a missing CLI fails this test.
+test('both CLIs are named, so the cases below compare something', () => {
+  assert.deepEqual(missing, [], 'set STANDALONE_PARITY_BEFORE and STANDALONE_PARITY_AFTER to two built CLIs (<archive>/bin/codegraph)');
+});
 
 const cells = [];
 const cell = () => {
@@ -77,15 +84,22 @@ function project(name, files) {
 // `env` applies to `init` only, or to every command with `every`. With `only`
 // (a case name, '<n>-<project basename>'), the sql and an init's env apply only
 // in that case's checkout, so the tool's native parser probe of the built-in
-// fixture runs the real CLI. Every other command's stdout, stderr and status
-// pass through unchanged.
-function planted({ cli = AFTER, sql, env = {}, every = false, only }) {
+// fixture runs the real CLI. `failRead` names a command that exits 1 with no
+// stdout instead of running. `record` names a file that gets each command's
+// arguments and TMPDIR. Every other command's stdout, stderr and status pass
+// through unchanged.
+function planted({ cli = AFTER, sql, env = {}, every = false, only, failRead, record }) {
   const file = join(cell(), 'planted-cli.js');
   writeFileSync(file, `'use strict';
 const { spawnSync } = require('node:child_process');
 const { basename, dirname, join } = require('node:path');
-const plan = ${JSON.stringify({ cli, sql, env, every, only })};
+const plan = ${JSON.stringify({ cli, sql, env, every, only, failRead, record })};
 const args = process.argv.slice(2);
+if (plan.record) require('node:fs').appendFileSync(plan.record, JSON.stringify({ args, tmpdir: process.env.TMPDIR ?? null }) + '\\n');
+if (args[0] === plan.failRead) {
+  process.stderr.write('planted read failure\\n');
+  process.exit(1);
+}
 const command = plan.cli.endsWith('.js') ? [process.execPath, [plan.cli, ...args]] : [plan.cli, args];
 const planting = args[0] === 'init' && (!plan.only || basename(dirname(process.cwd())) === plan.only);
 const run = spawnSync(...command, { env: { ...process.env, ...(planting || plan.every ? plan.env : {}) }, maxBuffer: 1 << 30 });
@@ -237,8 +251,9 @@ function allNative(run, arm) {
 function probeFails(run, arm) {
   assert.equal(run.status, 2, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
   const files = probeFiles(run, arm);
-  assert.match(run.report.result?.unknown ?? '',
-    new RegExp(`^${arm} native parser probe: the built-in fixture used 0 native bundles of ${files}, `), JSON.stringify(run.report.result));
+  const { reason, bundles, kernel } = run.report.result ?? {};
+  assert.deepEqual({ reason, arm: run.report.result?.arm, bundles, kernel }, { reason: 'native-probe', arm, bundles: files, kernel: 0 },
+    JSON.stringify(run.report.result));
   assert.deepEqual(run.report.nativeProbe?.[arm], { bundles: files, kernel: 0 }, JSON.stringify(run.report.nativeProbe));
   assert.deepEqual(run.report.subjects, []);
 }
@@ -297,7 +312,8 @@ test('native mode still requires every bundle of the built-in fixture to be nati
   // file of the fixture's checkout, and none of them native.
   const printed = printedEvidence(join(run.out, 'before.init.stderr'));
   assert.deepEqual(printed, { bundles: tracked(join(run.out, 'checkout')).length, kernel: 0 }, 'before init premise');
-  assert.equal(run.report.result.unknown, `before init used ${printed.kernel} native bundles of ${printed.bundles}`);
+  const { reason, arm, bundles, kernel } = run.report.result;
+  assert.deepEqual({ reason, arm, bundles, kernel }, { reason: 'init-not-native', arm: 'before', ...printed });
   assert.deepEqual(run.report.subjects, []);
   assert.equal(run.report.nativeProbe, undefined, 'a run without --project needs no probe');
 });
@@ -420,4 +436,37 @@ test('the native parser probe names the arm whose kernel file does not load', { 
   const run = parity(t, project('ts-calls', PROJECTS.tsCalls), { before: bundle(BEFORE, { intact: true }), after: bundle(AFTER) });
   probeFails(run, 'after');
   assert.deepEqual(run.report.nativeProbe.before, allNative(run, 'before'));
+});
+
+// R5 a-F15: a read that fails alike on both arms compares equal but answers
+// nothing. Both arms here fail every `impact` read the same way.
+test('a read that fails alike on both arms is UNKNOWN, not strict', { skip }, (t) => {
+  const broken = (cli) => planted({ cli, failRead: 'impact' });
+  const run = parity(t, project('ts-calls', PROJECTS.tsCalls), { before: broken(BEFORE), after: broken(AFTER) });
+  assert.equal(run.status, 2, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
+  assert.match(run.report.result?.unknown ?? '', /impact caller --json/, JSON.stringify(run.report.result));
+});
+
+// R5 a-F16: the CLI children write their temporary files inside the run's
+// scratch directory, not the shared /tmp.
+test('every CLI child runs with a TMPDIR inside the scratch directory', { skip }, (t) => {
+  const record = join(cell(), 'tmpdir.jsonl');
+  const recording = (cli) => planted({ cli, record });
+  const run = parity(t, project('zero-refs', PROJECTS.zeroRefs), { before: recording(BEFORE), after: recording(AFTER) });
+  compared(run);
+  const seen = readFileSync(record, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  assert(seen.some(({ args }) => args[0] === 'init') && seen.some(({ args }) => args[0] !== 'init'), JSON.stringify(seen));
+  for (const { args, tmpdir } of seen) {
+    assert(typeof tmpdir === 'string' && tmpdir.startsWith(`${run.scratch}/`), `${args.join(' ')} ran with TMPDIR ${tmpdir}`);
+  }
+});
+
+// Runbook row C26: the --after CLI is the subject, so its init dying (a signal,
+// or V8's heap-exhaustion text) is FAIL SYNC_ABORTED, not UNKNOWN.
+test('an --after init that dies with V8 heap exhaustion is FAIL SYNC_ABORTED, not UNKNOWN', { skip }, (t) => {
+  const run = parity(t, null, { after: dyingCli(cell(), AFTER, { command: 'init', arm: 'any' }) });
+  assert.equal(run.status, 1, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
+  assert.equal(run.report.result?.code, 'SYNC_ABORTED', JSON.stringify(run.report.result));
+  assert.equal(run.report.result.check, 'acceptance.shared-sync-finish');
+  assert.deepEqual(run.report.result.detail, { subject: 'init in arm after at fixture' });
 });

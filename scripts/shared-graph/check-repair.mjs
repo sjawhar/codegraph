@@ -4,8 +4,9 @@
 //   "$runtime" --disable-warning=ExperimentalWarning scripts/shared-graph/check-repair.mjs \
 //     --class {A|B|C|D|E} --cli "$pkg/bin/codegraph" --source "$code" --baseline "$stock/bin/codegraph" \
 //     --scratch "$cell" [--case <name>]
-// Exit 0 pass, 1 a named-class failure (prints the case, fixture and streams),
-// 2 UNKNOWN (the instrument could not see the population it needs).
+// Exit 0 pass, 1 a named-class failure (prints the case, fixture and streams)
+// in any case of the run, else 2 UNKNOWN (the instrument could not see the
+// population it needs, or failed itself).
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -15,7 +16,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CHECK_CODES, CheckFailure, isCheckFailure } from './check-failure.mjs';
-import { Fixture, Unknown } from './repair-fixture.mjs';
+import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
+import { finishedFixture } from './sync-memory.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const faults = join(here, 'faults.cjs');
@@ -70,8 +72,9 @@ const names = (stdout) => JSON.parse(stdout).map((entry) => entry.node.name);
 // answer readable (STALE_READ).
 function damagedSource(cell, options, name, damage, restore) {
   const original = 'export function staleAnchor() { return 9; }\n';
-  const fixture = new Fixture(cell, name, { 'src/main.ts': original, 'control.ts': 'export function control() { return 1; }\n' },
-    options).setUp();
+  // A shared sync or init that dies is FAIL SYNC_ABORTED (C26), not UNKNOWN.
+  const fixture = finishedFixture(new Fixture(cell, name, { 'src/main.ts': original, 'control.ts': 'export function control() { return 1; }\n' },
+    options)).setUp();
   const query = ['query', 'staleAnchor', '--json'];
   const healthy = fixture.codegraph(fixture.checkout, query, { label: 'healthy-query' });
   if (healthy.status !== 0 || names(healthy.stdout).join() !== 'staleAnchor') throw new Unknown('the healthy shared read did not find staleAnchor', fixture);
@@ -89,26 +92,32 @@ function damagedSource(cell, options, name, damage, restore) {
       throw failWith('STALE_READ', { path: 'src/main.ts', subject: name },
         `${name}: sync exited ${sync.status}, then query exited 0 with the removed staleAnchor`, fixture);
     }
-    if (sync.status === 0) throw failWith('FALSE_REFUSAL', { path: 'src/main.ts', subject: name }, `${name}: sync succeeded on an unreadable input`, fixture);
+    if (sync.status === 0) throw failWith('MISSING_REFUSAL', { path: 'src/main.ts', subject: name }, `${name}: sync succeeded on an unreadable input`, fixture);
   } finally {
     for (const checkout of [fixture.checkout, fixture.fresh]) restore(join(checkout, 'src/main.ts'), original);
   }
+  // With the source restored, the fresh answer is the healthy one again, so a
+  // refusal is false and any other answer is stale.
   const recovered = fixture.codegraph(fixture.checkout, ['sync'], { label: 'recovery-sync' });
   const after = fixture.codegraph(fixture.checkout, query, { label: 'recovery-query' });
-  if (recovered.status !== 0 || after.stdout !== healthy.stdout) throw new Unknown('the restored source did not recover the read', fixture);
+  const recovery = { path: 'src/main.ts', subject: `${name}-recovery` };
+  if (recovered.status !== 0 || after.status !== 0) {
+    throw failWith('FALSE_REFUSAL', recovery, `${name}: with the source restored, sync exited ${recovered.status} and query exited ${after.status}`, fixture);
+  }
+  if (after.stdout !== healthy.stdout) throw failWith('STALE_READ', recovery, `${name}: with the source restored, the read differs from the healthy read`, fixture);
   return { fixture: fixture.root, streams: fixture.streams };
 }
 
 // A: an empty untracked directory beside the Cargo members changes no fresh
 // answer, so shared sync and reads must not refuse (FALSE_REFUSAL).
 function cargoTargetEmpty(cell, options) {
-  const fixture = new Fixture(cell, 'cargo-target', {
+  const fixture = finishedFixture(new Fixture(cell, 'cargo-target', {
     'Cargo.toml': '[workspace]\nmembers = ["*"]\nresolver = "2"\n',
     'app/Cargo.toml': '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nglob-tools = "0.1.0"\n',
     'app/src/lib.rs': 'pub fn use_workspace() -> i32 { glob_tools::workspace_value() }\n',
     'provider/Cargo.toml': '[package]\nname = "glob-tools"\nversion = "0.1.0"\nedition = "2021"\n',
     'provider/src/lib.rs': 'pub fn workspace_value() -> i32 { 1 }\n',
-  }, options).setUp();
+  }, options)).setUp();
   const call = ['callees', 'use_workspace', '--file', 'app/src/lib.rs', '--json'];
   const healthy = fixture.codegraph(fixture.checkout, call, { label: 'healthy-callees' });
   const callees = healthy.status === 0 ? JSON.parse(healthy.stdout).callees.map((n) => `${n.name}@${n.filePath}`) : [];
@@ -130,21 +139,47 @@ function cargoTargetEmpty(cell, options) {
   return { fixture: fixture.root, streams: fixture.streams };
 }
 
-// C: with CODEGRAPH_SHARED_CONFIG unset, a standalone read must not touch the
-// XDG shared config, so a mode-000 file there changes nothing (CONFIG_ACCESS).
+// C: shared mode is opted into with CODEGRAPH_SHARED_CONFIG alone (plan v22,
+// architect decision 62 C: no XDG fallback), which s1's CLI 1 brings. With the
+// variable unset, a standalone read must not read the XDG shared config, so a
+// mode-000 file there changes nothing (CONFIG_ACCESS). Fixture.env builds the
+// environment from nothing, so leaving the key out unsets it; an empty value is
+// not unset. An engine that ignores the variable cannot be judged: UNKNOWN.
+const sharedMode = (result) => {
+  if (result.status !== 0) return false;
+  try { return JSON.parse(result.stdout).mode === 'shared'; } catch { return false; }
+};
+
 function xdgMode000(cell, options) {
   if (process.getuid?.() === 0) throw new Unknown('mode 000 needs a non-root identity');
-  const fixture = new Fixture(cell, 'xdg-mode-000', { 'src/main.ts': 'export function optinAnchor() { return 1; }\n' }, options);
+  const fixture = finishedFixture(new Fixture(cell, 'xdg-mode-000', { 'src/main.ts': 'export function optinAnchor() { return 1; }\n' }, options));
   fixture.codegraph(fixture.fresh, ['init', '--yes', '--local-only'], { label: 'standalone-init' });
   const query = ['query', 'optinAnchor', '--json'];
-  const env = { XDG_CONFIG_HOME: fixture.sharedXdg, CODEGRAPH_SHARED_CONFIG: '' };
-  const before = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query', extra: env });
+  const status = ['status', '--json'];
+  // Positive control: with no XDG config, the variable naming the fixture's
+  // repository must turn the read shared.
+  const optedIn = fixture.codegraph(fixture.fresh, status, { label: 'opt-in-status', extra: { CODEGRAPH_SHARED_CONFIG: fixture.config } });
+  if (!sharedMode(optedIn)) {
+    throw new Unknown(`s1 CLI 1 not in this engine: with CODEGRAPH_SHARED_CONFIG naming ${REPO} and no XDG config, ` +
+      `status --json exited ${optedIn.status} without mode shared`, fixture);
+  }
+  const unset = { XDG_CONFIG_HOME: fixture.sharedXdg };
+  const unsetStatus = fixture.codegraph(fixture.fresh, status, { label: 'standalone-status', extra: unset });
+  if (sharedMode(unsetStatus)) {
+    throw failWith('CONFIG_ACCESS', { path: 'codegraph/shared.json', subject: 'xdg-fallback' },
+      'with CODEGRAPH_SHARED_CONFIG unset, the read turned shared from the XDG shared.json', fixture);
+  }
+  const before = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query', extra: unset });
+  if (before.status !== 0 || names(before.stdout).join() !== 'optinAnchor') throw new Unknown('the standalone read did not answer', fixture);
   chmodSync(fixture.config, 0);
   let after;
+  let unreadable;
   try {
-    after = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query-xdg-000', extra: env });
+    after = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query-xdg-000', extra: unset });
+    // The control: named by the variable, the mode-000 file must be unreadable to the CLI.
+    unreadable = fixture.codegraph(fixture.fresh, status, { label: 'opt-in-status-000', extra: { CODEGRAPH_SHARED_CONFIG: fixture.config } });
   } finally { chmodSync(fixture.config, 0o644); }
-  if (before.status !== 0 || names(before.stdout).join() !== 'optinAnchor') throw new Unknown('the standalone read did not answer', fixture);
+  if (unreadable.status === 0) throw new Unknown('the CLI still read the mode-000 shared.json, so the XDG read cannot be judged', fixture);
   if (after.status !== before.status || after.stdout !== before.stdout || after.stderr !== before.stderr) {
     throw failWith('CONFIG_ACCESS', { path: 'codegraph/shared.json', subject: 'xdg-mode-000' },
       `standalone read with an unreadable XDG shared.json exited ${after.status}: ${after.stderr.trim()}`, fixture);
@@ -160,15 +195,18 @@ function xdgMode000(cell, options) {
 // and fail the same arm check, or the check could not have failed.
 const ORDER_READS = ['members2', 'members1', 'holdingTwo1', 'exact20', 'search20', 'fullPage', 'partialPage'];
 
-function orderReport(cli, driver, cell, label) {
+export function orderReport(cli, driver, cell, label) {
   const pkg = resolve(cli, '..', '..');
   const work = mkdtempSync(join(cell, `order-${label}-`));
+  // The driver's temporary files stay in a directory of its own in the cell,
+  // never in a shared /tmp; the driver's work directory must start empty.
+  const tmp = mkdtempSync(join(cell, `order-${label}-tmp-`));
   const run = spawnSync(join(pkg, 'node'), [driver, join(pkg, 'lib', 'dist'), work], { encoding: 'utf8', timeout: 600_000,
-    env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR ?? '/tmp', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+    env: { PATH: process.env.PATH, TMPDIR: tmp, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
   writeFileSync(join(work, 'report.stdout'), run.stdout ?? '');
   writeFileSync(join(work, 'report.stderr'), run.stderr ?? '');
   if (run.status !== 0) throw new Unknown(`${label}: order driver exited ${run.status}; streams in ${work}`);
-  return { work, report: JSON.parse(run.stdout) };
+  return { work, tmp, report: JSON.parse(run.stdout) };
 }
 
 function orderDifferences({ arms, cli }) {
@@ -376,11 +414,51 @@ async function runCase(cls, name, options) {
   }
 }
 
-const DEFAULT_CASES = {
+export const DEFAULT_CASES = {
   A: ['cargo-target-empty', 'cargo-member-added', 'cargo-alias-order', 'csharp-list-order', 'vbproj-ignored',
     'next-app-manifest', 'workspace-exports-order', 'supported-untracked', 'package-location', 'read-audit'],
-  B: ['sync-controls'], C: ['order', 'optin'], D: ['harness-codes'], E: ['physical-ids'],
+  B: ['symlink-loop', 'mode-000', 'sync-controls'], C: ['order', 'optin'], D: ['harness-codes'], E: ['physical-ids'],
 };
+
+// A class run without --case must run every case runCase handles, or it could
+// pass while a case that would fail never ran. The labels are read from
+// runCase's own source, and labels that fall through to one body are one case.
+// One exception, stated by the code it applies to: a case whose body runs the
+// ordinal sweep (runOrdinalSweep) only takes the census for a later fault sweep
+// and gives no verdict, so no default runs it.
+const caseLabel = /^\s*case '([A-Z]):([^']+)':(.*)$/;
+export function runCaseGroups(source = runCase.toString()) {
+  const start = source.indexOf('switch (`${cls}:${name}`)');
+  const end = start < 0 ? -1 : source.indexOf('default:', start);
+  if (end < 0) throw new Error('runCase has no case switch to read');
+  const groups = [];
+  let labels = [];
+  let body = '';
+  const close = () => {
+    if (labels.length) groups.push({ labels, census: /\brunOrdinalSweep\b/.test(body) });
+    labels = [];
+    body = '';
+  };
+  for (const line of source.slice(start, end).split('\n').slice(1)) {
+    const label = caseLabel.exec(line);
+    if (!label) {
+      body += `${line}\n`;
+      continue;
+    }
+    if (body.trim()) close();
+    labels.push(`${label[1]}:${label[2]}`);
+    body += `${label[3]}\n`;
+  }
+  close();
+  return groups;
+}
+
+/** Each case group of runCase that its class's default list does not run. */
+export function uncoveredDefaults(defaults = DEFAULT_CASES, groups = runCaseGroups()) {
+  if (groups.length === 0) throw new Error('read no case label from runCase');
+  return groups.filter(({ labels, census }) => !census && !labels.some((label) => defaults[label[0]]?.includes(label.slice(2))))
+    .map(({ labels }) => labels.join(' = '));
+}
 
 async function main(argv) {
   const { values } = parseArgs({ args: argv, options: {
@@ -400,11 +478,19 @@ async function main(argv) {
     source: values.source && resolve(values.source), scratch, caseName: values.case,
     orderDriver: resolve(values['order-driver']), orderPinned: resolve(values['order-pinned']), orderLine: values['order-line'] };
   const cases = values.case ? [values.case] : DEFAULT_CASES[values.class];
+  const uncovered = values.case ? [] : uncoveredDefaults().filter((group) => group[0] === values.class);
+  if (uncovered.length) {
+    console.log(JSON.stringify({ class: values.class, result: 'unknown', reason: `the ${values.class} default list does not run ${uncovered.join(', ')}` }));
+    return 2;
+  }
   if (cases.length === 0) {
     console.log(JSON.stringify({ class: values.class, result: 'unknown', reason: `class ${values.class} has no driver case yet; see README` }));
     return 2;
   }
-  let status = 0;
+  // A named failure is exit 1 even when another case is UNKNOWN; the JSON
+  // reports every case. Any other error is that case's UNKNOWN, not a crash.
+  let failed = false;
+  let unknown = false;
   for (const name of cases) {
     try {
       const result = await runCase(values.class, name, options);
@@ -414,15 +500,19 @@ async function main(argv) {
         console.log(JSON.stringify({ class: values.class, case: name, result: 'fail', code: error.code, detail: error.detail,
           message: error.message, fixture: error.fixture?.root, streams: error.fixture?.streams,
           evidence: error.fixture?.evidence }, null, 2));
-        status = Math.max(status, 1);
+        failed = true;
       } else if (error instanceof Unknown) {
         console.log(JSON.stringify({ class: values.class, case: name, result: 'unknown', reason: error.message,
           fixture: error.fixture?.root, streams: error.fixture?.streams, evidence: error.evidence }, null, 2));
-        status = 2;
-      } else throw error;
+        unknown = true;
+      } else {
+        console.log(JSON.stringify({ class: values.class, case: name, result: 'unknown',
+          reason: `instrument error: ${error?.stack ?? String(error)}` }, null, 2));
+        unknown = true;
+      }
     }
   }
-  return status;
+  return failed ? 1 : unknown ? 2 : 0;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));

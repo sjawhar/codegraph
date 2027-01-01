@@ -3,10 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CheckFailure, isCheckFailure } from './check-failure.mjs';
 import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
+import { assertRunFinished } from './sync-memory.mjs';
 
 const initArgs = ['init', '--yes', '--local-only'];
 const statusArgs = ['status', '--json'];
@@ -14,7 +15,7 @@ const gitStatusArgs = ['status', '--porcelain=v1', '--untracked-files=all'];
 const inputPreload = fileURLToPath(new URL('./input-control-preload.cjs', import.meta.url));
 const faultsPreload = fileURLToPath(new URL('./faults.cjs', import.meta.url));
 
-class InputFixture extends Fixture {
+export class InputFixture extends Fixture {
   constructor(scratch, name, files, cli) {
     super(scratch, name, files, { cli });
     this.name = name;
@@ -32,6 +33,10 @@ class InputFixture extends Fixture {
     writeFileSync(stderr, result.stderr ?? Buffer.alloc(0));
     writeFileSync(exit, JSON.stringify({ status: result.status, signal: result.signal, error: result.error?.code }) + '\n');
     this.streams.push({ label, program, args, cwd, status: result.status, stdout, stderr, exit });
+    // A shared sync or init that dies is FAIL SYNC_ABORTED (C26), not UNKNOWN.
+    if (program === this.cli) {
+      assertRunFinished(args, { cwd, env: this.env(cwd, extra) }, result, { at: label, arm: basename(cwd), fixture: this });
+    }
     this.see(!result.error && result.signal === null && Number.isInteger(result.status),
       `${label} did not complete (${result.error?.code ?? result.signal ?? result.status})`);
     return result;
@@ -172,18 +177,35 @@ class InputFixture extends Fixture {
   }
 
   sameRead(expected, actual, path, label) {
-    if (expected.status !== actual.status || !expected.stdout.equals(actual.stdout) || !expected.stderr.equals(actual.stderr)) {
+    if (!sameBytes(expected, actual)) {
       this.fail('BYTE_MISMATCH', 'read-parity', path, `${label} differed in stdout, stderr or exit status`);
     }
   }
 
+  // Each probe carries `fresh`, its read of a fresh index of the changed tree.
+  // A shared read that answers must equal it, and must not answer while the
+  // checkout needs a rebase. Returns 'tracked' when the shared checkout synced
+  // the change and every read equals the fresh one (no read was stale, so the
+  // refusal requirement does not apply), and 'refused' for a full refusal.
   refuse(path, probes, expectedReasons, prefix = 'shared') {
+    this.see(probes.every((probe) => probe.fresh), `${prefix} refusal has no fresh read of the changed tree to compare`);
     const sync = this.operation(this.checkout, `${prefix}-sync`, ['sync']);
     const reads = probes.map((probe) => this.call(this.checkout, `${prefix}-after-${probe.label ?? probe.symbol}`, probe));
     const status = this.sharedStatus(`${prefix}-status-after`);
     this.evidence[`${prefix}-refusal`] = status.refusal;
-    if (sync.status === 0 || (status.state === 'ready' && reads.some((read) => read.status === 0))) {
-      this.fail('STALE_READ', 'refusal', path, 'the shared checkout accepted the off-model input change');
+    const served = reads.filter((read) => read.status === 0);
+    if (served.length > 0 && status.state !== 'ready') {
+      this.fail('STALE_READ', 'refusal', path, `a shared read answered while the checkout was ${status.state}`);
+    }
+    if (reads.some((read, index) => read.status === 0 && !sameBytes(probes[index].fresh, read))) {
+      this.fail('STALE_READ', 'refusal', path, 'a shared read after the off-model input change differs from a fresh index of it');
+    }
+    if (sync.status === 0 || status.state === 'ready') {
+      this.see(sync.status === 0 && status.state === 'ready' && status.initialized === true && served.length === reads.length,
+        `${prefix} neither refused the input change nor served every read (sync exit ${sync.status}, ` +
+        `${String(status.state)}, ${served.length} of ${reads.length} reads answered)`);
+      this.evidence[`${prefix}-outcome`] = 'tracked';
+      return 'tracked';
     }
     this.see(status.state === 'needs-rebase' && status.initialized === false && expectedReasons.includes(status.refusal),
       `${prefix} did not report a refusal for the intended input (${String(status.state)} ${String(status.refusal)})`);
@@ -191,6 +213,8 @@ class InputFixture extends Fixture {
       result.stderr.toString().trimEnd() === `✗ ${action}: needs-rebase: ${status.refusal}`;
     this.see(rejected(sync, 'Failed to sync') && reads.every((read) => rejected(read, 'callees failed')),
       `${prefix} did not preserve the same needs-rebase refusal in sync and all reads`);
+    this.evidence[`${prefix}-outcome`] = 'refused';
+    return 'refused';
   }
 
   order(cwd, label, order) {
@@ -228,6 +252,9 @@ console.log(JSON.stringify({ answer: answer instanceof Map ? [...answer] : answe
     return this.json(result, label);
   }
 }
+
+const sameBytes = (expected, actual) => expected.status === actual.status &&
+  expected.stdout.equals(actual.stdout) && expected.stderr.equals(actual.stderr);
 
 function supportedUntracked(scratch, cli) {
   const file = 'untracked.ts';
@@ -309,8 +336,8 @@ function packageLocation(scratch, cli) {
     'the registry retarget changed a visible entry or file byte');
   fixture.evidence.retarget = { before: sibling, after: registry, entries: after.map(([entry]) => entry), equalBytes: true };
   fixture.initFresh(fixture.fresh, 'fresh-after');
-  fixture.expectedCalls(fixture.fresh, 'fresh-after', probe, []);
-  fixture.refuse(linkPath, [probe], [`input derived ${probe.file}`]);
+  const fresh = fixture.expectedCalls(fixture.fresh, 'fresh-after', probe, []);
+  fixture.refuse(linkPath, [{ ...probe, fresh }], [`input derived ${probe.file}`]);
 
   const operation = { op: 'derived', name: 'package-location', path: probe.file, profile: 'resolver', packageName };
   const sealed = fixture.witness(fixture.manifestWitnesses(), operation);
@@ -381,7 +408,7 @@ function workspaceExportsOrder(scratch, cli) {
   fixture.initFresh(freshAfter, 'fresh-after');
   const narrow = [['choose', 'members/pkg/narrow/a.js']];
   const fresh = fixture.expectedCalls(freshAfter, 'fresh-after', probe, narrow);
-  fixture.refuse(member, [probe], ['input derived .']);
+  fixture.refuse(member, [{ ...probe, fresh }], ['input derived .']);
   const witnesses = fixture.manifestWitnesses();
   fixture.evidence.workspaceWitness = fixture.witness(witnesses,
     { op: 'derived', name: 'workspace-fingerprint', path: '.', profile: 'resolver' });
@@ -427,8 +454,8 @@ function cargoChange(scratch, cli, name, files, input, before, after, expectedBe
     fixture.clean(cwd, input);
   }
   fixture.initFresh(freshAfter, 'fresh-after');
-  fixture.expectedCalls(freshAfter, 'fresh-after', probe, expectedAfter);
-  fixture.refuse(input, [probe], ['input derived .']);
+  const freshChanged = fixture.expectedCalls(freshAfter, 'fresh-after', probe, expectedAfter);
+  fixture.refuse(input, [{ ...probe, fresh: freshChanged }], ['input derived .']);
   const operation = { op: 'derived', name: 'cargo-aliases', path: '.', profile: 'resolver' };
   const sealed = fixture.witness(fixture.manifestWitnesses(), operation);
   const original = fixture.sampleDerived(fixture.baseSource, 'cargo-input-before', sealed);
@@ -514,10 +541,9 @@ End Class
     fixture.clean(cwd, ...Object.keys(projects));
   }
   fixture.initFresh(fixture.fresh, 'fresh-after');
-  for (const probe of probes) {
-    fixture.expectedCalls(fixture.fresh, `fresh-after-${probe.symbol}`, probe, [['DoWork', 'lib/Worker.vb']]);
-  }
-  fixture.refuse('app/App.vbproj', probes, ['input derived app', 'input derived lib']);
+  const after = probes.map((probe) =>
+    ({ ...probe, fresh: fixture.expectedCalls(fixture.fresh, `fresh-after-${probe.symbol}`, probe, [['DoWork', 'lib/Worker.vb']]) }));
+  fixture.refuse('app/App.vbproj', after, ['input derived app', 'input derived lib']);
   const witnesses = fixture.manifestWitnesses();
   fixture.evidence.vbWitnesses = ['app', 'lib'].map((path) =>
     fixture.witness(witnesses, { op: 'derived', name: 'vb-project-info', path, profile: 'resolver' }));
@@ -593,8 +619,8 @@ function csharpListOrder(scratch, cli) {
     fixture.clean(cwd, ...Object.keys(changedProjects));
   }
   fixture.initFresh(changed, 'fresh-content-change');
-  fixture.expectedCalls(changed, 'fresh-content-change', csharpProbe, []);
-  fixture.refuse(propsFile, [csharpProbe], ['input derived src'], 'shared-content-change');
+  const freshChanged = fixture.expectedCalls(changed, 'fresh-content-change', csharpProbe, []);
+  fixture.refuse(propsFile, [{ ...csharpProbe, fresh: freshChanged }], ['input derived src'], 'shared-content-change');
   return fixture;
 }
 
@@ -637,9 +663,9 @@ function nextAppManifest(scratch, cli) {
     fixture.clean(cwd, input);
   }
   fixture.initFresh(fixture.fresh, 'fresh-after');
-  fixture.expectedCalls(fixture.fresh, 'fresh-after', { ...probe, definitionFiles: [early, late] },
+  const fresh = fixture.expectedCalls(fixture.fresh, 'fresh-after', { ...probe, definitionFiles: [early, late] },
     [...expected, ['LatePage', late]]);
-  fixture.refuse(input, [{ ...probe, label: 'routes' }], [`input readText ${input}`]);
+  fixture.refuse(input, [{ ...probe, label: 'routes', fresh }], [`input readText ${input}`]);
   const witnesses = fixture.manifestWitnesses();
   const manifestReads = witnesses.filter(({ op }) => op?.op === 'readText' && op.path === input && op.profile === 'detection');
   fixture.see(manifestReads.length > 0 && manifestReads.every(({ digest }) => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)),

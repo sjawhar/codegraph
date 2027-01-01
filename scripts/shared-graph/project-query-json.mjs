@@ -9,6 +9,9 @@ import { CheckFailure } from './check-failure.mjs';
 const subject = 'query --json';
 const mismatch = (message) => new CheckFailure('BYTE_MISMATCH', { subject }, message);
 
+// The bytes a JSON number can hold: digits, sign, decimal point and exponent.
+const numberBytes = new Set(Buffer.from('0123456789+-.eE', 'latin1'));
+
 // A byte scanner over the UTF-8 output. JSON's structural bytes are ASCII and
 // never occur inside a multibyte sequence, so byte offsets are exact spans.
 class Scanner {
@@ -44,11 +47,16 @@ class Scanner {
     return this.fail('unterminated string');
   }
 
+  // Reads the run of number bytes and validates it as a whole, so each byte is
+  // decoded once: decoding the rest of the output for every number was
+  // quadratic in the output size.
   number() {
-    const text = this.bytes.subarray(this.pos).toString('latin1');
-    const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text);
-    if (!match) this.fail('invalid number');
-    this.pos += match[0].length;
+    const start = this.pos;
+    while (this.pos < this.bytes.length && numberBytes.has(this.bytes[this.pos])) this.pos++;
+    if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(this.bytes.subarray(start, this.pos).toString('latin1'))) {
+      this.pos = start;
+      this.fail('invalid number');
+    }
   }
 
   literal(word) {
@@ -57,7 +65,8 @@ class Scanner {
   }
 
   // Returns {type, start, end, members?, elements?}. Object members keep the
-  // offsets of their key, value and following comma.
+  // offsets of their key, value and following comma, and where their leading
+  // whitespace starts: after the opening brace or the previous comma.
   value() {
     this.ws();
     const start = this.pos;
@@ -75,10 +84,10 @@ class Scanner {
   object(start) {
     this.expect(0x7b);
     const members = [];
+    let leading = this.pos;
     this.ws();
     if (this.bytes[this.pos] === 0x7d) { this.pos++; return { type: 'object', start, end: this.pos, members }; }
     for (;;) {
-      const leading = this.pos;
       this.ws();
       const keyStart = this.pos;
       const key = this.string();
@@ -88,7 +97,12 @@ class Scanner {
       this.ws();
       const member = { key, leading, keyStart, value, comma: null };
       members.push(member);
-      if (this.bytes[this.pos] === 0x2c) { member.comma = this.pos; this.pos++; continue; }
+      if (this.bytes[this.pos] === 0x2c) {
+        member.comma = this.pos;
+        this.pos++;
+        leading = this.pos;
+        continue;
+      }
       this.expect(0x7d);
       return { type: 'object', start, end: this.pos, members };
     }
