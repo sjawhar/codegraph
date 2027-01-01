@@ -515,10 +515,16 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               return current.get(JSON.stringify([boundary, pass, partition])) ?? prior.byPartition(boundary, pass, partition);
             },
           }, caller));
+          // Invariants, not refusals: apply() just staged each flow edge as a `calls` row with its `parameterFlow` name and
+          // each marked failure as a failed `calls` reference with FLOW_MARK (replay-flow-writes.ts), and nothing withdraws
+          // them before this check, so the order reader finds each row and returns its position or throws on the staged
+          // output itself (replay-flow-output-order.ts edge, reference).
           for (const [id, owner] of output.insertedEdges) {
-            if (owner === 'parameter-flow') requirePatch(flowOrder.edge(id), 'missing-staged-flow-edge-order');
+            if (owner === 'parameter-flow' && !flowOrder.edge(id)) throw new Error(`Staged Ruby flow edge ${id} has no row to order`);
           }
-          for (const id of output.insertedFailureIds) requirePatch(flowOrder.reference(id), 'missing-staged-flow-failure-order');
+          for (const id of output.insertedFailureIds) {
+            if (!flowOrder.reference(id)) throw new Error(`Staged Ruby flow failure ${id} has no row to order`);
+          }
           flowWrites = output;
         },
       });
