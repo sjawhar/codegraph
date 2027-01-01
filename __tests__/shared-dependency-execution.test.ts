@@ -1827,6 +1827,49 @@ test.runIf(process.platform === 'linux').each(['none', 'defect'] as const)(
     expect('error' in outcome ? outcome.error : undefined, 'the exact replay rejects with the planner defect').toBe(injected);
   }, 300_000);
 
+// H3 on the cause-c path (Integ4 concern 2): the exact replay's detected framework set differs from the base's (setup.py
+// names Django, an indexed source, so no detection-input exit applies). The seed captures under that set since cause c,
+// so the exact replay plans Ruby flow with the shared planner here too, and a planner defect must propagate. Arm `none`
+// is the control: the same seam counts the plan, and the published overlay records the changed set and equals a fresh
+// index.
+const PLAIN_SETUP_PY = "from setuptools import setup\nsetup(name='app')\n";
+const DJANGO_SETUP_PY = "from setuptools import setup\nsetup(name='app', install_requires=['django'])\n";
+test.runIf(process.platform === 'linux').each(['none', 'defect'] as const)(
+  'H3: a Ruby flow planner defect in a forced exact replay that changes the framework set propagates (%s)', async arm => {
+    const injected = new TypeError('injected Ruby flow planner defect');
+    const original = replay.replayOverlay;
+    const forced = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options =>
+      original({ ...options, forceExactReplay: true, measureReplayWork: true }));
+    let planned = 0;
+    const outcome = await fixture(4, false, { ...RUBY_FLOW_FILES, 'setup.py': PLAIN_SETUP_PY }, 'clean', root => {
+      write(root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
+      write(root, 'setup.py', DJANGO_SETUP_PY);
+      // Installed after the base build, so only the exact replay's plan (no scope) meets it.
+      const plan = scopedParameterFlow.planSharedParameterFlows;
+      vi.spyOn(scopedParameterFlow, 'planSharedParameterFlows').mockImplementation(async (...args) => {
+        if (args[3] === undefined) {
+          planned++;
+          if (arm === 'defect') throw injected;
+        }
+        return plan(...args);
+      });
+    }).then(value => ({ value }), (error: unknown) => ({ error })).finally(() => forced.mockRestore());
+    expect(planned, 'the exact replay planned flow with the shared planner').toBe(1);
+    if (arm === 'none') {
+      if ('error' in outcome) throw outcome.error;
+      const exact = openPublished(outcome.value.checkout, outcome.value.generation);
+      try {
+        const frameworks = (schema: string) => exact.getDb().prepare(`SELECT value FROM ${schema}.project_metadata
+          WHERE key = 'resolver_frameworks_at_index'`).get()?.value;
+        expect(frameworks('main'), 'the exact replay resolved under another framework set than the base')
+          .not.toBe(frameworks('base'));
+        await expectFreshRubyFlow(outcome.value.checkout.root, exact.getDb(), 'H3 frameworks none');
+      } finally { exact.close(); }
+      return;
+    }
+    expect('error' in outcome ? outcome.error : undefined, 'the exact replay rejects with the planner defect').toBe(injected);
+  }, 300_000);
+
 // L1 (ruby-flow review, D1 classes): a Ruby flow check of a stored row that its own writer keeps in step with a
 // receipt is ruling 136 section 5 damage when it fails. Each test damages the one stored row its site checks, syncs
 // one edit with a census directory and a sync record, and expects one IncompatibleOrDamaged exit at that site, the
