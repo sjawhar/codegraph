@@ -1,6 +1,6 @@
 import { FLOW_MARK } from '../db/parameter-flow-queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { parseIntact, requireIntact } from './replay-refusals';
+import { IncompatibleOrDamaged, parseIntact, requireIntact } from './replay-refusals';
 import type { DerivedRead } from './resolution-dependencies';
 
 export const REPLAY_FLOW_ORDER_KEY = 'shared_ruby_flow_output_order';
@@ -85,15 +85,20 @@ export function openReplayFlowOutputOrder(
   }
   return {
     edge(id: number): Position | undefined {
-      const payload = (id < 0 ? baseEdge.get(-id) : localEdge.get(id) ?? priorEdge?.get(id)) as FlowIdentity | undefined;
+      const localRow = id < 0 ? undefined : localEdge.get(id) as FlowIdentity | undefined;
+      const payload = (id < 0 ? baseEdge.get(-id) : localRow ?? priorEdge?.get(id)) as FlowIdentity | undefined;
       if (!payload) return undefined;
       const outputs = orderFor('edge', payload);
-      if (outputs.length !== 1) throw new Error(`Unproved Ruby flow edge order for ${id}`);
+      if (outputs.length !== 1) {
+        // A row this sync staged is the planner's own output; a published row disagrees with its stored order.
+        if (staged && localRow) throw new Error(`Unproved staged Ruby flow edge order for ${id}`);
+        throw new IncompatibleOrDamaged('unproved-ruby-flow-output-order');
+      }
       return position(outputs[0]!);
     },
     reference(id: number): Position | undefined {
-      const payload = (id < 0 ? baseRef.get(-id, FLOW_MARK) : localRef.get(id, FLOW_MARK) ??
-        priorRef?.get(id, FLOW_MARK)) as FlowIdentity | undefined;
+      const localRow = id < 0 ? undefined : localRef.get(id, FLOW_MARK) as FlowIdentity | undefined;
+      const payload = (id < 0 ? baseRef.get(-id, FLOW_MARK) : localRow ?? priorRef?.get(id, FLOW_MARK)) as FlowIdentity | undefined;
       if (!payload) return undefined;
       const outputs = orderFor('failure', payload);
       const args = { ...payload, mark: FLOW_MARK };
@@ -102,7 +107,10 @@ export function openReplayFlowOutputOrder(
       const local = localSiblings.all(args).map(row => row.id);
       const ids = [...base, ...prior, ...local];
       const index = ids.indexOf(id);
-      if (outputs.length !== ids.length || index < 0) throw new Error(`Unproved Ruby flow failure order for ${id}`);
+      if (outputs.length !== ids.length || index < 0) {
+        if (staged && localRow) throw new Error(`Unproved staged Ruby flow failure order for ${id}`);
+        throw new IncompatibleOrDamaged('unproved-ruby-flow-output-order');
+      }
       return position(outputs[index]!);
     },
   };

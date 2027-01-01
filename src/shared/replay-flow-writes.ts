@@ -5,7 +5,7 @@ import type { Edge, UnresolvedReference } from '../types';
 import type { DependencyStage } from './replay-dependency-stage';
 import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
 import type { ReplayEdgeOwner } from './replay-edge-arbitration';
-import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
+import { PATCH_EDGE_FIELDS } from './replay-patch-storage';
 import { REFERENCE_FIELDS } from './replay-references';
 import type { SharedParameterFlowApplication } from './scoped-parameter-flow';
 
@@ -50,7 +50,8 @@ export function openReplayFlowWrites(db: SqliteDatabase, stage: DependencyStage)
     if (written.changes) localEdges.set(Number(written.lastInsertRowid), owner);
   }
   function insertReference(id: number, ref: UnresolvedReference, candidates: string | null) {
-    requirePatch(ref.filePath !== undefined && ref.language !== undefined, 'missing-parameter-flow-reference-owner');
+    // The planner builds each reference from a call site or a receipt (referenceAt), with its file and language.
+    if (ref.filePath === undefined || ref.language === undefined) throw new Error('Ruby flow reference has no file or language');
     const tail = referenceNameTail(ref.referenceName, ref.referenceKind);
     putRef.run(id, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column ?? 0,
       candidates, ref.filePath, ref.language, tail);
@@ -68,9 +69,12 @@ export function openReplayFlowWrites(db: SqliteDatabase, stage: DependencyStage)
       withdrawRefs(refIds);
     },
     apply(plan, retargets) {
-      requirePatch(plan.restoreEdges.length === plan.restoreEdgeOwners.length &&
-        retargets.length === plan.retargetOrder.length && plan.drop.length === plan.dropOrder.length,
-      'unproved-parameter-flow-order');
+      // The planner pushes each output with its order, and createEdges makes one edge of a flow retarget (a Ruby
+      // call onto a method, with no other targets).
+      if (plan.restoreEdges.length !== plan.restoreEdgeOwners.length ||
+        retargets.length !== plan.retargetOrder.length || plan.drop.length !== plan.dropOrder.length) {
+        throw new Error('Ruby flow plan outputs and their orders differ in length');
+      }
       db.transaction(() => {
         withdrawEdges(plan.withdrawEdgeIds);
         withdrawRefs(plan.withdrawRefIds);
@@ -80,13 +84,16 @@ export function openReplayFlowWrites(db: SqliteDatabase, stage: DependencyStage)
           insertReference(producerId, reference, candidates);
         }
         for (const [index, edge] of retargets.entries()) {
-          requirePatch(edge.kind === 'calls' && edge.source === plan.retargetOrder[index]![0], 'wrong-parameter-flow-edge-owner');
+          if (edge.kind !== 'calls' || edge.source !== plan.retargetOrder[index]![0]) {
+            throw new Error('Ruby flow retarget is not a call from its ordered caller');
+          }
           insertEdge(edge, 'parameter-flow');
         }
         for (const [index, ref] of plan.drop.entries()) {
           const id = ++nextId;
-          requirePatch(Number.isSafeInteger(id) && ref.fromNodeId === plan.dropOrder[index]![0],
-            'wrong-parameter-flow-reference-owner');
+          if (!Number.isSafeInteger(id) || ref.fromNodeId !== plan.dropOrder[index]![0]) {
+            throw new Error('Ruby flow dropped reference is not from its ordered caller');
+          }
           insertReference(id, ref, FLOW_MARK);
           localFailures.add(id);
         }

@@ -15,7 +15,7 @@ import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived
 import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { RUBY_FLOW_BOUNDARY as boundary, RUBY_FLOW_OUTPUT_PASS as outputPass,
   type SharedFlowOutput, type SharedFlowOutputOrder } from './replay-flow-output-order';
-import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
+import { PATCH_EDGE_FIELDS } from './replay-patch-storage';
 import { IncompatibleOrDamaged, parseIntact, requireIntact, requireStable } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 import type { DerivedRead } from './resolution-dependencies';
@@ -203,13 +203,14 @@ function retainedOrdinaryCalls(db: SqliteDatabase): (site: FlowInputReceipt) => 
     WHERE raw_id = ? AND phase = ? ORDER BY batch, attempt LIMIT 1 OFFSET ?`);
   return site => {
     const owner = site.edgeOwner;
-    requirePatch(site.targetId !== null, 'failed-ruby-call-has-ordinary-edge');
+    // Both callers pass only a receipt with a target (PreFlowCalls.ordinaryEdge, the checkpoint projection).
+    if (site.targetId === null) throw new Error('A failed Ruby flow call has no ordinary edge winner');
     const identity = { source: site.callerId, target: site.targetId, kind: 'calls' as const, line: site.line, column: site.column };
     if (owner && prior && priorProducer && priorProducer.get(owner.rawId)) {
       const row = prior.get(owner.rawId, owner.phase, owner.attempt);
-      requirePatch(row && row.metadata !== null && row.source === identity.source && row.target === identity.target &&
+      requireIntact(row && row.metadata !== null && row.source === identity.source && row.target === identity.target &&
         row.kind === identity.kind && row.line === identity.line && (row.col ?? 0) === identity.column &&
-        payloadFingerprint(row as FlowEdgePayload) === site.fingerprint, 'missing-ruby-overlay-ordinary-winner');
+        payloadFingerprint(row as FlowEdgePayload) === site.fingerprint, 'damaged-ruby-flow-ordinary-winner');
       return { metadata: row.metadata, provenance: row.provenance, owner };
     }
     const matches: OrdinaryEdge[] = [];
@@ -223,7 +224,7 @@ function retainedOrdinaryCalls(db: SqliteDatabase): (site: FlowInputReceipt) => 
         matches.push({ ...payload, owner: ordinaryOwner(candidate.rawId, candidate.phase, attempt) });
       }
     }
-    requirePatch(matches.length === 1, 'missing-or-ambiguous-ruby-base-ordinary-winner');
+    requireIntact(matches.length === 1, 'damaged-ruby-flow-ordinary-winner');
     return matches[0]!;
   };
 }
@@ -257,7 +258,7 @@ export function projectOrdinaryRubyFlowCheckpoint(db: SqliteDatabase, owners: Ma
         if ((owner.phase !== 'prerequisite' && owner.phase !== 'dependent') ||
             !retainedProducer.get({ producer: owner.rawId })) continue;
         const edgeId = ++nextEdgeId;
-        requirePatch(Number.isSafeInteger(edgeId), 'ruby-flow-checkpoint-edge-id-overflow');
+        if (!Number.isSafeInteger(edgeId)) throw new Error('Ruby flow checkpoint edge ID passed the safe integer range');
         putEdge.run(edgeId, callerId, targetId, metadata, line, column, provenance);
         owners.set(edgeId, owner);
       } else {
@@ -333,7 +334,11 @@ class PreFlowCalls {
     const address = inputAddress(input);
     let edge = this.retainedEdges.get(address);
     if (!edge) {
-      requirePatch(input.targetId !== null && this.queries.getNodeOutline(input.targetId), 'missing-ruby-ordinary-target');
+      // A retained input's target outlives the sync: an edit that removes it re-selects the input's producer, which
+      // retires the outcome (retained count 0), so no caller asks for it.
+      if (input.targetId === null || !this.queries.getNodeOutline(input.targetId)) {
+        throw new Error(`Retained Ruby flow input ${inputAddress(input)} has no target node`);
+      }
       edge = this.readOrdinary!(input);
       this.work.ordinaryOutcomesRead++;
       this.retainedEdges.set(address, edge);
@@ -381,7 +386,8 @@ class PreFlowCalls {
         const ranked = rows.map(row => {
           if (row.confidence >= 0.85) return { row, phase: Infinity, rank: 0, attempt: 0 };
           const owner = this.owner(row);
-          requirePatch(owner, 'missing-ruby-ordinary-source-order');
+          // A keyed scope sets rawOrdinal with ordinaryEdgeOwner, a live row has an edge ID, and a corrected row an owner.
+          if (!owner) throw new Error('A Ruby flow ordinary call has no source order owner');
           return { row, phase: ordinaryPhaseOrder[owner.phase], rank: rawOrdinal(owner.rawId), attempt: owner.attempt };
         });
         ranked.sort((a, b) => a.phase - b.phase || a.rank - b.rank || a.attempt - b.attempt);
