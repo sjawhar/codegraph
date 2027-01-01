@@ -1,0 +1,96 @@
+/**
+ * The synthesis pass evaluator registry (INFRA-6812 R9, PR c3, design section 3.1).
+ *
+ * - One evaluator per `SYNTH_PASSES` entry, in registry order.
+ * - A pass named both in `TAIL_EVALUATORS` (c4) and among c3's own evaluators is
+ *   an error when the registry is built; a tail entry for any other pass takes
+ *   that pass's place (the control: the check does not refuse every tail entry).
+ * - The default evaluator records a pass's reads in one partition, including the
+ *   reads it makes after an `await`, and proposes the pass's edges in run order.
+ */
+import { expect, test } from 'vitest';
+import { SYNTH_PASSES, type SynthPassDef } from '../src/resolution/callback-synthesizer';
+// A namespace import, so this file loads at a head without the registry and its tests fail for that reason.
+import * as evaluators from '../src/resolution/synthesis-pass-evaluators';
+import type { ResolutionContext } from '../src/resolution/types';
+import type { Edge } from '../src/types';
+
+function registryExists(): void {
+  expect(typeof evaluators.buildSynthPassEvaluators, 'the evaluator registry exists').toBe('function');
+}
+
+test('the registry holds one evaluator per SYNTH_PASSES entry, in registry order', () => {
+  registryExists();
+  expect(evaluators.synthPassEvaluators().map(evaluator => evaluator.pass)).toEqual(SYNTH_PASSES.map(pass => pass.name));
+});
+
+test('a pass named both in TAIL_EVALUATORS and among c3\'s own evaluators fails the registry build', () => {
+  registryExists();
+  const own = evaluators.ownSynthPassCaptures();
+  const ownNames = Object.keys(own);
+  const others = SYNTH_PASSES.filter(pass => !ownNames.includes(pass.name));
+  // Both kinds of pass exist, or one half of this test says nothing.
+  expect(ownNames.length, 'passes with their own capture').toBeGreaterThan(0);
+  expect(others.length, 'passes without their own capture').toBeGreaterThan(0);
+  const stand = (pass: string) => ({ ...evaluators.defaultSynthPassEvaluator(SYNTH_PASSES.find(p => p.name === pass)!) });
+  const clash = ownNames[0]!;
+  expect(() => evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, { [clash]: stand(clash) }))
+    .toThrow(new RegExp(`${clash} named both in TAIL_EVALUATORS`));
+  // Control: a tail entry for a pass with no own capture replaces its default evaluator.
+  const free = others[0]!.name;
+  const replacement = stand(free);
+  const built = evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, { [free]: replacement });
+  expect(built.map(evaluator => evaluator.pass)).toEqual(SYNTH_PASSES.map(pass => pass.name));
+  expect(built[SYNTH_PASSES.findIndex(pass => pass.name === free)]).toBe(replacement);
+  // A tail entry for no registry pass, or holding another pass's evaluator, also fails.
+  expect(() => evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, { 'no-such-pass': stand(free) })).toThrow(/not in SYNTH_PASSES/);
+  expect(() => evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, { [others[1]!.name]: stand(free) }))
+    .toThrow(/another pass's evaluator/);
+});
+
+test('the default evaluator records the whole run\'s reads in one partition and proposes its edges in run order', async () => {
+  registryExists();
+  const edges: Edge[] = [
+    { source: 'b', target: 'a', kind: 'calls' },
+    { source: 'a', target: 'b', kind: 'calls' },
+  ];
+  const planted: SynthPassDef = {
+    name: 'plantedPass',
+    gate: () => true,
+    run: async (_queries, ctx, onYield) => {
+      ctx.getNodesByName('before');
+      await onYield();
+      ctx.readFile('after.ts');
+      return edges;
+    },
+  };
+  const ctx = {
+    getNodesByName: () => [],
+    readFile: () => 'text',
+  } as unknown as ResolutionContext;
+  const evaluator = evaluators.defaultSynthPassEvaluator(planted);
+  // The planted pass reads no QueryBuilder; an empty object stands in for one behind the capture facade.
+  const environment = { queries: {} as never, ctx, onYield: async () => undefined };
+  const captured = await evaluators.runSynthPassEvaluator(evaluator, { ...environment, capture: true }, true);
+  expect(captured.edges).toEqual(edges);
+  expect(captured.capture?.proposals).toEqual(edges.map(edge => ({ edge })));
+  expect(captured.capture?.reads.map(read => [read.boundary, read.pass, read.partition, read.lookupKind, read.lookupKey, read.empty]))
+    .toEqual([
+      [evaluator.boundary, 'plantedPass', evaluators.WHOLE_RUN_PARTITION, 'name', 'before', true],
+      [evaluator.boundary, 'plantedPass', evaluators.WHOLE_RUN_PARTITION, 'source', 'after.ts', false],
+    ]);
+  const plain = await evaluators.runSynthPassEvaluator(evaluator, { ...environment, capture: false }, true);
+  expect(plain).toEqual({ edges });
+  // A closed gate runs nothing; with capture it still leaves an empty capture for the seal.
+  expect(await evaluators.runSynthPassEvaluator(evaluator, { ...environment, capture: true }, false))
+    .toEqual({ edges: [], capture: { reads: [], proposals: [] } });
+});
+
+test('a gate\'s reads are the languages it asked, up to the first present one of each call', () => {
+  registryExists();
+  const gate = { gate: (has: (...ls: string[]) => boolean) => has('rust') && has('vue', 'typescript', 'go') };
+  expect(evaluators.recordSynthPassGate(gate, new Set(['typescript', 'rust', 'go'])))
+    .toEqual({ open: true, asked: [['rust', true], ['vue', false], ['typescript', true]] });
+  expect(evaluators.recordSynthPassGate(gate, new Set(['typescript'])))
+    .toEqual({ open: false, asked: [['rust', false]] });
+});
