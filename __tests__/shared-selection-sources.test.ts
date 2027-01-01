@@ -1028,6 +1028,63 @@ describe.runIf(process.platform === 'linux')('an edit beside a package import se
   }, 400_000);
 });
 
+// ---- A declaration that only moves: the readers of its name ----
+
+/**
+ * INFRA-6812 R9 PR b2 (L7HeapSel): a line inserted above a declaration changes only its ID and
+ * positions. On Legion's c-r6 edit 69% of the 1,401,055 selected producers were selected only
+ * through `name`, `qualified` and `lower-name` keys whose candidates changed in nothing else, and
+ * none of those producers had an answer in the edited files (Job
+ * infra-6812-t2b-legion-read-timing-rwgs8, UID 4ccc29e6-a1bc-4eae-82e8-9e12b03fda36). c.ts reads
+ * the name `get`, which a.ts and b.ts declare, and its answer is b.ts:get: the move in a.ts cannot
+ * change it, so it must not be selected. d.ts's answer is the moved a.ts:get: it must be selected,
+ * and it is, through the `node` posting of its answer.
+ */
+const movedDeclaration: Record<string, string> = {
+  'a.ts': 'export function get() { return 1; }\n',
+  'b.ts': 'export function get() { return 2; }\n',
+  'c.ts': "import { get } from './b';\nexport function fromB() { return get(); }\n",
+  'd.ts': "import { get } from './a';\nexport function fromA() { return get(); }\n",
+};
+const moveChange = { 'a.ts': '\nexport function get() { return 1; }\n' };
+const otherAnswer: NamedReader = { file: 'c.ts', kind: 'calls', name: 'get' };
+const movedAnswer: NamedReader = { file: 'd.ts', kind: 'calls', name: 'get' };
+
+/** The producers of each arm that are the named readers, with the addresses that selected them. */
+function selectedNamed(run: CaseRun): string[] {
+  const arms = [['S', run.schema[0]!], ['U', run.parentBase], ['U pre-seal', run.preSeal]] as const;
+  return arms.flatMap(([arm, chosen]) => {
+    const producers = new Set(chosen.result.route === 'keyed' ? chosen.result.producers : []);
+    return [...run.named.values()].flat().filter(id => producers.has(id))
+      .map(id => `arm ${arm}: ${id} ${run.references.get(id)} through ${JSON.stringify(chosen.selectors.get(id))}`);
+  });
+}
+
+describe.runIf(process.platform === 'linux')('a declaration that only moves selects the readers whose answer it is', () => {
+  test('moved declaration: a reader of its name whose answer is in another file is not selected', async () => {
+    const run = await runCase({ before: movedDeclaration, change: moveChange, readers: [otherAnswer] });
+    expectSameSelection(run);
+    // The reader reads the moved declaration's name in P, so only the selection rule keeps it out.
+    expectNamedPostings(run, 'name');
+    expect(run.parent, 'a fresh index of T against P: the move changes no edge or reference').toEqual(run.fresh);
+    expect(selectedNamed(run), 'readers of the name whose answer is b.ts:get').toEqual([]);
+    const s = run.schema[0]!.result;
+    const moved = [...run.references].filter(([, text]) => text.startsWith('d.ts:') && text.endsWith(':calls:get')).map(([id]) => id);
+    expect(moved, 'the reader whose answer is the moved a.ts:get').toHaveLength(1);
+    expect(s.route === 'keyed' && s.producers.includes(moved[0]!), `${moved[0]} ${run.references.get(moved[0]!)} is selected: ${
+      JSON.stringify(describeProducers(run, s))}`).toBe(true);
+    expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+  }, 180_000);
+
+  // Control: the parity check above can fail. Without the `node` postings the reader whose answer is
+  // the moved declaration is not selected, keeps its edge to the old ID, and a fresh index rejects
+  // the sync.
+  test('moved declaration control: without node postings the reader of the moved answer is stale', async () => {
+    const run = await runCase({ before: movedDeclaration, change: moveChange, readers: [movedAnswer] }, { dropSchemaKind: 'node' });
+    expectUnselectedRejected(run);
+  }, 180_000);
+});
+
 /**
  * Kinds whose readers every reachable fixture also selects through other kinds (probe Jobs
  * b2-iface3-probe2a-1 and b2-iface3-probe2b-1). The row lets both arms select the named readers
@@ -1536,6 +1593,8 @@ interface AnswerCorpus {
   baseline: string[];
   /** The answers after one mutation of `column`, rolled back. */
   mutate(column: string, update: string): string[];
+  /** The answers after `statements` run, rolled back. */
+  mutateWith(statements: string): string[];
   close(): void;
 }
 
@@ -1579,6 +1638,15 @@ function openAnswerCorpus(): Promise<AnswerCorpus> {
             DELETE FROM answer_field_values;
             INSERT INTO answer_field_values SELECT rowid, ${column} FROM nodes;`);
           db.exec(`UPDATE nodes SET ${column} = ${update}`);
+          return answers();
+        } finally {
+          db.exec('ROLLBACK TO answer_field; RELEASE answer_field');
+        }
+      },
+      mutateWith(statements) {
+        db.exec('SAVEPOINT answer_field');
+        try {
+          db.exec(statements);
           return answers();
         } finally {
           db.exec('ROLLBACK TO answer_field; RELEASE answer_field');
@@ -1637,6 +1705,38 @@ describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () =>
       expect(decides, `${column.name}: listed in ANSWER_FIELDS ${listed}; answers changed by mutation ${JSON.stringify(changed)}`)
         .toBe(listed);
     }, 180_000);
+
+  // The keyed selection does not select a reader of a name whose candidates changed only in ID and
+  // position, unless its answer is one of them (dependency-selection.ts retainChangedCandidateAnswers).
+  // That rests on this: a declaration's ID and position never decide the answer of a reference
+  // written in another file, except that the answer is that declaration. Each file's declarations
+  // get new IDs, lines and columns in turn; every reference written elsewhere must keep its answer.
+  const MOVED = '#moved';
+  const moveFile = (where: string) => `
+    UPDATE edges SET source = source || '${MOVED}' WHERE source IN (SELECT id FROM nodes WHERE ${where});
+    UPDATE edges SET target = target || '${MOVED}' WHERE target IN (SELECT id FROM nodes WHERE ${where});
+    UPDATE unresolved_refs SET from_node_id = from_node_id || '${MOVED}' WHERE from_node_id IN (SELECT id FROM nodes WHERE ${where});
+    UPDATE nodes SET id = id || '${MOVED}', start_line = start_line + 7, end_line = end_line + 7,
+      start_column = start_column + 3, end_column = end_column + 3 WHERE ${where};`;
+  const sameAnswer = (answer: string) => answer.split(MOVED).join('');
+
+  test('control: moving every file\'s declarations changes answers', async () => {
+    const run = await openAnswerCorpus();
+    const answers = run.mutateWith(moveFile('1')).map(sameAnswer);
+    expect(changedAnswers(run, answers).length, 'declarations moved in the reference\'s own file').toBeGreaterThan(0);
+  }, 180_000);
+
+  test('a declaration\'s ID and position never decide an answer in another file', async () => {
+    const run = await openAnswerCorpus();
+    const files = [...new Set(run.references.map(ref => ref.filePath))];
+    expect(files.length, 'files with references').toBeGreaterThan(10);
+    const changed: string[] = [];
+    for (const file of Object.keys(corpus)) {
+      const answers = run.mutateWith(moveFile(`file_path = '${file}'`)).map(sameAnswer);
+      changed.push(...changedAnswers(run, answers).filter(text => !text.startsWith(`${file}:`)).map(text => `${file} moved: ${text}`));
+    }
+    expect(changed).toEqual([]);
+  }, 180_000);
 });
 
 // ---- Posting kinds outside the section 6 table: framework-set, project-package-inventory, scope|deferred ----
