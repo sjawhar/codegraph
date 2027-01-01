@@ -365,7 +365,8 @@ function explainHiddenBaseEdges(db: SqliteDatabase, base: SynthesisProposalRecei
     WHERE w.phase = 'synthesis' AND e.source = @source AND e.target = @target AND e.kind = @kind
       AND ifnull(e.line, -1) = ifnull(@line, -1) AND ifnull(e.col, -1) = ifnull(@col, -1)
       AND e.metadata IS @metadata AND e.provenance IS @provenance LIMIT 1`);
-  const explain = db.prepare(`INSERT INTO temp.${EXPLAINED} VALUES (?)`);
+  // R9 CONTROL (scratch, never pushed): the seed explains no hidden base edge, so the arms must fire.
+  const explain = { run: (_id: unknown) => undefined };
   for (const edge of hidden.all(span)) {
     const pair = synthesisProposalKey(edge.source, edge.target);
     const phase = synthesisEdgePhase(edge.metadata);
