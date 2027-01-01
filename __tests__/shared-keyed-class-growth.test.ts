@@ -4,12 +4,13 @@
  * describeContentClass file (shared-keyed-content-class-fixture.ts holds the growth test of the others):
  * - declaration-files: TypeScript references that resolve through an ambient module;
  * - manual-mocks: the same references in a project with a Jest manual mock of the module;
- * - spring-marked-java: framework detection (springResolver.detect) reads the class's members; its growth
- *   check (no detection part goes stale) waits for an architect ruling on detection's file-list read.
+ * - spring-marked-java: framework detection (springResolver.detect) reads the class's members, so a keyed
+ *   sync detects again only when a recorded read changed (ruling 200).
  * Every added file is in no class and in a directory no reader lists. Each sync must take the keyed route
  * and publish a fresh index's graph.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import * as detection from '../src/shared/framework-detection';
 import * as selection from '../src/shared/replay-dependency-selection';
 import { runMemoCase, type MemoCase, type MemoCaseOptions, type MemoRun } from './shared-memo-fixture';
 
@@ -73,6 +74,18 @@ function captureSelections(): Array<readonly (readonly [string, string])[]> {
   return lookups;
 }
 
+/** Each detection part's staleness a keyed sync decided ('' for reuse). */
+function captureDetection(): string[] {
+  const reasons: string[] = [];
+  const stale = detection.detectionStale;
+  vi.spyOn(detection, 'detectionStale').mockImplementation((...args) => {
+    const reason = stale(...args);
+    reasons.push(reason ?? '');
+    return reason;
+  });
+  return reasons;
+}
+
 const keyed = (run: MemoRun) => run.routes.length > 0 && run.routes.every(route => route.route === 'keyed' && route.reason === undefined);
 
 /** The base references in `readers` that a posting of theirs in `changed` selects, ('scope','project') aside. */
@@ -90,6 +103,8 @@ function selectedReaders(run: MemoRun, readers: readonly string[], changed: Read
 interface Grown {
   /** The readers the added files select (their posting), by the number of files added. */
   selectedAt: Record<number, string[]>;
+  /** The detection parts the added files made stale (the reason), by the number of files added. */
+  detectedAt: Record<number, string[]>;
 }
 
 const grown = new Map<string, Promise<Grown>>();
@@ -100,15 +115,19 @@ function grow(name: string): Promise<Grown> {
   if (!result) grown.set(name, (result = (async () => {
     const c = cases[name]!;
     const lookups = captureSelections();
-    const measured: Grown = { selectedAt: {} };
+    const reasons = captureDetection();
+    const measured: Grown = { selectedAt: {}, detectedAt: {} };
     for (const size of SIZES) {
       const seen = lookups.length;
+      const decided = reasons.length;
       const spec: MemoCase = { before: c.before, change: Object.fromEntries(Array.from({ length: size }, (_, i) => c.added(i))) };
       const run = await runMemoCase(spec, c.options);
       expect(keyed(run), `${size} files: the sync took the keyed route: ${JSON.stringify(run.routes)}`).toBe(true);
       const changed = new Set(lookups.slice(seen).flat().map(([kind, key]) => `${kind}\0${key}`));
       expect(changed.size, `${size} files: the keyed sync selected`).toBeGreaterThan(0);
       measured.selectedAt[size] = selectedReaders(run, c.readers, changed);
+      expect(reasons.length, `${size} files: the keyed sync decided whether detection is stale`).toBeGreaterThan(decided);
+      measured.detectedAt[size] = reasons.slice(decided).filter(reason => reason !== '');
       expect(run.synced.edges, `${size} files: published edges against a fresh index of the target`).toEqual(run.target.edges);
       expect(run.synced.refs, `${size} files: published references against a fresh index of the target`).toEqual(run.target.refs);
     }
@@ -123,6 +142,12 @@ const none = Object.fromEntries(SIZES.map(size => [size, []]));
 describe.runIf(process.platform === 'linux')('adding unrelated files of a language selects no content-class reader (C2Review M4)', () => {
   test.each(Object.keys(cases))('%s: no reader is selected, at 4, 16 and 64 files', async name => {
     expect((await grow(name)).selectedAt, 'readers the added files select (their posting), by the number of files added').toEqual(none);
+  }, 900_000);
+
+  // Framework detection reads the class's members (springResolver.detect), and other detectors read the
+  // whole file list, which any added file changes (framework-detection.ts detectionStale 'files').
+  test.each(Object.keys(cases))('%s: no detection part goes stale, at 4, 16 and 64 files', async name => {
+    expect((await grow(name)).detectedAt, 'detection parts the added files made stale (the reason), by the number of files added').toEqual(none);
   }, 900_000);
 });
 
