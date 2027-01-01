@@ -236,10 +236,6 @@ function handlerIn(cls: Node, segments: readonly string[], at: number, context: 
   return (segment.includes('$') ? null : methodOf(cls, segment, context)) ?? cls;
 }
 
-export function isCodeIgniterRouteReference(name: string): boolean {
-  return name.startsWith(ROUTE_REF);
-}
-
 /** What `controller/method/$1` serves: the first run of segments that names a controller, then the method after it. */
 function routeHandler(root: string, uri: string, context: ResolutionContext): Node | null {
   const controllers = filesByController(context);

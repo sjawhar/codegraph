@@ -923,17 +923,25 @@ function blockDeclaring(node: Node, context: ResolutionContext): AmbientModule |
  */
 export function ambientModuleDeclarations(context: ResolutionContext): ReadonlyMap<string, string> {
   const memo = memoFor(context);
-  if (memo.declarationIds) return memo.declarationIds;
-  const ids = new Map<string, string>();
-  for (const [file, modules] of scanned(context).byFile) {
-    for (const node of context.getNodesInFile(file)) {
-      if (!isBlockLevel(node)) continue;
-      const mod = modules.find((m) => inBlock(node, m));
-      if (mod) ids.set(node.id, mod.specifier);
-    }
+  // Every reader posts the declaration files and their nodes the map was built
+  // from: the fill captures its reads and each later use replays them (ruling 190).
+  const key = 'declaration-ids';
+  if (memo.declarationIds) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.declarationIds;
   }
-  memo.declarationIds = ids;
-  return ids;
+  const read = (): ReadonlyMap<string, string> => {
+    const ids = new Map<string, string>();
+    for (const [file, modules] of scanned(context).byFile) {
+      for (const node of context.getNodesInFile(file)) {
+        if (!isBlockLevel(node)) continue;
+        const mod = modules.find((m) => inBlock(node, m));
+        if (mod) ids.set(node.id, mod.specifier);
+      }
+    }
+    return ids;
+  };
+  return memo.declarationIds = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, read) : read();
 }
 
 /**

@@ -68,6 +68,8 @@ import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './sha
 import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
+import { SHARED_FRAMEWORK_DETECTION_KEY, type SharedDetectionRecord } from './shared/framework-detection';
+import { RECORD_SHARED_INPUTS } from './shared/witnesses';
 
 // Re-export types for consumers
 export * from './types';
@@ -152,7 +154,7 @@ export interface IndexOptions {
  * Provides the primary interface for interacting with the code knowledge graph.
  */
 /** project_metadata key for the Python package-root digest (see sync). */
-const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
+export const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
 /** project_metadata key for the PHP web roots the index placed `$_SERVER['DOCUMENT_ROOT']` includes under (#3298, see sync). */
 const PHP_WEB_ROOTS_METADATA_KEY = 'php_web_roots';
 /** Metadata key: the digest of the workspace packages and path dependencies the index was resolved by. */
@@ -1063,30 +1065,48 @@ export class CodeGraph {
     discovered: number,
     pythonCandidates?: readonly string[],
     sourcePaths?: readonly string[],
+    /** The Python root digest when the caller proved it unchanged; else computed from the candidates. */
+    pythonRootFingerprint?: string,
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
     // A replay that extracted no file (a config-only edit) detected no
     // frameworks: detect them over the checkout's source paths, as a full
     // index of the same tree does, rather than leave the keys unwritten or
     // keep what the base or a prior overlay detected.
-    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates, extraction.detectFrameworkNames(sourcePaths));
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates,
+      extraction.detectFrameworkNames(sourcePaths), true, pythonRootFingerprint);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
     queries.setMetadata('index_files_accounted', String(discovered));
   }
 
+  /**
+   * `sharedStage`: a shared base build (recording its resolver inputs) or a
+   * replay stage, which also records what framework detection read and
+   * concluded for a keyed sync to reuse. A plain index records none of it.
+   * `pythonRootFingerprint`: the Python root digest when the caller proved it
+   * unchanged; else computed from the candidates.
+   */
   private stampFullExtraction(
     extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
     frameworkNames = extraction.getDetectedFrameworkNames(),
+    sharedStage = process.env[RECORD_SHARED_INPUTS] === '1', pythonRootFingerprint?: string,
   ): void {
-    this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
+    this.stampPythonRootFingerprint(pythonRootFingerprint ?? this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
     this.stampModuleConfigSnapshot();
     this.stampIndexedFrameworks(frameworkNames);
     this.stampAppGatedFrameworks(extraction.getAppGatedFrameworkNames());
+    // Not advisory: a stage that kept its predecessor's record would hand the next sync a stale detection.
+    if (sharedStage) {
+      const record: SharedDetectionRecord = {
+        version: 1, extraction: extraction.getDetectionRecord(), resolver: this.resolver.getDetectionRecord(),
+      };
+      this.queries.setMetadata(SHARED_FRAMEWORK_DETECTION_KEY, JSON.stringify(record));
+    }
     if (hasFiles) {
       try {
         this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);

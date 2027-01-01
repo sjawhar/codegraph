@@ -27,6 +27,7 @@ import type { Node } from '../types';
 import type { ResolutionContext } from './types';
 import { directiveLines } from './cpp-macro-visibility';
 import { escapeRegExp } from '../utils';
+import { cDefinedNames } from './content-classes';
 
 /** Three-valued: true / false / undefined = the build may go either way. */
 type Truth = boolean | undefined;
@@ -64,6 +65,20 @@ function memoFor(context: ResolutionContext): Memo {
   return memo;
 }
 
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
 const and = (a: Truth, b: Truth): Truth => (a === false || b === false ? false : a === true && b === true ? true : undefined);
 const or = (a: Truth, b: Truth): Truth => (a === true || b === true ? true : a === false && b === false ? false : undefined);
 const not = (a: Truth): Truth => (a === undefined ? undefined : !a);
@@ -95,33 +110,29 @@ export function isCFeatureVariant(fn: Node, ref: { filePath: string; line: numbe
   const memo = memoFor(context);
   const sameFile = fn.filePath === ref.filePath;
   const key = `v\0${fn.id}\0${sameFile ? ref.line : dirOf(ref.filePath)}`;
-  const hit = memo.answers.get(key);
-  if (hit !== undefined) return hit;
-  const file = directivesOf(fn.filePath, context, memo);
-  let groups = enclosingTests(file.conditionals, fn.startLine);
-  if (sameFile) {
-    const around = enclosingTests(file.conditionals, ref.line);
-    let shared = 0;
-    while (shared < groups.length && shared < around.length &&
-      groups[shared]![0] === around[shared]![0] && groups[shared]!.length === around[shared]!.length) shared++;
-    groups = groups.slice(shared);
-  }
-  const off = groups.length > 0 && isOff(groups, file, [fn.filePath, ref.filePath], context, memo);
-  memo.answers.set(key, off);
-  return off;
+  return memoized(context, memo.answers, key, () => {
+    const file = directivesOf(fn.filePath, context, memo);
+    let groups = enclosingTests(file.conditionals, fn.startLine);
+    if (sameFile) {
+      const around = enclosingTests(file.conditionals, ref.line);
+      let shared = 0;
+      while (shared < groups.length && shared < around.length &&
+        groups[shared]![0] === around[shared]![0] && groups[shared]!.length === around[shared]!.length) shared++;
+      groups = groups.slice(shared);
+    }
+    return groups.length > 0 && isOff(groups, file, [fn.filePath, ref.filePath], context, memo);
+  });
 }
 
 /** Is line `line` of `path` compiled only by a build that sets a flag nothing in the project sets? */
 export function isOffByDefault(path: string, line: number, context: ResolutionContext): boolean {
   const memo = memoFor(context);
   const key = `o\0${path}\0${line}`;
-  const hit = memo.answers.get(key);
-  if (hit !== undefined) return hit;
-  const file = directivesOf(path, context, memo);
-  const groups = enclosingTests(file.conditionals, line);
-  const off = groups.length > 0 && isOff(groups, file, [path], context, memo);
-  memo.answers.set(key, off);
-  return off;
+  return memoized(context, memo.answers, key, () => {
+    const file = directivesOf(path, context, memo);
+    const groups = enclosingTests(file.conditionals, line);
+    return groups.length > 0 && isOff(groups, file, [path], context, memo);
+  });
 }
 
 /** Is a branch of `groups` off when no flag `scope`'s files see is set? */
@@ -251,60 +262,64 @@ function evaluate(expression: string, flag: (name: string) => Truth): Truth {
 }
 
 function directivesOf(file: string, context: ResolutionContext, memo: Memo): FileDirectives {
-  const hit = memo.files.get(file);
-  if (hit) return hit;
-  const lines = directiveLines(context.readFile(file) ?? '');
-  const conditionals: Directive[] = [];
-  const defines = new Set<string>();
-  for (let i = 0; i < lines.length; i++) {
-    const define = lines[i]!.match(/^\s*#\s*define\s+(\w+)/);
-    if (define) {
-      defines.add(define[1]!);
-      continue;
+  return memoized(context, memo.files, file, () => {
+    const lines = directiveLines(context.readFile(file) ?? '');
+    const conditionals: Directive[] = [];
+    const defines = new Set<string>();
+    for (let i = 0; i < lines.length; i++) {
+      const define = lines[i]!.match(/^\s*#\s*define\s+(\w+)/);
+      if (define) {
+        defines.add(define[1]!);
+        continue;
+      }
+      const m = lines[i]!.match(/^\s*#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)$/);
+      if (!m) continue;
+      // A test continued with a backslash goes on over the next lines.
+      let expression = m[2]!;
+      for (let j = i; /\\\s*$/.test(lines[j]!) && j + 1 < lines.length; j++) {
+        expression = expression.replace(/\\\s*$/, ' ') + lines[j + 1]!;
+      }
+      conditionals.push({ op: m[1] as Op, expression, line: i + 1 });
     }
-    const m = lines[i]!.match(/^\s*#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)$/);
-    if (!m) continue;
-    // A test continued with a backslash goes on over the next lines.
-    let expression = m[2]!;
-    for (let j = i; /\\\s*$/.test(lines[j]!) && j + 1 < lines.length; j++) {
-      expression = expression.replace(/\\\s*$/, ' ') + lines[j + 1]!;
-    }
-    conditionals.push({ op: m[1] as Op, expression, line: i + 1 });
-  }
-  const directives = { conditionals, defines };
-  memo.files.set(file, directives);
-  return directives;
+    return { conditionals, defines };
+  });
 }
 
 function buildTextOf(dir: string, context: ResolutionContext, memo: Memo): string {
-  const hit = memo.buildText.get(dir);
-  if (hit !== undefined) return hit;
-  const text = BUILD_FILES.map((name) => context.readFile(dir ? `${dir}/${name}` : name) ?? '').join('\n');
-  memo.buildText.set(dir, text);
-  return text;
+  return memoized(context, memo.buildText, dir, () =>
+    BUILD_FILES.map((name) => context.readFile(dir ? `${dir}/${name}` : name) ?? '').join('\n'));
 }
 
 /** The nearest directory at or above `dir` with a build file, else the project root. */
 function componentOf(dir: string, context: ResolutionContext, memo: Memo): string {
-  const hit = memo.components.get(dir);
-  if (hit !== undefined) return hit;
-  const component = dir === '' || buildTextOf(dir, context, memo).trim() ? dir : componentOf(dirOf(dir), context, memo);
-  memo.components.set(dir, component);
-  return component;
+  return memoized(context, memo.components, dir, () =>
+    dir === '' || buildTextOf(dir, context, memo).trim() ? dir : componentOf(dirOf(dir), context, memo));
 }
 
 /** Does a C or C++ file under `component` `#define` `name`? Read only from files whose bytes hold the name. */
 function isDefinedIn(name: string, component: string, context: ResolutionContext, memo: Memo): boolean {
   const key = `${name}\0${component}`;
-  const hit = memo.defines.get(key);
-  if (hit !== undefined) return hit;
-  memo.cFiles ??= context.getAllFiles().filter((file) => C_FAMILY_FILE.test(file));
-  const prefix = component ? `${component}/` : '';
-  const define = new RegExp(`^[ \\t]*#[ \\t]*define[ \\t]+${escapeRegExp(name)}\\b`, 'm');
-  const defined = memo.cFiles.some((file) =>
-    file.startsWith(prefix) &&
-    (context.fileContains ? context.fileContains(file, name) : true) &&
-    define.test(context.readFile(file) ?? ''));
-  memo.defines.set(key, defined);
-  return defined;
+  return memoized(context, memo.defines, key, () => {
+    const prefix = component ? `${component}/` : '';
+    // Only the files whose own text defines the name (the c-define family, ruling 203), each read through
+    // its source: an edit to any other C file selects no reader. Both read "defines" as cDefinedNames does.
+    if (context.filesInContentClass) {
+      return context.filesInContentClass(`c-define:${name}`).some((file) =>
+        file.startsWith(prefix) && cDefinedNames(context.readFile(file) ?? '').has(name));
+    }
+    return cFilesOf(context, memo).some((file) =>
+      file.startsWith(prefix) &&
+      (context.fileContains ? context.fileContains(file, name) : true) &&
+      cDefinedNames(context.readFile(file) ?? '').has(name));
+  });
+}
+
+/** The project's C and C++ files: one value per context, held by the Memo record under a fixed key. */
+function cFilesOf(context: ResolutionContext, memo: Memo): string[] {
+  if (memo.cFiles) {
+    context.replayDependencyMemo?.(memo, 'cFiles');
+    return memo.cFiles;
+  }
+  const list = () => context.getAllFiles().filter((file) => C_FAMILY_FILE.test(file));
+  return (memo.cFiles = context.captureDependencyMemo ? context.captureDependencyMemo(memo, 'cFiles', list) : list());
 }

@@ -84,6 +84,27 @@ describe('resolution file reads', () => {
     expect(wholeFile).toHaveBeenCalledTimes(1);
   });
 
+  it('reads a file wider than the node cache once for repeated whole-file reads', () => {
+    // The regression gate's codeigniter/routes case at 1.2 MB: one controller holds 37,008
+    // methods and the 37,008 routes made from them, and every route in routes.php reads it whole
+    // (getNodesInFile, and nodesNamedLower over its array). Reading it again for each route, and
+    // building the name index again on each new array, is the square of the file.
+    const filePath = 'application/controllers/Big.php';
+    const methods = 37_008;
+    cg.queries.insertNodes(Array.from({ length: methods }, (_, i): Node[] => [{
+      id: `method${i}`, kind: 'method', name: `x${i}`, qualifiedName: `Big::x${i}`, filePath,
+      language: 'php', startLine: i + 3, endLine: i + 3, startColumn: 0, endColumn: 10, updatedAt: 0,
+    }, {
+      id: `route${i}`, kind: 'route', name: `ANY /big/x${i}`, qualifiedName: `${filePath}::route:ANY:/big/x${i}`, filePath,
+      language: 'php', startLine: i + 3, endLine: i + 3, startColumn: 0, endColumn: 0, updatedAt: 0,
+    }]).flat());
+    const wholeFile = vi.spyOn(cg.queries, 'getNodesByFile');
+    const first = context.getNodesInFile(filePath);
+    expect(first).toHaveLength(2 * methods);
+    for (let i = 0; i < 40; i++) expect(context.getNodesInFile(filePath)).toBe(first);
+    expect(wholeFile).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['getNodesByName', 'getNodesByLowerName'] as const)(
     'retains alternating large answer lists for %s', lookup => {
       const filePath = 'bindings.ts';

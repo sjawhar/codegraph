@@ -58,6 +58,7 @@
  *     belongs in the callback synthesizer's cross-language channel.
  */
 import type { Node } from '../../types';
+import { contentClassMembers } from '../content-classes';
 import { lineAt } from '../synth-utils';
 import {
   FrameworkResolver,
@@ -357,14 +358,33 @@ const RN_EMITTER_BUILTINS = new Set([
   'stopObserving',
 ]);
 
+/**
+ * Memo key of the maps: each reader that uses them posts what building them
+ * read (ruling 190), so a later call that only hit the maps sees an edit that
+ * rebinds an alias. The maps read only the files of the react-native-bridge
+ * content class (ruling 199), so an edit to any other source file selects
+ * none of the readers.
+ */
+const RN_MAPS_MEMO = 'react-native-bridge-maps';
+
 function buildRNMaps(context: ResolutionContext): { byJsName: Map<string, NativeMethod[]>; aliases: Map<string, string> } {
   const cached = nativeMethodMaps.get(context);
-  if (cached) return cached;
+  if (cached) {
+    context.replayDependencyMemo?.(cached, RN_MAPS_MEMO);
+    return cached;
+  }
+  const result = { byJsName: new Map<string, NativeMethod[]>(), aliases: new Map<string, string>() };
+  if (context.captureDependencyMemo) context.captureDependencyMemo(result, RN_MAPS_MEMO, () => fillRNMaps(result, context));
+  else fillRNMaps(result, context);
+  nativeMethodMaps.set(context, result);
+  return result;
+}
 
-  const byJsName = new Map<string, NativeMethod[]>();
-  const aliases = new Map<string, string>();
+function fillRNMaps(
+  { byJsName, aliases }: { byJsName: Map<string, NativeMethod[]>; aliases: Map<string, string> },
+  context: ResolutionContext,
+): void {
   const ambiguousAliases = new Set<string>();
-  const allFiles = context.getAllFiles();
   // Pre-index native methods by name for fast lookup when matching to
   // their bridge exports.
   const objcMethodsByFirstKw = new Map<string, Node[]>();
@@ -389,7 +409,8 @@ function buildRNMaps(context: ResolutionContext): { byJsName: Map<string, Native
     }
   }
 
-  for (const file of allFiles) {
+  // Every file a branch below takes something from holds a bridge marker, in path order as before.
+  for (const file of contentClassMembers(context, 'react-native-bridge')) {
     // Legacy bridge — ObjC side.
     if (file.endsWith('.m') || file.endsWith('.mm')) {
       const source = context.readFile(file);
@@ -483,10 +504,6 @@ function buildRNMaps(context: ResolutionContext): { byJsName: Map<string, Native
       }
     }
   }
-
-  const result = { byJsName, aliases };
-  nativeMethodMaps.set(context, result);
-  return result;
 }
 
 // ─── Resolver ───────────────────────────────────────────────────────────────

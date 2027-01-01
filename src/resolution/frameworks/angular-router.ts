@@ -44,6 +44,7 @@
 import * as path from 'path';
 import type { Node } from '../../types';
 import type { FrameworkExtractionResult, FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
+import { contentClassMembers } from '../content-classes';
 import { resolveImportPath } from '../import-resolver';
 import { stripCommentsForRegex } from '../strip-comments';
 import { escapeRegExp } from '../../utils';
@@ -494,17 +495,29 @@ export function constantText(expr: string, fromFile: string, context: Resolution
   return readConstantText(expr, fromFile, context, entry.memo);
 }
 
+/**
+ * Every reader that uses a memoized text posts what reading it read (ruling
+ * 190): the fill runs through captureDependencyMemo under (memo, key) and a
+ * hit replays it, so a later navigation that only hit the memo sees an edit
+ * of the constants file. An aliased chain's fill nests and merges.
+ */
 function readConstantText(expr: string, fromFile: string, context: ResolutionContext, memo: Map<string, string | null>): string | null {
   const key = `${fromFile}\0${expr}`;
-  if (memo.has(key)) return memo.get(key)!;
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key)!;
+  }
+  const read = () => readConstantTextUncached(expr, fromFile, context, memo);
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, read) : read();
+  memo.set(key, value);
+  return value;
+}
+
+function readConstantTextUncached(expr: string, fromFile: string, context: ResolutionContext, memo: Map<string, string | null>): string | null {
   // `const { create } = internalRoutes.accounts.subRoutes;` / `const accounts = internalRoutes.accounts;`
   // make `create.path` a chain rooted at the import.
   const aliased = localAlias(expr, fromFile, context);
-  if (aliased !== null && aliased !== expr) {
-    const value = readConstantText(aliased, fromFile, context, memo);
-    memo.set(key, value);
-    return value;
-  }
+  if (aliased !== null && aliased !== expr) return readConstantText(aliased, fromFile, context, memo);
   const [root, ...chain] = expr.split('.').map((part) => part.trim());
   let value: string | null = null;
   const file = root ? declaringFile(root, fromFile, context) : null;
@@ -546,7 +559,6 @@ function readConstantText(expr: string, fromFile: string, context: ResolutionCon
       }
     }
   }
-  memo.set(key, value);
   return value;
 }
 
@@ -633,7 +645,8 @@ function angularMounts(context: ResolutionContext, routes: readonly Node[]): Ang
   if (cached && cached.source === source) return cached.mounts;
   const routeFiles = new Set(routes.map((r) => r.filePath));
   const mountsByFile = new Map<string, readonly AngularMount[]>();
-  for (const file of context.getAllFiles()) {
+  // Only a file whose text says loadChildren mounts (ruling 199), in path order as before.
+  for (const file of contentClassMembers(context, 'angular-route-mounts')) {
     const mounts = angularMountsInFile(file, context);
     if (mounts.length) mountsByFile.set(file, mounts);
   }
@@ -867,12 +880,33 @@ function inAngularTable(node: Node): boolean {
 }
 
 const tables = new WeakMap<ResolutionContext, AngularRouteTable>();
+/**
+ * Memo key of a table: each reader that uses it posts what building it read
+ * (ruling 190), so a later navigation that only hit the table sees an edit of
+ * a redirect, a mount or a workspace marker. The fills of the mounts, the
+ * workspace roots and the constant texts run inside this one and merge into it.
+ * It reads the text of the files that mount or redirect only (the content
+ * classes angular-route-mounts and angular-route-redirects, ruling 199), so an
+ * edit to any other file selects none of its readers.
+ */
+const ANGULAR_TABLE_MEMO = 'angular-route-table';
 
 export function angularRouteTable(context: ResolutionContext): AngularRouteTable {
   const all = context.getNodesByKind('route');
   const cached = tables.get(context);
-  if (cached && cached.source === all) return cached;
+  if (cached && cached.source === all) {
+    context.replayDependencyMemo?.(cached, ANGULAR_TABLE_MEMO);
+    return cached;
+  }
   const byRoot = new Map<string, RouteTable>();
+  const table: AngularRouteTable = { source: all, byRoot };
+  if (context.captureDependencyMemo) context.captureDependencyMemo(table, ANGULAR_TABLE_MEMO, () => fillAngularRouteTable(byRoot, all, context));
+  else fillAngularRouteTable(byRoot, all, context);
+  tables.set(context, table);
+  return table;
+}
+
+function fillAngularRouteTable(byRoot: Map<string, RouteTable>, all: readonly Node[], context: ResolutionContext): void {
   const byFile = new Map<string, Node>();
   for (const node of all) {
     if (!inAngularTable(node)) continue;
@@ -898,7 +932,10 @@ export function angularRouteTable(context: ResolutionContext): AngularRouteTable
   for (const file of mounts?.mountFiles ?? []) {
     if (!redirectFiles.has(file)) redirectFiles.set(file, mounts!.prefixOf(file));
   }
+  // Only a file whose text says redirectTo can redirect (ruling 199): no other routes file is read.
+  const redirecting = new Set(redirectFiles.size > 0 ? contentClassMembers(context, 'angular-route-redirects') : []);
   for (const [file, prefix] of redirectFiles) {
+    if (!redirecting.has(file)) continue;
     const content = context.readFile(file);
     if (!content || !content.includes('redirectTo')) continue;
     const table = byRoot.get(angularAppRoot(file, context)) ?? (byRoot.size === 1 ? [...byRoot.values()][0]! : undefined);
@@ -928,9 +965,6 @@ export function angularRouteTable(context: ResolutionContext): AngularRouteTable
     const target = a.table.exact.get(a.to);
     if (target && !a.table.exact.has('/')) a.table.exact.set('/', target);
   }
-  const table: AngularRouteTable = { source: all, byRoot };
-  tables.set(context, table);
-  return table;
 }
 
 const appCounts = new WeakMap<ResolutionContext, { source: readonly Node[]; count: number }>();

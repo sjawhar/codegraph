@@ -2,14 +2,16 @@
  * CodeIgniter 3: routes by convention and from routes.php, and the calls that
  * go through the properties `$this->load` fills in.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { codeigniterResolver } from '../src/resolution/frameworks/codeigniter';
+import { ReferenceResolver } from '../src/resolution';
 import { resolveNamedSymbolFlow } from '../src/graph/named-symbol-flow';
 import type { ResolutionContext } from '../src/resolution/types';
+import type { Node } from '../src/types';
 import { testContextReads } from './resolution-context-input';
 
 const extract = (file: string, source: string) => codeigniterResolver.extract!(file, source);
@@ -290,5 +292,57 @@ class Welcome extends CI_Controller {
 
     cg.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('routes into a controller wider than the resolver node cache', () => {
+  // The regression gate's codeigniter/routes case at 1.2 MB (scripts/benchmarks/large-files/
+  // other-languages.mjs): one controller of 37,008 methods and the 37,008 routes made from them,
+  // and a routes.php that names each method. Every routes.php route reads the controller.
+  it('reads the controller once for all the routes that name its methods', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-codeigniter-wide-'));
+    const write = (rel: string, content: string): void => {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    const controller = 'application/controllers/Big.php';
+    write('index.php', "<?php\ndefine('BASEPATH', 'system/');\n");
+    write('system/core/CodeIgniter.php', '<?php\n');
+    write(controller, '<?php\nclass Big extends CI_Controller {\n  public function x0() { return 0; }\n}\n');
+    write('application/config/routes.php', "<?php\n$route['default_controller'] = 'big';\n");
+    const cg = CodeGraph.initSync(dir);
+    try {
+      await cg.indexAll();
+      // Widen the indexed controller to the gate case's size, without indexing 1.2 MB of PHP.
+      const indexed = cg.getNodesInFile(controller);
+      const x0 = indexed.find((n) => n.kind === 'method' && n.name === 'x0')!;
+      const methods = 37_008;
+      cg.queries.insertNodes(Array.from({ length: methods - 1 }, (_, k): Node[] => {
+        const i = k + 1;
+        return [
+          { ...x0, id: `wide-method-${i}`, name: `x${i}`, qualifiedName: x0.qualifiedName.replace(/x0$/, `x${i}`), startLine: i + 3, endLine: i + 3 },
+          { ...x0, id: `wide-route-${i}`, kind: 'route', name: `ANY /big/x${i}`, qualifiedName: `${controller}::route:ANY:/big/x${i}`, startLine: i + 3, endLine: i + 3 },
+        ];
+      }).flat());
+      expect(cg.getNodesInFile(controller).length).toBeGreaterThanOrEqual(2 * methods);
+
+      const resolver = new ReferenceResolver(dir, cg.queries);
+      const context = resolver.getResolutionContext();
+      const wholeFile = vi.spyOn(cg.queries, 'getNodesByFile');
+      const routes = 10;
+      const targets = Array.from({ length: routes }, (_, i) => codeigniterResolver.resolve({
+        fromNodeId: `route:application/config/routes.php:${i + 3}:ANY:/x${i}`,
+        referenceName: `ci:route:|big/x${i}:x${i}`,
+        referenceKind: 'references', line: i + 3, column: 0,
+        filePath: 'application/config/routes.php', language: 'php',
+      }, context)?.targetNodeId);
+      expect(targets).toEqual(Array.from({ length: routes }, (_, i) => (i === 0 ? x0.id : `wide-method-${i}`)));
+      expect(wholeFile.mock.calls.filter(([file]) => file === controller)).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+      cg.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

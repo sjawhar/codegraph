@@ -1,77 +1,15 @@
 import { describe } from 'vitest';
-import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptions } from './shared-memo-fixture';
+import {
+  expectKeyedTargetParity, expectSecondReaderPostings, runMemoCase,
+  type MemoCase, type MemoCaseOptions, type PostingKey,
+} from './shared-memo-fixture';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
-// Parity with a fresh index of the target (plan 2.4), as `expectKeyedTargetParity` words it.
-const PUBLISHED_EDGES = /^published edges against a fresh index of the target: expected [\s\S]* to deeply equal /;
-const EXPECTED_RED: ExpectedRedTable = {
-  'MINIFIED_SCRIPTS (isMinifiedScript): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'SEALED_MODULES (isSealedModule): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'KOTLIN_RECEIVER_TYPES (kotlinReceiverTypes): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CSHARP_GLOBAL_USINGS (csharpGlobalUsings): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CSHARP_PROJECT_USINGS (csharpProjectUsings, input memo): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'LITERAL_PLACES and LEXICAL_SCOPE_MEMO (literalPlaceOf, lexicalScopeOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'JS_FILE_SCANS (jsFileScan, holderBlocks): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'SFC_SCRIPT_RANGES (isSfcPrivate): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'PY_MODULE_LOCAL and PYTHON_NAME_SCANS (isPythonProjectModule in the outside scan): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'PY_PLUGGED_MODULES (pluggedFixtureModules): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_SUPERS (dartSupertypesOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_CONSTRUCTORS (isDartConstructor): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_CODE (dartCodeOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_RETURN_TYPES (dartReturnType): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_LINEAGES (dartLineage): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_EXTENSION_OWNERS (dartExtensionOwner): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_GETTERS (isDartGetter): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'DART_SETTERS (isDartSetter): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'LUA_LOCALS (isLuaLocal): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'C_STATIC_MEMO (isStaticCFunction): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CPP_UNNAMED_NAMESPACES (cppUnnamedNamespaceSpans): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CPP_INCLUDE_LINES (cppIncludesAfter): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CPP_TYPE_DECLS (cppTypeDecls): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'OBJC_SUPERS (objcSupertypesOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'OBJC_MEMBER_TABLES (objcFileMembers): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'OBJC_CLASS_FILES (objcClassFiles): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CFML_CHAINS (cfmlChain): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUBY_ANCESTRY (rubyAncestry): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUBY_MIXINS (rubyMixinsOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUBY_METHOD_OWNERS (rubyMethodsOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUBY_CLASS_METHODS (rubyClassMethodOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUBY_CONSTANT_NAMES (rubyConstantsEnding): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUBY_CONSTANTS_ENDING (rubyConstantsEnding): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'PHP_ANCESTRIES (phpAncestry): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'PHP_IMPORTED_CLASSES (phpImportedClass): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'JVM_PACKAGES (isJavaOutsideImport): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'JAVA_ANCESTORS (javaAncestorNames): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'SCALA_OBJECT_PACKAGES (scalaPackageObjectPackage): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'JAVA_SUPERS (javaSupertypesOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'KOTLIN_LAMBDA_RECEIVERS (kotlinLambdaReceiver): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'SWIFT_DECLS (swiftDeclOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'SCALA_SUPERS (scalaSupertypesOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'SCALA_PACKAGE_OBJECTS (scalaPackageObjects): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CSHARP_SUPERS (csharpSupertypesOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CSHARP_STATIC_USINGS (csharpStaticUsings): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CSHARP_TYPE_ARITY (csharpDeclaredArity): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'CSHARP_ANCESTORS (csharpAncestorNames): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_DEPENDENCIES (rustDependencyCrates): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_CRATE_GRAPHS (rustCrateGraph): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_USES (rustUsesOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_PATH_DECLS (rustPathDeclsIn): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_PATH_LOADERS (rustPathLoaders): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_PATH_LOADS (rustPathLoads): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_FILES_BY_DIR (rustFilesIn): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_WALKED_ITEMS (rustWalkedItems): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_IMPL_HEADERS (rustTraitImplHeader): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_SCOPES (rustScopesOf): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_TRAIT_IMPLS (rustTraitImplemented): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_TYPE_MEMBERS (rustTypeMember): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_DECLARED_FIELDS (rustDeclaredFields): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_USE_PATHS (rustUseBindings): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'RUST_ALIAS_IMPL_METHODS (rustAliasImplMethods): a later reader in another file sees the change through the keyed patch': { pr: 'c1', reason: PUBLISHED_EDGES },
-};
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -94,6 +32,14 @@ interface A1Case {
   /** The file the companion control drops: the later reader's file, or its candidate's file when both readers share one file. */
   later: string;
   options?: MemoCaseOptions;
+  /**
+   * 'same-file-producer' for a memo keyed by the reader's own file whose fill
+   * reads another file (CFML_CHAINS: both readers are calls in A.cfc; the fill
+   * reads B.cfc), so its later reader is in the filler's file.
+   */
+  memoHit?: 'same-file-producer';
+  /** The memo's input keys the change selects when they name no file: a qualified name, a node kind, the file list. */
+  inputKeys?: ReadonlyArray<PostingKey>;
 }
 
 const plainComment = `// ${'x'.repeat(4200)}\n`;
@@ -533,6 +479,7 @@ const cases: Record<string, A1Case> = {
       change: { 'ns.hpp': 'struct Nx {};\n' },
     },
     later: 'b_second.cpp',
+    inputKeys: [['qualified', 'Ns']],
     // memo-a1-r5b: the route fell back with `unproved-synthesis-passes: cppEdges, cppTemplateEdges`.
     options: { disabledPasses: ['cppEdges', 'cppTemplateEdges'] },
   },
@@ -612,6 +559,8 @@ const cases: Record<string, A1Case> = {
       change: { 'B.cfc': 'component { // extends="C"\n}\n' },
     },
     later: 'D.cfc',
+    // Key holds the reader's own file (A.cfc); the fill reads B.cfc.
+    memoHit: 'same-file-producer',
   },
   // rubyAncestry('instance \0Widget') is what `Widget.new.assist` walks (matchRubyConstantPathRef -> methodOf, ruby-constant-paths.ts:353-365).
   // Reader 1 fills it, reading helpers.rb through rubyMixinsOf(Helpers); reader 2 hits it and reads only qualified|Widget and its own file.
@@ -703,6 +652,7 @@ const cases: Record<string, A1Case> = {
       change: { 'billing_ext.rb': 'class Billing::Widget\n=begin\n  extend Builder\n=end\nend\n' },
     },
     later: 'b_second.rb',
+    inputKeys: [['language-kind', '["ruby","class"]']],
     options: { disabledPasses: ['sidekiqEdges'] },
   },
   // RUBY_CONSTANTS_ENDING['Widget'] holds the declarations whose qualified name ends in Widget (name|Widget, name|Billing::Widget).
@@ -721,6 +671,7 @@ const cases: Record<string, A1Case> = {
       change: { 'billing_ext.rb': 'class Billing::Widget\n=begin\n  extend Builder\n=end\nend\n' },
     },
     later: 'b_second.rb',
+    inputKeys: [['name', 'Billing::Widget']],
     options: { disabledPasses: ['sidekiqEdges'] },
   },
   // phpAncestry(['Child']) answers isPhpMethodInScope's "the owner descends from the caller" test (:10666) for `$this->helper()`.
@@ -776,6 +727,7 @@ const cases: Record<string, A1Case> = {
       change: { 'Ext.java': 'package net.ext;\n' },
     },
     later: 'b_second.java',
+    inputKeys: [['node-kind', 'namespace']],
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: rnEventEdgesList, rnXPlatEdges`.
     options: { disabledPasses: ['springEdges', 'testRequestEdges', 'rnEventEdgesList', 'rnXPlatEdges'] },
   },
@@ -1135,6 +1087,7 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
+    inputKeys: [['source-order', '']],
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1331,7 +1284,11 @@ describe.runIf(process.platform === 'linux')('name-matcher memos, group A1: ever
 
   for (const [name, c] of Object.entries(cases)) {
     test(`${name}: a later reader in another file sees the change through the keyed patch`, async () => {
-      expectKeyedTargetParity(await runMemoCase(c.spec, c.options));
+      const run = await runMemoCase(c.spec, c.options);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, c.spec, c.inputKeys, {
+        ...(c.memoHit ? { memoHit: c.memoHit } : {}),
+      });
     }, 120_000);
 
     // Companion control: the filling reader alone, so the change and the

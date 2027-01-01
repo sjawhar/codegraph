@@ -337,11 +337,8 @@ type Visible = (n: Node) => boolean;
 function typeDeclarations(name: string, context: ResolutionContext, visible?: Visible): Node[] {
   let memo = TYPE_DECLARATIONS.get(context);
   if (!memo) TYPE_DECLARATIONS.set(context, (memo = new Map()));
-  let declared = memo.get(name);
-  if (!declared) {
-    declared = context.getNodesByName(name).filter((n) => isCFamily(n) && (n.kind === 'type_alias' || DECLARING_KINDS.has(n.kind)));
-    memo.set(name, declared);
-  }
+  const declared = memoized(context, memo, name,
+    () => context.getNodesByName(name).filter((n) => isCFamily(n) && (n.kind === 'type_alias' || DECLARING_KINDS.has(n.kind))));
   return visible ? declared.filter((n) => visible(n)) : declared;
 }
 
@@ -391,12 +388,29 @@ const BASES = new WeakMap<ResolutionContext, Map<string, string[]>>();
 /** Per context: a name → the C and C++ declarations of a type of that name. */
 const TYPE_DECLARATIONS = new WeakMap<ResolutionContext, Map<string, Node[]>>();
 const TEMPLATE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
+/** Per context: the classes whose bases baseClassesOf is reading now; a cycle back to one reads no bases. */
+const BASES_READING = new WeakMap<ResolutionContext, Set<string>>();
+
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
 
 /** Drop the memos of class bases, template parameters and local aliases (see ReferenceResolver.clearCaches). */
 export function clearCppTypeAliasMemos(context: ResolutionContext): void {
   BASES.delete(context);
   TYPE_DECLARATIONS.delete(context);
   TEMPLATE_PARAMETERS.delete(context);
+  BASES_READING.delete(context);
   LOCAL_ALIAS_LINES.delete(context);
 }
 
@@ -500,22 +514,21 @@ export function cppTypeNamesDeclared(text: string): Set<string> {
 function templateParametersAround(node: Node, context: ResolutionContext): ReadonlySet<string> {
   let memo = TEMPLATE_PARAMETERS.get(context);
   if (!memo) TEMPLATE_PARAMETERS.set(context, (memo = new Map()));
-  const hit = memo.get(node.id);
-  if (hit) return hit;
-  const names = new Set<string>();
-  const lines = linesOf(node.filePath, context);
-  if (lines) {
-    collectTemplateHeader(lines, node.startLine, node.startColumn, names);
-    for (let scope = parentScope(node.qualifiedName); scope; scope = parentScope(scope)) {
-      for (const cls of context.getNodesByQualifiedName(scope)) {
-        if (!isCFamily(cls) || !CLASS_KINDS.has(cls.kind) || cls.filePath !== node.filePath) continue;
-        if (node.startLine < cls.startLine || node.startLine > (cls.endLine ?? cls.startLine)) continue;
-        collectTemplateHeader(lines, cls.startLine, cls.startColumn, names);
+  return memoized(context, memo, node.id, () => {
+    const names = new Set<string>();
+    const lines = linesOf(node.filePath, context);
+    if (lines) {
+      collectTemplateHeader(lines, node.startLine, node.startColumn, names);
+      for (let scope = parentScope(node.qualifiedName); scope; scope = parentScope(scope)) {
+        for (const cls of context.getNodesByQualifiedName(scope)) {
+          if (!isCFamily(cls) || !CLASS_KINDS.has(cls.kind) || cls.filePath !== node.filePath) continue;
+          if (node.startLine < cls.startLine || node.startLine > (cls.endLine ?? cls.startLine)) continue;
+          collectTemplateHeader(lines, cls.startLine, cls.startColumn, names);
+        }
       }
     }
-  }
-  memo.set(node.id, names);
-  return names;
+    return names;
+  });
 }
 
 /**
@@ -526,32 +539,39 @@ function templateParametersAround(node: Node, context: ResolutionContext): Reado
 function baseClassesOf(cls: string, context: ResolutionContext): string[] {
   let memo = BASES.get(context);
   if (!memo) BASES.set(context, (memo = new Map()));
-  const hit = memo.get(cls);
-  if (hit) return hit;
-  memo.set(cls, []);
-  const bases: string[] = [];
-  for (const decl of context.getNodesByQualifiedName(cls)) {
-    if (!isCFamily(decl) || !CLASS_KINDS.has(decl.kind)) continue;
-    const lines = linesOf(decl.filePath, context);
-    if (!lines) continue;
-    const head = lines.slice(decl.startLine - 1, decl.startLine - 1 + HEAD_LINES);
-    if (head.length === 0) continue;
-    head[0] = head[0]!.slice(decl.startColumn);
-    const text = head.join('\n');
-    const brace = text.indexOf('{');
-    // A forward declaration (`class Foo;`) has no base clause of its own.
-    if (brace < 0 || text.slice(0, brace).includes(';')) continue;
-    const colon = text.slice(0, brace).search(/(?<!:):(?!:)/);
-    if (colon < 0) continue;
-    for (const part of splitTopLevel(text.slice(colon + 1, brace))) {
-      const name = cppTypeName(part.replace(/\b(?:public|protected|private|virtual)\b/g, ' '));
-      if (!name) continue;
-      const base = classNamed(name.names, scopesFor(name, scopesWithin(parentScope(cls))), context);
-      if (base && base !== cls && !bases.includes(base)) bases.push(base);
-    }
+  let reading = BASES_READING.get(context);
+  if (!reading) BASES_READING.set(context, (reading = new Set()));
+  // A cycle back to a class being read reads no bases, and stores none.
+  if (!memo.has(cls) && reading.has(cls)) return [];
+  reading.add(cls);
+  try {
+    return memoized(context, memo, cls, () => {
+      const bases: string[] = [];
+      for (const decl of context.getNodesByQualifiedName(cls)) {
+        if (!isCFamily(decl) || !CLASS_KINDS.has(decl.kind)) continue;
+        const lines = linesOf(decl.filePath, context);
+        if (!lines) continue;
+        const head = lines.slice(decl.startLine - 1, decl.startLine - 1 + HEAD_LINES);
+        if (head.length === 0) continue;
+        head[0] = head[0]!.slice(decl.startColumn);
+        const text = head.join('\n');
+        const brace = text.indexOf('{');
+        // A forward declaration (`class Foo;`) has no base clause of its own.
+        if (brace < 0 || text.slice(0, brace).includes(';')) continue;
+        const colon = text.slice(0, brace).search(/(?<!:):(?!:)/);
+        if (colon < 0) continue;
+        for (const part of splitTopLevel(text.slice(colon + 1, brace))) {
+          const name = cppTypeName(part.replace(/\b(?:public|protected|private|virtual)\b/g, ' '));
+          if (!name) continue;
+          const base = classNamed(name.names, scopesFor(name, scopesWithin(parentScope(cls))), context);
+          if (base && base !== cls && !bases.includes(base)) bases.push(base);
+        }
+      }
+      return bases;
+    });
+  } finally {
+    reading.delete(cls);
   }
-  memo.set(cls, bases);
-  return bases;
 }
 
 /**

@@ -86,12 +86,8 @@ export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext
   const cache = cacheFor(context);
 
   const rootKey = `${ref.language}\0${ref.filePath}`;
-  let timeline = cache.roots.get(rootKey);
-  if (!timeline) {
-    timeline = walkTranslationUnit(ref.filePath, ref.language, context, cache);
-    if (cache.roots.size >= ROOT_TIMELINE_CAP) cache.roots.delete(cache.roots.keys().next().value!);
-    cache.roots.set(rootKey, timeline);
-  }
+  if (!cache.roots.has(rootKey) && cache.roots.size >= ROOT_TIMELINE_CAP) cache.roots.delete(cache.roots.keys().next().value!);
+  const timeline = memoized(context, cache.roots, rootKey, () => walkTranslationUnit(ref.filePath, ref.language, context, cache));
   if (ref.line >= timeline.cutoff) return false;
   const before = (timeline.events.get(ref.referenceName) ?? []).filter((e) => e.line <= ref.line);
   return before.length > 0 && before[before.length - 1]!.defined === true;
@@ -112,11 +108,24 @@ export function isCppMacroDefinedAt(
 ): boolean {
   const cache = cacheFor(context);
   const key = `${language}\0${file}\0${name}`;
-  let timeline = cache.watched.get(key);
-  if (!timeline) cache.watched.set(key, (timeline = walkTranslationUnit(file, language, context, cache, name)));
+  const timeline = memoized(context, cache.watched, key, () => walkTranslationUnit(file, language, context, cache, name));
   if (line >= timeline.cutoff) return false;
   const before = (timeline.events.get(name) ?? []).filter((e) => e.line <= line);
   return before.length > 0 && before[before.length - 1]!.defined === true;
+}
+
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
 }
 
 function cacheFor(context: ResolutionContext): Cache {
@@ -130,8 +139,10 @@ function cacheFor(context: ResolutionContext): Cache {
 
 /** Cache syntax, never conditional truth: an included file can change its flags. */
 function summarize(file: string, context: ResolutionContext, cache: Cache): FileEvent[] {
-  const cached = cache.summaries.get(file);
-  if (cached) return cached;
+  return memoized(context, cache.summaries, file, () => summarizeUncached(file, context));
+}
+
+function summarizeUncached(file: string, context: ResolutionContext): FileEvent[] {
   const events: FileEvent[] = [];
   const lines = directiveLines(context.readFile(file) ?? '');
   for (let i = 0; i < lines.length; i++) {
@@ -153,7 +164,6 @@ function summarize(file: string, context: ResolutionContext, cache: Cache): File
     if (include) events.push({ kind: 'include', quote: include[1]!, spec: include[2]!, line: i + 1 });
     if (/^\s*#\s*pragma\s+once\b/.test(text)) events.push({ kind: 'once', line: i + 1 });
   }
-  cache.summaries.set(file, events);
   return events;
 }
 
@@ -254,31 +264,49 @@ function resolveInclude(
   cache: Cache
 ): string | null {
   const key = `${language}\0${file}\0${quote}${spec}`;
-  const cached = cache.includes.get(key);
-  if (cached !== undefined) return cached;
+  return memoized(context, cache.includes, key, () => resolveIncludeUncached(file, quote, spec, language, context, cache));
+}
+
+function resolveIncludeUncached(
+  file: string,
+  quote: string,
+  spec: string,
+  language: UnresolvedRef['language'],
+  context: ResolutionContext,
+  cache: Cache
+): string | null {
   const local = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec.replace(/\\/g, '/')));
   let target =
     quote === '"' && !local.startsWith('../') && !path.posix.isAbsolute(local) && context.fileExists(local)
       ? local
       : resolveImportPath(spec, file, language, context);
   if (!target) {
-    if (!cache.byBasename) {
-      cache.byBasename = new Map();
-      for (const f of context.getAllFiles()) {
-        const base = f.slice(f.lastIndexOf('/') + 1);
-        const list = cache.byBasename.get(base);
-        if (list) list.push(f);
-        else cache.byBasename.set(base, [f]);
-      }
-    }
     const normalized = spec.replace(/\\/g, '/');
-    const matches = (cache.byBasename.get(normalized.slice(normalized.lastIndexOf('/') + 1)) ?? []).filter(
+    const matches = (filesByBasename(context, cache).get(normalized.slice(normalized.lastIndexOf('/') + 1)) ?? []).filter(
       (f) => f === normalized || f.endsWith('/' + normalized)
     );
     if (matches.length === 1) target = matches[0]!;
   }
-  cache.includes.set(key, target);
   return target;
+}
+
+/** Indexed files by basename: one value per context, held by the Cache record under a fixed key (ruling 190). */
+function filesByBasename(context: ResolutionContext, cache: Cache): Map<string, string[]> {
+  if (cache.byBasename) {
+    context.replayDependencyMemo?.(cache, 'byBasename');
+    return cache.byBasename;
+  }
+  const build = (): Map<string, string[]> => {
+    const byBasename = new Map<string, string[]>();
+    for (const f of context.getAllFiles()) {
+      const base = f.slice(f.lastIndexOf('/') + 1);
+      const list = byBasename.get(base);
+      if (list) list.push(f);
+      else byBasename.set(base, [f]);
+    }
+    return byBasename;
+  };
+  return (cache.byBasename = context.captureDependencyMemo ? context.captureDependencyMemo(cache, 'byBasename', build) : build());
 }
 
 function walkTranslationUnit(

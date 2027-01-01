@@ -250,12 +250,29 @@ function inVueTable(node: Node): boolean {
 }
 
 const tables = new WeakMap<ResolutionContext, VueRouteTable>();
+/**
+ * Memo key of a table: each reader that uses it posts what building it read
+ * (ruling 190), the config files' source included, so a renamed route reaches
+ * a later `router.push({ name })` that only hit the table.
+ */
+const VUE_TABLE_MEMO = 'vue-route-table';
 
 export function vueRouteTable(context: ResolutionContext): VueRouteTable {
   const all = context.getNodesByKind('route');
   const cached = tables.get(context);
-  if (cached && cached.source === all) return cached;
+  if (cached && cached.source === all) {
+    context.replayDependencyMemo?.(cached, VUE_TABLE_MEMO);
+    return cached;
+  }
   const byRoot = new Map<string, VueAppRoutes>();
+  const table: VueRouteTable = { source: all, byRoot };
+  if (context.captureDependencyMemo) context.captureDependencyMemo(table, VUE_TABLE_MEMO, () => fillVueRouteTable(byRoot, all, context));
+  else fillVueRouteTable(byRoot, all, context);
+  tables.set(context, table);
+  return table;
+}
+
+function fillVueRouteTable(byRoot: Map<string, VueAppRoutes>, all: readonly Node[], context: ResolutionContext): void {
   const configFiles = new Map<string, { root: string; nodes: Node[] }>();
   const tableAt = (root: string): VueAppRoutes => {
     let t = byRoot.get(root);
@@ -285,9 +302,6 @@ export function vueRouteTable(context: ResolutionContext): VueRouteTable {
       if (node && !byName.has(entry.name)) byName.set(entry.name, node);
     }
   }
-  const table: VueRouteTable = { source: all, byRoot };
-  tables.set(context, table);
-  return table;
 }
 
 // =============================================================================

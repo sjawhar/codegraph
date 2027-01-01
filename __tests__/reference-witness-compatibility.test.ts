@@ -375,9 +375,9 @@ it('scans ambient declarations once while preserving each occurrence’s depende
   const resolver = new ReferenceResolver(root, new QueryBuilder(base));
   const context = resolver.getResolutionContext();
   let scans = 0;
-  context.getAllFiles = () => {
+  context.getDeclarationFiles = () => {
     scans++;
-    return [declaration, ref.filePath];
+    return [declaration];
   };
   const observed = observeResolutionContext(context, dependencies);
   for (const producer of [1, 2]) {
