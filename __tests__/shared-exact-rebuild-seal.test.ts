@@ -42,9 +42,6 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
   '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'b3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
-  // Review finding 9: the seed publishes every post-extract partition of its full evaluation (b2 fixes it).
-  '4.3 exact rebuild publishes only post-extract partitions that differ from the base: a mount prefix (FastAPI)': { pr: 'b2',
-    reason: /^the exact rebuild publishes post-extract partitions equal to the base's: \{"equalToBase":\["[^\n]*\],"missing":\[\]\}/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

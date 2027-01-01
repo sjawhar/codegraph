@@ -3,7 +3,7 @@ import type { UnresolvedReference } from '../types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 import { REFERENCE_FIELDS } from './replay-references';
-import { seekDerivedPartitions } from './resolution-dependencies';
+import { seekDerivedPartitions, seekDerivedReadsByPartition } from './resolution-dependencies';
 
 /**
  * Repair plan D2, seal family 3: the exact replay seed's post-extract receipts.
@@ -87,4 +87,29 @@ export function withRetiredBasePartitions(db: SqliteDatabase,
     }
   }
   return [...updates, ...retired];
+}
+
+/**
+ * Review finding 9: the partitions of `updates` whose reads differ from the base's.
+ * A reader of the overlay reads the base's partition where the overlay replaces
+ * none (`priorDerivedReads`), so a partition equal to the base's needs no overlay copy.
+ */
+export function changedFromBasePartitions(db: SqliteDatabase,
+  updates: readonly DerivedPartitionUpdate[]): DerivedPartitionUpdate[] {
+  return updates.filter(update => !equalsBasePartition(db, update));
+}
+
+/** Reads equal as the postings store them: one row per lookup, a miss if any read of it missed. */
+function equalsBasePartition(db: SqliteDatabase, { boundary, pass, partition, reads }: DerivedPartitionUpdate): boolean {
+  const own = new Map<string, boolean>();
+  for (const { lookupKind, lookupKey, empty } of reads) {
+    const lookup = JSON.stringify([lookupKind, lookupKey]);
+    own.set(lookup, own.get(lookup) === true || empty);
+  }
+  let count = 0;
+  for (const { lookupKind, lookupKey, empty } of seekDerivedReadsByPartition(db, 'base', boundary, pass, partition)) {
+    if (own.get(JSON.stringify([lookupKind, lookupKey])) !== empty) return false;
+    count++;
+  }
+  return count === own.size;
 }
