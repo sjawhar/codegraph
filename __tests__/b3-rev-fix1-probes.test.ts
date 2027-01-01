@@ -165,6 +165,27 @@ test.runIf(process.platform === 'linux').each<Arm>([
     next: {}, nextRemoves: ['src/App.vue'],
   },
   {
+    arm: 'a resolver-only framework (Vue macro, decoy)', frameworksChange: true, probe: 'src/comp.ts',
+    files: { 'src/comp.ts': 'export function setup() {\n  return defineProps();\n}\n', 'src/lib/macros.ts': 'export function defineProps(): number { return 1; }\n', 'src/other.ts': 'export function other(): number { return 1; }\n' },
+    keyed: { 'src/other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'src/App.vue': '<template>\n  <div></div>\n</template>\n' },
+    next: {}, nextRemoves: ['src/App.vue'],
+  },
+  {
+    arm: 'a resolver-only framework (Vue macro, imported decoy)', frameworksChange: true, probe: 'src/comp.ts',
+    files: { 'src/comp.ts': "import { defineProps } from './lib/macros';\nexport function setup() {\n  return defineProps();\n}\n", 'src/lib/macros.ts': 'export function defineProps(): number { return 1; }\n', 'src/other.ts': 'export function other(): number { return 1; }\n' },
+    keyed: { 'src/other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'src/App.vue': '<template>\n  <div></div>\n</template>\n' },
+    next: {}, nextRemoves: ['src/App.vue'],
+  },
+  {
+    arm: 'a resolver-only framework (Vue auto-import, decoy)', frameworksChange: true, probe: 'src/comp.ts',
+    files: { 'src/comp.ts': 'export function setup() {\n  return useState();\n}\n', 'src/lib/state.ts': 'export function useState(): number { return 1; }\n', 'src/other.ts': 'export function other(): number { return 1; }\n' },
+    keyed: { 'src/other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'src/App.vue': '<template>\n  <div></div>\n</template>\n' },
+    next: {}, nextRemoves: ['src/App.vue'],
+  },
+  {
     // fwseal concern 2: a resolver-only framework (swiftui has no extract, so frameworkChangeFiles
     // re-extracts nothing). Its detection reads an indexed source (`import SwiftUI` in a .swift file).
     // Two classes are named Article; swiftui's resolve prefers the one under /Models/. The rebuilt edit
