@@ -35,6 +35,7 @@ import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import type { SynthesisWork } from '../src/shared/replay-facts';
 import { seekDerivedReadsByPartition } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
@@ -190,12 +191,14 @@ async function expectKeyedParity(label: string, change: Files, midRowUnchanged: 
 
       writeFiles(root, change);
       const routes: Route[] = [];
+      const synthesisWork: (SynthesisWork | undefined)[] = [];
       const replayOverlay = replay.replayOverlay;
       const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
         const result = await replayOverlay({ ...options, measureReplayWork: true });
         const work = result.replayWork as typeof result.replayWork & { dependencyExecution?: Route };
         console.log(`C3_H1_EXECUTION ${JSON.stringify({ label, execution: work.dependencyExecution ?? null })}`);
         routes.push({ route: work.dependencyExecution?.route, reason: work.dependencyExecution?.reason });
+        synthesisWork.push(result.replayWork.synthesis);
         return result;
       });
       let refused: string | undefined;
@@ -223,6 +226,12 @@ async function expectKeyedParity(label: string, change: Files, midRowUnchanged: 
       if (refused !== undefined || !keyed || parity !== 'equal') {
         throw new Error(`${label} not keyed with parity: routes ${JSON.stringify(routes)}; refused ${refused ?? 'no'}; ` +
           `parity ${parity}; published emitter edges ${JSON.stringify(publishedEdges)}`);
+      }
+      // Counters (design section 4): the emitter re-ran the channel the edit met, in one call.
+      const emitterWork = synthesisWork[0]?.passes[EMITTER_PASS];
+      if (!emitterWork?.active || emitterWork.evaluatorCalls !== 1 || !emitterWork.partitionsEvaluated.includes(EVENT) ||
+          JSON.stringify(emitterWork.partitionsSelected) !== JSON.stringify(emitterWork.partitionsEvaluated)) {
+        throw new Error(`${label} emitter work: ${JSON.stringify(emitterWork ?? null)}`);
       }
     } finally {
       target.close();

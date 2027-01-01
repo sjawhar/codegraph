@@ -568,6 +568,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               };
             },
           });
+          work.synthesis = result.work.synthesis;
           requirePatch(!result.unscopedPasses.length, `unproved-synthesis-passes: ${result.unscopedPasses.join(', ')}`);
           requirePatch(!result.globalPasses.length, `global-synthesis-reads: ${result.globalPasses.join(', ')}`);
           const membership = await planScopedSynthesisMembership({
