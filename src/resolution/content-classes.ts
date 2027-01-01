@@ -29,6 +29,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { isDeclarationFile } from './ambient-modules';
 import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
+import { angularElementSelectors } from './frameworks/angular-component-text';
 import type { ResolutionContext } from './types';
 
 export interface ContentClass {
@@ -232,6 +233,9 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
   },
 ];
 
+/** The family of the TypeScript files whose Angular components declare an element selector, one class per selector. */
+export const ANGULAR_SELECTOR_FAMILY = 'angular-selector';
+
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [
   {
     // c-feature-variants isDefinedIn: the C and C++ files (its C_FAMILY_FILE) that `#define` a flag.
@@ -240,6 +244,14 @@ export const CONTENT_FAMILIES: readonly ContentFamily[] = [
     ignoreCase: true,
     needles: ['define'],
     keysOf: cDefinedNames,
+  },
+  {
+    // angular-template-synthesizer componentsWithSelector: the files that declare a component's element
+    // selector, by the parser the pass reads the selectors with (angularElementSelectors).
+    id: ANGULAR_SELECTOR_FAMILY,
+    extensions: ['.ts', '.cts', '.mts'],
+    needles: ['@Component'],
+    keysOf: angularElementSelectors,
   },
 ];
 

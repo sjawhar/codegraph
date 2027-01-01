@@ -178,10 +178,6 @@ export async function planScopedJsxSynthesis(
   }
 
   if (existing.length) await evaluate(input.context, onYield, { files: existing, oversize, active: input.jsxActive, capture(partition) {
-    if (!oversize.has(partition.partition) &&
-      partition.reads.some(read => read.lookupKind === 'source' && read.lookupKey === partition.partition && read.empty)) {
-      throw new Error(`Cannot read indexed JSX source ${partition.partition}`);
-    }
     if (!result.globalPasses.length && partition.reads.some(read =>
       read.lookupKind === 'project-package-inventory' || read.lookupKind === 'workspace-manifest-inventory')) {
       result.globalPasses.push(pass);

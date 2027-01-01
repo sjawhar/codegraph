@@ -49,67 +49,178 @@ const LINK_TAG = /<(Link|NextLink|a)\b([^>]*?)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)
 /** Links a single component may carry before it is a navigation menu, not a decision. */
 const MAX_LINKS_PER_COMPONENT = 24;
 
-export async function nextLinkEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+/** The `SYNTH_PASSES` name of {@link nextLinkEdges}. */
+export const NEXT_LINK_PASS = 'nextLinkEdges';
+/** The `SYNTH_PASSES` name of {@link nextProxyEdges}. */
+export const NEXT_PROXY_PASS = 'nextProxyEdges';
+
+/** A file nextLinkEdges scans: JS, TS or MDX, and not a test. */
+function nextLinkScanned(file: string): boolean {
+  return JSX_FILE.test(file) && !isTestPath(file);
+}
+
+/**
+ * The files nextLinkEdges reads, in path order: each file it scans whose text
+ * names an `href`. No other file and no route decides whether a file is in the
+ * list, so a file joins or leaves it only by its own edit.
+ */
+export async function nextLinkFiles(ctx: ResolutionContext, onYield: MaybeYield): Promise<string[]> {
+  const files: string[] = [];
+  let scanned = 0;
+  for (const file of ctx.getAllFiles()) {
+    if (!nextLinkScanned(file)) continue;
+    if ((++scanned & 63) === 0) await onYield();
+    if (ctx.readFile(file)?.includes('href')) files.push(file);
+  }
+  return files;
+}
+
+/** Those of `files` that are in {@link nextLinkFiles} now. */
+export function nextLinkFilesAmong(ctx: ResolutionContext, files: Iterable<string>): string[] {
+  return [...files].filter((file) => nextLinkScanned(file) && ctx.isIndexedFile?.(file) !== false && ctx.readFile(file)?.includes('href'));
+}
+
+/**
+ * One file's `<Link href>` and `<a href>` edges. A link's component is in the
+ * file, so no other file's links change them, and the full pass is this
+ * function over every file of {@link nextLinkFiles}.
+ */
+export function nextLinkFileEdges(ctx: ResolutionContext, file: string): Edge[] {
+  if (!nextLinkScanned(file) || ctx.isIndexedFile?.(file) === false) return [];
+  const source = ctx.readFile(file);
+  if (!source || !source.includes('href')) return [];
   const table = nextRouteTable(ctx);
-  if (table.exact.size === 0) return [];
+  if (table.exact.size === 0 || !table.roots.some((root) => file.startsWith(root))) return [];
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const perComponent = new Map<string, number>();
-  let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
-    if (!JSX_FILE.test(file) || isTestPath(file)) continue;
-    if (!table.roots.some((root) => file.startsWith(root))) continue;
-    if ((++scanned & 63) === 0) await onYield();
-    const source = ctx.readFile(file);
-    if (!source || !source.includes('href')) continue;
-    const safe = stripCommentsForRegex(source, 'typescript');
-    const nodes = ctx.getNodesInFile(file);
-    const lineOf = makeLineAt(safe, 1);
-    LINK_TAG.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = LINK_TAG.exec(safe)) !== null) {
-      const tag = m[1]!;
-      let literal: string | null = m[3] ?? m[4] ?? null;
-      if (literal === null) {
-        // `href={…}`: a string, a template, or an object with a literal pathname.
-        const at = m.index + m[0].length;
-        const ch = safe[at];
-        if (ch === '"' || ch === "'" || ch === '`') literal = readStringAt(safe, at);
-        else if (ch === '{') {
-          const key = /\bpathname\s*:\s*/y;
-          key.lastIndex = at;
-          const close = safe.indexOf('}', at);
-          const head = key.exec(safe.slice(0, close < 0 ? undefined : close).slice(at));
-          if (head) literal = readStringAt(safe, at + head.index + head[0].length);
-        }
-      }
-      if (literal === null) continue;
-      // An external `<a href>` is a link out of the site, not a transition.
-      if (tag === 'a' && !literal.startsWith('/')) continue;
-      const href = toHref(literal);
-      if (!href) continue;
-      const line = lineOf(m.index);
-      const component = enclosingFn(nodes, line);
-      if (!component) continue;
-      // A destination written as a choice names one route per arm, and the
-      // user reaches every one of them — each is drawn.
-      for (const { node: page, href: arm } of destinationsForHref(href, table)) {
-        const key = `${component.id}>${page.id}`;
-        if (seen.has(key)) continue;
-        const count = (perComponent.get(component.id) ?? 0) + 1;
-        perComponent.set(component.id, count);
-        if (count > MAX_LINKS_PER_COMPONENT) continue;
-        seen.add(key);
-        edges.push({
-          source: component.id,
-          target: page.id,
-          kind: 'navigates',
-          line,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'next-link', href: arm.display, navMethod: tag === 'a' ? 'a' : 'link', registeredAt: `${file}:${line}` },
-        });
+  const safe = stripCommentsForRegex(source, 'typescript');
+  const nodes = ctx.getNodesInFile(file);
+  const lineOf = makeLineAt(safe, 1);
+  LINK_TAG.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LINK_TAG.exec(safe)) !== null) {
+    const tag = m[1]!;
+    let literal: string | null = m[3] ?? m[4] ?? null;
+    if (literal === null) {
+      // `href={…}`: a string, a template, or an object with a literal pathname.
+      const at = m.index + m[0].length;
+      const ch = safe[at];
+      if (ch === '"' || ch === "'" || ch === '`') literal = readStringAt(safe, at);
+      else if (ch === '{') {
+        const key = /\bpathname\s*:\s*/y;
+        key.lastIndex = at;
+        const close = safe.indexOf('}', at);
+        const head = key.exec(safe.slice(0, close < 0 ? undefined : close).slice(at));
+        if (head) literal = readStringAt(safe, at + head.index + head[0].length);
       }
     }
+    if (literal === null) continue;
+    // An external `<a href>` is a link out of the site, not a transition.
+    if (tag === 'a' && !literal.startsWith('/')) continue;
+    const href = toHref(literal);
+    if (!href) continue;
+    const line = lineOf(m.index);
+    const component = enclosingFn(nodes, line);
+    if (!component) continue;
+    // A destination written as a choice names one route per arm, and the
+    // user reaches every one of them — each is drawn.
+    for (const { node: page, href: arm } of destinationsForHref(href, table)) {
+      const key = `${component.id}>${page.id}`;
+      if (seen.has(key)) continue;
+      const count = (perComponent.get(component.id) ?? 0) + 1;
+      perComponent.set(component.id, count);
+      if (count > MAX_LINKS_PER_COMPONENT) continue;
+      seen.add(key);
+      edges.push({
+        source: component.id,
+        target: page.id,
+        kind: 'navigates',
+        line,
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'next-link', href: arm.display, navMethod: tag === 'a' ? 'a' : 'link', registeredAt: `${file}:${line}` },
+      });
+    }
+  }
+  return edges;
+}
+
+export async function nextLinkEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  if (nextRouteTable(ctx).exact.size === 0) return [];
+  const edges: Edge[] = [];
+  let read = 0;
+  for (const file of await nextLinkFiles(ctx, onYield)) {
+    if ((++read & 63) === 0) await onYield();
+    for (const edge of nextLinkFileEdges(ctx, file)) edges.push(edge);
+  }
+  return edges;
+}
+
+/** A route {@link nextProxyEdges} links: the app root it is served under, and its path. */
+function nextProxyRoute(route: Node): { root: string; path: string } | null {
+  if (route.kind !== 'route') return null;
+  const file = nextRouteForFile(route.filePath);
+  if (!file) return null;
+  // A page is named by its path, an endpoint by its method and path.
+  if (file.kind === 'page' ? route.name !== file.path : !route.name.endsWith(` ${file.path}`)) return null;
+  return { root: file.root, path: file.path };
+}
+
+/** The app roots {@link nextProxyEdges} links, in the order of each root's first route. */
+export function nextProxyRoots(ctx: ResolutionContext): string[] {
+  const roots = new Set<string>();
+  for (const route of ctx.getNodesByKind('route')) {
+    const linked = nextProxyRoute(route);
+    if (linked) roots.add(linked.root);
+  }
+  return [...roots];
+}
+
+/** The app roots of the routes among `nodes` (a changed node's prior or next row). */
+export function nextProxyRootsOf(nodes: Iterable<Node>): string[] {
+  const roots = new Set<string>();
+  for (const node of nodes) {
+    const linked = nextProxyRoute(node);
+    if (linked) roots.add(linked.root);
+  }
+  return [...roots];
+}
+
+/**
+ * One app's proxy edges: each of its routes the proxy runs before. `detected`
+ * is whether the project uses Next (`nextjsResolver.detect`), which the caller
+ * reads once for every app. No other app's routes or proxy change them, so the
+ * full pass is this function over every root of {@link nextProxyRoots}.
+ */
+export function nextProxyAppEdges(ctx: ResolutionContext, root: string, detected: boolean): Edge[] {
+  const routes: { route: Node; path: string }[] = [];
+  for (const route of ctx.getNodesByKind('route')) {
+    const linked = nextProxyRoute(route);
+    if (linked?.root === root) routes.push({ route, path: linked.path });
+  }
+  if (routes.length === 0 || !detected) return [];
+  const proxy = nextProxyFor(ctx, nextProxyDir(root, routes.map((r) => r.route.filePath)), root);
+  if (!proxy) return [];
+  const edges: Edge[] = [];
+  const safe = stripCommentsForRegex(ctx.readFile(proxy.file) ?? '', 'typescript');
+  const matcher = readProxyMatcher(safe);
+  const entries = matcher === 'all' ? null : matcher.map((m) => ({ ...m, regex: compileMatcher(m.source) }));
+  const lineOf = makeLineAt(safe, 1);
+  for (const { route, path } of routes) {
+    const hit = entries?.find((e) => e.regex !== null && matcherCovers(e.regex, path, route.filePath));
+    if (entries && !hit) continue;
+    edges.push({
+      source: route.id,
+      target: proxy.entry.id,
+      kind: 'calls',
+      line: route.startLine,
+      provenance: 'heuristic',
+      metadata: {
+        synthesizedBy: 'next-proxy',
+        ...(hit ? { matcher: hit.source } : {}),
+        registeredAt: `${proxy.file}:${hit ? lineOf(hit.index) : proxy.entry.startLine}`,
+      },
+    });
   }
   return edges;
 }
@@ -123,43 +234,12 @@ export async function nextLinkEdges(ctx: ResolutionContext, onYield: MaybeYield)
  * written.
  */
 export async function nextProxyEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  const apps = new Map<string, { route: Node; path: string }[]>();
-  for (const route of ctx.getNodesByKind('route')) {
-    const file = nextRouteForFile(route.filePath);
-    if (!file) continue;
-    // A page is named by its path, an endpoint by its method and path.
-    if (file.kind === 'page' ? route.name !== file.path : !route.name.endsWith(` ${file.path}`)) continue;
-    const list = apps.get(file.root) ?? [];
-    list.push({ route, path: file.path });
-    apps.set(file.root, list);
-  }
-  if (apps.size === 0 || !nextjsResolver.detect(ctx)) return [];
-
+  const roots = nextProxyRoots(ctx);
+  if (roots.length === 0 || !nextjsResolver.detect(ctx)) return [];
   const edges: Edge[] = [];
-  for (const [root, routes] of apps) {
+  for (const root of roots) {
     await onYield();
-    const proxy = nextProxyFor(ctx, nextProxyDir(root, routes.map((r) => r.route.filePath)), root);
-    if (!proxy) continue;
-    const safe = stripCommentsForRegex(ctx.readFile(proxy.file) ?? '', 'typescript');
-    const matcher = readProxyMatcher(safe);
-    const entries = matcher === 'all' ? null : matcher.map((m) => ({ ...m, regex: compileMatcher(m.source) }));
-    const lineOf = makeLineAt(safe, 1);
-    for (const { route, path } of routes) {
-      const hit = entries?.find((e) => e.regex !== null && matcherCovers(e.regex, path, route.filePath));
-      if (entries && !hit) continue;
-      edges.push({
-        source: route.id,
-        target: proxy.entry.id,
-        kind: 'calls',
-        line: route.startLine,
-        provenance: 'heuristic',
-        metadata: {
-          synthesizedBy: 'next-proxy',
-          ...(hit ? { matcher: hit.source } : {}),
-          registeredAt: `${proxy.file}:${hit ? lineOf(hit.index) : proxy.entry.startLine}`,
-        },
-      });
-    }
+    for (const edge of nextProxyAppEdges(ctx, root, true)) edges.push(edge);
   }
   return edges;
 }

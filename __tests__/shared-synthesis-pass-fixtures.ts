@@ -298,6 +298,7 @@ export const C3_PASS_FIXTURES: Record<string, PassFixture> = {
     },
     edge: { source: 'resolvePostLoginRoute', target: '/welcome', kind: 'navigates', synthesizedBy: 'expo-router-return' },
     meetingEdit: { 'src/services/post-login.ts': "export const resolvePostLoginRoute = async () => {\n  return (await seen()) ? '/' : '/'\n}\nasync function seen() { return true }\n" },
+    meetingPartitions: ['src/services/login.ts'],
   },
   // nextjs.test.ts: a <Link href> navigates from the component that renders it.
   nextLinkEdges: {
@@ -310,6 +311,7 @@ export const C3_PASS_FIXTURES: Record<string, PassFixture> = {
     },
     edge: { source: 'Home', target: '/users', kind: 'navigates', synthesizedBy: 'next-link' },
     meetingEdit: { 'app/page.tsx': "import Link from 'next/link'\nexport default function Home() {\n  return <Link href=\"/login\">Log in</Link>\n}\n" },
+    meetingPartitions: ['app/page.tsx'],
   },
   // nextjs-proxy.test.ts: each route a proxy's config.matcher accepts calls the proxy first.
   nextProxyEdges: {
@@ -321,6 +323,7 @@ export const C3_PASS_FIXTURES: Record<string, PassFixture> = {
     },
     edge: { source: '/dashboard', target: 'proxy', kind: 'calls', synthesizedBy: 'next-proxy' },
     meetingEdit: { 'proxy.ts': "export function proxy(request) {\n  return undefined\n}\n\nexport const config = {\n  matcher: ['/'],\n}\n" },
+    meetingPartitions: ['app:'],
   },
   // shared-react-router-synthesis.test.ts: a <Link to> navigates onto the <Route path> it names.
   reactRouterLinkEdges: {
@@ -342,6 +345,7 @@ export const C3_PASS_FIXTURES: Record<string, PassFixture> = {
     },
     edge: { source: 'IndexComponent', target: '/login', kind: 'navigates', synthesizedBy: 'tanstack-link' },
     meetingEdit: { 'src/routes/index.tsx': "import { createFileRoute, Link } from '@tanstack/react-router'\nexport const Route = createFileRoute('/')({ component: IndexComponent })\nfunction IndexComponent() {\n  return <Link to=\"/about\">About</Link>\n}\n" },
+    meetingPartitions: ['src/routes/index.tsx'],
   },
   // vue-router.test.ts: a <RouterLink to> onto the Vue route it names (in a JSX component, so no Vue file gates a c4 pass).
   vueRouterLinkEdges: {
@@ -354,6 +358,7 @@ export const C3_PASS_FIXTURES: Record<string, PassFixture> = {
     },
     edge: { source: 'Home', target: '/login', kind: 'navigates', synthesizedBy: 'vue-router-link' },
     meetingEdit: { 'src/views/Home.jsx': 'export default function Home() {\n  return <RouterLink to="/about">About</RouterLink>\n}\n' },
+    meetingPartitions: ['src/views/Home.jsx'],
   },
   // angular-router.test.ts: a component's template renders the child component its selector names.
   angularTemplateEdges: {
@@ -365,5 +370,6 @@ export const C3_PASS_FIXTURES: Record<string, PassFixture> = {
     },
     edge: { source: 'HomeComponent', target: 'CardComponent', synthesizedBy: 'angular-template' },
     meetingEdit: { 'src/app/home.component.ts': "import { Component } from '@angular/core';\n@Component({ selector: 'app-home', template: '<app-panel></app-panel>' })\nexport class HomeComponent {}\n" },
+    meetingPartitions: ['src/app/home.component.ts'],
   },
 };

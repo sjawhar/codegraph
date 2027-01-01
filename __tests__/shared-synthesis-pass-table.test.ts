@@ -77,7 +77,7 @@ type RowKind = keyof typeof ROWS;
 //   already captured (arm (i) only for reactRouterLinkEdges) turned green with
 //   ReplayWork.synthesis.passes (C3Activity, Job c3-act-table-1).
 /** c3 passes with no partitioner at this head: every sync refuses them by name. */
-const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'ginEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'celeryEdges', 'goframeEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'tanstackLinkEdges', 'angularTemplateEdges'];
+const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'ginEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'celeryEdges', 'goframeEdges'];
 
 const EXPECTED_RED: ExpectedRedTable = {
   ...c3Entries(),
@@ -101,8 +101,12 @@ function c3Entries(): ExpectedRedTable {
     // A scoped writer keeps its base reads and arm (i), but the meeting edit (a new
     // <Link to>) asks for the pass's proof, which has no partitioner yet.
     [ROWS.armII('reactRouterLinkEdges')]: refusedII,
-    // No partitioner: the meeting edit fails in derived-edge synthesis before the refusal.
-    [ROWS.armII('vueRouterLinkEdges')]: c3(/^failed-derived-edge-synthesis; arm \(ii\) routes /),
+    // The meeting edit (the helper's file) refuses with unselected-incident-edge although the call site's
+    // partition is met: not yet diagnosed (C3PartG1, Jobs c3-g1-greena1 and c3-g1-green4).
+    [ROWS.armII('expoRouterReturnEdges')]: c3(/^unselected-incident-edge; arm \(ii\) routes /),
+    // With the JSX settler fixed, the meeting edit of Home.jsx refuses with unselected-incident-edge, as
+    // expoRouterReturnEdges does: not yet diagnosed (C3PartG1, Jobs c3-g1-jsx1 and c3-g1-jsx2).
+    [ROWS.armII('vueRouterLinkEdges')]: c3(/^unselected-incident-edge; arm \(ii\) routes /),
   };
 }
 

@@ -46,63 +46,110 @@ const HAS_LINK_TAG = /<(?:Link|Navigate)\b/;
 /** Links a single component may carry before it is a navigation menu, not a decision. */
 const MAX_LINKS_PER_COMPONENT = 24;
 
-export async function tanstackLinkEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+/** The `SYNTH_PASSES` name of {@link tanstackLinkEdges}. */
+export const TANSTACK_LINK_PASS = 'tanstackLinkEdges';
+
+/** A file tanstackLinkEdges scans: JS or TS, and not a test. */
+function tanstackLinkScanned(file: string): boolean {
+  return JSX_FILE.test(file) && !isTestPath(file);
+}
+
+/**
+ * The files tanstackLinkEdges reads, in path order: each file it scans
+ * whose text holds a `<Link` or `<Navigate` tag. No other file and no route
+ * decides whether a file is in the list, so a file joins or leaves it only by
+ * its own edit.
+ */
+export async function tanstackLinkFiles(ctx: ResolutionContext, onYield: MaybeYield): Promise<string[]> {
+  const files: string[] = [];
+  let scanned = 0;
+  for (const file of ctx.getAllFiles()) {
+    if (!tanstackLinkScanned(file)) continue;
+    if ((++scanned & 63) === 0) await onYield();
+    const source = ctx.readFile(file);
+    if (source && HAS_LINK_TAG.test(source)) files.push(file);
+  }
+  return files;
+}
+
+/** Those of `files` that are in {@link tanstackLinkFiles} now. */
+export function tanstackLinkFilesAmong(ctx: ResolutionContext, files: Iterable<string>): string[] {
+  return [...files].filter((file) => {
+    if (!tanstackLinkScanned(file) || ctx.isIndexedFile?.(file) === false) return false;
+    const source = ctx.readFile(file);
+    return !!source && HAS_LINK_TAG.test(source);
+  });
+}
+
+/**
+ * One file's link edges. A link's component is in the file, so no other file's
+ * links change them, and the full pass is this function over every file of
+ * {@link tanstackLinkFiles}.
+ */
+export function tanstackLinkFileEdges(ctx: ResolutionContext, file: string): Edge[] {
+  if (!tanstackLinkScanned(file) || ctx.isIndexedFile?.(file) === false) return [];
+  const source = ctx.readFile(file);
+  if (!source || !HAS_LINK_TAG.test(source)) return [];
   const table = tanstackTable(ctx);
   if (table.byRoot.size === 0) return [];
+  const routes = routesForFile(table, file);
+  if (!routes || routes.exact.size === 0) return [];
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const perComponent = new Map<string, number>();
-  let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
-    if (!JSX_FILE.test(file) || isTestPath(file)) continue;
-    const routes = routesForFile(table, file);
-    if (!routes || routes.exact.size === 0) continue;
-    if ((++scanned & 63) === 0) await onYield();
-    const source = ctx.readFile(file);
-    if (!source || !HAS_LINK_TAG.test(source)) continue;
-    const safe = stripCommentsForRegex(source, 'typescript');
-    const nodes = ctx.getNodesInFile(file);
-    const lineOf = makeLineAt(safe, 1);
-    LINK_TAG.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = LINK_TAG.exec(safe)) !== null) {
-      let literal: string | null = m[3] ?? m[4] ?? null;
-      if (literal === null) {
-        // `to={…}`: a string or a template.
-        const at = m.index + m[0].length;
-        const ch = safe[at];
-        if (ch === '"' || ch === "'" || ch === '`') literal = readStringAt(safe, at);
-      }
-      if (literal === null) continue;
-      const href = tanstackDestination(JSON.stringify(literal));
-      if (!href) continue;
-      const line = lineOf(m.index);
-      const component = enclosingFn(nodes, line);
-      if (!component) continue;
-      // A destination written as a choice names one route per arm, and the
-      // user reaches every one of them — each is drawn.
-      for (const { node: route, href: arm } of destinationsForHref(href, routes)) {
-        const key = `${component.id}>${route.id}`;
-        if (seen.has(key)) continue;
-        const count = (perComponent.get(component.id) ?? 0) + 1;
-        perComponent.set(component.id, count);
-        if (count > MAX_LINKS_PER_COMPONENT) continue;
-        seen.add(key);
-        edges.push({
-          source: component.id,
-          target: route.id,
-          kind: 'navigates',
-          line,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'tanstack-link',
-            href: arm.display,
-            navMethod: m[1] === 'Navigate' ? 'navigate' : 'link',
-            registeredAt: `${file}:${line}`,
-          },
-        });
-      }
+  const safe = stripCommentsForRegex(source, 'typescript');
+  const nodes = ctx.getNodesInFile(file);
+  const lineOf = makeLineAt(safe, 1);
+  LINK_TAG.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LINK_TAG.exec(safe)) !== null) {
+    let literal: string | null = m[3] ?? m[4] ?? null;
+    if (literal === null) {
+      // `to={…}`: a string or a template.
+      const at = m.index + m[0].length;
+      const ch = safe[at];
+      if (ch === '"' || ch === "'" || ch === '`') literal = readStringAt(safe, at);
     }
+    if (literal === null) continue;
+    const href = tanstackDestination(JSON.stringify(literal));
+    if (!href) continue;
+    const line = lineOf(m.index);
+    const component = enclosingFn(nodes, line);
+    if (!component) continue;
+    // A destination written as a choice names one route per arm, and the
+    // user reaches every one of them — each is drawn.
+    for (const { node: route, href: arm } of destinationsForHref(href, routes)) {
+      const key = `${component.id}>${route.id}`;
+      if (seen.has(key)) continue;
+      const count = (perComponent.get(component.id) ?? 0) + 1;
+      perComponent.set(component.id, count);
+      if (count > MAX_LINKS_PER_COMPONENT) continue;
+      seen.add(key);
+      edges.push({
+        source: component.id,
+        target: route.id,
+        kind: 'navigates',
+        line,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'tanstack-link',
+          href: arm.display,
+          navMethod: m[1] === 'Navigate' ? 'navigate' : 'link',
+          registeredAt: `${file}:${line}`,
+        },
+      });
+    }
+  }
+  return edges;
+}
+
+export async function tanstackLinkEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  if (tanstackTable(ctx).byRoot.size === 0) return [];
+  const edges: Edge[] = [];
+  let read = 0;
+  for (const file of await tanstackLinkFiles(ctx, onYield)) {
+    if ((++read & 63) === 0) await onYield();
+    for (const edge of tanstackLinkFileEdges(ctx, file)) edges.push(edge);
   }
   return edges;
 }
