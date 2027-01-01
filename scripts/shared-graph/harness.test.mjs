@@ -629,6 +629,24 @@ test('c-r3 checks the fresh control\'s write bound against its database on every
   allocationContext(t, { meter: false }).run();
 });
 
+test('c-r1 allocation self-control measures the fresh control against the 100-difference limit', t => {
+  const full = controlBytes => {
+    const context = allocationContext(t, { fixture: 'full' });
+    context.sizes[context.database] = 400 * MiB;
+    context.sizes[context.control] = controlBytes;
+    return context;
+  };
+  // A control directory read as 10 MiB against a 400 MiB base is over the
+  // 8 MiB limit but inside the 20 MiB limit at 100 differences: a partial
+  // reading of a fresh full index.
+  assert.throws(full(10 * MiB).run,
+    /Expected CheckFailure ALLOCATION_BUDGET from acceptance\.allocation-budget; nothing was thrown/);
+  // A control directory above both limits lets the check go on to the edited fixtures.
+  const { run, events } = full(30 * MiB);
+  assert.throws(run, /UNKNOWN: fewer than 100 editable indexed source paths/);
+  assert(events.includes('stage high-fan-in-census'), JSON.stringify(events));
+});
+
 function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 0, blindIncomplete = false, meter = true } = {}) {
   const checkout = scratchDir(t, 'c-r3-flow-');
   const files = Array.from({ length: 100 }, (_, i) => `src/f${String(i).padStart(3, '0')}.ts`);

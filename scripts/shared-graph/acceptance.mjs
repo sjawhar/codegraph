@@ -166,8 +166,9 @@ export function checkAllocationAndParsing(ctx, base, zero) {
   assert(zeroInit.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
   if (fixture === 'full') {
     const controlBytes = allocated(join(checkout, planted.env.CODEGRAPH_DIR), planted);
+    // A fresh full index exceeds the limit even at 100 differences (5% of the base).
     expectCheckFailure(() => allocationBudget(controlBytes, size, 0), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
-    expectCheckFailure(() => allocationBudget(size, size, 100), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
+    expectCheckFailure(() => allocationBudget(controlBytes, size, 100), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
     if (!meter) console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
   }
   verifyAllocation(zeroStatus, 0, 'unchanged');
