@@ -412,6 +412,7 @@ class IsolateLedger {
  * A fake whose termination completes late, as a real worker's can: after
  * terminate() it keeps its isolate for `exitMs` (or until `finishExit()`, with
  * `null`), then fires `exit` and resolves terminate()'s promise, in that order.
+ * `finishExit(0)` without terminate() is a worker that ended by itself.
  * With `failTerminate` set, terminate() throws or returns a rejected promise
  * and the worker stays alive until `finishExit()`. With `silentStart` set, it
  * never reports its grammars loaded, as a worker whose start is wedged.
@@ -456,12 +457,12 @@ class SlowExitWorker implements ParsePoolWorker {
     if (this.exitMs !== null) setTimeout(() => this.finishExit(), this.exitMs);
     return this.stopping;
   }
-  finishExit(): void {
+  finishExit(code = 1): void { // a terminated worker exits with code 1
     if (this.exited) return;
     this.exited = true;
     this.ledger.exited(this);
-    this.exitCb?.(1); // a terminated worker exits with code 1
-    this.resolveStop?.(1);
+    this.exitCb?.(code);
+    this.resolveStop?.(code);
   }
 }
 
@@ -816,6 +817,24 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       starter.finishExit();
       expect(await Promise.all(['20.ts', '21.ts'].map((f) => outcome(pool.requestParse(task(f)))))).toEqual(['parsed 20', 'parsed 21']);
       expect(ledger.all).toHaveLength(workers + 1);
+      expect(ledger.peak).toBeLessThanOrEqual(size);
+      await pool.destroy();
+      expect([...ledger.live]).toEqual([]);
+    });
+
+    it.each([
+      { stalls: 'the first worker', stall: 0, files: ['7.ts'] },
+      { stalls: 'the replacement after a hard timeout', stall: 1, files: ['hang0.ts', '7.ts'] },
+    ])('replaces $stalls of a pool of 1 when it exits with code 0 before it has started', async ({ stall, files }) => {
+      const size = 1;
+      const { pool, ledger } = poolWithStalledStart(size, stall);
+      const outcomes = files.map((f) => outcome(pool.requestParse(task(f))));
+      for (let waited = 0; !ledger.all[stall] && waited < 3_000; waited += 5) await sleep(5);
+      // It ends by itself well before the startup cap, as a worker whose event loop emptied.
+      ledger.all[stall].finishExit(0);
+      const settled = await Promise.race([Promise.all(outcomes), sleep(3_000).then(() => null)]);
+      expect(settled).toEqual([...files.slice(0, -1).map(() => 'Error: Parse timed out after 30ms'), 'parsed 7']);
+      expect(ledger.all).toHaveLength(stall + 2);
       expect(ledger.peak).toBeLessThanOrEqual(size);
       await pool.destroy();
       expect([...ledger.live]).toEqual([]);
