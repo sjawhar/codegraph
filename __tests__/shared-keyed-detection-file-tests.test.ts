@@ -27,6 +27,7 @@ import { astroResolver } from '../src/resolution/frameworks/astro';
 import { codeigniterResolver } from '../src/resolution/frameworks/codeigniter';
 import { aspnetResolver } from '../src/resolution/frameworks/csharp';
 import { drupalResolver } from '../src/resolution/frameworks/drupal';
+import { expoModulesResolver } from '../src/resolution/frameworks/expo-modules';
 import { expoRouterResolver } from '../src/resolution/frameworks/expo-router';
 import { goResolver } from '../src/resolution/frameworks/go';
 import { nestjsResolver } from '../src/resolution/frameworks/nestjs';
@@ -156,6 +157,56 @@ describe('the detection context applies a stated file test and the record keeps 
       'a part that read the whole list').toBe('files');
     expect(detection.detectionStale({ ...part, files: true }, listChanges([]), none),
       'a part that read the whole list, when the list did not change').toBeUndefined();
+  });
+});
+
+/**
+ * The Expo Modules window (ruling 214 item 3, C2Lead3's condition): detection
+ * reads the first 200 files that pass its test, not the first 200 of the whole
+ * list. A path that passes no test, added or deleted, then changes neither what
+ * detection reads nor whether its part is current.
+ */
+describe('the Expo Modules window reads the first 200 files that pass its test', () => {
+  const MODULE = 'ios/HapticsModule.swift';
+  const MODULE_SOURCE = [
+    'import ExpoModulesCore',
+    'public class HapticsModule: Module {',
+    '  public func definition() -> ModuleDefinition {',
+    '    Name("ExpoHaptics")',
+    '    AsyncFunction("notificationAsync") { (kind: String) in }',
+    '  }',
+    '}',
+  ].join('\n');
+  const scripts = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => `src/${prefix}${i}.ts`);
+  const registered = new Set([expoModulesResolver.name]);
+
+  /** Expo Modules detection over `files` through a detection context, and its record part. */
+  function detectExpo(files: readonly string[]): { detected: boolean; part: detection.DetectionPart } {
+    const context = { ...listContext(files), readFile: (file: string) => file === MODULE ? MODULE_SOURCE : null };
+    const reads = new detection.DetectionReads();
+    const detected = !!expoModulesResolver.detect(detection.recordDetection(context as unknown as ResolutionContext, reads));
+    return { detected, part: reads.part(detected ? [expoModulesResolver.name] : []) };
+  }
+
+  test('an unrelated add and delete that shift the whole list leave the part current', () => {
+    // The module source is the 200th path of the whole list; the change adds two scripts before it and deletes one.
+    const before = [...scripts(199, 'f'), MODULE];
+    const after = ['src/a.ts', 'src/b.ts', ...before.slice(1)];
+    const base = detectExpo(before);
+    expect(base.detected, 'the base detects Expo Modules').toBe(true);
+    expect.soft(detectExpo(after).detected, 'a fresh detection of the changed list').toBe(base.detected);
+    expect.soft(detection.detectionStale(base.part, listChanges(['src/a.ts', 'src/b.ts', 'src/f0.ts']), registered),
+      'the stale reason for paths that pass no recorded test').toBeUndefined();
+    const kotlin = 'android/src/main/java/expo/NewModule.kt';
+    expect.soft(base.part.fileTests.some(test => passes(test, kotlin)), 'a recorded test a Kotlin source passes').toBe(true);
+    expect(detection.detectionStale(base.part, listChanges([kotlin]), registered), 'an entering Kotlin source')
+      .toBe('fileTests');
+  });
+
+  test('a module source past position 200 of the whole list is found', () => {
+    const { detected, part } = detectExpo([...scripts(250, 'f'), MODULE]);
+    expect.soft(detected, 'one module source, after 250 scripts').toBe(true);
+    expect(part.files, 'the read stated its test').toBe(false);
   });
 });
 
