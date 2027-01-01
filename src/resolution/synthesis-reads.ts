@@ -43,6 +43,20 @@ export class SynthesisReads implements ResolutionReadCapture {
     return this.active !== undefined;
   }
 
+  /**
+   * `inPartition` for an async `run`: the partition stays active until the
+   * promise settles, so a read made after an `await` in `run` lands in it. The
+   * caller must not run another capture on this instance while it waits.
+   */
+  async inPartitionAsync<T>(partition: string, run: () => Promise<T>): Promise<T> {
+    if (!this.enabled) return run();
+    let reads = this.partitions.get(partition);
+    if (!reads) this.partitions.set(partition, reads = new Map());
+    const parent = this.active;
+    this.active = reads;
+    try { return await run(); } finally { this.active = parent; }
+  }
+
   read(kind: string, key: string, empty = false): void {
     if (!this.active) return;
     const address = JSON.stringify([kind, key]);
