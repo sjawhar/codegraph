@@ -1,27 +1,9 @@
 [
   {
-    "reason": "changed-post-extract-scope",
-    "testFile": "__tests__/shared-config-edit-metadata.test.ts",
-    "testName": "a go.mod-only edit: published project_metadata equals a fresh index framework-module clean keyed: every project_metadata reader answer equals a fresh index",
-    "closedBy": "b3"
-  },
-  {
-    "reason": "changed-post-extract-scope",
-    "testFile": "__tests__/shared-config-edit-metadata.test.ts",
-    "testName": "a go.mod-only edit: published project_metadata equals a fresh index framework-module overlay keyed: every project_metadata reader answer equals a fresh index",
-    "closedBy": "b3"
-  },
-  {
     "reason": "unproved-synthesis-passes: sidekiqEdges",
     "testFile": "__tests__/shared-dependency-execution.test.ts",
     "testName": "retargets Ruby parameter flow in keyed replay and restores it on revert (established predecessor)",
     "closedBy": "c4"
-  },
-  {
-    "reason": "changed-inherited-resolver-input",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "rechecks inherited resolver inputs before reusing a clean base",
-    "closedBy": "b3"
   },
   {
     "reason": "unproved-post-extract-reference-delta",
@@ -60,12 +42,6 @@
     "closedBy": "c3"
   },
   {
-    "reason": "changed-inherited-resolver-input",
-    "testFile": "__tests__/shared-input-witness.test.ts",
-    "testName": "syncs an in-scope untracked source addition that satisfies a former missing-path read",
-    "closedBy": "b3"
-  },
-  {
     "reason": "unproved-synthesis-passes: flutterEdges",
     "testFile": "__tests__/shared-memo-dependencies.test.ts",
     "testName": "memoized Dart package reads a pubspec rename reaches a later reader through the keyed patch",
@@ -76,18 +52,6 @@
     "testFile": "__tests__/shared-memo-deps-a2.test.ts",
     "testName": "memoized Go name-matcher reads (a2 go) Go: an unread file removed from the package reaches the later call",
     "closedBy": "c2"
-  },
-  {
-    "reason": "changed-inherited-resolver-input",
-    "testFile": "__tests__/shared-memo-deps-c.test.ts",
-    "testName": "group C memoized resolver reads refusal: C++ include search from an established overlay is forced to exact replay",
-    "closedBy": "b3"
-  },
-  {
-    "reason": "changed-inherited-resolver-input",
-    "testFile": "__tests__/shared-memo-deps-c.test.ts",
-    "testName": "group C memoized resolver reads refusal: C++ include search from the base is forced to exact replay",
-    "closedBy": "b3"
   },
   {
     "reason": "unproved-synthesis-passes: rnXPlatEdges, cppTemplateEdges",
@@ -120,12 +84,6 @@
     "closedBy": "c2"
   },
   {
-    "reason": "unproved-post-extract-reference-delta",
-    "testFile": "__tests__/shared-r9-review-controls.test.ts",
-    "testName": "B4: stays keyed on a base whose React route table adds references",
-    "closedBy": "b3"
-  },
-  {
     "reason": "unproved-synthesis-passes: cppEdges, cppTemplateEdges",
     "testFile": "__tests__/shared-r9-review-controls.test.ts",
     "testName": "B5: stays keyed on an unrelated edit in a project with a cpp file",
@@ -138,34 +96,16 @@
     "closedBy": "c3"
   },
   {
-    "reason": "unproved-synthesis-passes: sidekiqEdges",
-    "testFile": "__tests__/shared-r9-review-controls.test.ts",
-    "testName": "B5: stays keyed on an unrelated edit in a project with a ruby file",
-    "closedBy": "c3"
-  },
-  {
     "reason": "unproved-synthesis-passes: vueEdges",
     "testFile": "__tests__/shared-r9-review-controls.test.ts",
     "testName": "B5: stays keyed on an unrelated edit in a project with a vue file",
     "closedBy": "c3"
   },
   {
-    "reason": "changed-inherited-resolver-input",
-    "testFile": "__tests__/shared-r9-review-controls.test.ts",
-    "testName": "B6: stays keyed after an unindexed resolver manifest edit",
-    "closedBy": "b3"
-  },
-  {
     "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
     "testFile": "__tests__/shared-react-router-synthesis.test.ts",
     "testName": "publishes ordered React Router links through keyed sync after an unrelated Go edit",
     "closedBy": "c3"
-  },
-  {
-    "reason": "changed-post-extract-scope",
-    "testFile": "__tests__/shared-selection-sources.test.ts",
-    "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
-    "closedBy": "b3"
   },
   {
     "reason": "unsealed-exact-framework-change",
