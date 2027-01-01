@@ -13,7 +13,8 @@ import { columns } from './replay-facts';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS } from './replay-references';
-import { DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import { DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND,
+  SYNTHESIS_INPUT_PRODUCER } from './resolution-dependencies';
 import { inputOperationKey } from './witnesses';
 
 export type { LookupAddress } from './dependency-selection';
@@ -343,7 +344,8 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
       for (const operation of operationReaders.keys()) {
         for (const { producer } of read.iterate(INPUT_OPERATION_POSTING_KIND, operation)) {
-          if (producer === FRAMEWORK_DETECTION_PRODUCER) {
+          // A synthesis pass's read goes to synthesis activity, which re-runs the pass on its captured reads.
+          if (producer === FRAMEWORK_DETECTION_PRODUCER || producer === SYNTHESIS_INPUT_PRODUCER) {
             if (operationReaders.get(operation) === 'missing-input-operation-reader') operationReaders.set(operation, null);
             continue;
           }

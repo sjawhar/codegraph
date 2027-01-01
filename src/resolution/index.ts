@@ -4335,17 +4335,22 @@ export class ReferenceResolver {
     const tSynth = Date.now();
     const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
-      if (synthesize) await this.runHarnessWholeGraphSynthesis();
-      if (synthesize) aggregateStats.byMethod['callback-synthesis'] = referenceFeed?.settleSynthesis
-        ? await referenceFeed.settleSynthesis(this.context) : await synthesizeCallbackEdges(
-        this.queries,
-        this.context,
-        onSynthesisProgress,
-        pool,
-        parallel?.backpressure,
-        buildDeferredIndexes,
-        this.goFuncFieldSynthesis
-      );
+      // A synthesis pass's input reads (cFnPtr's include probes) post under SYNTHESIS_INPUT_PRODUCER.
+      const inputCapture = this.resolutionProducers?.dependencies ?? this.referenceDependencies?.capture;
+      const synthesizeAll = async (): Promise<void> => {
+        if (synthesize) await this.runHarnessWholeGraphSynthesis();
+        if (synthesize) aggregateStats.byMethod['callback-synthesis'] = referenceFeed?.settleSynthesis
+          ? await referenceFeed.settleSynthesis(this.context) : await synthesizeCallbackEdges(
+          this.queries,
+          this.context,
+          onSynthesisProgress,
+          pool,
+          parallel?.backpressure,
+          buildDeferredIndexes,
+          this.goFuncFieldSynthesis
+        );
+      };
+      await (inputCapture ? inputCapture.synthesisInputReads(synthesizeAll) : synthesizeAll());
     } catch (error) {
       this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
       if (referenceFeed?.settleSynthesis) throw error;
