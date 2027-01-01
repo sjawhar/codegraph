@@ -395,6 +395,49 @@ test('c-r9 edit sample rejects a shared graph that lost one edge', t => {
   assert(removed);
 });
 
+// Plants a fault in the shared overlay after the first timed shared sync. The
+// harness checks a trial after both of its syncs, so a third sync means the
+// planted graph passed those checks.
+function plantAfterFirstSharedSync(context, change) {
+  const accepted = new Error('the planted shared graph passed its trial checks');
+  const planted = [];
+  let later = 0;
+  const observe = (program, args, options, flags) => {
+    const shared = program === context.cli && args[0] === 'sync';
+    if (!shared && !(program === context.stockCli && args[0] === 'sync')) return run(program, args, options, flags);
+    if (planted.length && ++later > 1) throw accepted;
+    const result = run(program, args, options, flags);
+    if (shared && !planted.length) planted.push(plantInOverlay(options, change));
+    return result;
+  };
+  return { observe, accepted, planted };
+}
+
+const removeOneEdge = file => db => {
+  const edge = db.prepare(`SELECT e.rowid AS rowid, e.kind FROM edges e JOIN nodes n ON n.id = e.source
+    WHERE n.file_path = ? ORDER BY e.rowid LIMIT 1`).get(file);
+  assert(edge, `the overlay must hold an edge from ${file}`);
+  assert.equal(db.prepare('DELETE FROM edges WHERE rowid = ?').run(edge.rowid).changes, 1);
+  return edge;
+};
+
+test('c-r9 synthetic timed trials compare the shared graph with a fresh index', t => {
+  const { context, git } = performanceFixture(t);
+  let edited;
+  const { observe, accepted, planted } = plantAfterFirstSharedSync(context, db => {
+    edited = git('diff', '--name-only');
+    return removeOneEdge(edited)(db);
+  });
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe }), error => {
+    if (error === accepted) return false;
+    return isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.payload' && error.detail.table === 'edges' &&
+      error.message.startsWith('newest 1 files: shared vs fresh: ');
+  });
+  assert.equal(planted.length, 1);
+  assert.match(edited, /^prior-\d+\.ts$/);
+});
+
 function oldPinnedFixture(t) {
   const { context, git, paths } = performanceFixture(t);
   const { cli, stockCli, checkout: source, scratch, from: oldCommit, repo } = context;

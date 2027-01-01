@@ -324,12 +324,18 @@ export function runPerformance(ctx) {
       const different = base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) !== contentHash).length;
       assert(different > 0 || latestFiles.size > unchanged.size, 'UNKNOWN: newest would not add differences to old-pinned checkout');
     }
-    const freshCensus = () => {
+    // `withOracle(census, db)` runs while the fresh index is still open.
+    const freshCensus = withOracle => {
       const oracle = arm(`performance-${kind}-status-oracle`);
       const dir = join(checkout, oracle.env.CODEGRAPH_DIR);
       try {
         run(cli, init, oracle);
-        return freshFileDifferenceCensus(ctx, base, join(dir, 'codegraph.db'), oracle);
+        const census = freshFileDifferenceCensus(ctx, base, join(dir, 'codegraph.db'), oracle);
+        if (withOracle) {
+          const db = new DatabaseSync(join(dir, 'codegraph.db'), { readOnly: true });
+          try { withOracle(census, db); } finally { db.close(); }
+        }
+        return census;
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -365,8 +371,8 @@ export function runPerformance(ctx) {
         }
         if (oracle) {
           const rowOptions = { zero: ['unresolved_refs'] };
-          compareRows(oracle, actual, 'temp', `${kind}: established shared vs fresh`, rowOptions);
-          compareRows(oracle, expected, 'main', `${kind}: established stock vs fresh`, rowOptions);
+          compareRows(oracle, actual, 'temp', `${kind} ${edited.length} files: shared vs fresh`, rowOptions);
+          compareRows(oracle, expected, 'main', `${kind} ${edited.length} files: stock vs fresh`, rowOptions);
         }
       } finally {
         connection.close();
@@ -466,6 +472,8 @@ export function runPerformance(ctx) {
           // Established trials repeat the same bytes. Other trials repeat
           // only between the ordinary pair and its delayed control.
           const censusKey = restoreEstablished ? 0 : trial;
+          const timed = [...prior, ...edited];
+          let compared = false;
           if (!trialCensuses.has(censusKey)) {
             assert(delaySeconds === undefined, `UNKNOWN: ${label} has no ordinary fresh census for trial ${trial}`);
             let census;
@@ -475,11 +483,15 @@ export function runPerformance(ctx) {
               census = freshFileDifferenceCensus(ctx, base, file, establishedFresh);
               establishedOracle = new DatabaseSync(file, { readOnly: true });
             } else {
-              census = freshCensus();
+              // Each ordinary trial's graph is compared with a fresh index of its tree.
+              census = freshCensus((fresh, oracle) => {
+                checkIndexedEdits(timed, sourceHashes, fresh, oracle);
+                compared = true;
+              });
             }
             trialCensuses.set(censusKey, census);
           }
-          checkIndexedEdits([...prior, ...edited], sourceHashes, trialCensuses.get(censusKey), establishedOracle);
+          if (!compared) checkIndexedEdits(timed, sourceHashes, trialCensuses.get(censusKey), establishedOracle);
           if (!priorCount) reset();
         }
         return samples;
