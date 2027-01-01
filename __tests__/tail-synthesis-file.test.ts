@@ -19,3 +19,25 @@ describeTailPassCapture('sidekiqEdges', {
     ),
   },
 });
+
+describeTailPassCapture('arkuiRoutes', {
+  creatingEdit: {
+    'entry/src/main/ets/pages/Settings.ets': lines(
+      "import router from '@ohos.router';",
+      '',
+      '@Entry',
+      '@Component',
+      'struct Settings {',
+      '  openDetail(): void {',
+      "    router.pushUrl({ url: 'pages/Detail' });",
+      '  }',
+      '',
+      '  build() {',
+      '    Column() {',
+      "      Text('settings')",
+      '    }',
+      '  }',
+      '}',
+    ),
+  },
+});

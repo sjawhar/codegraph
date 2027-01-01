@@ -8,7 +8,12 @@
  * the dependent file's stored reads, so it needs no candidate.
  */
 import type { ResolutionContext } from '../types';
-import { sidekiqDispatchDomain, sidekiqDispatchFileEdges } from '../callback-synthesizer';
+import {
+  arkuiRouterDomain,
+  arkuiRouterFileEdges,
+  sidekiqDispatchDomain,
+  sidekiqDispatchFileEdges,
+} from '../callback-synthesizer';
 import type { SynthesisChange } from '../synthesis-pass-evaluators';
 import { partitionedEvaluator, type PartitionedEvaluator } from './partitioned';
 
@@ -39,5 +44,16 @@ export const FILE_EVALUATORS: Record<string, PartitionedEvaluator> = {
     domain: (view) => sidekiqDispatchDomain(view.ctx),
     item: (key, view) => sidekiqDispatchFileEdges(key, view.ctx),
     candidates: (change) => changedDomainFiles('sidekiqEdges', change, sidekiqDispatchDomain),
+  }),
+  /**
+   * One partition per `.ets` file, the navigating file. An added or removed
+   * target page meets the stored `name` read of its file node's basename, and a
+   * changed one the stored `path-exists` and `graph-file` reads of the chosen file.
+   */
+  arkuiRoutes: partitionedEvaluator({
+    pass: 'arkuiRoutes',
+    domain: (view) => arkuiRouterDomain(view.ctx),
+    item: (key, view) => arkuiRouterFileEdges(key, view.ctx),
+    candidates: (change) => changedDomainFiles('arkuiRoutes', change, arkuiRouterDomain),
   }),
 };
