@@ -94,6 +94,8 @@ interface Arm {
   sameAsBase?: boolean;
   /** Do not stop at the rebuild's receipts: show the next edit's route and parity. */
   diagnose?: boolean;
+  /** Files the next edit deletes. */
+  nextRemoves?: string[];
 }
 
 test.runIf(process.platform === 'linux').each<Arm>([
@@ -150,6 +152,19 @@ test.runIf(process.platform === 'linux').each<Arm>([
     next: { 'other.ts': 'export function other(): number { return 3; }\n' },
   },
   {
+    // fwseal concern 2 with a resolver-only framework whose language has no keyed exit at b3's head: the
+    // vue resolver has no extract (nuxt's is not detected), and it is detected from the file list (a .vue
+    // file), not from package.json. With vue, `defineProps()` in an unchanged .ts file resolves (a compiler
+    // macro); without it the call fails. The rebuilt edit adds App.vue, the next edit deletes it: only the
+    // selection's framework-set key, read from the rebuilt overlay's recorded set, re-resolves comp.ts.
+    arm: 'a resolver-only framework (Vue macros)', frameworksChange: true, probe: 'src/comp.ts',
+    files: { 'src/comp.ts': 'export function setup() {\n  return defineProps();\n}\n',
+      'src/other.ts': 'export function other(): number { return 1; }\n' },
+    keyed: { 'src/other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'src/App.vue': '<template>\n  <div></div>\n</template>\n' },
+    next: {}, nextRemoves: ['src/App.vue'],
+  },
+  {
     // fwseal concern 2: a resolver-only framework (swiftui has no extract, so frameworkChangeFiles
     // re-extracts nothing). Its detection reads an indexed source (`import SwiftUI` in a .swift file).
     // Two classes are named Article; swiftui's resolve prefers the one under /Models/. The rebuilt edit
@@ -165,7 +180,7 @@ test.runIf(process.platform === 'linux').each<Arm>([
     rebuilt: { 'Sources/App.swift': 'import SwiftUI\n' },
     next: { 'Sources/App.swift': 'import Foundation\n' },
   },
-])('probe 4.3: an exact rebuild of $arm', async ({ files, keyed, rebuilt, next, probe, frameworksChange, sameAsBase, diagnose }) => {
+])('probe 4.3: an exact rebuild of $arm', async ({ files, keyed, rebuilt, next, probe, frameworksChange, sameAsBase, diagnose, nextRemoves = [] }) => {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
   const { root, checkout } = await sharedFixture(files);
   const original = replay.replayOverlay;
@@ -179,7 +194,8 @@ test.runIf(process.platform === 'linux').each<Arm>([
     return result;
   });
   const resolveOne = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
-  const sync = async (edit: Record<string, string>, force = false) => {
+  const sync = async (edit: Record<string, string>, force = false, removes: string[] = []) => {
+    for (const file of removes) fs.rmSync(path.join(root, file));
     for (const [file, source] of Object.entries(edit)) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), source);
@@ -217,6 +233,7 @@ test.runIf(process.platform === 'linux').each<Arm>([
     const fresh = path.join(path.dirname(root), `fresh-${label}`);
     git(path.dirname(root), ['clone', '-q', '--no-hardlinks', root, fresh]);
     for (const file of Object.keys({ ...files, ...keyed, ...rebuilt, ...next })) {
+      if (!fs.existsSync(path.join(root, file))) { fs.rmSync(path.join(fresh, file), { force: true }); continue; }
       fs.mkdirSync(path.dirname(path.join(fresh, file)), { recursive: true });
       fs.copyFileSync(path.join(root, file), path.join(fresh, file));
     }
@@ -257,7 +274,7 @@ test.runIf(process.platform === 'linux').each<Arm>([
       .toEqual({ receipts: SEALED_RECEIPTS, recordedReason: null });
   }
   await parity('rebuilt', JSON.stringify({ sealed: { ...sealed, probe: undefined } }));
-  const nextStep = await sync(next);
+  const nextStep = await sync(next, false, nextRemoves);
   const unchanged = await sync({});
   const record = evidence({ sealed, nextStep, unchanged });
   console.log(`B3REVFIX1_NEXT ${JSON.stringify({ nextStep, unchanged })}`);
