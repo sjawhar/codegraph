@@ -39,6 +39,16 @@ function mismatch(check, table) {
   return error => isCheckFailure(error, 'ROW_MISMATCH') && error.check === check && error.detail.table === table;
 }
 
+// rows.mjs reports a population it could not read as a CheckUnknown. A case
+// tells it by its type, check, reason and detail, never by its message. Where
+// check-unknown.mjs cannot load, nothing is a CheckUnknown.
+const checkUnknown = await import('./check-unknown.mjs').catch(() => undefined);
+
+function unknown(check, reason, detail) {
+  return error => checkUnknown?.isCheckUnknown(error) === true && error.check === check && error.reason === reason
+    && Object.entries(detail).every(([key, value]) => error.detail[key] === value);
+}
+
 test('published rows reject the a.py and b.py ordinal tie with identical reference payloads', t => {
   const fresh = openFixture(t), reopened = openFixture(t);
   assert.equal(compare(fresh, reopened, 'identical ordinals').unresolved_refs, 2);
@@ -205,7 +215,7 @@ for (const [table, change] of [
     assert.equal(compareReceipts()[table], table === 'resolutionInputs' ? 1 : 2);
     change(published);
     assert.equal(compareRows(fresh.db, published.db, 'main', `${table} graph rows`).files, 2);
-    assert.throws(compareReceipts, mismatch('rows.sealed-receipts', table));
+    assert.throws(compareReceipts, mismatch('rows.sealed-receipts.payload', table));
   });
 }
 
@@ -216,7 +226,7 @@ test('sealed receipt parity rejects a changed extraction input digest while raw 
   assert.doesNotThrow(compareReceipts);
   published.manifest.extractionInputs[0][1] = 'c'.repeat(64);
   assert.equal(compareRows(fresh.db, published.db, 'main', 'manifest-only change').files, 2);
-  assert.throws(compareReceipts, mismatch('rows.sealed-receipts', 'extractionInputs'));
+  assert.throws(compareReceipts, mismatch('rows.sealed-receipts.payload', 'extractionInputs'));
   published.manifest.extractionInputs[0][1] = fresh.manifest.extractionInputs[0][1];
   assert.equal(compareReceipts().extractionInputs, 2);
 });
@@ -245,10 +255,11 @@ test('sealed receipt parity compares derived memberships without a reference occ
   assert.equal(counts.resolution_dependency_posting, 2);
   assert.equal(counts['resolution_dependency_posting (producer 0)'], 2);
   published.db.exec("DELETE FROM resolution_dependency_posting WHERE kind = 'derived-partition'");
-  assert.throws(compare, mismatch('rows.sealed-receipts', 'resolution_dependency_posting'));
+  assert.throws(compare, mismatch('rows.sealed-receipts.payload', 'resolution_dependency_posting'));
   published.db.exec(`INSERT INTO resolution_dependency_posting VALUES
     ('derived-partition', '5:final7:emitter1:a7:channel1:x', 1, 1);`);
-  assert.throws(compare, mismatch('rows.sealed-receipts', 'resolution_dependency_posting'));
+  // A derived membership has no producer, so this one is rejected for its producer.
+  assert.throws(compare, mismatch('rows.sealed-receipts.producer', 'resolution_dependency_posting'));
 });
 
 const unit = '\x1f';
@@ -277,8 +288,8 @@ function producerlessFixture(t) {
 const compareProducerless = (fresh, published, label) =>
   compareSealedReceipts(fresh.db, published.db, [fresh.manifest, published.manifest], label);
 
-const rejects = pattern => error =>
-  mismatch('rows.sealed-receipts', 'resolution_dependency_posting')(error) && pattern.test(error.message);
+// Each kind of sealed receipt rejection has its own check.
+const rejects = check => mismatch(check, 'resolution_dependency_posting');
 
 test('sealed receipt parity compares producer-0 input-operation and hierarchy-visibility postings', t => {
   const fresh = producerlessFixture(t), published = producerlessFixture(t);
@@ -312,14 +323,15 @@ test('sealed receipt controls refuse a copy that differs before any control', t 
     .run(JSON.stringify(['kind', 'other.json', 'resolver']));
   const { dir, path } = sealedFile(t, published);
   assert.throws(() => checkSealedReceiptControls(fresh.db, path, [fresh.manifest, published.manifest], dir),
-    error => mismatch('rows.sealed-receipts', 'resolution_dependency_posting')(error) && error.detail.subject === undefined);
+    error => mismatch('rows.sealed-receipts.payload', 'resolution_dependency_posting')(error) && error.detail.subject === undefined);
 });
 
 test('sealed receipt controls are UNKNOWN on a base without a hierarchy-visibility marker', t => {
   const fresh = sealedFixture(t), published = sealedFixture(t);
   const { dir, path } = sealedFile(t, published);
   assert.throws(() => checkSealedReceiptControls(fresh.db, path, [fresh.manifest, published.manifest], dir),
-    /^AssertionError.*UNKNOWN: changed producer-0 hierarchy-visibility marker control did not change exactly one row/s);
+    unknown('rows.sealed-receipts.payload', 'control-not-planted',
+      { table: 'resolution_dependency_posting', subject: 'changed producer-0 hierarchy-visibility marker' }));
 });
 
 for (const [label, change] of [
@@ -342,7 +354,7 @@ for (const [label, change] of [
     const fresh = producerlessFixture(t), published = producerlessFixture(t);
     assert.equal(compareProducerless(fresh, published, label)[producerless], 3);
     change(published.db);
-    assert.throws(() => compareProducerless(fresh, published, label), rejects(/payload mismatch/));
+    assert.throws(() => compareProducerless(fresh, published, label), rejects('rows.sealed-receipts.payload'));
   });
 }
 
@@ -359,23 +371,23 @@ test('sealed receipt parity follows a hierarchy-visibility contender across a ch
   assert.equal(counts[producerless], 3);
 });
 
-for (const [label, row, pattern] of [
-  ['negative producer', ['input-operation', operation, -1, 0], /invalid producer/],
-  ['negative producer of a reference posting', ['name', 'missing_new', -1, 1], /invalid producer/],
-  ['reference posting without a producer', ['name', 'missing_new', 0, 1], /invalid producer/],
-  ['hierarchy-visibility reader without a producer', ['hierarchy-visibility', `${lookup}${unit}d`, 0, 0], /invalid producer/],
-  ['hierarchy-visibility contender with a producer', ['hierarchy-visibility', contender(2), 2, 0], /invalid producer/],
-  ['hierarchy-visibility marker with a producer', ['hierarchy-visibility', '1', 1, 0], /invalid producer/],
-  ['malformed hierarchy-visibility contender', ['hierarchy-visibility', `${lookup}${unit}c[`, 0, 0], /invalid producer/],
-  ['derived membership with a producer', ['derived-lookup', '5:final7:emitter7:channel1:x1:a', 1, 1], /invalid producer/],
-  ['hierarchy-visibility contender of no occurrence', ['hierarchy-visibility', contender(99), 0, 0], /no input occurrence/],
+for (const [label, row, check] of [
+  ['negative producer', ['input-operation', operation, -1, 0], 'rows.sealed-receipts.producer'],
+  ['negative producer of a reference posting', ['name', 'missing_new', -1, 1], 'rows.sealed-receipts.producer'],
+  ['reference posting without a producer', ['name', 'missing_new', 0, 1], 'rows.sealed-receipts.producer'],
+  ['hierarchy-visibility reader without a producer', ['hierarchy-visibility', `${lookup}${unit}d`, 0, 0], 'rows.sealed-receipts.producer'],
+  ['hierarchy-visibility contender with a producer', ['hierarchy-visibility', contender(2), 2, 0], 'rows.sealed-receipts.producer'],
+  ['hierarchy-visibility marker with a producer', ['hierarchy-visibility', '1', 1, 0], 'rows.sealed-receipts.producer'],
+  ['malformed hierarchy-visibility contender', ['hierarchy-visibility', `${lookup}${unit}c[`, 0, 0], 'rows.sealed-receipts.producer'],
+  ['derived membership with a producer', ['derived-lookup', '5:final7:emitter7:channel1:x1:a', 1, 1], 'rows.sealed-receipts.producer'],
+  ['hierarchy-visibility contender of no occurrence', ['hierarchy-visibility', contender(99), 0, 0], 'rows.sealed-receipts.occurrence'],
 ]) {
   test(`sealed receipt parity rejects a ${label} in both bases`, t => {
     const fresh = producerlessFixture(t), published = producerlessFixture(t);
     for (const { db } of [fresh, published]) {
       db.prepare('INSERT INTO resolution_dependency_posting VALUES (?, ?, ?, ?)').run(...row);
     }
-    assert.throws(() => compareProducerless(fresh, published, label), rejects(pattern));
+    assert.throws(() => compareProducerless(fresh, published, label), rejects(check));
   });
 }
 
@@ -386,13 +398,13 @@ test('sealed receipt parity distinguishes empty from unread dependency evidence'
   }
   const compare = () => compareSealedReceipts(fresh.db, published.db, [fresh.manifest, published.manifest],
     'empty dependency postings');
-  assert.throws(compare, /UNKNOWN: .*enumerated no resolution_dependency_posting rows/);
+  assert.throws(compare, unknown('rows.sealed-receipts.payload', 'empty-population', { table: 'resolution_dependency_posting' }));
   for (const { db } of [fresh, published]) db.exec('DELETE FROM raw_unresolved_refs;');
   assert.equal(compare().resolution_dependency_posting, 0);
   published.db.exec('DELETE FROM resolution_dependency_seal');
-  assert.throws(compare, /UNKNOWN: .*no sealed dependency postings/);
+  assert.throws(compare, unknown('rows.sealed-receipts.payload', 'not-sealed', { table: 'resolution_dependency_seal' }));
   published.db.exec('INSERT INTO resolution_dependency_seal VALUES (1); DROP TABLE resolution_dependency_posting;');
-  assert.throws(compare, /UNKNOWN: main\.resolution_dependency_posting has no schema/);
+  assert.throws(compare, unknown('rows.schema', 'no-schema', { table: 'resolution_dependency_posting', subject: 'main' }));
 });
 
 function openAttachedFixture(t) {
@@ -418,7 +430,8 @@ test('a missing shard population is unknown even when the union matches the fres
   const { fresh, published } = openAttachedFixture(t);
   const compareShards = options => compareRows(fresh, published, 'temp', 'empty base source', { published: true, ...options });
   assert(compareShards().nodes_fts > 0);
-  assert.throws(() => compareShards({ requireSearchPopulation: true }), /UNKNOWN: .*base\.nodes_fts enumerated zero visible rows/);
+  assert.throws(() => compareShards({ requireSearchPopulation: true }),
+    unknown('rows.search-index', 'empty-shard', { table: 'nodes_fts', subject: 'base' }));
 });
 
 test('the full fixture identifies a proven empty shard and refuses zero postings with backing rows', t => {
@@ -429,7 +442,7 @@ test('the full fixture identifies a proven empty shard and refuses zero postings
     nodes_fts: ['base'], object_members_fts: ['base'], object_members: ['base'], name_segment_vocab: ['base'],
   });
   published.exec("INSERT INTO base.nodes SELECT rowid, * FROM main.nodes WHERE id = 'b'");
-  assert.throws(compareShards, /UNKNOWN: .*base\.nodes_fts enumerated zero visible rows/);
+  assert.throws(compareShards, unknown('rows.search-index', 'empty-shard', { table: 'nodes_fts', subject: 'base' }));
 });
 
 test('the full fixture reports an unread vocabulary population even when both enumerations are empty', t => {
@@ -441,9 +454,9 @@ test('the full fixture reports an unread vocabulary population even when both en
     db.exec("UPDATE main.name_segment_vocab SET name = name || '-outside-the-reader-scope'");
     assert.equal(db.prepare('SELECT count(*) AS n FROM main.name_segment_vocab').get().n, 2);
   }
-  assert.throws(compareShards, /UNKNOWN: full vocabulary: fresh\.name_segment_vocab enumerated zero visible rows/);
+  assert.throws(compareShards, unknown('rows.search-index', 'empty-shard', { table: 'name_segment_vocab', subject: 'fresh' }));
   fresh.exec('DROP TABLE main.name_segment_vocab');
-  assert.throws(compareShards, /UNKNOWN: main\.name_segment_vocab has no schema/);
+  assert.throws(compareShards, unknown('rows.schema', 'no-schema', { table: 'name_segment_vocab', subject: 'main' }));
 });
 
 test('a duplicated vocabulary row does not excuse a reader view that drops its base source', t => {
