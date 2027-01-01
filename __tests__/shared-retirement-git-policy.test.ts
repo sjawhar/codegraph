@@ -392,10 +392,13 @@ CodeGraph.openShared = function (...args) { record('graph'); return openShared.a
     };
     const localConfig = path.join(root, '.git/config');
     const originalConfig = fs.readFileSync(localConfig);
-    const arms: Array<{ name: string; configure: () => void; refused: boolean }> = [
+    // `reason` is the refusal's cause on stderr: every arm here is refused for its empty URL.
+    const emptyURL = /Error: [^\n]*\bempty\b/i;
+    const arms: Array<{ name: string; configure: () => void; refused: boolean; reason?: RegExp }> = [
       ...[['', url], [url, '']].map(urls => ({
         name: `origin URLs ${JSON.stringify(urls)}`,
         refused: true,
+        reason: emptyURL,
         configure: () => {
           git(root, ['config', '--unset-all', 'remote.origin.url']);
           for (const value of urls) git(root, ['config', '--add', 'remote.origin.url', value]);
@@ -404,6 +407,7 @@ CodeGraph.openShared = function (...args) { record('graph'); return openShared.a
       {
         name: 'an empty URL on another remote with a hasconfig include',
         refused: true,
+        reason: emptyURL,
         configure: () => {
           git(root, ['config', '--add', 'remote.other.url', '']);
           fs.writeFileSync(path.join(root, '.git/no-url-included'), '# A legal hasconfig target\n');
@@ -431,10 +435,12 @@ CodeGraph.openShared = function (...args) { record('graph'); return openShared.a
         const counted = opens();
         // Soft assertions report every arm, so a missing refusal shows its opens.
         if (arm.refused) {
-          // What a caller sees (ruling 186 item 1): unknown, with no graph or SQLite open. For the empty URL before the
-          // real one this cannot tell the empty-value guard from the authentication refusal a verifier without it reaches.
+          // What a caller sees (ruling 186 item 1): unknown, with no graph or SQLite open. The reply alone cannot tell
+          // the empty-value guard from the "no origin" refusal that a verifier without it reaches for the empty URL
+          // before the real one, so the cause on stderr must be the empty URL.
           expect.soft(reply, `${arm.name}: ${stderr}`).toMatchObject({ contentCheck: 'unknown' });
           expect.soft(counted, arm.name).toEqual({ graph: 0, sqlite: 0 });
+          if (arm.reason) expect.soft(stderr, arm.name).toMatch(arm.reason);
         } else {
           expect.soft(reply, `${arm.name}: ${stderr}`).toMatchObject({ ...match, repo });
           expect.soft(counted.graph, arm.name).toBeGreaterThan(0);
