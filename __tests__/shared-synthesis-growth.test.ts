@@ -64,8 +64,11 @@ const plantedRow = (family: Family) => `synthesis growth control: a planted in-p
 //   exact replay runs whole-graph synthesis over base partitions that grow with
 //   the background, so the instrument sees the growth.
 // The planted control cannot fail for growth until the planted read lands in a
-// pass's own partition (c3's capture through SynthesisReads) on a keyed sync that
-// reports ReplayWork.synthesis.passes (C3Activity): it is UNKNOWN until then.
+// pass's own partition on a keyed sync that reports ReplayWork.synthesis.passes.
+// Since every pass captures through its evaluator (C3Driver4, Job c3-drv4-i7-m2h)
+// the planted read is in a base partition; the control stays red while the
+// family's syncs refuse a pass with no partitioner (c, whose cFnPtr settler does
+// not read through SynthesisReads, is still UNKNOWN).
 const EXPECTED_RED: ExpectedRedTable = growthEntries();
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -74,7 +77,7 @@ function growthEntries(): ExpectedRedTable {
   const c3 = (reason: RegExp): ExpectedRed => ({ pr: 'c3', reason });
   const family = (name: string) => ({ languages: name.split('/'), passes: [] as string[] });
   const refusedEverySize = c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; refused no; whole-graph synthesis at 2: 1; not keyed at 4: /);
-  const noPlantedPartition = c3(/^UNKNOWN: the planted read is in no base partition: \[0,0,0\]; not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: /);
+  const plantedRefused = c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; refused no; not keyed at 4: /);
   return {
     // cFnPtrEdges is settled by its scoped writer (keyed); its partitions are not opened through SynthesisReads.
     // With the counters (C3Activity, Job c3-act-table-1): the cFnPtr settler re-evaluates a partition per
@@ -83,14 +86,14 @@ function growthEntries(): ExpectedRedTable {
     [plantedRow(family('c'))]: c3(/^UNKNOWN: the planted read is in no base partition: \[0,0,0\]$/),
     // No partitioner for goGrpcEdges and ginEdges: every size refuses them.
     [keyedRow(family('go'))]: refusedEverySize,
-    [plantedRow(family('go'))]: noPlantedPartition,
+    [plantedRow(family('go'))]: plantedRefused,
     [keyedRow(family('javascript/jsx'))]: refusedEverySize,
     // The planted read fails derived-edge synthesis before the refusal.
     [plantedRow(family('javascript/jsx'))]: c3(/^not keyed at 2: \[\{"route":"fallback","reason":"failed-derived-edge-synthesis"\}\]; /),
-    // celeryEdges has no derived read at base build, so its base partitions (and a forced replay's evaluations) read 0.
+    // celeryEdges has no partitioner: its default evaluator has one whole-run partition at every size.
     [keyedRow(family('python'))]: refusedEverySize,
-    [forcedRow(family('python'))]: c3(/^control did not grow: evaluations \[0,0,0\]$/),
-    [plantedRow(family('python'))]: noPlantedPartition,
+    [forcedRow(family('python'))]: c3(/^control did not grow: evaluations \[1,1,1\]$/),
+    [plantedRow(family('python'))]: plantedRefused,
     [keyedRow(family('tsx/typescript'))]: refusedEverySize,
     [plantedRow(family('tsx/typescript'))]: c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: /),
   };

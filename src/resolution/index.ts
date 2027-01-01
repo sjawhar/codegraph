@@ -4280,7 +4280,7 @@ export class ReferenceResolver {
       );
     } catch (error) {
       this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
-      if (referenceFeed?.settleSynthesis) throw error;
+      if (referenceFeed?.settleSynthesis || this.goFuncFieldSynthesis?.sealProposals) throw error;
       // synthesis is additive and optional; ignore failures
     }
     synthesis?.();

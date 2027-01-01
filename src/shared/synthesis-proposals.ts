@@ -5,20 +5,21 @@ import type { GoImplementsPartition } from '../resolution/go-implements-synthesi
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { startSharedPhase } from './phases';
 import { stageGoFuncFieldDependencies } from './synthesis-dependencies';
-import { writeDerivedReads, type DerivedRead } from './resolution-dependencies';
-import { compareSynthesisPaths, EMITTER_PASS, type EventEmitterPartition, type EventEmitterProposalOrder } from '../resolution/event-emitter-synthesizer';
+import { seekDerivedReadsByPartition, writeDerivedReads, type DerivedRead } from './resolution-dependencies';
+import { compareSynthesisPaths, EMITTER_PASS, type EventEmitterProposalOrder } from '../resolution/event-emitter-synthesizer';
 import { TIER_PASS } from '../resolution/tier-synthesizer';
-import type { TierSynthesisSeal } from './scoped-tier-synthesis';
+import {
+  readSynthPassReceipt, synthPassEvaluators, synthPassReceiptReads, type StoredSynthesisProposal, type SynthPassCapture,
+} from '../resolution/synthesis-pass-evaluators';
 
-// Bump when the receipt format or the proposal selection rules change.
-const LEGACY_VERSION = 2;
-const SCOPED_EMITTER_VERSION = 3;
-const SCOPED_TIER_VERSION = 4;
+// Bump when the receipt format or the proposal selection rules change. Version 5
+// (INFRA-6812 R9 PR c3, ruling 211): every registry pass stores its reads, a
+// receipt and its gate reads. A base sealed at versions 2 to 4 has reads for 12
+// passes only, so it opens no receipt and its next scoped sync refuses synthesis.
+const SYNTHESIS_RECEIPT_VERSION = 5;
 const GO_STRUCTURAL_PASSES = ['goMethodContains', 'goImplements'] as const;
 const EDGE_KIND_SET: ReadonlySet<unknown> = new Set(EDGE_KINDS);
 const BATCH_SIZE = 2000;
-
-type PassOutput = { name: string; edges: readonly Edge[] };
 
 export interface OrderedSynthesisPass {
   readonly attempts: readonly SynthesisProposal[];
@@ -26,17 +27,15 @@ export interface OrderedSynthesisPass {
 }
 
 export interface SynthesisRun {
-  passes: readonly PassOutput[];
+  /** Every registry pass's reads and proposals, in registry order. */
+  passes: readonly SynthPassCapture[];
   goMethodContains: readonly Edge[];
   goImplements: readonly Edge[];
   goFuncFieldProof?: GoFuncFieldProof;
-  emitterPartitions?: readonly EventEmitterPartition[];
-  tier?: TierSynthesisSeal;
   goOwnershipReads?: readonly (readonly DerivedRead[])[];
   goImplementsPartitions?: readonly GoImplementsPartition[];
   admissionReads?: readonly DerivedRead[];
   inputMembershipReads?: readonly DerivedRead[];
-  orderedPasses?: ReadonlyMap<string, OrderedSynthesisPass>;
 }
 
 type SynthesisProposalOrder = EventEmitterProposalOrder & { priority?: number; tie?: string };
@@ -87,101 +86,84 @@ export async function sealSynthesisProposals(
 ): Promise<void> {
   const finish = startSharedPhase('synthesis-proposal-seal');
   let proposals = 0;
-  let sealed = false;
-  try {
-    const emitterPartitions = run.emitterPartitions;
-    function* memberships(): IterableIterator<DerivedRead> {
-      for (const partition of emitterPartitions ?? []) yield* partition.reads;
-      for (const partition of run.tier?.derivedPartitions ?? []) yield* partition.reads;
-      for (const reads of run.goOwnershipReads ?? []) yield* reads;
-      for (const partition of run.goImplementsPartitions ?? []) yield* partition.reads;
-      for (const ordered of run.orderedPasses?.values() ?? []) {
-        for (const partition of ordered.derivedPartitions) yield* partition.reads;
-      }
-      yield* run.admissionReads ?? [];
-      yield* run.inputMembershipReads ?? [];
+  // No catch: a failed seal fails the base build (risk 7.5). A base with a partial
+  // seal and no receipt would otherwise read as one whose passes read nothing.
+  function* memberships(): IterableIterator<DerivedRead> {
+    for (const pass of run.passes) {
+      yield* pass.reads;
+      yield* synthPassReceiptReads(pass);
     }
-    let batch: DerivedRead[] = [];
-    for (const read of memberships()) {
-      batch.push(read);
-      if (batch.length < BATCH_SIZE) continue;
-      writeDerivedReads(db, batch);
-      batch = [];
-      await betweenBatches();
-    }
-    if (batch.length) {
-      writeDerivedReads(db, batch);
-      await betweenBatches();
-    }
-    type StoredProposal = { edge: Edge; order?: SynthesisProposalOrder };
-    function* candidates(pass: PassOutput): IterableIterator<StoredProposal> {
-      const ordered = run.orderedPasses?.get(pass.name);
-      if (pass.name === EMITTER_PASS && emitterPartitions) {
-        for (const partition of emitterPartitions) yield* partition.proposals;
-      } else if (pass.name === TIER_PASS && run.tier) {
-        yield* run.tier.attempts;
-      } else if (pass.name === GO_STRUCTURAL_PASSES[1] && run.goImplementsPartitions) {
-        for (const partition of run.goImplementsPartitions) yield* partition.proposals;
-      } else if (ordered) {
-        yield* ordered.attempts;
-      } else {
-        for (const edge of pass.edges) yield { edge };
-      }
-    }
-    for (const [table, passes] of [
-      ['synthesis_proposals', run.passes.map(candidates)],
-      ['synthesis_go_structural', [
-        candidates({ name: GO_STRUCTURAL_PASSES[0], edges: run.goMethodContains }),
-        candidates({ name: GO_STRUCTURAL_PASSES[1], edges: run.goImplements }),
-      ]],
-    ] as const) {
-      db.exec(`CREATE TABLE main.${table} (
-        pair_key TEXT NOT NULL, pass_index INTEGER NOT NULL, ordinal INTEGER NOT NULL, edge TEXT NOT NULL,
-        PRIMARY KEY (pair_key, pass_index, ordinal)
-      ) STRICT, WITHOUT ROWID`);
-      const insert = db.prepare(`INSERT INTO main.${table} VALUES (?, ?, ?, ?)`);
-      const writeBatch = db.transaction((batch: readonly StoredProposal[], pass: number, start: number) => {
-        for (const [i, { edge, order }] of batch.entries()) {
-          insert.run(synthesisProposalKey(edge.source, edge.target), pass, start + i, JSON.stringify(order ? { edge, order } : edge));
-        }
-        proposals += batch.length;
-      });
-      for (const [pass, entries] of passes.entries()) {
-        let batch: StoredProposal[] = [];
-        let start = 0;
-        for (const proposal of entries) {
-          batch.push(proposal);
-          if (batch.length < BATCH_SIZE) continue;
-          writeBatch(batch, pass, start);
-          start += batch.length;
-          batch = [];
-          await betweenBatches();
-        }
-        if (batch.length) {
-          writeBatch(batch, pass, start);
-          await betweenBatches();
-        }
-      }
-    }
-    const sealGoDependencies = run.goFuncFieldProof &&
-      await stageGoFuncFieldDependencies(db, run.goFuncFieldProof, betweenBatches);
-    // The base database is fresh and private. A reader may trust a miss only
-    // after this final transaction seals both completely written tables.
-    db.transaction(() => {
-      db.exec(`CREATE TABLE main.synthesis_proposal_receipt (version INTEGER NOT NULL, registry TEXT NOT NULL, icu TEXT NOT NULL) STRICT;
-        ${['synthesis_proposals', 'synthesis_go_structural'].flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(op =>
-          `CREATE TRIGGER ${table}_invalidate_${op.toLowerCase()} AFTER ${op} ON ${table}
-            BEGIN DELETE FROM synthesis_proposal_receipt; END;`)).join('\n')}`);
-      db.prepare('INSERT INTO main.synthesis_proposal_receipt VALUES (?, ?, ?)')
-        .run(emitterPartitions ? (run.tier ? SCOPED_TIER_VERSION : SCOPED_EMITTER_VERSION) : LEGACY_VERSION,
-          JSON.stringify(run.passes.map(pass => pass.name)), process.versions.icu ?? '');
-      sealGoDependencies?.();
-    })();
-    sealed = true;
-  } catch {
-    // A failed optional receipt leaves the synthesized graph usable.
+    for (const reads of run.goOwnershipReads ?? []) yield* reads;
+    for (const partition of run.goImplementsPartitions ?? []) yield* partition.reads;
+    yield* run.admissionReads ?? [];
+    yield* run.inputMembershipReads ?? [];
   }
-  finish(undefined, { proposals, sealed: Number(sealed) });
+  let batch: DerivedRead[] = [];
+  for (const read of memberships()) {
+    batch.push(read);
+    if (batch.length < BATCH_SIZE) continue;
+    writeDerivedReads(db, batch);
+    batch = [];
+    await betweenBatches();
+  }
+  if (batch.length) {
+    writeDerivedReads(db, batch);
+    await betweenBatches();
+  }
+  type StoredProposal = StoredSynthesisProposal;
+  function* goImplementsCandidates(): IterableIterator<StoredProposal> {
+    if (!run.goImplementsPartitions) {
+      for (const edge of run.goImplements) yield { edge };
+      return;
+    }
+    for (const partition of run.goImplementsPartitions) yield* partition.proposals;
+  }
+  for (const [table, passes] of [
+    ['synthesis_proposals', run.passes.map(pass => pass.proposals)],
+    ['synthesis_go_structural', [run.goMethodContains.map(edge => ({ edge })), goImplementsCandidates()]],
+  ] as const) {
+    db.exec(`CREATE TABLE main.${table} (
+      pair_key TEXT NOT NULL, pass_index INTEGER NOT NULL, ordinal INTEGER NOT NULL, edge TEXT NOT NULL,
+      PRIMARY KEY (pair_key, pass_index, ordinal)
+    ) STRICT, WITHOUT ROWID`);
+    const insert = db.prepare(`INSERT INTO main.${table} VALUES (?, ?, ?, ?)`);
+    const writeBatch = db.transaction((batch: readonly StoredProposal[], pass: number, start: number) => {
+      for (const [i, { edge, order }] of batch.entries()) {
+        insert.run(synthesisProposalKey(edge.source, edge.target), pass, start + i, JSON.stringify(order ? { edge, order } : edge));
+      }
+      proposals += batch.length;
+    });
+    for (const [pass, entries] of (passes as readonly Iterable<StoredProposal>[]).entries()) {
+      let batch: StoredProposal[] = [];
+      let start = 0;
+      for (const proposal of entries) {
+        batch.push(proposal);
+        if (batch.length < BATCH_SIZE) continue;
+        writeBatch(batch, pass, start);
+        start += batch.length;
+        batch = [];
+        await betweenBatches();
+      }
+      if (batch.length) {
+        writeBatch(batch, pass, start);
+        await betweenBatches();
+      }
+    }
+  }
+  const sealGoDependencies = run.goFuncFieldProof &&
+    await stageGoFuncFieldDependencies(db, run.goFuncFieldProof, betweenBatches);
+  // The base database is fresh and private. A reader may trust a miss only
+  // after this final transaction seals both completely written tables.
+  db.transaction(() => {
+    db.exec(`CREATE TABLE main.synthesis_proposal_receipt (version INTEGER NOT NULL, registry TEXT NOT NULL, icu TEXT NOT NULL) STRICT;
+      ${['synthesis_proposals', 'synthesis_go_structural'].flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(op =>
+        `CREATE TRIGGER ${table}_invalidate_${op.toLowerCase()} AFTER ${op} ON ${table}
+          BEGIN DELETE FROM synthesis_proposal_receipt; END;`)).join('\n')}`);
+    db.prepare('INSERT INTO main.synthesis_proposal_receipt VALUES (?, ?, ?)')
+      .run(SYNTHESIS_RECEIPT_VERSION, JSON.stringify(run.passes.map(pass => pass.pass)), process.versions.icu ?? '');
+    sealGoDependencies?.();
+  })();
+  finish(undefined, { proposals, sealed: 1 });
 }
 
 function isProposalEdge(value: unknown): value is Edge {
@@ -228,6 +210,14 @@ export function decodeSynthesisProposal(
   return { pass, ordinal, edge: value };
 }
 
+/** Every registry pass has one receipt, of its current evaluator's version. */
+function synthPassReceiptsCurrent(db: SqliteDatabase, schema: 'base' | 'main', registry: readonly string[]): boolean {
+  const versions = new Map(synthPassEvaluators().map(evaluator => [evaluator.pass, evaluator.version]));
+  const stored = { byPartition: (boundary: string, pass: string, partition: string) =>
+    seekDerivedReadsByPartition(db, schema, boundary, pass, partition) };
+  return registry.every(pass => versions.has(pass) && readSynthPassReceipt(stored, pass)?.version === versions.get(pass));
+}
+
 /** The scheduler opens the last sealed base once, then reads only changed pairs. */
 export function openSynthesisProposalReceipt(
   db: SqliteDatabase,
@@ -238,9 +228,10 @@ export function openSynthesisProposalReceipt(
     const registry = [...expectedRegistry];
     const header = db.prepare(`SELECT version, registry, icu FROM ${schema}.synthesis_proposal_receipt LIMIT 2`).all();
     const version = header[0]?.version;
-    if (header.length !== 1 || (version !== LEGACY_VERSION && version !== SCOPED_EMITTER_VERSION && version !== SCOPED_TIER_VERSION) ||
+    if (header.length !== 1 || version !== SYNTHESIS_RECEIPT_VERSION ||
         header[0].registry !== JSON.stringify(registry) ||
-        header[0].icu !== (process.versions.icu ?? '')) return undefined;
+        header[0].icu !== (process.versions.icu ?? '') ||
+        !synthPassReceiptsCurrent(db, schema, registry)) return undefined;
     const prepareSeek = (table: string, passes: readonly string[]) => {
       const statement = db.prepare(`SELECT pass_index, ordinal, edge FROM ${schema}.${table}
         INDEXED BY sqlite_autoindex_${table}_1 WHERE pair_key = ? ORDER BY pass_index, ordinal`);
@@ -251,8 +242,7 @@ export function openSynthesisProposalReceipt(
           for (const row of statement.iterate(key)) {
             const pass = passes[row.pass_index];
             if (!Number.isSafeInteger(row.pass_index) || pass === undefined) return undefined;
-            const ordered = (version !== LEGACY_VERSION && pass === EMITTER_PASS) ||
-              (version === SCOPED_TIER_VERSION && pass === TIER_PASS) ? true : 'optional';
+            const ordered = pass === EMITTER_PASS || pass === TIER_PASS ? true : 'optional';
             const proposal = decodeSynthesisProposal(pass, row.ordinal, row.edge, key, ordered);
             if (!proposal) return undefined;
             proposals.push(proposal);
@@ -264,8 +254,8 @@ export function openSynthesisProposalReceipt(
       };
     };
     return {
-      scopedEmitter: version !== LEGACY_VERSION,
-      scopedTier: version === SCOPED_TIER_VERSION,
+      scopedEmitter: true,
+      scopedTier: true,
       seek: prepareSeek('synthesis_proposals', registry),
       seekGoStructural: prepareSeek('synthesis_go_structural', GO_STRUCTURAL_PASSES),
     };

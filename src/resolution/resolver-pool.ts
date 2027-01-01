@@ -16,6 +16,8 @@ import * as os from 'os';
 import type { Edge, UnresolvedReference } from '../types';
 import type { ProjectScans } from './project-scans';
 import type { ResolvedRef, UnresolvedRef } from './types';
+import type { GoFuncFieldProof } from './go-func-field-inputs';
+import type { SynthPassCaptured } from './synthesis-pass-evaluators';
 import { memoryBudgetBytes } from './memory-budget';
 import { terminateOnceStarted, workerStarted } from '../worker-teardown';
 
@@ -23,6 +25,9 @@ import { terminateOnceStarted, workerStarted } from '../worker-teardown';
 export interface SynthPassResult {
   edges: Edge[];
   ms: number;
+  /** With capture (a base build that seals synthesis): the pass's reads and proposals. */
+  capture?: SynthPassCaptured;
+  proof?: GoFuncFieldProof;
 }
 
 export interface ChunkResult {
@@ -279,7 +284,9 @@ export class ResolverPool {
       ready.catch(() => undefined);
       this.failStarts.push(readyReject);
       const pw: PoolWorker = { worker, ready, started, busy: 0 };
-      worker.on('message', (msg: { type: string; id?: number; message?: string; edges?: Edge[]; ms?: number } & Partial<ChunkResult>) => {
+      worker.on('message', (msg: {
+        type: string; id?: number; message?: string; edges?: Edge[]; ms?: number; capture?: SynthPassCaptured; proof?: GoFuncFieldProof;
+      } & Partial<ChunkResult>) => {
         if (msg.type === 'ready') {
           readyResolve();
         } else if (msg.type === 'result' && msg.id !== undefined) {
@@ -297,7 +304,10 @@ export class ResolverPool {
           pw.busy--;
           const waiter = this.synthWaiters.get(msg.id);
           this.synthWaiters.delete(msg.id);
-          waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });
+          waiter?.resolve({
+            edges: msg.edges ?? [], ms: msg.ms ?? 0,
+            ...(msg.capture ? { capture: msg.capture } : {}), ...(msg.proof ? { proof: msg.proof } : {}),
+          });
         } else if (msg.type === 'recycled' && msg.id !== undefined) {
           const waiter = this.recycleWaiters.get(msg.id);
           this.recycleWaiters.delete(msg.id);
@@ -407,17 +417,18 @@ export class ResolverPool {
   /**
    * Run one synthesis pass (by SYNTH_PASSES name) on the least-busy worker.
    * The worker reads the committed graph on its own connection and returns
-   * the pass's edge list; the caller merges in canonical order. Rejects on
-   * worker failure — the caller retries the pass on the main thread.
+   * the pass's edge list, and with `capture` its reads and proposals; the
+   * caller merges in canonical order. Rejects on worker failure — the caller
+   * retries the pass on the main thread.
    */
-  async runSynthPass(passName: string): Promise<SynthPassResult> {
+  async runSynthPass(passName: string, options: { capture: boolean; goProof: boolean } = { capture: false, goProof: false }): Promise<SynthPassResult> {
     if (this.failed) throw this.failed;
     const id = this.nextId++;
     const pw = this.workers.reduce((a, b) => (b.busy < a.busy ? b : a));
     pw.busy++;
     return new Promise<SynthPassResult>((resolve, reject) => {
       this.synthWaiters.set(id, { resolve, reject });
-      pw.worker.postMessage({ type: 'synth', id, pass: passName });
+      pw.worker.postMessage({ type: 'synth', id, pass: passName, capture: options.capture, goProof: options.goProof });
     });
   }
 
