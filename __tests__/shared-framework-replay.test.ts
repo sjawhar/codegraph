@@ -585,8 +585,9 @@ test.runIf(process.platform === 'linux').each<{
 // rebuilds as IncompatibleOrDamaged, and the edit after the rebuild is keyed again. A keyed overlay
 // writes that table only when an edit changes the React route table's references, and such a TS edit
 // leaves the keyed route until c3 (the link pass); so the test gives the overlay the base's table (its
-// DDL and indexes) and two of the three seal triggers a keyed publication creates on it.
-test.runIf(process.platform === 'linux')('M2: a prior overlay missing a framework reference seal trigger rebuilds as damaged', async () => {
+// DDL and indexes) and two of the three seal triggers a keyed publication creates on it. `damage`
+// changes the overlay once more in the same write.
+async function missingFrameworkGuardOverlay(damage?: (db: SqliteDatabase) => void) {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
   const { root, checkout, generation } = await sharedFixture({
     'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
@@ -635,12 +636,86 @@ test.runIf(process.platform === 'linux')('M2: a prior overlay missing a framewor
         db.exec(`CREATE TRIGGER main.${name} AFTER ${name.slice(name.lastIndexOf('_') + 1).toUpperCase()}
           ON resolution_post_extract_refs BEGIN DELETE FROM resolution_dependency_seal; END`);
       }
+      damage?.(db);
     } finally { db.close(); }
   } finally { fs.chmodSync(filename, mode); }
+  return { root, checkout, generation, edit };
+}
 
+test.runIf(process.platform === 'linux')('M2: a prior overlay missing a framework reference seal trigger rebuilds as damaged', async () => {
+  const { edit } = await missingFrameworkGuardOverlay();
   expect(await edit('def action():\n    return 3\n')).toEqual({ route: 'fallback', reason: 'damaged-prior-framework-reference-guard' });
   expect(await edit('def action():\n    return 4\n')).toEqual({ route: 'keyed', reason: undefined });
 }, 120_000);
+
+// Integ2 concern 3: readProvenPriorCoverage checks the coverage row's synthesis span before the framework reference
+// guard, so a prior overlay with both defects meets the span check first. Either is damage (ruling 136 section 5):
+// the census holds one IncompatibleOrDamaged exit of the verified-corruption condition, the sync rebuilds from the
+// base, the rebuild and the next edit (keyed again) equal a fresh index, and an unchanged sync keeps the overlay.
+// The row records its base's span plus one; the coverage table's seal triggers are put back after the write.
+test.runIf(process.platform === 'linux')('M2: a prior overlay missing a framework reference seal trigger, with another synthesis span, rebuilds as damaged', async () => {
+  const { root, checkout, edit } = await missingFrameworkGuardOverlay(db => {
+    const guards = db.prepare(`SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger'
+      AND tbl_name = 'resolution_dependency_schedule_coverage'`).all() as { name: string; sql: string }[];
+    db.transaction(() => {
+      for (const { name } of guards) db.exec(`DROP TRIGGER main."${name}"`);
+      expect(db.prepare(`UPDATE resolution_dependency_schedule_coverage
+        SET synthesis_after = ifnull(synthesis_after, 0) + 1 WHERE version = 1`).run().changes).toBe(1);
+      for (const { sql } of guards) db.exec(sql);
+    })();
+  });
+  const resolveOne = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
+  const step = async (source?: string) => {
+    const folder = fs.mkdtempSync(path.join(path.dirname(root), 'census-'));
+    const record = path.join(folder, 'record.json');
+    vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', folder);
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+    const calls = resolveOne.mock.calls.length;
+    const execution = await (source === undefined ? syncShared(checkout).then(() => undefined) : edit(source)).finally(() => {
+      vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', undefined);
+      vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+    });
+    const exits = path.join(folder, `exits-${process.pid}.jsonl`);
+    const census = (fs.existsSync(exits) ? fs.readFileSync(exits, 'utf8').split('\n').filter(Boolean) : [])
+      .map(line => JSON.parse(line) as { class: string; reason: string; condition: string | null })
+      .map(({ class: kind, reason, condition }) => ({ class: kind, reason, condition }));
+    const route = fs.existsSync(record) ? (JSON.parse(fs.readFileSync(record, 'utf8')) as { route: string | null }).route : null;
+    return { execution, census, route, attempts: resolveOne.mock.calls.length - calls };
+  };
+  const parity = async (label: string) => {
+    const fresh = path.join(path.dirname(root), `fresh-${label}`);
+    git(path.dirname(root), ['clone', '-q', '--no-hardlinks', root, fresh]);
+    fs.copyFileSync(path.join(root, 'provider.py'), path.join(fresh, 'provider.py'));
+    const graph = await CodeGraph.init(fresh);
+    try { expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); } finally { graph.close(); }
+    const published = openSharedIndex(checkout).connection!;
+    const oracle = createDatabase(getDatabasePath(fresh), { readOnly: true }).db;
+    try {
+      const nodeRows = (db: SqliteDatabase) => db.prepare('SELECT id, kind, name, qualified_name, file_path FROM nodes ORDER BY id').all();
+      expect(nodeRows(published.getDb()), `${label}: nodes against a fresh index`).toEqual(nodeRows(oracle));
+      for (const table of ['edges', 'unresolved_refs'] as const) {
+        expect(orderedPayload(published.getDb(), table), `${label}: ${table} against a fresh index`).toEqual(orderedPayload(oracle, table));
+      }
+    } finally { oracle.close(); published.close(); }
+  };
+  const rebuilt = await step('def action():\n    return 3\n');
+  const reason = rebuilt.census[0]?.reason;
+  const evidence = JSON.stringify({ rebuilt });
+  expect(rebuilt.census, `the damaged overlay's census: ${evidence}`)
+    .toEqual([{ class: 'IncompatibleOrDamaged', reason, condition: 'verified-corruption' }]);
+  // The exit names one of the two damages the overlay holds.
+  expect(['damaged-predecessor-synthesis-span', 'damaged-prior-framework-reference-guard'], evidence).toContain(reason);
+  expect({ route: rebuilt.route, execution: rebuilt.execution }, `the sync did not rebuild from the base: ${evidence}`)
+    .toEqual({ route: `rebuild:${reason}`, execution: { route: 'fallback', reason } });
+  await parity('rebuilt');
+  const next = await step('def action():\n    return 4\n');
+  expect(next, `the edit after the rebuild is not keyed: ${JSON.stringify({ rebuilt, next })}`)
+    .toMatchObject({ census: [], route: 'keyed', execution: { route: 'keyed' } });
+  await parity('next');
+  const unchanged = await step();
+  expect({ census: unchanged.census, attempts: unchanged.attempts }, `the unchanged sync: ${JSON.stringify(unchanged)}`)
+    .toEqual({ census: [], attempts: 0 });
+}, 180_000);
 
 // Review M4: the post-extract writers that reach renamePostExtractNode are rename passes, so a
 // returned node with no current row, or with another field changed, is a defect of the writer and
