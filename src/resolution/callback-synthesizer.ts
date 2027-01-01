@@ -4244,7 +4244,32 @@ const SIDEKIQ_RB_EXT = /\.rb$/;
 const SIDEKIQ_FANOUT_CAP = 80;
 
 async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  const edges: Edge[] = [];
   let scannedFiles = 0;
+  for (const file of sidekiqDispatchDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of sidekiqDispatchFileEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The Ruby files sidekiqEdges reads for dispatch sites, in the pass's order: its
+ * domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per file.
+ */
+export function sidekiqDispatchDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => SIDEKIQ_RB_EXT.test(file));
+}
+
+/**
+ * sidekiqEdges for one dispatching file: each `Worker.perform_async/_in/_at(…)`
+ * site's enclosing method → that worker's `perform`. A dispatcher is a node of
+ * this file, so no other file can emit the same pair.
+ */
+export function sidekiqDispatchFileEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !/\.perform_(?:async|in|at)\b/.test(content)) return edges;
   // class node id → its instance `perform` method (null if the class isn't a Sidekiq worker),
   // memoized. Reads the class body for the mixin; only consulted for actual dispatch receivers.
   const performCache = new Map<string, Node | null>();
@@ -4252,10 +4277,10 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
     let v = performCache.get(cls.id);
     if (v !== undefined) return v;
     v = null;
-    const content = ctx.readFile(cls.filePath);
-    if (content) {
+    const classSource = ctx.readFile(cls.filePath);
+    if (classSource) {
       const end = cls.endLine ?? cls.startLine;
-      const body = content.split('\n').slice(cls.startLine - 1, end).join('\n');
+      const body = classSource.split('\n').slice(cls.startLine - 1, end).join('\n');
       if (SIDEKIQ_WORKER_RE.test(body)) {
         v = ctx.getNodesInFile(cls.filePath).find(
           (n) => n.kind === 'method' && n.name === 'perform' && n.startLine >= cls.startLine && n.startLine <= end
@@ -4280,37 +4305,30 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
     return workers.length === 1 ? performOf(workers[0]!) : null;
   };
 
-  const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!SIDEKIQ_RB_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !/\.perform_(?:async|in|at)\b/.test(content)) continue;
-    const safe = stripCommentsForRegex(content, 'ruby');
-    const nodesInFile = ctx.getNodesInFile(file);
-    SIDEKIQ_DISPATCH_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = SIDEKIQ_DISPATCH_RE.exec(safe)) && added < SIDEKIQ_FANOUT_CAP) {
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      const target = resolve(m[1]!);
-      if (!target || target.id === disp.id) continue;
-      const key = `${disp.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'sidekiq-dispatch', via: m[1]!, registeredAt: `${file}:${line}` },
-      });
-      added++;
-    }
+  const safe = stripCommentsForRegex(content, 'ruby');
+  const nodesInFile = ctx.getNodesInFile(file);
+  SIDEKIQ_DISPATCH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let added = 0;
+  while ((m = SIDEKIQ_DISPATCH_RE.exec(safe)) && added < SIDEKIQ_FANOUT_CAP) {
+    const line = lineOf(safe, m.index);
+    const disp = enclosingFn(nodesInFile, line);
+    if (!disp) continue;
+    const target = resolve(m[1]!);
+    if (!target || target.id === disp.id) continue;
+    const key = `${disp.id}>${target.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: disp.id,
+      target: target.id,
+      kind: 'calls',
+      line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'sidekiq-dispatch', via: m[1]!, registeredAt: `${file}:${line}` },
+    });
+    added++;
   }
   return edges;
 }
