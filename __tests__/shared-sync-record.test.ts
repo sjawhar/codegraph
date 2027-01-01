@@ -10,6 +10,7 @@ import { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { ReferenceResolver } from '../src/resolution';
 import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
@@ -272,6 +273,30 @@ test.runIf(process.platform === 'linux')('each whole scan counts while resolutio
     }
     expect(record.syncRecordState()).toBeUndefined();
   } finally { connection.close(); }
+}, 120_000);
+
+// F3 (C4Lead4): a pass that reads a whole kind population while resolution runs
+// (`getNodesByKind`, as the synthesis table passes do in each scoped evaluate)
+// makes a whole scan, as `getAllNodes` does. Here the pass runs inside a real
+// keyed sync's resolve window, and the record must count both reads.
+test.runIf(process.platform === 'linux')('a whole kind read in a keyed sync resolve is counted as a whole scan', async () => {
+  const { checkout, directory, root } = await sharedFixture('kind-read', goFiles);
+  const resolve = ReferenceResolver.prototype.resolveBatchesAndSynthesize;
+  let reads = 0;
+  vi.spyOn(ReferenceResolver.prototype, 'resolveBatchesAndSynthesize').mockImplementation(function (this: ReferenceResolver, ...args) {
+    const queries = (this as unknown as { queries: QueryBuilder }).queries;
+    queries.getNodesByKind('function');
+    queries.getAllNodes();
+    reads++;
+    return resolve.apply(this, args);
+  });
+  fs.writeFileSync(path.join(root, goEdit[0]), goEdit[1]);
+  const kindRead = readRecord(await recordedSync(checkout, directory, 'kind-read'));
+  expect(kindRead.route, JSON.stringify(kindRead)).toBe('keyed');
+  expect(reads).toBeGreaterThan(0);
+  const scans = kindRead.counters.wholeScansDuringResolve;
+  expect(scans.getAllNodes, JSON.stringify(scans)).toBeGreaterThanOrEqual(reads);
+  expect(scans.getNodesByKind ?? 0, JSON.stringify(scans)).toBeGreaterThanOrEqual(reads);
 }, 120_000);
 
 test.runIf(process.platform === 'linux')('a keyed sync records the keyed route and no whole-population work', async () => {
