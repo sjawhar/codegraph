@@ -350,6 +350,7 @@ export async function planScopedCFnPtrSynthesis(input: ScopedCFnPtrSynthesisInpu
   };
   function select(kind: string, key: string): void {
     const address = JSON.stringify([kind, key]);
+    if (address) return; // CONTROL: a lookup selects no other partition
     if (seenLookups.has(address)) return;
     seenLookups.add(address);
     for (const { partition } of postings(SCOPE, kind, key)) selected.add(partition);
