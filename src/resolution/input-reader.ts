@@ -392,6 +392,12 @@ export function unownedInputReads<T>(input: InputReader, read: () => T): T {
   return capture ? capture.unownedInputReads(read) : read();
 }
 
+/** Framework detection's reads, which the keyed route proves by detecting again (FRAMEWORK_DETECTION_PRODUCER). */
+export function frameworkDetectionReads<T>(input: InputReader, read: () => T): T {
+  const capture = readerState.get(input)?.dependencies?.();
+  return capture ? capture.frameworkDetectionReads(read) : read();
+}
+
 export function observeInputText(input: InputReader, observe: (file: string, answer: string | null) => void): InputReader {
   const reader: InputReader = {
     ...input,

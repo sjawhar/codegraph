@@ -10,6 +10,7 @@ import { nestRouteNames } from '../resolution/frameworks/nestjs';
 import { isTableRoute, planReactRouteTables, reactConstantRouteNames, readsReactRouteTable } from '../resolution/frameworks/react';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
 import { PostExtractPartitions, type PostExtractScope, type PostExtractWork } from '../resolution/frameworks/post-extract-partitions';
+import { frameworkDetectionReads } from '../resolution/input-reader';
 import type { CrossFileNodes, FrameworkResolver, ResolutionContext } from '../resolution/types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 
@@ -74,7 +75,8 @@ export function runScopedPostExtract(frameworks: readonly FrameworkResolver[], c
   for (const framework of registry) {
     const detector = new PostExtractPartitions(`${framework.name}:detector`, context, scope, detectorWork);
     if (!scope || active.has(framework.name) !== previous.has(framework.name) || detector.dirtyPaths(() => false).size) {
-      detector.evaluate(GLOBAL, view => framework.detect(view));
+      // The detector's derived reads re-run it (dirtyPaths); its input reads are framework detection's.
+      frameworkDetectionReads(context.input, () => detector.evaluate(GLOBAL, view => framework.detect(view)));
       for (const update of detector.updates()) work.updates.push(update);
     }
   }

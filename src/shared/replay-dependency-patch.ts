@@ -255,7 +255,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
-    if (!inputPaths.length && !changed.length && !moved.size && !changedInputOperations.length) {
+    // A changed detection input needs the framework detection below, even with no resolver input changed.
+    if (!inputPaths.length && !changed.length && !moved.size && !changedInputOperations.length &&
+        !options.inheritedInputChanges?.changedDetectionOperations.length) {
       // The unchanged route: the proven predecessor is current, so the publication changes no graph row.
       work.dependencyExecution = { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
       if (fromBase) db.exec('DETACH DATABASE prior_overlay');

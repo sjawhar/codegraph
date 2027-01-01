@@ -6,7 +6,7 @@ import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
+import { leaveKeyedRoute, type KeyedRouteExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
@@ -157,23 +157,19 @@ function readReplayInputWitnesses(db: SqliteDatabase, base: readonly InputWitnes
 /**
  * The exit that stops this sync from replaying keyed from its predecessor (D1):
  * a damaged receipt rebuilds from the base, an unreadable one refuses. A changed
- * inherited resolver input stays keyed: its `input-operation` key selects its
- * readers (D5 resolver-inputs). A changed detection input decides which
- * frameworks extraction runs, an edit shape the keyed route cannot prove.
+ * inherited input stays keyed (D5 resolver-inputs): a resolver input's
+ * `input-operation` key selects its readers, and the keyed patch detects frameworks
+ * again for a detection input, re-extracting each file whose frameworks change.
  */
 function keyedReplayFallback(
   receipt: OverlayInputReceipt, inputChanges: InheritedInputChanges | undefined,
 ): KeyedRouteExit | undefined {
-  if (receipt.refusal || !inputChanges) {
-    // Every publication with a delta writes its witnesses (writePublication).
-    const refusal = receipt.refusal ?? new IncompatibleOrDamaged('missing-replay-input-witnesses');
-    const exit = leaveKeyedRoute(refusal);
-    if (exit.kind === 'RetryOrRefuse') throw refusal;
-    return exit;
-  }
-  if (!inputChanges.changedDetectionOperations.length) return undefined;
-  noteEditShapeExit('changed-inherited-detection-input');
-  return { kind: 'edit-shape', reason: 'changed-inherited-detection-input' };
+  if (!receipt.refusal && inputChanges) return undefined;
+  // Every publication with a delta writes its witnesses (writePublication).
+  const refusal = receipt.refusal ?? new IncompatibleOrDamaged('missing-replay-input-witnesses');
+  const exit = leaveKeyedRoute(refusal);
+  if (exit.kind === 'RetryOrRefuse') throw refusal;
+  return exit;
 }
 
 function witnessKey({ op, digest }: InputWitness): string {
@@ -650,9 +646,9 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         const baseChanges = hasDelta
           ? classifyInheritedInputChanges(checkout.root, prepared.manifest.resolutionInputs) : inputChanges;
         if (baseChanges?.currentOperations.length) {
-          // A path outside the checkout, or a detection input (it decides which frameworks
-          // extraction runs), has no keyed reader to select.
-          const unsupported = (inputChanges?.currentOperations ?? []).find(({ op }) => op.profile === 'detection' ||
+          // A path outside the checkout has no keyed reader to select. A changed detection
+          // input has the keyed patch detect again.
+          const unsupported = (inputChanges?.currentOperations ?? []).find(({ op }) =>
             path.isAbsolute(op.path) || op.path === '..' || op.path.startsWith('../'));
           if (unsupported) throw new SharedIndexError('needs-rebase', `input ${unsupported.op.op} ${unsupported.op.path}`);
           prepared.replay = true;

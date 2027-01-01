@@ -249,18 +249,6 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'c3',
     reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
   },
-  // Section 6 rows for kinds outside the kind table. Django's detection reads manage.py, a base
-  // detection input, so the resolver-inputs port's `changed-inherited-detection-input` exit leaves
-  // before selection and b1's strict mode throws (review H1 of that port; b3 closes it).
-  // Each reason also requires the named reader's posting of `framework-set|python` in P.
-  'posted framework-set alone': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-detection-input at src\/shared\/init\.ts:\d+ .*; postings of the named readers in P \{.*"framework-set\|python"/,
-  },
-  'posted framework-set alone control: selected through no posting, a fresh index rejects the sync': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-detection-input at src\/shared\/init\.ts:\d+ .*; postings of the named readers in P \{.*"framework-set\|python"/,
-  },
   // c2 deletes the ('scope', 'deferred') posting (R9 D4; its coverage moves to
   // __tests__/shared-deferred-reach.test.ts). Until then no selection code touches it.
   'posted scope|deferred alone': {
@@ -1818,9 +1806,8 @@ describe.runIf(process.platform === 'linux')('a posting kind outside the kind ta
       expectUnselectedRejected(await runCase(row, { namedThrough: null, ...visibility }));
     }, 180_000);
   }
-  // Arm S's framework-set row stops at exits b3 closes (EXPECTED_RED). T3's base update has no
-  // keyed patch and no such exit, so arm U alone must select the readers whose resolving framework
-  // set changes. The named reader's answer at its site differs between P and a fresh index of T,
+  // T3's base update has no keyed patch, so arm U alone must select the readers whose resolving
+  // framework set changes. The named reader's answer at its site differs between P and a fresh index of T,
   // so a base update that leaves it unselected keeps P's answer and differs from a fresh index.
   test('posted framework-set alone in arm U', async () => {
     const row = postedRows['framework-set']!;

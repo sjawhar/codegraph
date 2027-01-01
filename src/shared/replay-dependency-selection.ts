@@ -13,7 +13,7 @@ import { columns } from './replay-facts';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS } from './replay-references';
-import { DEPENDENCY_POSTINGS, dependencyReceipt, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import { DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
 import { inputOperationKey } from './witnesses';
 
 export type { LookupAddress } from './dependency-selection';
@@ -316,10 +316,11 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   let existingFiles = true;
   for (const file of paths) existingFiles &&= detail.before(file).exists && detail.after(file).exists;
   // Every changed input operation needs an owned reader in the predecessor, and no
-  // unowned one. With bundles, a base posting whose raw reference is gone is unowned;
-  // one the prior overlay masks or re-ran is not the predecessor's reader (the prior
-  // overlay's own posting is); a prior overlay posting needs its producer's record.
-  // A withdrawn producer still owned its read.
+  // unowned one. Framework detection's read is proved by this sync's own detection
+  // (FRAMEWORK_DETECTION_PRODUCER). With bundles, a base posting whose raw reference is
+  // gone is unowned; one the prior overlay masks or re-ran is not the predecessor's
+  // reader (the prior overlay's own posting is); a prior overlay posting needs its
+  // producer's record. A withdrawn producer still owned its read.
   const operationReaders = new Map<string, UnprovedInputOperation | null>();
   for (const operation of changedInputOperations) operationReaders.set(operation, 'missing-input-operation-reader');
   if (operationReaders.size) {
@@ -335,6 +336,10 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
       for (const operation of operationReaders.keys()) {
         for (const { producer } of read.iterate(INPUT_OPERATION_POSTING_KIND, operation)) {
+          if (producer === FRAMEWORK_DETECTION_PRODUCER) {
+            if (operationReaders.get(operation) === 'missing-input-operation-reader') operationReaders.set(operation, null);
+            continue;
+          }
           if (!Number.isSafeInteger(producer) || producer <= 0) {
             operationReaders.set(operation, 'unowned-input-operation-reader');
             continue;
