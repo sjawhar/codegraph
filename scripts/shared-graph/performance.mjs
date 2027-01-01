@@ -4,7 +4,7 @@ import { constants, cpSync, readFileSync, readdirSync, rmSync, writeFileSync } f
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
+import { defineCheck, isCheckFailure } from './check-failure.mjs';
 import { applyMergeEdit, editSizes, editsPerSize, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { applyEdits, editableFiles, fileDifferences, freshFileDifferenceCensus } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
@@ -126,6 +126,21 @@ function saveIndexes(scratch, label, dirs) {
 const requireBundle = createRequire(import.meta.url);
 const publishedRows = ({ cli, dist }) => ({ published: true,
   readers: requireBundle(join(dist ?? join(cli, '..', '..', 'lib', 'dist'), 'db', 'queries.js')).QueryBuilder });
+
+// Margin control (a-F12): delay each shared sync by the measured margin plus a
+// tenth of the stock median. A timer that resolves the margin the verdict
+// rests on then reads the shared arm as slower; one that cannot is UNKNOWN.
+const marginDelay = (stockMedian, sharedMedian) => Math.max(0, stockMedian - sharedMedian) + 0.1 * stockMedian;
+function assertMarginResolved(judge, label, delaySeconds) {
+  try {
+    judge();
+  } catch (error) {
+    if (isCheckFailure(error, 'SYNC_BUDGET') && error.check === syncTiming.check) return;
+    throw error;
+  }
+  assert.fail(`UNKNOWN: c-r9 ${label}: each shared sync delayed by ${delaySeconds}s (the margin plus a tenth of the stock ` +
+    'median) did not read as slower than stock; the timer does not resolve the margin');
+}
 
 export function measureAgeWitness(ctx, oldBase, newestBase, freshDatabasePath, freshArm) {
   const old = freshFileDifferenceCensus(ctx, oldBase, freshDatabasePath, freshArm);
@@ -262,10 +277,11 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
     return [size, { stockMedian: median(combine(group, 'stock'), n), sharedMedian: median(combine(group, 'shared'), n) }];
   }));
   record({ kind, trialsPerArm: count, stockMedian, sharedMedian, bySize });
-  const control = measure(stockMedian);
-  expectCheckFailure(() => syncBudget(combine(control, 'stock'), combine(control, 'shared'), count),
-    'SYNC_BUDGET', { check: 'performance.sync-budget' });
-  record({ kind, delaySeconds: stockMedian, controlRejected: true });
+  const delaySeconds = marginDelay(stockMedian, sharedMedian);
+  const control = measure(delaySeconds);
+  assertMarginResolved(() => syncBudget(combine(control, 'stock'), combine(control, 'shared'), count),
+    `${kind} all edits`, delaySeconds);
+  record({ kind, delaySeconds, controlRejected: true });
   return [`${kind} all edits`, { stock: combine(measured, 'stock'), shared: combine(measured, 'shared') }, count];
 }
 
@@ -507,12 +523,11 @@ export function runPerformance(ctx) {
       try {
         const times = timeTrials();
         console.log(`c-r9 ${label}: ${JSON.stringify(times)}`);
-        const delaySeconds = median(times.stock);
+        const delaySeconds = marginDelay(median(times.stock), median(times.shared));
         const control = timeTrials(delaySeconds);
         console.log(`c-r9 ${label} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
-        expectCheckFailure(() => syncBudget(control.stock, control.shared),
-          'SYNC_BUDGET', { check: 'performance.sync-budget' });
-        console.log(`c-r9 ${label}: measured added-stock-median control rejected`);
+        assertMarginResolved(() => syncBudget(control.stock, control.shared), label, delaySeconds);
+        console.log(`c-r9 ${label}: margin control rejected`);
         if (priorCount) reset();
         thresholds.push([label, times]);
       } finally {

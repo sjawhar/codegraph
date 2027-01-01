@@ -245,14 +245,15 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
     assert.deepEqual(failure, [label]);
     assert(timingDiagnostics.includes(`${label}: c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`));
   }
+  const delaySeconds = Math.max(0, stockMedian - sharedMedian) + 0.1 * stockMedian;
   for (const { name, delay, seconds } of delayed) {
-    assert.equal(delay, name === 'shared' ? Number(stockMedian.toFixed(6)) : null);
+    assert.equal(delay, name === 'shared' ? Number(delaySeconds.toFixed(6)) : null);
     if (delay !== null) assert(seconds >= delay, 'the command timer did not see the added delay');
   }
   const control = samples(delayed);
-  assert.deepEqual(caseReports(`c-r9 ${label} measured delay control: `), [{ delaySeconds: stockMedian, ...control }]);
-  assert(logs.includes(`c-r9 ${label}: measured added-stock-median control rejected`));
-  assert(median(control.shared) > median(control.stock), 'the added-stock-median control must exceed the stock median');
+  assert.deepEqual(caseReports(`c-r9 ${label} measured delay control: `), [{ delaySeconds, ...control }]);
+  assert(logs.includes(`c-r9 ${label}: margin control rejected`));
+  assert(median(control.shared) > median(control.stock), 'the margin control must exceed the stock median');
 });
 
 // The c-r9 acceptance timings come only from the pinned edit sample
@@ -323,11 +324,14 @@ test('c-r9 times the pinned edit sample in alternating pairs from restored index
   assert.deepEqual({ trialsPerArm: summary.trialsPerArm, stockMedian: summary.stockMedian, sharedMedian: summary.sharedMedian },
     { trialsPerArm: pairsPerPass, stockMedian, sharedMedian });
   assert.deepEqual(Object.keys(summary.bySize), sampleShape.sizes.map(String));
+  // The margin control (a-F12): the shared arm made slower than stock by a
+  // tenth of the stock median, whatever the measured margin was.
+  const delaySeconds = Math.max(0, stockMedian - sharedMedian) + 0.1 * stockMedian;
   for (const { name, delay, seconds: elapsed } of delayed) {
-    assert.equal(delay, name === 'shared' ? Number(stockMedian.toFixed(6)) : null);
+    assert.equal(delay, name === 'shared' ? Number(delaySeconds.toFixed(6)) : null);
     if (delay !== null) assert(elapsed >= delay, 'the command timer did not see the added delay');
   }
-  assert(decisions(logs).some(({ controlRejected, delaySeconds }) => controlRejected && delaySeconds === stockMedian));
+  assert(decisions(logs).some(decision => decision.controlRejected && decision.delaySeconds === delaySeconds));
 });
 
 test('c-r9 edit sample rejects a same-count wrong-path shared overlay', t => {
@@ -469,6 +473,41 @@ test('c-r9 synthetic timed trials compare the shared search vocabulary with a fr
       error.detail.table === 'name_segment_vocab' && error.message.startsWith('newest 1 files: shared vs fresh: ');
   });
   assert.deepEqual(planted, ['stalevocab']);
+});
+
+// A timer that reads whole multiples of `step` seconds cannot resolve a
+// margin smaller than `step`; every sync below reads as `step`. A control
+// that adds a whole stock median still sees that delay (a-F12).
+const coarse = (result, step) => ({ ...result, seconds: Math.ceil(result.seconds / step) * step });
+const coarseStep = 20;
+
+test('c-r9 edit sample reports UNKNOWN when the timer cannot resolve the margin', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { ctx, logs, syncs, finished } = editSampleRun(fixture, { plant(sync, runSync) {
+    const result = runSync();
+    if (sync.delay === null) assert(result.seconds < 0.9 * coarseStep, `a sync took ${result.seconds}s; the coarse timer needs a larger step`);
+    return coarse(result, coarseStep);
+  } });
+  t.mock.method(console, 'log', line => logs.push(line));
+  assert.throws(() => runPerformance(ctx), error => error !== finished && error.code === 'ERR_ASSERTION' &&
+    error.message.startsWith('UNKNOWN: c-r9 newest all edits: '));
+  assert(syncs.every(({ seconds }) => seconds === coarseStep), 'every sync, delayed or not, must read as one step');
+});
+
+test('c-r9 synthetic trials report UNKNOWN when the timer cannot resolve the margin', t => {
+  const { context, git } = performanceFixture(t);
+  const nextCase = new Error('the 1-file case finished its delay control');
+  const observe = (program, args, options, flags) => {
+    const delayed = program === 'sh' && args.at(-2) === context.cli && args.at(-1) === 'sync';
+    if (!delayed && !([context.cli, context.stockCli].includes(program) && args[0] === 'sync')) return run(program, args, options, flags);
+    if (git('diff', '--name-only').split('\n').filter(Boolean).length > 1) throw nextCase;
+    const result = run(program, args, options, flags);
+    if (!delayed) assert(result.seconds < 0.9 * coarseStep, `a sync took ${result.seconds}s; the coarse timer needs a larger step`);
+    return coarse(result, coarseStep);
+  };
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe }), error => error !== nextCase && error.code === 'ERR_ASSERTION' &&
+    error.message.startsWith('UNKNOWN: c-r9 newest 1: '));
 });
 
 function oldPinnedFixture(t) {

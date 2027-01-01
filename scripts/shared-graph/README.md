@@ -189,8 +189,9 @@ first parent's file bytes. It times five interleaved pairs per edit, resetting
 both indexes before each pair. Each timed graph is compared with a fresh
 full index of the edited tree. It reports both arms' medians over 150 runs
 and separately over the 50 runs in each size. The overall shared median must
-be at most the stock median. A second pass adds the observed stock median
-as a delay to each shared sync and requires the median check to reject it.
+be at most the stock median. A second pass delays each shared sync by the
+measured margin plus a tenth of the stock median and requires the median check
+to reject it; a timer that does not see that delay makes the verdict UNKNOWN.
 
 The 24-hour-old generation uses a separately qualified sample from the same
 merged pull request history. The harness checks that the newest generation
