@@ -732,6 +732,22 @@ class TemplateInstantiations {
   private includersOf(file: string): ReadonlySet<string> {
     const hit = this.includers.get(file);
     if (hit) return hit;
+    const includedBy = this.includeGraph();
+    const found = new Set<string>();
+    const queue = [file];
+    for (let i = 0; i < queue.length; i++) {
+      for (const source of includedBy.get(queue[i]!) ?? []) {
+        if (found.has(source)) continue;
+        found.add(source);
+        queue.push(source);
+      }
+    }
+    this.includers.set(file, found);
+    return found;
+  }
+
+  /** Who includes each file, from every include edge the graph holds: read once, in the domain. */
+  private includeGraph(): Map<string, string[]> {
     if (!this.includedBy) {
       this.includedBy = new Map();
       for (const { source, target } of this.queries.getCppIncludeEdges()) {
@@ -740,17 +756,17 @@ class TemplateInstantiations {
         else this.includedBy.set(target, [source]);
       }
     }
-    const found = new Set<string>();
-    const queue = [file];
-    for (let i = 0; i < queue.length; i++) {
-      for (const source of this.includedBy.get(queue[i]!) ?? []) {
-        if (found.has(source)) continue;
-        found.add(source);
-        queue.push(source);
-      }
-    }
-    this.includers.set(file, found);
-    return found;
+    return this.includedBy;
+  }
+
+  /**
+   * The project-wide reads a template's edges look up by key, read in the
+   * domain: the include graph (what sees what) and gtest's typed suites by
+   * fixture name.
+   */
+  readIndexes(): void {
+    this.includeGraph();
+    this.typedSuites();
   }
 
   /**
@@ -1140,26 +1156,51 @@ const position = (a: UnresolvedRef, b: UnresolvedRef): number =>
 
 const EDGE_KIND: Readonly<Record<string, EdgeKind>> = { calls: 'calls', instantiates: 'instantiates', function_ref: 'references' };
 
+/** One parameter of a template, with the failed references through it, at its place in the pass's order. */
+interface SlotGroup {
+  slot: Slot;
+  /** Where the group comes in the pass's order: where its first reference does. */
+  ordinal: number;
+  refs: Array<{ ref: UnresolvedRef; through: Through }>;
+}
+
 /**
- * One edge per class a failed reference through a template parameter reaches
- * (see the top of this file). Reads the graph and source only.
+ * What cppTemplateEdges reads before any template: every C and C++ file once
+ * (the names each writes before a `<`, gtest's typed files, the names each
+ * declares as a parameter or an alias), the failed references of the files that
+ * use templates, the include graph and gtest's typed suites; and, for each
+ * template a failed reference goes through, those references by parameter. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per template.
  */
-export async function cppTemplateArgumentEdges(
-  queries: QueryBuilder,
-  ctx: ResolutionContext,
-  onYield: MaybeYield,
-): Promise<Edge[]> {
+export interface CppTemplateDomain {
+  /** The templates, by key (`class:<qualified name>@<file>`, `function:<node id>`), in the pass's order. */
+  readonly keys: readonly string[];
+  readonly reader: TemplateInstantiations;
+  /** A template's parameters, each with its references, in the pass's order. */
+  readonly groups: ReadonlyMap<string, readonly SlotGroup[]>;
+}
+
+/** One template's edge, with its place in the pass's order (its parameter's group). */
+export interface CppTemplateKeyEdge {
+  edge: Edge;
+  ordinal: number;
+}
+
+/** cppTemplateEdges' domain: the failed references, each routed to the template its parameter belongs to. */
+export async function cppTemplateDomain(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<CppTemplateDomain> {
   const reader = new TemplateInstantiations(queries, ctx, onYield);
+  const keys: string[] = [];
+  const groups = new Map<string, SlotGroup[]>();
   // A name in a template's head or an alias, by file: most references go no further.
   const declared = await reader.read();
-  if (declared.size === 0) return [];
+  if (declared.size === 0) return { keys, reader, groups };
   const refs: UnresolvedRef[] = [];
   for (const ref of queries.iterateFailedCppTypeReferences([...declared.keys()])) {
     const head = /^[A-Za-z_]\w*/.exec(ref.referenceName)?.[0];
     if (head && (ref.referenceName.includes('.') || declared.get(ref.filePath as string)!.has(head))) refs.push(ref as UnresolvedRef);
   }
   refs.sort(position);
-  const groups = new Map<string, { slot: Slot; refs: Array<{ ref: UnresolvedRef; through: Through }> }>();
+  const bySlot = new Map<string, SlotGroup>();
   let scanned = 0;
   for (const ref of refs) {
     if ((++scanned & 255) === 0) await onYield();
@@ -1167,13 +1208,35 @@ export async function cppTemplateArgumentEdges(
     if (!caller) continue;
     const through = reader.through(ref, caller, declared.get(ref.filePath)!);
     if (!through) continue;
-    const key = slotKey(through.slot);
-    const group = groups.get(key);
-    if (group) group.refs.push({ ref, through });
-    else groups.set(key, { slot: through.slot, refs: [{ ref, through }] });
+    const slot = slotKey(through.slot);
+    const group = bySlot.get(slot);
+    if (group) {
+      group.refs.push({ ref, through });
+      continue;
+    }
+    const created: SlotGroup = { slot: through.slot, ordinal: bySlot.size, refs: [{ ref, through }] };
+    bySlot.set(slot, created);
+    const key = through.slot.template.key;
+    const list = groups.get(key);
+    if (list) list.push(created);
+    else {
+      groups.set(key, [created]);
+      keys.push(key);
+    }
   }
-  const edges: Edge[] = [];
-  for (const group of groups.values()) {
+  if (keys.length > 0) reader.readIndexes();
+  return { keys, reader, groups };
+}
+
+/**
+ * cppTemplateEdges for one template: for each of its parameters, one edge per
+ * class the parameter reaches, for each failed reference through it (see the
+ * top of this file).
+ */
+export async function cppTemplateKeyEdges(key: string, domain: CppTemplateDomain, onYield: MaybeYield): Promise<CppTemplateKeyEdge[]> {
+  const { reader } = domain;
+  const out: CppTemplateKeyEdge[] = [];
+  for (const group of domain.groups.get(key) ?? []) {
     await onYield();
     const classes = await reader.classesOf(group.slot);
     if (!classes || classes.size > CPP_TEMPLATE_ARGUMENT_CAP) continue;
@@ -1181,23 +1244,45 @@ export async function cppTemplateArgumentEdges(
       for (const { node, at } of classes.values()) {
         const target = reader.target(node, through, ref);
         if (!target || target.id === ref.fromNodeId) continue;
-        edges.push({
-          source: ref.fromNodeId,
-          target: target.id,
-          kind: EDGE_KIND[ref.referenceKind]!,
-          line: ref.line,
-          column: ref.column,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'cpp-template-argument',
-            via: through.parameter,
-            argument: node.name,
-            registeredAt: `${at.place.file}:${at.place.line}`,
-            ...(ref.referenceKind === 'function_ref' ? { fnRef: true } : {}),
+        out.push({
+          ordinal: group.ordinal,
+          edge: {
+            source: ref.fromNodeId,
+            target: target.id,
+            kind: EDGE_KIND[ref.referenceKind]!,
+            line: ref.line,
+            column: ref.column,
+            provenance: 'heuristic',
+            metadata: {
+              synthesizedBy: 'cpp-template-argument',
+              via: through.parameter,
+              argument: node.name,
+              registeredAt: `${at.place.file}:${at.place.line}`,
+              ...(ref.referenceKind === 'function_ref' ? { fnRef: true } : {}),
+            },
           },
         });
       }
     }
   }
-  return edges;
+  return out;
+}
+
+/**
+ * One edge per class a failed reference through a template parameter reaches
+ * (see the top of this file), template by template, in the pass's order (each
+ * parameter where its first reference comes). Reads the graph and source only.
+ */
+export async function cppTemplateArgumentEdges(
+  queries: QueryBuilder,
+  ctx: ResolutionContext,
+  onYield: MaybeYield,
+): Promise<Edge[]> {
+  const domain = await cppTemplateDomain(queries, ctx, onYield);
+  const found: CppTemplateKeyEdge[] = [];
+  for (const key of domain.keys) {
+    for (const edge of await cppTemplateKeyEdges(key, domain, onYield)) found.push(edge);
+  }
+  found.sort((a, b) => a.ordinal - b.ordinal);
+  return found.map(({ edge }) => edge);
 }
