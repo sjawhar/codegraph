@@ -2066,7 +2066,7 @@ function probeF2CaptureOperations(): string[] {
 async function probeF2Outcome(checkout: SharedCheckout, generation: string, operations: string[], label: string) {
   const outcome = await syncShared(checkout).then(value => ({ value }), (error: unknown) => ({ error }));
   const error = 'error' in outcome ? String((outcome.error as Error)?.message ?? outcome.error).slice(0, 240) : null;
-  expect({ operations, error }, label).toEqual({ operations: [], error: null });
+  expect(`${label}: ${JSON.stringify({ operations, error })}`).toBe(`${label}: ${JSON.stringify({ operations: [], error: null })}`);
   const latest = openPublished(checkout, generation);
   try { await expectFreshRubyFlow(checkout.root, latest.getDb(), label); } finally { latest.close(); }
 }
