@@ -236,19 +236,6 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'c1',
     reason: /named readers missing from producers: \[[^\]]*lib\/c\.dart:\d+:imports:package:app1\/a\.dart/,
   },
-  // The C++ include row after b3 (D5): P's only posting of the changed `kind src/util.h` operation has
-  // producer 0, which the keyed patch counts as an unowned reader (replay-dependency-selection.ts,
-  // the same rule at b2 and in the saved patch). The base build posts it: the C function-pointer
-  // synthesis pass (runPassOnMain -> captureCFnPtrSynthesis -> cFnPointerDispatchEdges ->
-  // resolveInclude -> includeExists -> fileExists -> captureInputMemo) probes the includer's
-  // directory with no reference producer active, so readInputKey (resolution-dependencies.ts) keeps
-  // it unowned and flush posts producer 0. No reference reader reads src/util.h (probe Jobs
-  // b3-resolver-inputs-probe2 and -probe3). Capturing a synthesis pass's input reads is D6, so c3
-  // closes this row.
-  'same readers: cpp include header in an earlier search directory': {
-    pr: 'c3',
-    reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
-  },
   // c2 deletes the ('scope', 'deferred') posting (R9 D4; its coverage moves to
   // __tests__/shared-deferred-reach.test.ts). Until then no selection code touches it.
   'posted scope|deferred alone': {
