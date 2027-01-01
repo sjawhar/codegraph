@@ -38,18 +38,9 @@ import { metSynthesisPartitions, synthesisActivityReads, touchedByKind } from '.
 import type { Node } from '../src/types';
 import { expectedRedTableTest, expectedRedTest } from './expected-red';
 
-const RED = {
-  'the touch code addresses every synthesis-key key of the old and new rows and the paths':
-    { pr: 'c4', reason: /the synthesis-key lookups of the change/ },
-  'a stored synthesis-key read meets its partition when the edit touches its key, and no other':
-    { pr: 'c4', reason: /the edit meets the touched partition/ },
-  'lookUpSynthesisKeys posts its keys in the active partition and records no read of the look-up':
-    { pr: 'c4', reason: /lookUpSynthesisKeys\W* is not a function/ },
-  'getNodesOfKindInPathRange answers one kind in a path range, in getNodesByKind order':
-    { pr: 'c4', reason: /getNodesOfKindInPathRange is not a function/ },
-};
-const test = expectedRedTest(RED);
-expectedRedTableTest(RED);
+// No test of this file is expected to fail.
+const test = expectedRedTest({});
+expectedRedTableTest({});
 
 const LINK = 'svelteKitLinkEdges';
 /** The route row `frameworks/svelte.ts` emits for a page file. */
