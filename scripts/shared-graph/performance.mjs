@@ -193,6 +193,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
           const status = checkMode(census);
           const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
           assert.equal(overlays.length, 1, `${label}: sync did not leave exactly one overlay`);
+          const overlay = join(status.indexPath, overlays[0]);
           if (age) {
             const ageWitness = { number: edit.number, oldCount: age.old.effective.size, newestCount: age.newest.effective.size };
             ageComparisons.push({ ...ageWitness, oldContentCount: age.old.content.size,
@@ -202,14 +203,14 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
                 WHERE kind IN ('function', 'method') AND name GLOB '[a-zA-Z]*'
                 ORDER BY file_path, start_line, id LIMIT 1`).get();
               assert(sample, `UNKNOWN: ${label} fresh index has no callable symbol for read parity`);
-              compareCli(cli, scratch, [fresh, shared], [sample]);
+              compareCli(cli, scratch, [fresh, shared], [sample], [], { overlay, base: base.database });
               witnessedAge = true;
               record({ kind, ageWitness });
             }
           }
           const stockDb = readFull(stock);
           try {
-            const attached = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
+            const attached = ctx.DatabaseConnection.openShared(overlay, base.database);
             try {
               const graph = attached.getDb();
               assert.deepEqual(fileDifferences(base.manifest.files, stockDb), expected, `${label}: stock indexed the wrong edits`);

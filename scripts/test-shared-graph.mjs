@@ -392,7 +392,7 @@ function timeReads(cli, arms, cases) {
   assertReadBudget(results);
 }
 
-function compareCli(cli, scratch, arms, samples, members, pair) {
+export function compareCli(cli, scratch, arms, samples, members, pair) {
   const cases = [
     [['files', '--format', 'flat'], (stdout) => {
       assert(stdout.includes(samples[0].file), `UNKNOWN: files did not list ${samples[0].file}`);

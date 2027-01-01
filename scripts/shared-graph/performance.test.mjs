@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { compareCli } from '../test-shared-graph.mjs';
 import { isCheckFailure } from './check-failure.mjs';
 import { run } from './command.mjs';
+import { mergeEdit } from './edit-sample.mjs';
 import { pinned } from './fixtures.mjs';
 import { runPerformance } from './performance.mjs';
 import { runHarness } from './run.mjs';
@@ -18,7 +20,7 @@ const fileRows = (db, schema) => new Map(db.prepare(`SELECT path, content_hash F
 const hashFile = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const median = times => [...times].sort((a, b) => a - b)[2];
 
-function performanceFixture(t) {
+function performanceFixture(t, { withSelectedEdit = false } = {}) {
   assert(process.env.CODEGRAPH_TEST_CLI && process.env.CODEGRAPH_TEST_STOCK_CLI,
     'provide paths to the candidate and unmodified stock 1.6.7 executables');
   const cli = realpathSync(process.env.CODEGRAPH_TEST_CLI);
@@ -46,6 +48,11 @@ function performanceFixture(t) {
   paths.forEach((path, i) => writeFileSync(join(checkout, path), `export function fixture${i}() { return ${i}; }\n`));
   git('add', '--', ...paths);
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Performance fixture');
+  if (withSelectedEdit) {
+    appendFileSync(join(checkout, trialPath), '\nexport function oldGenerationEdit() { return 2; }\n');
+    git('add', '--', trialPath);
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Sample edit');
+  }
   const from = git('rev-parse', 'HEAD');
   const originalHashes = new Map(paths.map(path => [path, hashFile(join(checkout, path))]));
   const store = join(scratch, 'store');
@@ -233,9 +240,13 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
   assert(median(control.shared) > median(control.stock), 'the added-stock-median control must exceed the stock median');
 });
 
-function oldPinnedFixture(t) {
-  const { context, git, paths } = performanceFixture(t);
+function oldPinnedFixture(t, { withSelectedEdit = false } = {}) {
+  const { context, git, paths, trialPath } = performanceFixture(t, { withSelectedEdit });
   const { cli, stockCli, checkout: source, scratch, from: oldCommit, repo } = context;
+  const selectedEdits = withSelectedEdit ? [{
+    ...mergeEdit(git, oldCommit, { number: 1, merge: oldCommit, mergedAt: git('show', '-s', '--format=%cI', oldCommit), changedFiles: 1 }),
+    differences: [[trialPath, 'M']],
+  }] : undefined;
   const { env } = context.arm('seal', true);
   const old = context.buildBase(oldCommit);
   const newPath = 'newest-only.ts';
@@ -281,21 +292,32 @@ function oldPinnedFixture(t) {
     const argv = process.argv;
     const sqliteTmp = process.env.SQLITE_TMPDIR;
     const firstPair = new Error('old-pinned completed the first timing pair');
+    const ageComparison = new Error('old-pinned completed the age-witness read comparison');
     const initialized = [];
     const sampled = [];
     let checkout;
+    let oracleArm;
     process.argv = [...argv.slice(0, 2), '--fixture', 'full', '--performance', '--sync-generation', 'old-pinned',
       '--repo', source, '--from', newCommit, '--to', to, '--cli', cli, '--stock-cli', stockCli, '--scratch', scratch,
       '--sealed-store', store, '--sealed-old-store', old.store, '--sealed-release-sha', releaseSha];
     try {
       await assert.rejects(runHarness({
-        loadPerformanceSample: () => undefined,
+        loadPerformanceSample: () => selectedEdits,
+        compareCli(program, output, arms, samples, members, pair) {
+          const [fresh] = arms;
+          assert(initialized.includes(fresh), 'the age witness must initialize its fresh oracle');
+          oracleArm = fresh;
+          assert.equal(compareCli(program, output, arms, samples, members, pair).length, 14,
+            'the age witness must compare every read case');
+          throw ageComparison;
+        },
         fixture(runScratch) {
           checkout = join(runScratch, 'checkout');
           git('worktree', 'add', '--detach', checkout, newCommit);
+          const gitRun = (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: checkout, env });
           return { checkout, source, repo, commit: newCommit,
-            git: (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: checkout, env })
-              .stdout.toString().trimEnd() };
+            git: (...args) => gitRun(...args).stdout.toString().trimEnd(),
+            blob: oid => gitRun('cat-file', 'blob', oid).stdout };
         },
         branch: 'main',
         isolatedEnv(runScratch, label) {
@@ -317,12 +339,12 @@ function oldPinnedFixture(t) {
           if (sync) {
             sampled.push(program);
             // This test needs one real pair and does not judge its timing.
-            if (sampled.length === 2) throw firstPair;
+            if (!withSelectedEdit && sampled.length === 2) throw firstPair;
           }
           return result;
         },
       }), error => {
-        if (error !== firstPair) throw error;
+        if (error !== (withSelectedEdit ? ageComparison : firstPair)) throw error;
         return true;
       });
     } finally {
@@ -331,7 +353,7 @@ function oldPinnedFixture(t) {
       else process.env.SQLITE_TMPDIR = sqliteTmp;
     }
     assert.deepEqual(sampled, [cli, stockCli]);
-    return { checkout, statuses: initialized.map(readStatus) };
+    return { checkout, statuses: initialized.filter(target => target !== oracleArm).map(readStatus) };
   };
   const checkGenerations = ({ checkout, statuses }) => {
     assert.equal(statuses.length, 2, 'the timed checkout and a separate checkout must both initialize');
@@ -382,4 +404,9 @@ test('old-pinned preflight is repeatable with the same sealed input stores', asy
   checkGenerations(first);
   checkGenerations(second);
   checkSealedOld();
+});
+
+test('old-pinned performance audits the age-witness reads against the active database pair', async t => {
+  const { benchmark, checkGenerations } = oldPinnedFixture(t, { withSelectedEdit: true });
+  checkGenerations(await benchmark());
 });
