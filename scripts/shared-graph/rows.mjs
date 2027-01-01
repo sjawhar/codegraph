@@ -336,20 +336,54 @@ function compareReaderAnswers(expected, actual, schema, label, readers) {
 }
 
 /**
+ * project_metadata keys that no read of a shared checkout reads, so the rows
+ * check compares them on neither side. Each entry says why it is unread, and
+ * __tests__/shared-rows-unread-metadata.test.ts is the proof: on a shared
+ * checkout it removes each entry from the overlay, or gives it another value,
+ * and every CLI read, `status` and this rows check must answer as before. If
+ * an entry becomes read in shared mode, that test fails.
+ *
+ * - parameter_flow_record_ruby: read only by ParameterFlowQueries.getRecord
+ *   (src/db/parameter-flow-queries.ts), for the FlowChange that
+ *   ReferenceResolver.trackParameterFlows makes, which only CodeGraph.sync
+ *   calls: the incremental flow pass of a local sync. A shared checkout never
+ *   runs CodeGraph.sync: CodeGraph.open refuses anything but a read-only open
+ *   of it (requireShared), CLI `sync` sends it to syncShared, no shared code
+ *   calls CodeGraph.sync, and MCP refuses a shared checkout. A fresh index
+ *   writes the record; a clean overlay holds the base's '' and a delta
+ *   publication none.
+ */
+export const UNREAD_SHARED_METADATA = Object.freeze(['parameter_flow_record_ruby']);
+
+/**
+ * The shared layer's own keys (src/shared: store identity, differences,
+ * delta flag, input witnesses and receipts, dependency source order,
+ * replacement format, reference high-water mark). A fresh index cannot write
+ * them, so an overlay's key in this namespace that the fresh index lacks has
+ * nothing to compare with; what it does to reads is what the row and reader
+ * comparisons judge. A key in it that a fresh index writes is compared.
+ */
+export const SHARED_LAYER_METADATA = /^(?:shared|overlay)_/;
+
+/**
  * Compare what `getAllMetadata` answers on a shared overlay (`got`) with what
- * it answers on a fresh index of the same tree (`want`). A shared overlay also
- * carries its own bookkeeping keys; every key a fresh index writes must read
- * the same through the published reader. Returns the number of keys compared.
+ * it answers on a fresh index of the same tree (`want`), both ways: every key
+ * either side carries must read the same through both readers, except a key
+ * UNREAD_SHARED_METADATA lists and an overlay-only key of the shared layer.
+ * Returns the number of keys compared.
  */
 export function compareProjectMetadata(want, got, label) {
-  const keys = sortedBytes(Object.keys(want));
-  if (keys.length === 0) {
+  if (Object.keys(want).length === 0) {
     throw new CheckUnknown(readerAnswers.check, 'no-metadata', { table: 'project_metadata' },
       `${label}: the fresh index has no project_metadata`);
   }
+  const unread = new Set(UNREAD_SHARED_METADATA);
+  const keys = sortedBytes(new Set([...Object.keys(want), ...Object.keys(got)]))
+    .filter(key => !unread.has(key) && (Object.hasOwn(want, key) || !SHARED_LAYER_METADATA.test(key)));
   for (const key of keys) {
-    readerAnswers.assert(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key]), { table: 'project_metadata', subject: key },
-      `${label}: project_metadata ${key} reads ${shown(got[key] ?? null)}; a fresh index reads ${shown(want[key])}`);
+    readerAnswers.assert(Object.hasOwn(want, key) && Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key]),
+      { table: 'project_metadata', subject: key },
+      `${label}: project_metadata ${key} reads ${shown(got[key] ?? null)}; a fresh index reads ${shown(want[key] ?? null)}`);
   }
   return keys.length;
 }
