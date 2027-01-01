@@ -160,7 +160,7 @@ function toKebab(name: string): string {
 // The Rust side
 // =============================================================================
 
-interface Command {
+export interface Command {
   /** One function, or one per platform: `#[cfg(target_os = "macos")] #[tauri::command] fn x` and its siblings. */
   nodes: Node[];
   /** Where it is wired in: `file:line`. */
@@ -168,9 +168,9 @@ interface Command {
 }
 
 /** A key with several answers is null: a tie links nothing. */
-type CommandTable = Map<string, Command | null>;
+export type CommandTable = Map<string, Command | null>;
 
-interface TauriApp {
+export interface TauriApp {
   /** The directory the app's code sits under; '' at the repository root. */
   root: string;
   commands: CommandTable;
@@ -178,14 +178,14 @@ interface TauriApp {
   openList: string | null;
 }
 
-interface EventStruct {
+export interface EventStruct {
   node: Node;
   /** The name on the wire. */
   event: string;
   scope: string | null;
 }
 
-interface Endpoint {
+export interface Endpoint {
   node: Node;
   event: string;
   file: string;
@@ -389,7 +389,7 @@ function commandsFor(entry: ListEntry, list: HandlerList, crates: Map<string, st
   return candidates.length <= MAX_VARIANTS ? candidates : [];
 }
 
-interface RustSide {
+export interface RustSide {
   apps: TauriApp[];
   /** `plugin:<name>|<command>` → its command, wherever the plugin's crate sits. */
   plugins: CommandTable;
@@ -695,7 +695,7 @@ function tableFor(file: string, side: RustSide): CommandTable {
 // The frontend
 // =============================================================================
 
-interface FrontFile {
+export interface FrontFile {
   file: string;
   /** Comments blanked, strings kept. */
   text: string;
@@ -706,7 +706,7 @@ interface FrontFile {
   offsetOfLine: (line: number) => number;
 }
 
-interface FrontScan {
+export interface FrontScan {
   front: FrontFile;
   imports: readonly ImportMapping[];
   language: Language;
@@ -714,7 +714,7 @@ interface FrontScan {
 }
 
 /** A project function that takes a command as its first argument and hands it to `invoke`. */
-interface Forwarder {
+export interface Forwarder {
   name: string;
   file: string;
 }
@@ -776,7 +776,7 @@ function closedLength(text: string, at: number): number {
 /** A relative or aliased specifier, never a package from npm: a project's own bindings file. */
 const PROJECT_SPECIFIER = /^(?:\.{1,2}\/|[~@]\/|#\/|[#$]\w)/;
 
-interface FrontBindings {
+export interface FrontBindings {
   /** Local names of Tauri's `invoke`. */
   invoke: Set<string>;
   /** Local names of a namespace holding `invoke`: `core.invoke(…)`. */
@@ -907,37 +907,47 @@ function handlerOf(front: FrontFile, span: [number, number] | undefined, imports
   return nodesNamed(ctx, path, imported.exportedName).find((n) => n.name === imported.exportedName && FN_KINDS.has(n.kind)) ?? owner;
 }
 
-interface Collected {
-  edges: Edge[];
-  seen: Set<string>;
-  emitters: Endpoint[];
-  listeners: Endpoint[];
-  /** The listening function → the event struct, once per pair. */
-  subscribed: Map<string, { owner: Node; struct: EventStruct; line: number; column: number }>;
+/**
+ * One place the pass reads a key: a call of a command (key `command:<name>`), or
+ * an emit or a listener of an event (key `event:<name>`). A site carries what its
+ * edges need, so a key's edges are drawn from its sites alone (`tauriKeyEdges`).
+ * `ordinal` is the site's place in the pass's order.
+ */
+export type TauriSite =
+  | { kind: 'command'; ordinal: number; file: string; key: string; owner: Node; command: Command; callee: string; line: number; column: number }
+  | { kind: 'emit'; ordinal: number; end: Endpoint }
+  | { kind: 'listen'; ordinal: number; end: Endpoint; subscribed: TauriSubscription | null };
+
+/** A frontend listener's function → the event struct of its event, in its app. */
+export interface TauriSubscription {
+  owner: Node;
+  struct: EventStruct;
+  line: number;
+  column: number;
 }
 
-function pushCommand(out: Collected, owner: Node, key: string, command: Command, callee: string, line: number, column: number): void {
-  for (const target of command.nodes) {
-    const pair = `${owner.id}>${target.id}`;
-    if (out.seen.has(pair)) continue;
-    out.seen.add(pair);
-    out.edges.push({
-      source: owner.id,
-      target: target.id,
-      kind: 'calls',
-      line,
-      column,
-      provenance: 'heuristic',
-      metadata: {
-        synthesizedBy: 'tauri-command',
-        channel: 'ipc',
-        tier: TIER_CLIENT_TO_SERVER,
-        callee,
-        command: key,
-        registeredAt: command.registeredAt,
-      },
-    });
-  }
+/** The partition a site belongs to: its command, or its event. */
+export function tauriSiteKey(site: TauriSite): string {
+  return site.kind === 'command' ? `command:${site.key}` : `event:${site.end.event}`;
+}
+
+function commandEdge(site: Extract<TauriSite, { kind: 'command' }>, target: Node): Edge {
+  return {
+    source: site.owner.id,
+    target: target.id,
+    kind: 'calls',
+    line: site.line,
+    column: site.column,
+    provenance: 'heuristic',
+    metadata: {
+      synthesizedBy: 'tauri-command',
+      channel: 'ipc',
+      tier: TIER_CLIENT_TO_SERVER,
+      callee: site.callee,
+      command: site.key,
+      registeredAt: site.command.registeredAt,
+    },
+  };
 }
 
 /** A callee's bare name, not a member of something else. */
@@ -957,9 +967,11 @@ function firstParameter(front: FrontFile, node: Node): string | null {
  * hands its first parameter on as the command (`safeInvoke(cmd, args)`,
  * GitButler's `tauriInvoke`), or a field set to one (`invoke = tauriInvoke`).
  * Their callers hold the literal, and they need not mention Tauri at all. A
- * function that only shares `invoke`'s name forwards nothing.
+ * function that only shares `invoke`'s name forwards nothing. The wrapper
+ * definitions are a partition of their own (`#forwarders`): a change to one
+ * re-selects the commands its callers reach.
  */
-function findForwarders(scans: readonly FrontScan[], ctx: ResolutionContext): Forwarder[] {
+export function tauriForwarders(scans: readonly FrontScan[], ctx: ResolutionContext): Forwarder[] {
   const found = new Map<string, Forwarder>();
   const forwardersIn = (scan: FrontScan): Forwarder[] => {
     const here = new Map<string, Forwarder>();
@@ -1012,7 +1024,11 @@ function localForwarder(forwarder: Forwarder, scan: FrontScan, ctx: ResolutionCo
   return resolveImportPath(imported.source, scan.front.file, scan.language, ctx) !== null ? imported.localName : null;
 }
 
-function readFrontend(scan: FrontScan, forwarders: readonly Forwarder[], side: RustSide, ctx: ResolutionContext, out: Collected): void {
+/**
+ * tauriEdges' site scan of one frontend file: each call of a command and each
+ * emit and listener of an event it holds, appended to `out` in the pass's order.
+ */
+export function tauriFrontendSites(scan: FrontScan, forwarders: readonly Forwarder[], side: RustSide, ctx: ResolutionContext, out: TauriSite[]): void {
   const { front, imports, language, bindings: b } = scan;
   const table = tableFor(front.file, side);
   const scope = side.scopeOf(front.file);
@@ -1038,7 +1054,7 @@ function readFrontend(scan: FrontScan, forwarders: readonly Forwarder[], side: R
     if (!target) return;
     const at = site(call);
     if (!at || hidden(binding, at)) return;
-    pushCommand(out, at.owner, key, target, callee, at.line, at.column);
+    out.push({ kind: 'command', ordinal: out.length, file: front.file, key, owner: at.owner, command: target, callee, line: at.line, column: at.column });
   };
 
   for (const name of b.invoke) {
@@ -1068,7 +1084,7 @@ function readFrontend(scan: FrontScan, forwarders: readonly Forwarder[], side: R
       const target = table.get(key);
       const at = site({ at: m.index, open });
       if (!target || !at || shadowed(holder, at.owner, front, at.line, at.column, ctx)) continue;
-      pushCommand(out, at.owner, key, target, `${holder}.${m[1]!}`, at.line, at.column);
+      out.push({ kind: 'command', ordinal: out.length, file: front.file, key, owner: at.owner, command: target, callee: `${holder}.${m[1]!}`, line: at.line, column: at.column });
     }
   }
 
@@ -1078,22 +1094,19 @@ function readFrontend(scan: FrontScan, forwarders: readonly Forwarder[], side: R
     if (name === null || name.startsWith('tauri://')) return;
     const at = site(call);
     if (!at || hidden(binding, at)) return;
-    out.listeners.push({
+    const end: Endpoint = {
       node: handlerOf(front, spans[handlerIndex], imports, language, at.owner, ctx),
       event: name, file: front.file, line: at.line, column: at.column, rust: false, scope,
-    });
+    };
     const struct = structInScope(side.byEvent.get(name), scope);
-    if (struct) {
-      const key = `${at.owner.id}>${struct.node.id}`;
-      if (!out.subscribed.has(key)) out.subscribed.set(key, { owner: at.owner, struct, line: at.line, column: at.column });
-    }
+    out.push({ kind: 'listen', ordinal: out.length, end, subscribed: struct ? { owner: at.owner, struct, line: at.line, column: at.column } : null });
   };
   const emitCall = (call: CallSite, binding: string | null, event: string | null, eventIndex: number): void => {
     const name = event ?? jsStringAt(front, argumentSpans(front.code, call.open)[eventIndex]);
     if (name === null) return;
     const at = site(call);
     if (!at || hidden(binding, at)) return;
-    out.emitters.push({ node: at.owner, event: name, file: front.file, line: at.line, column: at.column, rust: false, scope });
+    out.push({ kind: 'emit', ordinal: out.length, end: { node: at.owner, event: name, file: front.file, line: at.line, column: at.column, rust: false, scope } });
   };
 
   for (const name of b.listen) {
@@ -1141,45 +1154,31 @@ function languageOf(file: string): Language {
   return 'typescript';
 }
 
-function pairEvents(emitters: Endpoint[], listeners: Endpoint[], out: Collected): void {
-  const emitting = new Map<string, Endpoint[]>();
-  for (const e of emitters) {
-    const list = emitting.get(e.event);
-    if (list) list.push(e);
-    else emitting.set(e.event, [e]);
-  }
-  const listening = new Map<string, Endpoint[]>();
-  for (const l of listeners) {
-    const list = listening.get(l.event);
-    if (list) list.push(l);
-    else listening.set(l.event, [l]);
-  }
-  for (const [event, from] of emitting) {
-    const to = listening.get(event);
-    if (!to || distinctNodes(from) > EVENT_FANOUT_CAP || distinctNodes(to) > EVENT_FANOUT_CAP) continue;
-    for (const e of from) {
-      for (const l of to) {
-        if (e.node.id === l.node.id || !sameScope(e.scope, l.scope)) continue;
-        const pair = `${e.node.id}>${l.node.id}`;
-        if (out.seen.has(pair)) continue;
-        out.seen.add(pair);
-        const tier = e.rust === l.rust ? undefined : e.rust ? TIER_SERVER_TO_CLIENT : TIER_CLIENT_TO_SERVER;
-        out.edges.push({
-          source: e.node.id,
-          target: l.node.id,
-          kind: 'calls',
-          line: e.line,
-          column: e.column,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'tauri-event',
-            channel: 'event',
-            ...(tier ? { tier } : {}),
-            event,
-            registeredAt: `${l.file}:${l.line}`,
-          },
-        });
-      }
+/** An event's emitter → listener calls, when neither side is too wide to read as a flow. */
+function pairEvent(event: string, from: readonly Endpoint[], to: readonly Endpoint[], seen: Set<string>, out: Edge[]): void {
+  if (to.length === 0 || distinctNodes(from) > EVENT_FANOUT_CAP || distinctNodes(to) > EVENT_FANOUT_CAP) return;
+  for (const e of from) {
+    for (const l of to) {
+      if (e.node.id === l.node.id || !sameScope(e.scope, l.scope)) continue;
+      const pair = `${e.node.id}>${l.node.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      const tier = e.rust === l.rust ? undefined : e.rust ? TIER_SERVER_TO_CLIENT : TIER_CLIENT_TO_SERVER;
+      out.push({
+        source: e.node.id,
+        target: l.node.id,
+        kind: 'calls',
+        line: e.line,
+        column: e.column,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'tauri-event',
+          channel: 'event',
+          ...(tier ? { tier } : {}),
+          event,
+          registeredAt: `${l.file}:${l.line}`,
+        },
+      });
     }
   }
 }
@@ -1199,61 +1198,185 @@ function hasTauriCore(queries: QueryBuilder, ctx: ResolutionContext): boolean {
 }
 
 export async function tauriEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  if (!hasTauriCore(queries, ctx)) return [];
-  const side = await readRustSide(ctx, onYield);
-  const out: Collected = { edges: [], seen: new Set(), emitters: [...side.emitters], listeners: [...side.listeners], subscribed: new Map() };
-
-  const frontendFiles = ctx.getAllFiles().filter((file) => FRONTEND_FILE.test(file) && !isTestPath(file));
-  const scans = new Map<string, FrontScan>();
-  const scanFile = (file: string, source: string): void => {
-    const text = stripCommentsForRegex(source, 'typescript');
-    const language = languageOf(file);
-    const imports = ctx.getImportMappings(file, language);
-    const front: FrontFile = {
-      file, text, code: blankStringContents(text), nodes: ctx.getNodesInFile(file),
-      lineAt: makeLineAt(source, 1), offsetOfLine: makeOffsetOfLine(source),
-    };
-    scans.set(file, { front, imports, language, bindings: readBindings(front, imports, language, ctx) });
-  };
-  let scanned = 0;
-  for (const file of frontendFiles) {
-    if ((++scanned & 63) === 0) await onYield();
-    const source = ctx.readFile(file);
-    if (source && FRONTEND_GATE.test(source)) scanFile(file, source);
+  const domain = await tauriDomain(queries, ctx, onYield);
+  const found: TauriKeyEdge[] = [];
+  let done = 0;
+  for (const key of domain.keys) {
+    if ((++done & 63) === 0) await onYield();
+    for (const edge of tauriKeyEdges(key, domain.filesOf(key), domain)) found.push(edge);
   }
-  const forwarders = findForwarders([...scans.values()], ctx);
-  if (forwarders.length > 0) {
-    // A wrapper's callers need not mention Tauri.
+  return inPassOrder(found);
+}
+
+/**
+ * The keys' edges in the pass's order: every command's calls by site, then each
+ * event's calls in the order its first emitter comes, then the references to
+ * event structs by site. A pair two keys draw is drawn once, by the first.
+ */
+function inPassOrder(found: TauriKeyEdge[]): Edge[] {
+  found.sort((a, b) => a.phase - b.phase || a.ordinal - b.ordinal);
+  const seen = new Set<string>();
+  const edges: Edge[] = [];
+  for (const { edge, phase } of found) {
+    if (phase !== 2) {
+      const pair = `${edge.source}>${edge.target}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+    }
+    edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * What tauriEdges reads before any key, and where each key's sites are: the Rust
+ * side (the apps, their handler lists and command tables, the event structs, the
+ * Rust emitters and listeners), the frontend files and their bindings, and the
+ * project's wrappers around `invoke` (`tauriForwarders`). The partitioner
+ * (INFRA-6812 R9, D6, PR c4) keeps one partition per key.
+ */
+export interface TauriDomain {
+  /** `command:<name>` and `event:<name>`, in the order of each key's first site. */
+  readonly keys: readonly string[];
+  /** The files a key's sites are in. */
+  filesOf(key: string): readonly string[];
+  /** The sites of `key` in `file`, in the pass's order. */
+  sitesIn(file: string, key: string): readonly TauriSite[];
+}
+
+/** One key's edge, with its place in the pass's order: commands (0), event calls (1), struct references (2). */
+export interface TauriKeyEdge {
+  edge: Edge;
+  phase: 0 | 1 | 2;
+  ordinal: number;
+}
+
+/** tauriEdges' domain: each site of the project, scanned once and routed to its key. */
+export async function tauriDomain(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<TauriDomain> {
+  const sites: TauriSite[] = [];
+  if (hasTauriCore(queries, ctx)) {
+    const side = await readRustSide(ctx, onYield);
+    for (const end of side.emitters) sites.push({ kind: 'emit', ordinal: sites.length, end });
+    for (const end of side.listeners) sites.push({ kind: 'listen', ordinal: sites.length, end, subscribed: null });
+
+    const frontendFiles = ctx.getAllFiles().filter((file) => FRONTEND_FILE.test(file) && !isTestPath(file));
+    const scans = new Map<string, FrontScan>();
+    const scanFile = (file: string, source: string): void => {
+      const text = stripCommentsForRegex(source, 'typescript');
+      const language = languageOf(file);
+      const imports = ctx.getImportMappings(file, language);
+      const front: FrontFile = {
+        file, text, code: blankStringContents(text), nodes: ctx.getNodesInFile(file),
+        lineAt: makeLineAt(source, 1), offsetOfLine: makeOffsetOfLine(source),
+      };
+      scans.set(file, { front, imports, language, bindings: readBindings(front, imports, language, ctx) });
+    };
+    let scanned = 0;
     for (const file of frontendFiles) {
-      if (scans.has(file)) continue;
       if ((++scanned & 63) === 0) await onYield();
       const source = ctx.readFile(file);
-      if (source && forwarders.some((f) => source.includes(f.name))) scanFile(file, source);
+      if (source && FRONTEND_GATE.test(source)) scanFile(file, source);
+    }
+    const forwarders = tauriForwarders([...scans.values()], ctx);
+    if (forwarders.length > 0) {
+      // A wrapper's callers need not mention Tauri.
+      for (const file of frontendFiles) {
+        if (scans.has(file)) continue;
+        if ((++scanned & 63) === 0) await onYield();
+        const source = ctx.readFile(file);
+        if (source && forwarders.some((f) => source.includes(f.name))) scanFile(file, source);
+      }
+    }
+    for (const scan of scans.values()) {
+      if ((++scanned & 63) === 0) await onYield();
+      tauriFrontendSites(scan, forwarders, side, ctx, sites);
     }
   }
-  for (const scan of scans.values()) {
-    if ((++scanned & 63) === 0) await onYield();
-    readFrontend(scan, forwarders, side, ctx, out);
-  }
 
-  pairEvents(out.emitters, out.listeners, out);
-  for (const { owner, struct, line, column } of out.subscribed.values()) {
-    out.edges.push({
-      source: owner.id,
-      target: struct.node.id,
-      kind: 'references',
-      line,
-      column,
-      provenance: 'heuristic',
-      metadata: {
-        synthesizedBy: 'tauri-event',
-        channel: 'event',
-        event: struct.event,
-        registeredAt: `${struct.node.filePath}:${struct.node.startLine}`,
+  const keys: string[] = [];
+  const files = new Map<string, Set<string>>();
+  const byFile = new Map<string, Map<string, TauriSite[]>>();
+  for (const site of sites) {
+    const key = tauriSiteKey(site);
+    const file = site.kind === 'command' ? site.file : site.end.file;
+    let inKey = files.get(key);
+    if (!inKey) {
+      files.set(key, (inKey = new Set()));
+      keys.push(key);
+    }
+    inKey.add(file);
+    let here = byFile.get(file);
+    if (!here) byFile.set(file, (here = new Map()));
+    const list = here.get(key);
+    if (list) list.push(site);
+    else here.set(key, [site]);
+  }
+  return {
+    keys,
+    filesOf: (key) => [...(files.get(key) ?? [])],
+    sitesIn: (file, key) => byFile.get(file)?.get(key) ?? [],
+  };
+}
+
+/**
+ * tauriEdges for one key, from its sites in `files`: a command's calls, or an
+ * event's emitter → listener calls (capped per event, as the wire is) and its
+ * listeners' references to the event's struct.
+ */
+export function tauriKeyEdges(key: string, files: readonly string[], domain: TauriDomain): TauriKeyEdge[] {
+  const sites: TauriSite[] = [];
+  for (const file of files) for (const site of domain.sitesIn(file, key)) sites.push(site);
+  sites.sort((a, b) => a.ordinal - b.ordinal);
+  const out: TauriKeyEdge[] = [];
+  const seen = new Set<string>();
+  const emitters: Endpoint[] = [];
+  const listeners: Endpoint[] = [];
+  let firstEmitter = -1;
+  const subscribed = new Map<string, { ordinal: number; sub: TauriSubscription }>();
+  for (const site of sites) {
+    if (site.kind === 'command') {
+      for (const target of site.command.nodes) {
+        const pair = `${site.owner.id}>${target.id}`;
+        if (seen.has(pair)) continue;
+        seen.add(pair);
+        out.push({ edge: commandEdge(site, target), phase: 0, ordinal: site.ordinal });
+      }
+    } else if (site.kind === 'emit') {
+      if (firstEmitter < 0) firstEmitter = site.ordinal;
+      emitters.push(site.end);
+    } else {
+      listeners.push(site.end);
+      const sub = site.subscribed;
+      const pair = sub ? `${sub.owner.id}>${sub.struct.node.id}` : null;
+      if (sub && pair && !subscribed.has(pair)) subscribed.set(pair, { ordinal: site.ordinal, sub });
+    }
+  }
+  if (emitters.length > 0) {
+    const calls: Edge[] = [];
+    pairEvent(emitters[0]!.event, emitters, listeners, seen, calls);
+    for (const edge of calls) out.push({ edge, phase: 1, ordinal: firstEmitter });
+  }
+  for (const { ordinal, sub: { owner, struct, line, column } } of subscribed.values()) {
+    out.push({
+      edge: {
+        source: owner.id,
+        target: struct.node.id,
+        kind: 'references',
+        line,
+        column,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'tauri-event',
+          channel: 'event',
+          event: struct.event,
+          registeredAt: `${struct.node.filePath}:${struct.node.startLine}`,
+        },
       },
+      phase: 2,
+      ordinal,
     });
   }
-  return out.edges;
+  return out;
 }
 
 /** Files this pass reads as input; a sync that changes one draws the links again. */
