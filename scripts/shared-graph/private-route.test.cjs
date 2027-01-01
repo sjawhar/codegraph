@@ -469,6 +469,34 @@ test('stage prints nothing but its STAGED line through the CLI', () => withStora
   assert.equal(result.stderr, '');
 }));
 
+// High 4 (round-one review 6): a staging refusal names no input. A directory whose basename is the canary, among the
+// inputs, is refused with the fixed code input-not-file; its name is kept only in the private dir's stage-refusal.json.
+test('the stage CLI refuses an input that is not a regular file with a fixed code that names no input (high 4)', () => withStorage(async (storage) => {
+  const dir = privateDir();
+  const data = inputs();
+  const planted = path.join(plainDir('planted'), data.canaryValue);
+  fs.mkdirSync(planted);
+  const args = (into, input) => ['stage', '--private', into, '--profile', 'rehearsal', '--run', RUN, '--pod-uid', podUid, '--pod-cert', podKey().cert,
+    '--canary', data.canary, '--storage-url', storage.baseUrl, ...Object.values(data.files), input];
+  const env = { PATH: `${fakeGcloud(storage)}:${process.env.PATH}` };
+  const result = await cli(args(dir, planted), { env });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr.includes(data.canaryValue), false, result.stderr);
+  assert.match(result.stderr, /^private-route stage: [^\n]*\(input-not-file\)\n$/);
+  assert.equal(storage.requests.length, 0);
+  // The name stays in the private dir alone (0600).
+  const kept = path.join(dir, 'stage-refusal.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(kept, 'utf8')), { refusal: 'input-not-file', input: data.canaryValue });
+  assert.equal((fs.statSync(kept).mode & 0o777).toString(8), '600');
+  // Control: the same basename as a regular file stages, and nothing names it.
+  const regular = path.join(plainDir('regular'), data.canaryValue);
+  fs.writeFileSync(regular, 'public bytes\n');
+  const staged = await cli(args(privateDir(), regular), { env });
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.equal(`${staged.stdout}${staged.stderr}`.includes(data.canaryValue), false);
+}));
+
 // pod-cert -------------------------------------------------------------------
 
 // A kubectl fake over clusters reached by context names (several names may reach
@@ -2607,6 +2635,24 @@ test('run deletes the output generation after a refused readback, writes no summ
   assert.equal(storage.objects.size, 0);
   assert.equal(fs.existsSync(path.join(session, 'summary.json')), false);
   assert.equal(fs.existsSync(path.join(world.privateDir, 'results')), false);
+}));
+
+// High 4: the stage step's detail reaches run.json, which run writes after its canary check; a refusal there is the
+// fixed code, never the caller's basename (here a synthetic canary, as a directory among the inputs).
+test('a run whose stage refuses an input records only the fixed code in run.json and names the input in the private dir alone (high 4)', () => withStorage(async (storage) => {
+  const plantedName = `cgcanary-${randomBytes(16).toString('hex')}`;
+  const planted = path.join(plainDir('planted'), plantedName);
+  fs.mkdirSync(planted);
+  const { world, record, session } = await runCase(storage, { extraFiles: [planted] });
+  const stage = record.steps.find((s) => s.step === 'stage');
+  assert.equal(stage?.status, 'failed', stepsOf(record));
+  assert.match(stage.detail, /\(input-not-file\)$/);
+  assert.equal(record.status, 'FAIL');
+  assert.equal(storage.requests.some((r) => r.method === 'POST'), false);
+  const runJson = fs.readFileSync(path.join(session, 'run.json'), 'utf8');
+  assert.equal(runJson.includes(plantedName), false);
+  for (const [file, bytes] of treeBytes(session)) assert.equal(bytes.includes(plantedName), false, file);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(world.privateDir, 'stage-refusal.json'), 'utf8')).input, plantedName);
 }));
 
 // D11 (review 10): a run whose wait ended (polls: one round) while the harness pod may still read its input. `job` is

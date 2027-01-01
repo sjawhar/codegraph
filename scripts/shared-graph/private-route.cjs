@@ -413,7 +413,12 @@ async function stage({ privateDir, profile, run, repositoryId, podUid, podCert, 
   try {
     const manifest = { route: ROUTE, run, podUid, files: {} };
     for (const [name, file] of members) {
-      need(fs.statSync(file).isFile(), 'stage', `input ${name} is not a regular file`);
+      if (!fs.statSync(file).isFile()) {
+        // Review finding 4 (round-one review 6): the refusal reaches stderr and run.json, so it is a fixed code; the
+        // caller's basename is kept only in the private dir.
+        writeJson(path.join(dir, 'stage-refusal.json'), { refusal: 'input-not-file', input: name });
+        throw new RouteError('stage', 'an input is not a regular file (input-not-file)');
+      }
       fs.symlinkSync(path.resolve(file), path.join(work, name));
       const { size, sha256 } = await digestFile(file);
       manifest.files[name] = { size, sha256 };
