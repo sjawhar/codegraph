@@ -6,8 +6,10 @@
  * edit in a second fresh index, with every read captured:
  *  1a. `evaluateAll` throws no `UncapturedQueryError`, and its edges are the
  *      legacy run's (the pass's `SYNTH_PASSES` entry) on the same index, in order;
- *  1b. for each key of the domain, `evaluate` of that key alone (fresh reads)
- *      emits the edges `evaluateAll` emitted for it and records the same reads;
+ *  1b. for each key of the domain, `evaluate` of that key alone (fresh reads,
+ *      with the base's stored reads as `priorReads` and, on the meeting index,
+ *      the edit as `change`) emits the edges `evaluateAll` emitted for it and
+ *      records the same reads;
  *      on the meeting index, a base key the edit removed emits nothing and
  *      still records a read (the one that sees it come back);
  *  1c. no key's partition holds a whole-domain read (design rule 2), and each
@@ -128,15 +130,31 @@ export async function evaluateAllCaptured(evaluator: PartitionedEvaluator, index
 /** A change that touches nothing, for an `evaluate` whose selection is given. */
 const NO_CHANGE: SynthesisChange = { changedFiles: [], changedNodes: [], touched: [] };
 
-/** `evaluate` of the evaluator over `partitions` of `index`, captured in fresh reads. */
+/** The stored reads a scoped run starts from: an earlier evaluation's reads, and the edit since it. */
+export interface PriorRun {
+  readonly reads: SynthesisReads;
+  readonly change: SynthesisChange;
+}
+
+/**
+ * `evaluate` of the evaluator over `partitions` of `index`, captured in fresh
+ * reads. With `prior`, `selection.priorReads(p)` gives the reads `prior.reads`
+ * recorded for `p` and `selection.change` is `prior.change`, as a scoped sync
+ * gives them to a channel pass; without it, no stored read and no change.
+ */
 export async function evaluateCaptured(
   evaluator: PartitionedEvaluator,
   index: FixtureIndex,
   partitions: readonly string[],
+  prior?: PriorRun,
 ): Promise<Evaluation> {
   const view = capturingView(index, evaluator.pass);
   const emits: SynthesisProposalEmit[] = [];
-  const selection: SynthesisSelection = { partitions: new Set(partitions), change: NO_CHANGE, priorReads: () => [] };
+  const selection: SynthesisSelection = {
+    partitions: new Set(partitions),
+    change: prior?.change ?? NO_CHANGE,
+    priorReads: (partition) => prior?.reads.reads(partition).map((read) => ({ kind: read.lookupKind, key: read.lookupKey })) ?? [],
+  };
   await evaluator.partitioner.evaluate(selection, view, (emit) => emits.push(emit), noYield);
   return { emits, reads: view.reads };
 }
@@ -239,6 +257,12 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
       return { keys, gone };
     };
 
+    /** The base's stored reads, with the edit from the base to index `name` (none on the base). */
+    const priorRun = async (evaluator: PartitionedEvaluator, name: 'base' | 'meeting'): Promise<PriorRun> => ({
+      reads: (await evaluateAllCaptured(evaluator, index('base'))).reads,
+      change: name === 'base' ? NO_CHANGE : indexChange(index('base'), index(name)),
+    });
+
     beforeAll(async () => {
       if (!fixture) throw new Error(`no tail fixture for ${pass}`);
       const base: Files = { ...fixture.files, ...UNRELATED };
@@ -283,15 +307,18 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
         const evaluator = tailEvaluator(pass);
         const all = await evaluateAllCaptured(evaluator, index(name));
         const { keys, gone } = keysOf(evaluator, name);
+        // What a scoped sync gives evaluate: the base's stored reads, and on the
+        // meeting index the edit from the base to it.
+        const prior = await priorRun(evaluator, name);
         for (const key of keys) {
-          const one = await evaluateCaptured(evaluator, index(name), [key]);
+          const one = await evaluateCaptured(evaluator, index(name), [key], prior);
           expect(one.emits.map((emit) => emit.edge), `${pass} ${key}: edges`).toEqual(edgesOf(all.emits, key));
           expect(new Set(one.emits.map((emit) => emit.partition)), `${pass} ${key}: partitions`).toEqual(new Set(one.emits.length ? [key] : []));
           expect(readSet(one.reads, key), `${pass} ${key}: reads`).toEqual(readSet(all.reads, key));
           expect(readSet(one.reads, DOMAIN_PARTITION), `${pass} ${key}: evaluate reads no domain`).toEqual([]);
         }
         for (const key of gone) {
-          const one = await evaluateCaptured(evaluator, index(name), [key]);
+          const one = await evaluateCaptured(evaluator, index(name), [key], prior);
           expect(one.emits, `${pass} ${key}: a key that is gone emits nothing`).toEqual([]);
           expect(readSet(one.reads, key).length, `${pass} ${key}: a key that is gone records the read that sees it come back`).toBeGreaterThan(0);
         }
@@ -302,7 +329,8 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
         const all = await evaluateAllCaptured(evaluator, index(name));
         const { keys, gone } = keysOf(evaluator, name);
         const partitions: Array<[string, DerivedRead[]]> = keys.map((key) => [key, all.reads.reads(key)]);
-        for (const key of gone) partitions.push([key, (await evaluateCaptured(evaluator, index(name), [key])).reads.reads(key)]);
+        const prior = await priorRun(evaluator, name);
+        for (const key of gone) partitions.push([key, (await evaluateCaptured(evaluator, index(name), [key], prior)).reads.reads(key)]);
         for (const [key, reads] of partitions) {
           expect(reads.length, `${pass} ${key}: its partition records its reads`).toBeGreaterThan(0);
           expect(reads.filter(wholeDomainRead).map((read) => [read.lookupKind, read.lookupKey]), `${pass} ${key}`).toEqual([]);
