@@ -15,6 +15,10 @@
  * no refusal site: name-matcher.ts, vbnet-receivers.ts, c-macro-renames.ts,
  * cpp-macro-visibility.ts, ruby-constant-paths.ts, frameworks/expo-modules.ts),
  * so a case red at b2's head is c1's expected red.
+ *
+ * Two census memos have no case: PYTHON_MEMBER_LINES and GO_SCOPE_INDEXES. Their
+ * route is keyed, but in three fixtures each (probe Jobs b2l5-rd-d3-probe-2, -3
+ * and -4) the change moved no later reader's answer in a file the change leaves.
  */
 import { describe } from 'vitest';
 import { expectSecondReader, runReaderCase, type ReaderCase } from './shared-d3-reader-fixture';
@@ -22,7 +26,109 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
 // file, the pull request that turns it green, and the failure it shows until then.
-const EXPECTED_RED: ExpectedRedTable = {};
+// Each red is a memo defect at b2's head on the keyed route (reasons from Jobs
+// b2l5-rd-d3-red-1, -probe-2 and -probe-3): c1 routes the memo (its file is c1's by plan
+// 1.1). Two catch-all-kept entries also show a reader posting ('scope','project'), which
+// only c2 removes (plan 1.1, src/resolution/index.ts catch-all sites), so they name c2; c1's
+// routing changes their reason and updates the pattern.
+const EXPECTED_RED: ExpectedRedTable = {
+  'PY_LINES: a factory line change reaches the later caller in another file': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+  'PY_LINES: a factory line change reaches the later caller in another file (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+  'JS_FUNCTION_WRITTEN_TWICE: a trailing comment that writes make again reaches the later caller': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 1 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+$/,
+  },
+  'JS_FUNCTION_WRITTEN_TWICE: a trailing comment that writes make again reaches the later caller (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+$/,
+  },
+  'OVERLOAD_SETS: a changed overload arity reaches the later caller': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'OVERLOAD_SETS: a changed overload arity reaches the later caller (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'VB_CODE_LINES: a retargeted alias reaches a later member call beside an Inherits edge': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(c\.vb Go 6:8 calls "y\.Ping"\) posts no key naming a changed file \(a\.vb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'VB_CODE_LINES: a retargeted alias reaches a later member call beside an Inherits edge (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(c\.vb Go 6:8 calls "y\.Ping"\) posts no key naming a changed file \(a\.vb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'header edit, line count kept: a changed rename reaches a later member type': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b\.c B 4:11 references "sds"\) posts no key naming a changed file \(compat\.h\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'header edit, line count kept: a changed rename reaches a later member type (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b\.c B 4:11 references "sds"\) posts no key naming a changed file \(compat\.h\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'header edit, line count kept: a header summary change reaches a later includer': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'header edit, line count kept: a header summary change reaches a later includer (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'ESM_EXPORT_LISTS: an object literal that stops listing a class reaches the later instantiation': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:27 instantiates "Helper"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'ESM_EXPORT_LISTS: an object literal that stops listing a class reaches the later instantiation (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:27 instantiates "Helper"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'TS_GLOBAL_SCOPES: a comment that makes a script a module reaches the later instantiation': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:34 instantiates "Response"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'TS_GLOBAL_SCOPES: a comment that makes a script a module reaches the later instantiation (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:34 instantiates "Response"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'CPP_STEM_HEADERS: a same-stem include rename reaches the later caller': {
+    pr: 'c2',
+    reason: /^second reader \(catch-all kept\): 4 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(a_first\.c first 2:19 calls "helper"\) posts \('scope','project'\)\n- postings: producer \d+ \(b_second\.c second 2:20 calls "helper"\) posts no key naming a changed file \(lib\/impl\.c\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+  'CPP_STEM_HEADERS: a same-stem include rename reaches the later caller (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.c second 2:20 calls "helper"\) posts no key naming a changed file \(lib\/impl\.c\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+  'LUA_MEMBERS: a re-exported member retargeted reaches the later caller': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'LUA_MEMBERS: a re-exported member retargeted reaches the later caller (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'ACCESSOR_CLASSES: an accessor that hands back another class reaches the later caller': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.rb second 3:4 calls "client\.stop"\) posts no key naming a changed file \(base\.rb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'ACCESSOR_CLASSES: an accessor that hands back another class reaches the later caller (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.rb second 3:4 calls "client\.stop"\) posts no key naming a changed file \(base\.rb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'expo bindingMemo: a changed native module type reaches the second call': {
+    pr: 'c2',
+    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- postings: producer \d+ \(src\/CameraView\.ts first 4:9 calls "CameraManager\.isAvailableAsync"\) posts \('scope','project'\)\n- postings: producer \d+ \(src\/CameraView\.ts second 7:9 calls "CameraManager\.isAvailableAsync"\) posts \('scope','project'\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+  'expo bindingMemo: a changed native module type reaches the second call (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -199,28 +305,6 @@ const cases: Record<string, D3Case> = {
     },
     change: { 'lib/impl.c': '#include "impl.h"\nvoid helper(void) {}\n' },
   },
-  // PYTHON_MEMBER_LINES (pythonMemberLines, rows-a1 613): `with Res() as r` holds a Res while
-  // its `__enter__` returns only self (pythonPatternTypeHolds, pythonReturnsOnlySelf reads
-  // res.py's member lines). `return self` becomes `return None` at the same length, so no
-  // node row of res.py changes; `get` and `update` are builtin-named calls on the shared view.
-  // Other, first in res.py, has the same methods, so an untyped `r.update()` has no single
-  // answer in the imported file (probe Jobs b2l5-rd-d3-probe-2 and -3: with no Other, or with
-  // Other in a file the reader does not import, the change left a fresh index unchanged).
-  'PYTHON_MEMBER_LINES: an __enter__ that stops returning self reaches the later with-block': {
-    memo: 'a1 PYTHON_MEMBER_LINES',
-    before: {
-      'res.py': 'class Other:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n\n\n' +
-        'class Res:\n    def __enter__(self):\n        return self\n\n    def __exit__(self, *args):\n        pass\n\n' +
-        '    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
-      'b_first.py': 'from res import Res\n\n\ndef first():\n    with Res() as r:\n        r.get()\n',
-      'c_second.py': 'from res import Res\n\n\ndef second():\n    with Res() as r:\n        r.update()\n',
-    },
-    change: {
-      'res.py': 'class Other:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n\n\n' +
-        'class Res:\n    def __enter__(self):\n        return None\n\n    def __exit__(self, *args):\n        pass\n\n' +
-        '    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
-    },
-  },
   // PY_SCOPE_BINDINGS (pythonScopeBindings, rows-a2 34568): the generator's own `conn.get()`
   // fills the (session, conn) entry first; each `with session() as s` in another file reads
   // what the generator yields (pythonYieldedClass) through that entry. The change binds conn
@@ -255,27 +339,6 @@ const cases: Record<string, D3Case> = {
       'y_second.lua': 'local run = require("api").run\nlocal function second() return run() end\nreturn { second = second }\n',
     },
     change: { 'api.lua': 'local impl = require("impl")\nreturn { run = impl.ran }\n' },
-  },
-  // GO_SCOPE_INDEXES (goScopeIndex, rows-a1 3963): goSignatureResultType reads Get's type
-  // parameters from lib.go's scope index. In the parent the result S is the package's type S,
-  // so `v.Run()` reaches S.Run; the change names Get's type parameter S, so the result is no
-  // package's type. The indexed signature `() S` is unchanged. (Probe Jobs b2l5-rd-d3-probe-2
-  // and -3: the opposite change, `[T any]() T` to `[U any]() T`, changed no caller's answer.)
-  // The manual mock puts Go calls on one shared view (census: without it each call has a
-  // view of its own).
-  'GO_SCOPE_INDEXES: a renamed type parameter reaches the later method call': {
-    memo: 'a1 GO_SCOPE_INDEXES',
-    before: {
-      '__mocks__/mocked.ts': 'export function mockedOnly() {}\n',
-      'go.mod': 'module example.com/d3\n\ngo 1.22\n',
-      's.go': 'package main\n\ntype S struct{}\n\nfunc (S) Run() {}\n',
-      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[T any]() S {\n\tvar zero S\n\treturn zero\n}\n',
-      'a_first.go': 'package main\n\nfunc first() {\n\tv := Get()\n\tv.Run()\n}\n',
-      'b_second.go': 'package main\n\nfunc second() {\n\tv := Get()\n\tv.Run()\n}\n',
-    },
-    change: {
-      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[S any]() S {\n\tvar zero S\n\treturn zero\n}\n',
-    },
   },
   // ACCESSOR_CLASSES (accessorClass, rows-c ruby-constant-paths.ts 208): `client` is a bare
   // call in an instance method of Svc, reopened in two files; the (Svc, client) entry holds
