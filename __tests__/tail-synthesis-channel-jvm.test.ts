@@ -148,3 +148,52 @@ testDuplicatePair('mediatrEdges', {
     '}',
   ),
 }, ['t:PingA', 't:PingB'], 'PingB');
+
+describeTailPassCapture('laravelEdges', {
+  creatingEdit: {
+    'app/Listeners/ForgetSong.php': lines(
+      '<?php',
+      'namespace App\\Listeners;',
+      'use App\\Events\\SongDeleted;',
+      'class ForgetSong {',
+      '    public function handle(SongDeleted $event): void {}',
+      '}',
+    ),
+    'app/Services/Cleanup.php': lines(
+      '<?php',
+      'namespace App\\Services;',
+      'use App\\Events\\SongDeleted;',
+      'class Cleanup {',
+      '    public function purge(int $id): void { event(new SongDeleted($id)); }',
+      '}',
+    ),
+  },
+});
+
+// Scrobble's union handle listens to both events, and advance() dispatches both: TrackPlayed and
+// TrackSkipped both propose advance -> handle. advance() dispatches TrackSkipped first.
+testDuplicatePair('laravelEdges', {
+  'app/Events/TrackPlayed.php': lines('<?php', 'namespace App\\Events;', 'class TrackPlayed {}'),
+  'app/Events/TrackSkipped.php': lines('<?php', 'namespace App\\Events;', 'class TrackSkipped {}'),
+  'app/Listeners/Scrobble.php': lines(
+    '<?php',
+    'namespace App\\Listeners;',
+    'use App\\Events\\TrackPlayed;',
+    'use App\\Events\\TrackSkipped;',
+    'class Scrobble {',
+    '    public function handle(TrackPlayed|TrackSkipped $event): void {}',
+    '}',
+  ),
+  'app/Services/Player.php': lines(
+    '<?php',
+    'namespace App\\Services;',
+    'use App\\Events\\TrackPlayed;',
+    'use App\\Events\\TrackSkipped;',
+    'class Player {',
+    '    public function advance(): void {',
+    '        event(new TrackSkipped());',
+    '        event(new TrackPlayed());',
+    '    }',
+    '}',
+  ),
+}, ['e:TrackPlayed', 'e:TrackSkipped'], 'TrackSkipped');
