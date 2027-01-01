@@ -271,15 +271,21 @@ fi`);
 });
 
 // Ruling 112: a CLI command's bytes count only when the fresh arm answered it. The wrapper makes `implementations`
-// print the same error and exit 1 on both arms, as a CLI without the command does; identical bytes must not pass.
-// The fixture's circular import makes the real `cycles --json` exit 1 with its cycles, the one exit 1 that is an
-// answer (src/bin/codegraph.ts cycles), so that command must count.
-test('control 5: a CLI command that fails alike on both arms leaves the cli boundary UNKNOWN, and cycles exit 1 is an answer', t => {
+// print the same error and exit 1 on both arms, as a CLI without the command does: identical bytes must not pass.
+// It makes `callees` fail on the fresh arm only, while the shared arm answers: those bytes differ, but with no fresh
+// answer they are no evidence either way, so the boundary is UNKNOWN, not FAIL. The fixture's circular import makes
+// the real `cycles --json` exit 1 with its cycles, the one exit 1 that is an answer (src/bin/codegraph.ts cycles),
+// so that command must count.
+test('control 5: a CLI command the fresh arm did not answer leaves the cli boundary UNKNOWN, alike or not on the shared arm, and cycles exit 1 is an answer', t => {
   const clis = releaseClis();
   const root = scratch(t);
   const fx = fixture(root, { cycle: true });
   const cli = wrapper(root, 'unanswered-command', clis.cli, `if [ "$1" = implementations ]; then
   echo "error: unknown command 'implementations'" >&2
+  exit 1
+fi
+if [ "$1" = callees ] && [ "$CODEGRAPH_DIR" = .codegraph-fresh ]; then
+  echo "error: callees failed on the fresh arm" >&2
   exit 1
 fi`);
   const run = runCases(root, { ...clis, cli, stockCli: null }, caseList(root, [{ label: 'unanswered', base: fx.base, merge: fx.merge }]), fx.repo);
@@ -290,24 +296,28 @@ fi`);
   assert.notEqual(boundary.code, 'BYTE_MISMATCH', describe(run));
   assert.equal(boundary.check, null, describe(run));
   assert.match(boundary.reason, /\(implementations\)/, describe(run));
+  assert.match(boundary.reason, /\(callees\)/, describe(run));
   assert.doesNotMatch(boundary.reason, /cycles/, describe(run));
   for (const name of boundaries.filter(name => name !== 'cli')) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
-  // Control: the fresh `cycles --json` exited 1 with the fixture's cycle, and the wrapped command failed alike on both arms.
+  // Controls: the fresh `cycles --json` exited 1 with the fixture's cycle; `implementations` failed alike on both
+  // arms; `callees` failed on the fresh arm and answered on the shared one.
   const streams = join(run.retained, 'case-1', 'cli');
   const saved = (i, side, stream) => readFileSync(join(streams, `${i}-${side}.${stream}`), 'utf8');
   const commandIndex = name => readdirSync(streams).map(file => /^([0-9]+)-fresh\.argv$/.exec(file)?.[1]).filter(Boolean)
     .map(Number).find(i => JSON.parse(saved(i, 'fresh', 'argv'))[0] === name);
-  const cycles = commandIndex('cycles');
-  const wrapped = commandIndex('implementations');
-  assert(cycles !== undefined && wrapped !== undefined, `the cli streams name no cycles or implementations command\n${describe(run)}`);
+  const [cycles, alike, freshOnly] = ['cycles', 'implementations', 'callees'].map(commandIndex);
+  assert(![cycles, alike, freshOnly].includes(undefined), `the cli streams lack a cycles, implementations or callees command\n${describe(run)}`);
   assert.equal(saved(cycles, 'fresh', 'status'), '1');
   assert(JSON.parse(saved(cycles, 'fresh', 'stdout')).count > 0, 'the fixture has no circular import');
   for (const side of ['fresh', 'shared']) {
-    assert.equal(saved(wrapped, side, 'status'), '1');
-    assert.match(saved(wrapped, side, 'stderr'), /unknown command 'implementations'/);
+    assert.equal(saved(alike, side, 'status'), '1');
+    assert.match(saved(alike, side, 'stderr'), /unknown command 'implementations'/);
   }
-  assert.equal(saved(wrapped, 'fresh', 'stdout'), saved(wrapped, 'shared', 'stdout'));
-  // The case names the unanswered boundary; its state is the harness's fold of every part (no 191a scorer here).
+  assert.equal(saved(alike, 'fresh', 'stdout'), saved(alike, 'shared', 'stdout'));
+  assert.equal(saved(freshOnly, 'fresh', 'status'), '1');
+  assert.equal(saved(freshOnly, 'shared', 'status'), '0');
+  assert(saved(freshOnly, 'shared', 'stdout').length > 0, 'the shared callees printed nothing');
+  // The case names the unanswered boundary; its state is the harness's fold of every part.
   assert(record.reasons.some(reason => reason.startsWith('cli: UNKNOWN')), describe(run));
 });
 
