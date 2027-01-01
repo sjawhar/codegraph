@@ -417,6 +417,10 @@ const generatedCases = { version: 1, repo: 'github.com/theorem-labs/agent-infra'
   cases: [{ label: `case-${hex(8)}`, base: hex(20), merge: hex(20) }] };
 const caseValues = generatedCases.cases.flatMap(({ label, base, merge }) => [label, base, merge]);
 const casesJson = `${JSON.stringify(generatedCases, null, 2)}\n`;
+// A generated case list for the codegraph rehearsal's cases Job (public repository; never a real case), same form.
+const rehearsalCases = { version: 1, repo: rehearsalRepository,
+  cases: [{ label: `case-${hex(8)}`, base: hex(20), merge: hex(20) }] };
+const rehearsalCasesJson = `${JSON.stringify(rehearsalCases, null, 2)}\n`;
 
 test('agent-infra Jobs name no fixture commit, from source or from a pins file in the generator environment', t => {
   const dir = mkdtempSync(join(tmpdir(), 'codegraph-generator-pins-'));
@@ -578,7 +582,10 @@ test('codegraph rehearsal emits a seal Job on the template account with the enve
 });
 
 test('codegraph rehearsal refuses other modes, private flags and prefixes outside the run', () => {
-  for (const mode of ['graph', 'performance', 'c-r3']) refuse('codegraph', mode, rehearsal, /seal/, null);
+  // G4: the rehearsal runs seal and cases only; every other mode is refused.
+  for (const mode of ['graph', 'performance', 'measure-first', 'c-r2', 'allocation', 'read-timing', 'c-r3']) {
+    refuse('codegraph', mode, rehearsal, /seal/, null);
+  }
   refuse('codegraph', 'seal', rehearsal.slice(1), /--rehearsal/, null);
   refuse('codegraph', 'seal', [...rehearsal, '--service-account', account], /--service-account/, null);
   refuse('codegraph', 'seal', [...rehearsal.slice(0, 2), input, ...rehearsal.slice(3)], /--input/, null);
@@ -1082,6 +1089,7 @@ before(() => {
   writeFileSync(join(fixtures, 'agent-infra.pins.json'), pinsJson);
   writeFileSync(join(fixtures, 'codegraph.pins.json'), rehearsalPinsJson);
   writeFileSync(join(fixtures, 'agent-infra.cases.json'), casesJson);
+  writeFileSync(join(fixtures, 'codegraph.cases.json'), rehearsalCasesJson);
   archiveSha = sha256(readFileSync(join(fixtures, 'codegraph-linux-x64.tar.gz')));
 });
 after(() => {
@@ -1854,4 +1862,79 @@ test('the agent-infra cases pod reads its case list in its scratch, and case val
     assert(members.includes(file), `${file} is missing from the observation archive`);
   }
   assert.deepEqual(members.filter(member => /(^|\/)case-\d+\//.test(member)), [], 'a case folder is in the observation archive');
+});
+
+// G4: the public rehearsal of the agent-infra cases path. The codegraph rehearsal's cases Job takes its case list
+// `codegraph.cases.json` as an encrypted input exactly as the agent-infra cases Job takes its own (no pins file), with
+// stock 1.6.7 among the encrypted archives, the cases deadline of 43,200 s, and the exact-origin check of D8. The
+// expected inputs and command come from the Legion cases Job, which the harness tests above.
+test('a codegraph rehearsal cases Job takes its case list only as an encrypted input, with the Legion cases command and deadline', () => {
+  const result = generate('codegraph', 'cases', rehearsal, null);
+  assert.equal(result.status, 0, result.stderr);
+  const job = JSON.parse(result.stdout);
+  const pod = job.spec.template.spec;
+  assert.equal(job.spec.backoffLimit, 0);
+  assert.equal(job.metadata.labels['theorem.dev/private-route'], 'rehearsal');
+  assert.equal(pod.serviceAccountName, template.spec.template.spec.serviceAccountName);
+  const build = pod.containers[0];
+  assertRouteEnvironment(build, rehearsalInput, rehearsalOutput, 'rehearsal-1');
+  const script = build.args[0];
+  assertRouteScriptStorage(script, rehearsalInput, rehearsalOutput);
+  assert.doesNotMatch(script, /\btee\b/);
+  const legion = JSON.parse(generate('legion', 'cases', [], null).stdout);
+  assert.equal(job.spec.activeDeadlineSeconds, 43_200);
+  assert.equal(job.spec.activeDeadlineSeconds, legion.spec.activeDeadlineSeconds);
+  assert.equal(pod.activeDeadlineSeconds, job.spec.activeDeadlineSeconds);
+  const legionScript = legion.spec.template.spec.containers[0].args[0];
+  const names = list => list.split(' ').filter(Boolean).map(name => name.replaceAll("'", ''));
+  const legionArchives = names(/^archives=\(([^)]*)\)$/m.exec(legionScript)[1]).map(name => name.replace(/^legion\./, 'codegraph.'));
+  assert(legionArchives.includes('stock-1.6.7.tgz'), 'control: the Legion cases Job runs stock 1.6.7');
+  assert.deepEqual(names(/^route_archives=\(([^)]*)\)$/m.exec(script)[1]), legionArchives);
+  assert.deepEqual(names(/^route_files=\(([^)]*)\)$/m.exec(script)[1]).sort(), [...legionArchives, 'codegraph.cases.json', 'canary.txt'].sort());
+  assert.doesNotMatch(script, /CODEGRAPH_PRIVATE_PINS|route_pins|\$route_from|\$route_to|pins\.json/, 'the rehearsal cases Job reads a pins file');
+  assert(script.includes("\n  mv 'codegraph.cases.json' ./cases.json\n"), 'the pod does not put the case list at ./cases.json');
+  const upToStatus = command => command.slice(0, command.indexOf(' || status=$?'));
+  const [legionCommand] = joinedHarnessCommands(legionScript).map(upToStatus);
+  const commands = joinedHarnessCommands(script).map(upToStatus);
+  assert.equal(commands.length, 1);
+  assert(legionCommand.includes('--part cases'), 'control: the Legion command is the cases command');
+  assert.equal(commands[0].replace("--repo 'codegraph.git'", "--repo 'legion.git'")
+    .replace('> /scratch/results/run.log 2>&1', '2>&1 | tee /scratch/results/run.log'), legionCommand);
+  assert.equal(emitted('codegraph', 'cases', [...rehearsal, '--control', 'leak-stdout'], null).spec.backoffLimit, 0);
+});
+
+test('the codegraph rehearsal cases pod runs its case list at ./cases.json; without it, or with another origin, no harness runs', async t => {
+  const pod = await runPod(t, { target: 'codegraph', mode: 'cases' });
+  assert.equal(pod.stderr, '');
+  assertNoLeak(pod.stdout);
+  assert.equal(pod.status, 0, pod.stdout);
+  const results = collect(pod);
+  assert.deepEqual(pod.lines.slice(1), [
+    `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+    'Harness exit: 0',
+  ]);
+  assert.deepEqual(storedObjects(pod), [inputObjectKey(pod), `${pod.sink.bucket}/${results.object}`].sort());
+  assert.deepEqual(results.receipt, expectedReceipt(pod, results, 0, null));
+  const runLog = results.read('run.log').split('\n');
+  assert(runLog.includes(`harness cases ./cases.json ${sha256(rehearsalCasesJson)}`), 'the harness did not read the staged case list');
+  assert(runLog.includes('harness pins - - -'), 'the rehearsal cases harness got a pins file or a pair');
+  assert(!existsSync(join(pod.work, 'scratch', 'private', 'inputs', 'codegraph.cases.json')), 'the case list stayed beside the canary');
+
+  for (const [name, step, tamper] of [
+    ['without its case list', 'input-manifest', { names: list => list.filter(file => file !== 'codegraph.cases.json') }],
+    ['with a clone whose origin is the SSH form', 'harness',
+      { content: dir => copyFileSync(join(fixtures, 'codegraph.git.ssh.tgz'), join(dir, 'codegraph.git.tgz')) }],
+  ]) {
+    const refused = await runPod(t, { target: 'codegraph', mode: 'cases', tamper });
+    assert.equal(refused.stderr, '', name);
+    assertNoLeak(refused.stdout);
+    assert.equal(refused.status, 1, `${name}: a rehearsal cases pod passed`);
+    assert(!existsSync(join(refused.work, 'scratch', 'work', 'harness-ran')), `${name}: the harness ran`);
+    const refusedResults = collect(refused);
+    assert.deepEqual(refused.lines.slice(1), [
+      `PRIVATE_STEP_FAILED ${step}`,
+      `RESULT_OBJECT ${refused.sink.bucket} ${refusedResults.object} ${refusedResults.generation} ${refusedResults.size} ${refusedResults.sha256}`,
+      'Harness exit: 1',
+    ], name);
+  }
 });

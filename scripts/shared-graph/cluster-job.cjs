@@ -48,7 +48,7 @@ const perCheckDeadlines = {
 // 30-difference init, and the upload of the log and observations.
 const cR3CollectionMargin = 1_800;
 // The private data route (t2b; rulings 102, 112, 145). agent-infra runs only as the private profile;
-// codegraph (this public fork, mode seal) is the rehearsal profile that proves the route with public data.
+// codegraph (this public fork, modes seal and cases) is the rehearsal profile that proves the route with public data.
 const rehearsalTarget = 'codegraph';
 const privateAccount = 'codegraph-bases-acceptance';
 const runPattern = '[a-z0-9][a-z0-9-]{0,62}';
@@ -78,7 +78,9 @@ function main(argv) {
   const perCheck = Object.hasOwn(perCheckDeadlines, mode);
   assert(Object.hasOwn(pins, target) || target === privatePinsTarget || target === rehearsalTarget);
   assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
-  assert(target !== rehearsalTarget || mode === 'seal', 'the codegraph rehearsal target runs mode seal only');
+  // The rehearsal proves the route with public data for the seal and for the cases path (its case list arrives as an
+  // encrypted input, as agent-infra's does); every other mode is refused.
+  assert(target !== rehearsalTarget || mode === 'seal' || mode === 'cases', 'the codegraph rehearsal target runs mode seal or cases only');
   assert.match(head, /^[a-f0-9]{40}$/);
   assert.match(archiveSha256, /^[a-f0-9]{64}$/);
   assert.match(scratchGiB, /^[1-9][0-9]*$/, 'size the private volume for source objects, phase snapshots, oracle indexes and peak staging');
