@@ -31,6 +31,7 @@ import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-refusals';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
+import type { UnsealedCause } from './replay-unsealed-cause';
 import { captureInitialSynthesis } from './replay-initial-synthesis';
 import { countSyncWork } from './sync-record';
 import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-exit';
@@ -244,7 +245,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false);
     let captureInitialOrder = false;
     // Repair plan D2: an exact replay that seeds no keyed receipts records why on the overlay.
-    let unsealed: string | undefined;
+    let unsealed: UnsealedCause | undefined;
     // S-e (repair plan 1.3 D3): every base this engine seals has the raw reference bundle index,
     // and the keyed route refuses a base without it. A sync's exact rebuild cannot order bundles on
     // it either, so it refuses as an incompatible base instead of publishing without bundle order.
@@ -334,9 +335,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     if (captureInitialOrder && dependencyCapture) {
       dependencyCapture.flush();
       // Synthesis outputs seed keyed replay through the receipts the capture wrote (family 1).
+      // resolveFullIndex runs the batched pass, which sets the population, before it returns.
+      if (referenceBatchPopulation === undefined) throw new Error('The batched reference pass did not run before the seal');
       const synthesis = synthesisCapture?.prepare();
       if (synthesis && 'unsealed' in synthesis) unsealed = synthesis.unsealed;
-      else if (referenceBatchPopulation === undefined) unsealed = 'missing-initial-batch-population';
       else if (outcomes?.deferredIncomplete) unsealed = 'unproved-initial-deferred-producers';
       else {
         const prepared = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation, synthesis);

@@ -114,6 +114,10 @@ const INTACT_REASONS = {
   'unproved-initial-reference-order': 'verified-corruption',
   /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
   'missing-predecessor-bundle-order': 'receipt-format',
+  /** The prior overlay records a cause for having no keyed receipts that is none of the causes exact replay records (replay-unsealed-cause.ts). */
+  'damaged-unsealed-cause': 'verified-corruption',
+  /** The base's reference IDs (its sequence or largest row ID) pass the safe integer range: no writer stores such IDs. */
+  'unsafe-base-reference-id': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {

@@ -3,6 +3,7 @@ import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readProvenBaseSynthesi
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder } from './replay-dependency-schedule';
 import { requirePatch } from './replay-patch-proof';
 import { requireIntact } from './replay-refusals';
+import { unsealedCauseExit, type UnsealedCause } from './replay-unsealed-cause';
 import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
 import { dependencyReceipt, dependencySealTriggers } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
@@ -22,14 +23,12 @@ export interface PriorProofOptions {
 }
 
 /**
- * Exact replay records this key in an overlay it publishes without keyed receipts, with the
- * reason the order seed could not seal (repair plan D2: the seed seals or ends in a typed
- * class). One reason is a checkout with a Ruby file (`hasRubyFile` in
- * replay-initial-reference-order.ts), which waits for b3 (ruby-flow). The next edit names the
- * recorded reason as an edit-shape exit and rebuilds from the base.
+ * Exact replay records this key in an overlay it publishes without keyed receipts, with the cause the
+ * seed could not seal (repair plan D2: the seed seals or ends in a typed class). The causes are one closed
+ * list (`UnsealedCause`, replay-unsealed-cause.ts), each with the class its next edit leaves on.
  */
 export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
-export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
+export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order' satisfies UnsealedCause;
 
 /** Read the attached base's schedule. A version 1 schedule with deferred producers proves nothing. */
 export function readProvenBaseSchedule(db: SqliteDatabase) {
@@ -58,9 +57,11 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 export function requireProvenPriorReceipts(
   db: SqliteDatabase, prior: PriorSchema, { inPlace, sourcePaths }: PriorProofOptions,
 ): readonly string[] {
-  const unordered: unknown = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
-    db.prepare(`SELECT value FROM ${prior}.project_metadata WHERE key = ?`).get(UNORDERED_PREDECESSOR_KEY)?.value;
-  requirePatch(typeof unordered !== 'string', String(unordered));
+  // The recorded cause leaves on its class; a value that no writer stores is damage (review MEDIUM-2).
+  const recorded = unsealedCauseExit(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get()
+    ? db.prepare(`SELECT value FROM ${prior}.project_metadata WHERE key = ?`).get(UNORDERED_PREDECESSOR_KEY) : undefined);
+  if (recorded.intact) requireIntact(false, recorded.intact);
+  if (recorded.editShape) requirePatch(false, recorded.editShape);
   requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
     .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
   requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
