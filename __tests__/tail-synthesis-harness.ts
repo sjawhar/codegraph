@@ -16,6 +16,7 @@
  *      on the meeting index, a base key the edit removed emits nothing and
  *      still records a read (the one that sees it come back), or, for a channel
  *      evaluator, records no read, as a fresh index holds none for it;
+ *      1b also runs on the creating edit when the pass names one;
  *  1c. no key's partition holds a whole-domain read (design rule 2), and each
  *      holds at least one read (an item that reads past the view records none);
  *  1d. every key the edit creates (in the edited index's domain and not in the
@@ -252,31 +253,60 @@ const TEST_MS = 60_000;
 export function describeTailPassCapture(pass: string, options: TailPassCaptureOptions = {}): void {
   describe(`${pass} evaluator capture`, () => {
     const fixture = TAIL_PASS_FIXTURES[pass];
-    const indexes: Partial<Record<'base' | 'meeting' | 'creating', FixtureIndex>> = {};
-    const index = (name: 'base' | 'meeting' | 'creating'): FixtureIndex => {
+    type IndexName = 'base' | 'meeting' | 'creating';
+    const indexes: Partial<Record<IndexName, FixtureIndex>> = {};
+    const index = (name: IndexName): FixtureIndex => {
       const built = indexes[name];
       if (!built) throw new Error(`${pass}: the ${name} index was not built`);
       return built;
     };
 
     /**
-     * The keys 1b and 1c check on an index: its domain, and on the meeting index
+     * The keys 1b and 1c check on an index: its domain, and on an edited index
      * also the base's keys the edit removed (`gone`), which `evaluate` still runs.
      * None at all is UNKNOWN.
      */
-    const keysOf = (evaluator: PartitionedEvaluator, name: 'base' | 'meeting'): { keys: string[]; gone: string[] } => {
+    const keysOf = (evaluator: PartitionedEvaluator, name: IndexName): { keys: string[]; gone: string[] } => {
       const keys = domainKeys(evaluator, index(name));
       const present = new Set(keys);
-      const gone = name === 'meeting' ? domainKeys(evaluator, index('base')).filter((key) => !present.has(key)) : [];
+      const gone = name === 'base' ? [] : domainKeys(evaluator, index('base')).filter((key) => !present.has(key));
       if (keys.length + gone.length === 0) throw new Error(`UNKNOWN: ${pass} has no domain key on the ${name} index`);
       return { keys, gone };
     };
 
     /** The base's stored reads, with the edit from the base to index `name` (none on the base). */
-    const priorRun = async (evaluator: PartitionedEvaluator, name: 'base' | 'meeting'): Promise<PriorRun> => ({
+    const priorRun = async (evaluator: PartitionedEvaluator, name: IndexName): Promise<PriorRun> => ({
       reads: (await evaluateAllCaptured(evaluator, index('base'))).reads,
       change: name === 'base' ? NO_CHANGE : indexChange(index('base'), index(name)),
     });
+
+    /**
+     * 1b on index `name`: `evaluate` of each key alone, from the base's stored reads
+     * and the edit from the base (as a scoped sync gives them), emits and reads what
+     * `evaluateAll` on `name` did for the key; a key the edit removed emits nothing.
+     */
+    const scopedRunMatches = async (name: IndexName): Promise<void> => {
+      const evaluator = tailEvaluator(pass);
+      const all = await evaluateAllCaptured(evaluator, index(name));
+      const { keys, gone } = keysOf(evaluator, name);
+      const prior = await priorRun(evaluator, name);
+      for (const key of keys) {
+        const one = await evaluateCaptured(evaluator, index(name), [key], prior);
+        expect(one.emits.map((emit) => emit.edge), `${pass} ${key}: edges`).toEqual(edgesOf(all.emits, key));
+        expect(new Set(one.emits.map((emit) => emit.partition)), `${pass} ${key}: partitions`).toEqual(new Set(one.emits.length ? [key] : []));
+        expect(readSet(one.reads, key), `${pass} ${key}: reads`).toEqual(readSet(all.reads, key));
+        expect(readSet(one.reads, DOMAIN_PARTITION), `${pass} ${key}: evaluate reads no domain`).toEqual([]);
+      }
+      for (const key of gone) {
+        const one = await evaluateCaptured(evaluator, index(name), [key], prior);
+        expect(one.emits, `${pass} ${key}: a key that is gone emits nothing`).toEqual([]);
+        if (evaluator.channel) {
+          expect(readSet(one.reads, key), `${pass} ${key}: a channel that is gone reads nothing, as on a fresh index`).toEqual([]);
+        } else {
+          expect(readSet(one.reads, key).length, `${pass} ${key}: a key that is gone records the read that sees it come back`).toBeGreaterThan(0);
+        }
+      }
+    };
 
     beforeAll(async () => {
       if (!fixture) throw new Error(`no tail fixture for ${pass}`);
@@ -331,30 +361,7 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
         }
       }, TEST_MS);
 
-      test(`1b (${name}): evaluate of one key emits and reads what evaluateAll did for it`, async () => {
-        const evaluator = tailEvaluator(pass);
-        const all = await evaluateAllCaptured(evaluator, index(name));
-        const { keys, gone } = keysOf(evaluator, name);
-        // What a scoped sync gives evaluate: the base's stored reads, and on the
-        // meeting index the edit from the base to it.
-        const prior = await priorRun(evaluator, name);
-        for (const key of keys) {
-          const one = await evaluateCaptured(evaluator, index(name), [key], prior);
-          expect(one.emits.map((emit) => emit.edge), `${pass} ${key}: edges`).toEqual(edgesOf(all.emits, key));
-          expect(new Set(one.emits.map((emit) => emit.partition)), `${pass} ${key}: partitions`).toEqual(new Set(one.emits.length ? [key] : []));
-          expect(readSet(one.reads, key), `${pass} ${key}: reads`).toEqual(readSet(all.reads, key));
-          expect(readSet(one.reads, DOMAIN_PARTITION), `${pass} ${key}: evaluate reads no domain`).toEqual([]);
-        }
-        for (const key of gone) {
-          const one = await evaluateCaptured(evaluator, index(name), [key], prior);
-          expect(one.emits, `${pass} ${key}: a key that is gone emits nothing`).toEqual([]);
-          if (evaluator.channel) {
-            expect(readSet(one.reads, key), `${pass} ${key}: a channel that is gone reads nothing, as on a fresh index`).toEqual([]);
-          } else {
-            expect(readSet(one.reads, key).length, `${pass} ${key}: a key that is gone records the read that sees it come back`).toBeGreaterThan(0);
-          }
-        }
-      }, TEST_MS);
+      test(`1b (${name}): evaluate of one key emits and reads what evaluateAll did for it`, () => scopedRunMatches(name), TEST_MS);
 
       test(`1c (${name}): no key's partition reads the whole domain`, async () => {
         const evaluator = tailEvaluator(pass);
@@ -374,6 +381,10 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
     }
 
     if (options.creatingEdit) {
+      // The creating edit adds a key beside the existing ones: a scoped run of each
+      // key from the base's reads and that edit must still match a fresh index.
+      test('1b (creating): evaluate of one key emits and reads what evaluateAll did for it', () => scopedRunMatches('creating'), TEST_MS);
+
       test('its meeting edit creates no key, so 1d uses its creating edit', () => {
         expect(createdKeys(tailEvaluator(pass), index('base'), index('meeting'))).toEqual([]);
       }, TEST_MS);
