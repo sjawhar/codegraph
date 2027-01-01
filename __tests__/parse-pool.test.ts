@@ -11,6 +11,8 @@
  * parallelism safe.
  */
 import { describe, it, expect } from 'vitest';
+import * as net from 'net';
+import * as path from 'path';
 import { Worker } from 'worker_threads';
 import { ParseWorkerPool, parseWindowSize, resolveParseBudgetMs, resolveParsePoolSize, resolveParseTimeoutMs, workersWorthStarting, type ParsePoolWorker, type ParseTask } from '../src/extraction/parse-pool';
 import type { Language, ExtractionResult } from '../src/types';
@@ -63,14 +65,17 @@ class FakeWorker implements ParsePoolWorker {
 
 /**
  * Source of a real worker that speaks the parse worker's protocol. It posts
- * 'grammars-loaded' only once the main thread has set `workerData[0]`, then
+ * 'grammars-loaded' only once the main thread has set `workerData[0]` (it
+ * throws instead after 30s, longer than the pool's default startup cap), then
  * sets `workerData[1]`; it answers every parse with an empty result tagged 7.
+ * Like parse-worker.ts, it sets the pool's `started` flag just before it posts.
  */
 const READY_DURING_STALL = `
 const { parentPort, workerData: flags } = require('worker_threads');
 parentPort.on('message', (m) => {
   if (m.type === 'load-grammars') {
-    Atomics.wait(flags, 0, 0, 10000);
+    if (Atomics.wait(flags, 0, 0, 30000) === 'timed-out') throw new Error('never released');
+    if (m.started) Atomics.store(m.started, 0, 1);
     parentPort.postMessage({ type: 'grammars-loaded' });
     Atomics.store(flags, 1, 1);
     Atomics.notify(flags, 1);
@@ -436,13 +441,16 @@ class IsolateLedger {
  * With `failTerminate` set, terminate() throws or returns a rejected promise
  * and the worker stays alive until `finishExit()`. With `silentStart` set, it
  * does not report its grammars loaded, as a worker whose start is wedged, until
- * `finishStart()`.
+ * `finishStart()`. `postStart()` is a start posted that the main thread has not
+ * read yet: it sets the pool's `started` flag, as parse-worker.ts does before
+ * it posts, and holds the message until `deliverStart()`.
  */
 class SlowExitWorker implements ParsePoolWorker {
   private msgCb?: (m: unknown) => void;
   private exitCb?: (code: number) => void;
   private stopping?: Promise<number>;
   private resolveStop?: (code: number) => void;
+  private startedFlag?: Int32Array;
   hung = false;
   exited = false;
   failTerminate: 'throws' | 'rejects' | null = null;
@@ -459,7 +467,8 @@ class SlowExitWorker implements ParsePoolWorker {
   postMessage(msg: unknown): void {
     const m = msg as { type: string } & Partial<ParseMsg>;
     if (m.type === 'load-grammars') {
-      if (!this.silentStart) setTimeout(() => { if (this.terminatedAt === null) this.msgCb?.({ type: 'grammars-loaded' }); }, 0);
+      this.startedFlag = (m as { started?: Int32Array }).started;
+      if (!this.silentStart) setTimeout(() => { if (this.terminatedAt === null) this.finishStart(); }, 0);
       return;
     }
     if (m.type !== 'parse') return;
@@ -478,7 +487,9 @@ class SlowExitWorker implements ParsePoolWorker {
     if (this.exitMs !== null) setTimeout(() => this.finishExit(), this.exitMs);
     return this.stopping;
   }
-  finishStart(): void { this.msgCb?.({ type: 'grammars-loaded' }); }
+  postStart(): void { if (this.startedFlag) Atomics.store(this.startedFlag, 0, 1); }
+  deliverStart(): void { this.msgCb?.({ type: 'grammars-loaded' }); }
+  finishStart(): void { this.postStart(); this.deliverStart(); }
   finishExit(code = 1): void { // a terminated worker exits with code 1
     if (this.exited) return;
     this.exited = true;
@@ -863,44 +874,326 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       expect([...ledger.live]).toEqual([]);
     });
 
-    it('counts a start the worker reported before a main-thread stall that outlasts the cap (real worker_threads)', async () => {
-      const capMs = 100;
-      // [0]: the main thread has begun its stall. [1]: the worker has posted 'grammars-loaded'.
+    /**
+     * A pool of 1 whose worker is a real worker_threads worker
+     * (READY_DURING_STALL), with `capMs` as its startup cap (the pool's
+     * default when left out) and `platform` as its rule at the cap. `open()`
+     * builds it and queues a parse; `release()` lets the worker post
+     * 'grammars-loaded' and returns 'posted' once it has, while the main
+     * thread stays where it is, so the message is still unread.
+     */
+    const realStart = (capMs?: number, platform?: NodeJS.Platform) => {
+      // [0]: the worker may post 'grammars-loaded'. [1]: it has posted it.
       const flags = new Int32Array(new SharedArrayBuffer(8));
       const exits: number[] = [];
       const logs: string[] = [];
       let created = 0;
+      let terminations = 0;
+      let pool: ParseWorkerPool | undefined;
+      let parsed: Promise<string> | undefined;
+      let armedBy = 0;
+      return {
+        exits,
+        logs,
+        created: () => created,
+        terminations: () => terminations,
+        pool: () => pool!,
+        parsed: () => parsed!,
+        armedBy: () => armedBy,
+        open(): void {
+          pool = new ParseWorkerPool({
+            languages: ['typescript'] as Language[],
+            size: 1,
+            loadSettleMs: capMs,
+            platform,
+            log: (msg) => logs.push(msg),
+            createWorker: () => {
+              created++;
+              const w = new Worker(READY_DURING_STALL, { eval: true, workerData: flags });
+              w.on('exit', (code) => exits.push(code));
+              const terminate = w.terminate.bind(w);
+              w.terminate = () => { terminations++; return terminate(); };
+              return w;
+            },
+          });
+          armedBy = performance.now(); // the constructor has started the worker and armed its startup cap
+          parsed = outcome(pool.requestParse(task('7.ts')));
+        },
+        release(): string {
+          if (Atomics.load(flags, 1) !== 0) return 'posted before release';
+          Atomics.store(flags, 0, 1);
+          Atomics.notify(flags, 0);
+          return Atomics.wait(flags, 1, 0, 10_000) === 'timed-out' ? 'timed out' : 'posted';
+        },
+      };
+    };
+    type RealStart = ReturnType<typeof realStart>;
+    const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+    /** Blocks the main thread until `t` (a performance.now() time): no callback of any phase runs meanwhile. */
+    const blockUntil = (t: number) => {
+      const idle = new Int32Array(new SharedArrayBuffer(4));
+      for (let left = t - performance.now(); left > 0; left = t - performance.now()) Atomics.wait(idle, 0, 0, left);
+    };
+    /** A connected loopback socket pair: a byte written on `client` is read by `peer` in a poll-phase callback. */
+    const socketPair = async () => {
+      const server = net.createServer();
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const accepted = new Promise<net.Socket>((resolve) => server.once('connection', resolve));
+      const client = net.createConnection((server.address() as net.AddressInfo).port, '127.0.0.1');
+      const peer = await accepted;
+      return { client, peer, close: () => { client.destroy(); peer.destroy(); server.close(); } };
+    };
+    const DEFAULT_START_CAP_MS = 15_000; // GRAMMAR_LOAD_SETTLE_MS, the cap when loadSettleMs is left out
+
+    /**
+     * Ways the main thread can be busy when the worker posts its start before
+     * the cap, so the message is still unread when the cap expires. Each
+     * returns what the worker's post returned.
+     */
+    const postedBeforeTheCap: { during: string; capMs?: number; stall: (s: RealStart, capMs: number) => Promise<string> }[] = [
+      {
+        during: 'a check-phase callback that outlasts the cap',
+        capMs: 100,
+        async stall(s, capMs) {
+          s.open();
+          await nextTurn();
+          const posted = s.release();
+          blockUntil(s.armedBy() + capMs + 50);
+          return posted;
+        },
+      },
+      {
+        during: 'a check-phase callback three turns later that outlasts the cap',
+        capMs: 100,
+        async stall(s, capMs) {
+          s.open();
+          for (let turn = 0; turn < 3; turn++) await nextTurn();
+          const posted = s.release();
+          blockUntil(s.armedBy() + capMs + 50);
+          return posted;
+        },
+      },
+      {
+        during: 'an earlier timer in the same timers phase as the cap',
+        capMs: 100,
+        async stall(s, capMs) {
+          await nextTurn();
+          let posted = '';
+          // Set before the pool arms its cap, with the same delay: it runs first in the timers phase that runs the cap.
+          const earlier = new Promise<void>((resolve) => setTimeout(() => { posted = s.release(); resolve(); }, capMs));
+          s.open();
+          blockUntil(s.armedBy() + capMs + 30); // both timers are due when the timers phase runs
+          await earlier;
+          return posted;
+        },
+      },
+      ...[100, undefined].map((capMs) => ({
+        during: `a poll-phase socket callback that outlasts the ${capMs === undefined ? 'default ' : ''}cap`,
+        capMs,
+        async stall(s: RealStart, cap: number) {
+          const sockets = await socketPair();
+          let posted = '';
+          let readAt = 0;
+          const read = new Promise<void>((resolve) => sockets.peer.once('data', () => {
+            readAt = performance.now();
+            posted = s.release();
+            blockUntil(s.armedBy() + cap + 50);
+            resolve();
+          }));
+          s.open();
+          const lead = cap === DEFAULT_START_CAP_MS ? 500 : 70;
+          setTimeout(() => sockets.client.write('x'), cap - lead);
+          await read;
+          sockets.close();
+          // The callback ran, and the worker posted, before the cap expired.
+          expect(readAt - s.armedBy()).toBeLessThan(cap - 10);
+          return posted;
+        },
+      })),
+    ];
+
+    it.each(postedBeforeTheCap.map((o) => [o.during, o] as const))('counts a start the worker posted before the cap, during %s (real worker_threads)', async (_during, { capMs, stall }) => {
+      const s = realStart(capMs);
+      const posted = await stall(s, capMs ?? DEFAULT_START_CAP_MS);
+      expect(posted).toBe('posted');
+      expect(await Promise.race([s.parsed(), sleep(3_000).then(() => 'still waiting')])).toBe('parsed 7');
+      expect(s.created()).toBe(1);
+      expect(s.terminations()).toBe(0);
+      expect(s.logs.filter((l) => l.includes('did not start'))).toEqual([]);
+      await s.pool().destroy();
+      expect(s.exits).toEqual([1]);
+    }, 40_000);
+
+    /**
+     * Ways the worker can post its start only after the pool has decided, at
+     * the cap, that it has not started (the pool logs 'did not start' then).
+     * On Windows the pool leaves the worker running, so it can still post.
+     */
+    const postedAfterTheDecision: { during: string; capMs?: number; stall: (s: RealStart, capMs: number) => Promise<{ posted: string; decidedFirst: boolean }> }[] = [
+      {
+        during: 'an immediate that a timer due with the cap set',
+        capMs: 100,
+        async stall(s, capMs) {
+          await nextTurn();
+          let out = { posted: '', decidedFirst: false };
+          const later = new Promise<void>((resolve) => setTimeout(() => setImmediate(() => {
+            const decidedFirst = s.logs.some((l) => l.includes('did not start'));
+            out = { posted: s.release(), decidedFirst };
+            resolve();
+          }), capMs));
+          s.open();
+          blockUntil(s.armedBy() + capMs + 30);
+          await later;
+          return out;
+        },
+      },
+      ...[100, undefined].map((capMs) => ({
+        during: `a poll-phase socket callback after the timers phase that runs the ${capMs === undefined ? 'default ' : ''}cap`,
+        capMs,
+        async stall(s: RealStart, capMs: number) {
+          const sockets = await socketPair();
+          await nextTurn();
+          let out = { posted: '', decidedFirst: false };
+          const read = new Promise<void>((resolve) => sockets.peer.once('data', () => {
+            const decidedFirst = s.logs.some((l) => l.includes('did not start'));
+            out = { posted: s.release(), decidedFirst };
+            resolve();
+          }));
+          setTimeout(() => sockets.client.write('x'), capMs);
+          s.open();
+          blockUntil(s.armedBy() + capMs + 30);
+          await read;
+          sockets.close();
+          return out;
+        },
+      })),
+    ];
+
+    it.each(postedAfterTheDecision.map((o) => [o.during, o] as const))('on Windows, treats a worker that posts its start after the cap as not started, during %s (real worker_threads)', async (_during, { capMs: cap, stall }) => {
+      const s = realStart(cap, 'win32');
+      const capMs = cap ?? DEFAULT_START_CAP_MS;
+      const { posted, decidedFirst } = await stall(s, capMs);
+      expect(decidedFirst).toBe(true);
+      expect(posted).toBe('posted');
+      expect(await Promise.race([s.parsed(), sleep(3_000).then(() => 'still waiting')])).toContain(`did not start within ${capMs}ms`);
+      // Its late start is read: it has started, so the pool terminates it, and its exit frees the place.
+      for (let waited = 0; s.exits.length === 0 && waited < 3_000; waited += 5) await sleep(5);
+      expect(s.exits).toEqual([1]);
+      expect(await outcome(s.pool().requestParse(task('8.ts')))).toBe('parsed 7');
+      expect(s.created()).toBe(2);
+      await s.pool().destroy();
+      expect(s.exits).toEqual([1, 1]);
+    }, 40_000);
+
+    it('destroy() terminates at once a worker whose posted start the main thread has not read (real worker_threads)', async () => {
+      const s = realStart(10_000);
+      s.open();
+      expect(s.release()).toBe('posted');
+      const teardown = s.pool().destroy();
+      // Still in this turn, before any message could be read.
+      expect(s.terminations()).toBe(1);
+      await teardown;
+      expect(s.exits).toEqual([1]);
+    });
+
+    it('the parse worker sets the pool\'s started flag before it posts \'grammars-loaded\' (dist/extraction/parse-worker.js)', async () => {
+      // [0]: the flag's value when the worker posted 'grammars-loaded', plus one (0: not posted, or no flag).
+      const atPost = new Int32Array(new SharedArrayBuffer(4));
+      // Runs dist's parse worker with its postMessage watched from inside the worker.
+      const watched = `
+const { parentPort, workerData } = require('worker_threads');
+let flag;
+parentPort.on('message', (m) => { if (m && m.type === 'load-grammars') flag = m.started; });
+const post = parentPort.postMessage.bind(parentPort);
+parentPort.postMessage = (m, transferList) => {
+  if (m && m.type === 'grammars-loaded' && flag) Atomics.store(workerData.atPost, 0, Atomics.load(flag, 0) + 1);
+  post(m, transferList);
+};
+require(workerData.script);
+`;
+      const script = path.resolve(__dirname, '../dist/extraction/parse-worker.js');
+      const exits: number[] = [];
       const pool = new ParseWorkerPool({
         languages: ['typescript'] as Language[],
         size: 1,
-        loadSettleMs: capMs,
-        log: (msg) => logs.push(msg),
         createWorker: () => {
-          created++;
-          const w = new Worker(READY_DURING_STALL, { eval: true, workerData: flags });
+          const w = new Worker(watched, { eval: true, workerData: { script, atPost } });
           w.on('exit', (code) => exits.push(code));
           return w;
         },
       });
-      const armedBy = performance.now(); // the constructor has started the worker and armed its startup cap
-      const parsed = outcome(pool.requestParse(task('7.ts')));
-      // Stall in the check phase: the next turn of the event loop runs the
-      // expired cap's timer before its poll phase reads the worker's message.
-      let posted = '';
-      await new Promise<void>((resolve) => setImmediate(() => {
-        Atomics.store(flags, 0, 1);
-        Atomics.notify(flags, 0);
-        posted = Atomics.wait(flags, 1, 0, 10_000);
-        while (performance.now() - armedBy < capMs + 50) { /* the main thread stays busy past the cap */ }
-        resolve();
-      }));
-      expect(posted).not.toBe('timed-out');
-      expect(await Promise.race([parsed, sleep(3_000).then(() => 'still waiting')])).toBe('parsed 7');
-      expect(created).toBe(1);
-      expect(exits).toEqual([]);
-      expect(logs.filter((l) => l.includes('did not start'))).toEqual([]);
+      const parsed = await pool.requestParse(task('a.ts', 'export const answer = 42;'));
+      expect(parsed.errors).toEqual([]);
+      expect(Atomics.load(atPost, 0)).toBe(2);
       await pool.destroy();
-      expect(exits).toHaveLength(1);
+      expect(exits).toEqual([1]);
+    });
+
+    it.each(platforms)('on %s, counts a start the worker posted before the cap that the main thread has not read by then', async (platform) => {
+      const logs: string[] = [];
+      const { pool, ledger } = poolWithStalledStart(1, 0, { platform, logs });
+      const parsed = outcome(pool.requestParse(task('7.ts')));
+      const [starter] = ledger.all;
+      starter.postStart(); // its message stays unread past the cap
+      expect(await Promise.race([parsed, sleep(3_000).then(() => 'still waiting')])).toBe('parsed 7');
+      expect(starter.terminatedAt).toBeNull();
+      expect(logs.filter((l) => l.includes('did not start'))).toEqual([]);
+      // The message, read late, changes nothing: one worker, one parse at a time.
+      starter.deliverStart();
+      expect(await Promise.all(['8.ts', '9.ts'].map((f) => outcome(pool.requestParse(task(f)))))).toEqual(['parsed 8', 'parsed 9']);
+      expect(ledger.all).toHaveLength(1);
+      const teardown = pool.destroy();
+      starter.finishExit();
+      await teardown;
+      expect([...ledger.live]).toEqual([]);
+    });
+
+    it.each(platforms)('on %s, treats a worker that posts its start after the cap as not started', async (platform) => {
+      const { pool, ledger } = poolWithStalledStart(1, 0, { platform });
+      const settled = await Promise.race([outcome(pool.requestParse(task('7.ts'))), sleep(3_000).then(() => null)]);
+      expect(settled).toContain(`did not start within ${loadSettleMs}ms`);
+      const [starter] = ledger.all;
+      starter.postStart();
+      expectTerminationRuleAtCap(starter, platform);
+      // It keeps its place until it exits: parses fail at once.
+      const held = pool.requestParse(task('8.ts'));
+      expect(await rejectsAtOnce(held)).toBe('rejected');
+      starter.deliverStart();
+      expect(starter.terminatedAt).not.toBeNull();
+      expect(ledger.all).toHaveLength(1);
+      starter.finishExit();
+      expect((await pool.requestParse(task('9.ts'))).durationMs).toBe(9);
+      expect(ledger.all).toHaveLength(2);
+      expect(ledger.peak).toBeLessThanOrEqual(1);
+      await pool.destroy();
+      expect([...ledger.live]).toEqual([]);
+    });
+
+    it.each(platforms)('on %s, destroy() terminates a worker still starting once the cap has passed since it was spawned, not before', async (platform) => {
+      const capMs = 400;
+      const destroyAfterMs = capMs / 2;
+      const ledger = new IsolateLedger();
+      const pool = new ParseWorkerPool({
+        languages: ['typescript'] as Language[],
+        size: 1,
+        loadSettleMs: capMs,
+        platform,
+        createWorker: () => {
+          const w = new SlowExitWorker(ledger, hangOrParse, 20);
+          w.silentStart = true;
+          return w;
+        },
+      });
+      const [starter] = ledger.all;
+      await sleep(destroyAfterMs);
+      expect(starter.terminatedAt).toBeNull();
+      const teardown = await Promise.race([pool.destroy().then(() => 'done'), sleep(3_000).then(() => 'still waiting')]);
+      expect(teardown).toBe('done');
+      const terminatedAfter = starter.terminatedAt! - starter.createdAt;
+      expect(terminatedAfter).toBeGreaterThanOrEqual(capMs - 5);
+      // Counted from the spawn, not from destroy(), which would be destroyAfterMs later.
+      expect(terminatedAfter).toBeLessThan(capMs + destroyAfterMs / 2);
+      expect([...ledger.live]).toEqual([]);
     });
 
     it('on Windows, terminates a worker left running past the cap once it reports ready, and its exit frees the place', async () => {
@@ -938,6 +1231,7 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       const teardown = await Promise.race([pool.destroy().then(() => 'done'), sleep(3_000).then(() => 'still waiting')]);
       expect(teardown).toBe('done');
       expect(starter.terminatedAt).not.toBeNull();
+      expect(starter.terminatedAt! - starter.createdAt).toBeGreaterThanOrEqual(loadSettleMs - 5);
       expect([...ledger.live]).toEqual([starter]);
       starter.finishExit();
       expect([...ledger.live]).toEqual([]);
