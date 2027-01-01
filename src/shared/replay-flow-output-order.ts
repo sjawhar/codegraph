@@ -1,6 +1,6 @@
 import { FLOW_MARK } from '../db/parameter-flow-queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { requirePatch } from './replay-patch-proof';
+import { parseIntact, requireIntact } from './replay-refusals';
 import type { DerivedRead } from './resolution-dependencies';
 
 export const REPLAY_FLOW_ORDER_KEY = 'shared_ruby_flow_output_order';
@@ -27,10 +27,10 @@ export function readSharedFlowOutputOrders(
 ): SharedFlowOutput[] {
   const outputs: SharedFlowOutput[] = [];
   for (const { lookupKind, lookupKey, empty } of prior.byPartition(RUBY_FLOW_BOUNDARY, RUBY_FLOW_OUTPUT_PASS, callerId)) {
-    const [kind, line, column, value, index] = JSON.parse(lookupKey) as unknown[];
-    requirePatch(lookupKind === 'order' && !empty && (kind === 'edge' || kind === 'failure') &&
+    const [kind, line, column, value, index] = parseIntact(lookupKey, 'damaged-ruby-flow-receipt') as unknown[];
+    requireIntact(lookupKind === 'order' && !empty && (kind === 'edge' || kind === 'failure') &&
       typeof line === 'number' && typeof column === 'number' && typeof value === 'string' &&
-      typeof index === 'number' && Number.isSafeInteger(index) && index >= 0, 'invalid-ruby-flow-output-order');
+      typeof index === 'number' && Number.isSafeInteger(index) && index >= 0, 'damaged-ruby-flow-receipt');
     outputs.push({ kind, line, column, value, order: [callerId, index] });
   }
   return outputs.sort((a, b) => a.order[1] - b.order[1]);

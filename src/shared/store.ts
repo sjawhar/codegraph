@@ -9,6 +9,7 @@ import { extractionParseOptions } from '../extraction/parse-budget';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { resolveSharedStore, validRepositoryId, type SharedCheckout } from './config';
+import { isRefusal } from './edit-shape-exit';
 import { atomicWrite, fsyncPath, holdLock, holdRepositoryFetchLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './replay-storage-names';
 import { BaseInvariantError } from './base-invariants';
@@ -306,9 +307,14 @@ function metadata(connection: DatabaseConnection, schema: 'main' | 'base'): Map<
     .all(META.repo, META.generation, META.engine, META.refusal).map((row) => [row.key, row.value]));
 }
 
+/**
+ * Open the checkout's overlay on its base. `rebuild` opens it without the
+ * published logical order, for a sync whose `verify` open refused the
+ * overlay's receipts (init.ts).
+ */
 export function openSharedIndex(
   checkout: SharedCheckout,
-  purpose: 'read' | 'verify' = 'read',
+  purpose: 'read' | 'verify' | 'rebuild' = 'read',
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
   const overlay = overlayPath(checkout);
   let release: (() => void) | undefined;
@@ -333,7 +339,7 @@ export function openSharedIndex(
 }
 
 function inspectSharedIndex(
-  checkout: SharedCheckout, purpose: 'read' | 'verify', overlay: string,
+  checkout: SharedCheckout, purpose: 'read' | 'verify' | 'rebuild', overlay: string,
   checkOverlay: () => void, unlock: () => void,
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
   const { repoDir, store, repository: { repo } } = checkout;
@@ -404,8 +410,16 @@ function inspectSharedIndex(
       attach => whileNotWithdrawn(checkout, generation, attach));
   } catch (error) {
     const withdrawn = error instanceof SharedIndexError && error.state === 'base-withdrawn';
-    if (!withdrawn && !missing(error)) throw error;
-    status.state = withdrawn || hasWithdrawalMark(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
+    if (withdrawn || missing(error)) {
+      status.state = withdrawn || hasWithdrawalMark(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
+      return { status, connection: null };
+    }
+    // B1Lead decision D-b: the published overlay's receipts refused the open.
+    // A sync routes the refusal and rebuilds (init.ts); a read gets no answer
+    // from the overlay and is told which check refused and how to repair it.
+    if (purpose !== 'read' || !isRefusal(error)) throw error;
+    status.state = 'incompatible';
+    status.refusal = `Published overlay refused (${error.message}); run "codegraph sync" to rebuild it`;
     return { status, connection: null };
   }
   try {

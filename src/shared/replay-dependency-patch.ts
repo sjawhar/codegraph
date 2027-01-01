@@ -87,11 +87,6 @@ function stageBasePredecessor(
     attachImmutableBase(db, base, guard);
     initializeMasks(db);
     seedReplayExtraction(db, 'main');
-    // The stage restamps the framework record only when it extracts a file, so a
-    // first overlay carries the base's, as an in-place predecessor carries its own.
-    const carry = db.prepare(`INSERT INTO main.project_metadata (key, value, updated_at)
-      SELECT key, value, updated_at FROM base.project_metadata WHERE key = ?`);
-    for (const key of CodeGraph.indexedFrameworkKeys) carry.run(key);
     try {
       // The base's raw reference files disagree with its own source order. A base with no
       // references proves its empty population there (repair plan 2.5 row 1).
@@ -100,9 +95,11 @@ function stageBasePredecessor(
       new ReplayDependencyOutcomes(db, () => undefined, () => false);
       sealInitialOverlayDependencySchedule(db, paths);
       capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
-      if (db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete') return true;
-      noteEditShapeExit('unsettled-first-overlay-journal');
-      return false;
+      // A private database in this sync's own directory: a journal that does not settle is a defect.
+      if (db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not seal the first keyed predecessor in rollback-journal mode');
+      }
+      return true;
     } catch (error) {
       // An unreadable schedule refuses the sync; a refusal or a defect propagates (M5).
       throw asUnreadableInput(error);
@@ -224,7 +221,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         requirePatch(result.success && result.filesErrored === 0 &&
           result.filesIndexed + result.filesSkipped === extractedFiles.length, 'unproved-touched-extraction');
       }
-      requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
+      // This sync's own private extraction database: a journal that does not settle is a defect.
+      if (extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not seal the keyed extraction database in rollback-journal mode');
+      }
       verifiedExtractionPath = extractedPath;
       // Go's resolver reads the bytes of a package file stored over the source
       // limit to tell whether a type declares a method (`witnessGoUnreadMethod`)
@@ -287,7 +287,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
-        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0,
+        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
@@ -480,7 +480,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
-      scan.paths.filter(file => file.endsWith('.py')));
+      scan.paths.filter(file => file.endsWith('.py')), scan.paths);
     const owners = new Map(bundle.edgeOwners);
     const settledEdges = new Set(bundle.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();
@@ -523,8 +523,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       referenceReuse: { reused: 0, invalidated: 0, resolved: stats.exactAttempts, lineInputsDigested: 0 },
       referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', ...(fromBase ? {} : { apply }), validate(candidate) {
-        requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
-        requirePatch(openBundleReferenceOrder(candidate, BATCH_SIZE, 'main'), 'unsealed-published-bundle-order');
+        // This sync wrote the candidate under the writer lock: a lost seal or order receipt is a defect.
+        if (dependencyReceipt(candidate, 'main') !== 'sealed') throw new Error('The patched overlay lost its dependency seal');
+        if (!openBundleReferenceOrder(candidate, BATCH_SIZE, 'main')) {
+          throw new Error('The patched overlay lost its bundle order receipt');
+        }
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();

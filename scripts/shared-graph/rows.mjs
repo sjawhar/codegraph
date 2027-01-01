@@ -319,12 +319,59 @@ function compareReaderAnswers(expected, actual, schema, label, readers) {
     const keys = sortedBytes(Object.keys(want));
     assert(keys.length > 0, `UNKNOWN: ${label}: the fresh index has no project_metadata`);
     for (const key of keys) {
-      readerAnswers.assert(Object.hasOwn(got, key) && got[key] === want[key], { table: 'project_metadata', subject: key },
+      readerAnswers.assert(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key]), { table: 'project_metadata', subject: key },
         `${label}: project_metadata ${key} reads ${shown(got[key] ?? null)}; a fresh index reads ${shown(want[key])}`);
     }
     answers.projectMetadata = keys.length;
   }
   return answers;
+}
+
+// A module-config snapshot (src/resolution/index.ts, `ModuleConfigSnapshot`)
+// maps a config path to `<digest>@<stamp>` or 'absent'. The digest is what
+// resolution reads from the file. The stamp is the stat that the checkout which
+// wrote the index gave the file: `mtimeMs:size`, or `mtimeMs:size:ctimeMs:mode`
+// for a C# or VB.NET project input; a key that ends in `}` is a folder's
+// listing of those project files, stamped with the folder's stat. Sync decides
+// by the digest (`changedModuleConfigs`) and reads a stamp only to skip reading
+// a file whose stamp has not moved (`moduleConfigEntry`). Two checkouts of one
+// tree write their files at different times, and a folder's size also counts
+// entries outside the tree (`.codegraph*`). So a snapshot compares by its keys,
+// digests, file sizes and modes, not by times or folder sizes. A value of any
+// other shape, a stamp of any other length included, compares byte for byte.
+const STAMP_TIMES = new Map([[2, [0]], [4, [0, 2]]]);
+const STAMP_SIZE = 1;
+const STAMP_FIELD = /^\d+(?:\.\d+)?$/;
+
+function treeSnapshot(value) {
+  let parsed;
+  try { parsed = JSON.parse(value); } catch { return null; }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const entries = Object.entries(parsed);
+  if (entries.length === 0) return null;
+  const tree = {};
+  for (const [file, entry] of entries) {
+    if (entry === 'absent') {
+      tree[file] = entry;
+      continue;
+    }
+    const at = typeof entry === 'string' ? entry.indexOf('@') : -1;
+    if (at <= 0) return null;
+    const stamp = entry.slice(at + 1).split(':');
+    const times = STAMP_TIMES.get(stamp.length);
+    if (!times || !stamp.every(field => STAMP_FIELD.test(field))) return null;
+    const checkout = file.endsWith('}') ? [...times, STAMP_SIZE] : times;
+    tree[file] = [entry.slice(0, at), ...stamp.filter((_, i) => !checkout.includes(i))];
+  }
+  return tree;
+}
+
+/** Whether a published project_metadata value reads as a fresh index of the same tree writes it. */
+function sameTreeMetadata(got, want) {
+  if (got === want) return true;
+  const published = typeof got === 'string' ? treeSnapshot(got) : null;
+  const fresh = typeof want === 'string' ? treeSnapshot(want) : null;
+  return published !== null && fresh !== null && isDeepStrictEqual(published, fresh);
 }
 
 function checkVocabularySources(db, shards, label) {

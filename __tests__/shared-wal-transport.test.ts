@@ -12,7 +12,8 @@ import { initShared, syncShared, uninitShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { DEPENDENCY_COVERAGE } from '../src/shared/replay-dependency-schedule';
 import { createReplayWork } from '../src/shared/replay-facts';
-import { patchWork, UnprovedOverlayPatch } from '../src/shared/replay-patch-storage';
+import { IncompatibleOrDamaged } from '../src/shared/replay-refusals';
+import { patchWork } from '../src/shared/replay-patch-storage';
 import { authorizedSourceScan } from '../src/shared/snapshot';
 import { META, openSharedIndex, overlayPath } from '../src/shared/store';
 
@@ -184,6 +185,8 @@ test.runIf(process.platform === 'linux')('publishes a patch without a stage data
 test.runIf(process.platform === 'linux')('rolls back the rows and receipt before exact replay on the same WAL database', async () => {
   const { checkout, generation, overlay, before, patch, putSource, stage } = await fixture();
   const inode = fs.statSync(overlay).ino;
+  const exits = path.join(path.dirname(checkout.root), 'census');
+  const record = path.join(path.dirname(checkout.root), 'record.json');
   const { graph: held } = openGraph(checkout);
   try {
     putSource('exactProvider');
@@ -193,7 +196,9 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
       expect(db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(META.differences)?.value).toBe('2');
       expect(db.prepare("SELECT value FROM main.project_metadata WHERE key = 'transport_probe'").get()?.value)
         .toBe('provisionalProvider');
-      throw new UnprovedOverlayPatch('injected final publication rejection');
+      // No real check at this step raises a typed refusal: the dependency patch's own validate throws
+      // a plain Error (a defect). A damaged dependency receipt is the IncompatibleOrDamaged the sink rebuilds from.
+      throw new IncompatibleOrDamaged('damaged-dependency-receipt');
     });
     let restarted = false;
     stage.mockImplementationOnce(async options => {
@@ -203,8 +208,26 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
       restarted = true;
       return replayOverlay(options);
     });
+    vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', exits);
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
     expect(await syncShared(checkout)).toBe(generation);
+    vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', undefined);
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
     expect(restarted).toBe(true);
+    const sink = fs.readFileSync(path.join(__dirname, '..', 'src/shared/init.ts'), 'utf8').split('\n')
+      .flatMap((line, i) => line.includes('failedPatch = leaveKeyedRoute(error).reason;') ? [`src/shared/init.ts:${i + 1}`] : []);
+    expect(sink).toHaveLength(1);
+    const lines = fs.readFileSync(path.join(exits, `exits-${process.pid}.jsonl`), 'utf8').split('\n').filter(Boolean)
+      .map(line => JSON.parse(line));
+    expect(lines).toEqual([expect.objectContaining({
+      version: 1, class: 'IncompatibleOrDamaged', reason: 'damaged-dependency-receipt', condition: 'verified-corruption',
+      site: expect.stringMatching(/__tests__\/shared-wal-transport\.test\.ts:\d+$/), sink: sink[0],
+      testFile: '__tests__/shared-wal-transport.test.ts', testName: expect.getState().currentTestName,
+      pid: process.pid, inSharedSync: true,
+    })]);
+    expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({
+      route: 'rebuild:damaged-dependency-receipt', reason: 'damaged-dependency-receipt',
+    });
     expect(fs.statSync(overlay).ino).toBe(inode);
     expect(providerNames(held)).toEqual(['oldProvider']);
     expect(readPublication(checkout)).toMatchObject({ journal: 'wal', pageSize: 8192, differences: 2,
@@ -216,3 +239,4 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
     } finally { fresh.close(); }
   } finally { held.close(); }
 });
+

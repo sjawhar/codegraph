@@ -155,7 +155,7 @@ async function observeSync(checkout: SharedCheckout) {
   } finally { resolve.mockRestore(); observed.mockRestore(); }
 }
 
-/** Drops the predecessor's edge-order column, so the next sync must fall back once (`unproved-predecessor-edge-order`). */
+/** Drops the predecessor's edge-order column, so the next sync must rebuild once (`unrecorded-predecessor-edge-order`). */
 function damagePredecessorEdgeOrder(checkout: SharedCheckout): void {
   const filename = overlayPath(checkout);
   const mode = fs.statSync(filename).mode & 0o777;
@@ -200,7 +200,7 @@ test.runIf(process.platform === 'linux')('B2: returns to keyed sync on the next 
       rawReferencesVisited: result.replayWork.rawReferencesVisited, receipts: keyedReceipts(checkout, generation) });
   }
   console.log(`R9_REVIEW_POST_FALLBACK ${JSON.stringify({ repairRoute, afterRepair, steps })}`);
-  expect(repairRoute).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+  expect(repairRoute).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
   for (const step of steps) expect(step.route, JSON.stringify(step)).toMatchObject({ route: 'keyed' });
 }, 120_000);
 
@@ -238,7 +238,7 @@ test.runIf(process.platform === 'linux')('B1 and B2: returns to keyed sync on la
     for (const step of arm.steps) expect(step.route, evidence).toMatchObject({ route: 'keyed' });
   }
   for (const arm of arms.filter(arm => arm.damaged)) {
-    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
   }
   for (const arm of arms.filter(arm => arm.damaged)) {
     for (const step of arm.steps.slice(1)) expect(step.route, evidence).toMatchObject({ route: 'keyed' });

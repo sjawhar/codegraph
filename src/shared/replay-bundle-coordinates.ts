@@ -130,7 +130,8 @@ function previousOrderView(storage: OrderStorage): OrderView {
   }
   const insertedRows = original(storage.insertedRows);
   const withdrawnRows = original(storage.withdrawnRows);
-  const rejectWrite = () => requirePatch(false, 'write-to-predecessor-reference-order');
+  // No code writes to the predecessor's order: a write here is a defect, not a refusal.
+  const rejectWrite = (): never => { throw new Error('A write reached the read-only predecessor reference order'); };
   return {
     files: original(storage.files), occurrences: original(storage.occurrences), work: storage.work,
     insertedRows, withdrawnRows,
@@ -276,7 +277,8 @@ export function bundleCoordinates(
   frameworkDelta?: FrameworkReferenceRankDelta,
 ): BundleReferenceOrderPlan {
   const base = openBaseReferenceOrder(db, batchSize);
-  requirePatch(base, 'missing-bundle-reference-order');
+  // Undefined only when the base's schedule receipt is unreadable (the receipt the R2 check reads).
+  requireIntact(base, 'missing-base-dependency-schedule');
   return planBundleOrder(db, base, openOrderStorage(db, base, 'prior_overlay'), bundles, sourcePositions, movedPaths, frameworkDelta);
 }
 
@@ -287,7 +289,8 @@ export function seedBundleOrder(
   frameworkDelta?: FrameworkReferenceRankDelta,
 ): BundleReferenceOrderPatch {
   const base = openBaseReferenceOrder(db, batchSize);
-  requirePatch(base, 'missing-bundle-reference-order');
+  // The only caller (prepareInitialReferenceOrder) returned before when the schedule receipt is unreadable.
+  if (!base) throw new Error('A seeded bundle order has no base dependency schedule');
   return planBundleOrder(db, base, openOrderStorage(db, base), bundles, sourcePositions, movedPaths, frameworkDelta).orderPatch;
 }
 
@@ -453,12 +456,12 @@ function* storedPrerequisiteRanges(db: SqliteDatabase, base: BaseReferenceOrder,
   const retainedFileAt = (offset: number) => {
     previous.work.baseFileSeeks++;
     const file = base.fileAt(previous.withdrawn.retainedRawId(offset));
-    requirePatch(file && !previous.files.get(file.path), 'missing-predecessor-retained-reference-run');
+    requireIntact(file && !previous.files.get(file.path), 'damaged-predecessor-reference-order');
     return file;
   };
   const retainedRank = (file: BaseReferenceFile) => {
     const location = ranks.fileLocation(file.path);
-    requirePatch(location, 'missing-predecessor-retained-reference-rank');
+    requireIntact(location, 'damaged-predecessor-reference-order');
     return location.start.prerequisite;
   };
   let overlayAllocation: SqliteStatement | undefined;
@@ -493,13 +496,13 @@ function* storedPrerequisiteRanges(db: SqliteDatabase, base: BaseReferenceOrder,
         FROM prior_overlay.${EXTRACTION_RECEIPT} WHERE path = ?`);
       previous.work.cutAllocationSeeks++;
       const allocation = overlayAllocation.get(run.path);
-      requirePatch(allocation && Number.isSafeInteger(allocation.first) && Number.isSafeInteger(allocation.last) &&
+      requireIntact(allocation && Number.isSafeInteger(allocation.first) && Number.isSafeInteger(allocation.last) &&
         allocation.first > base.totals.raw && allocation.last - allocation.first + 1 === run.raw,
-      'wrong-predecessor-reference-allocation');
+      'damaged-predecessor-reference-order');
       firstRawId = allocation.first;
     } else {
       const original = base.file(run.path);
-      requirePatch(original && original.raw === run.raw, 'wrong-predecessor-moved-reference-allocation');
+      requireIntact(original && original.raw === run.raw, 'damaged-predecessor-reference-order');
       firstRawId = original.firstRawId;
     }
     const start = location.start.prerequisite;
@@ -516,12 +519,12 @@ function* storedPrerequisiteRanges(db: SqliteDatabase, base: BaseReferenceOrder,
       const id = file.firstRawId + after;
       if (!file.overlay) return base.prefix(id).prerequisite - base.prefix(file.firstRawId).prerequisite > local;
       const occurrence = previous.occurrences.get(id);
-      requirePatch(occurrence?.path === file.path && occurrence.rawOffset === after, 'missing-predecessor-cut-occurrence');
+      requireIntact(occurrence?.path === file.path && occurrence.rawOffset === after, 'damaged-predecessor-reference-order');
       // A dependent offset counts the other phase among the preceding slots.
       const count = occurrence.phase === 'prerequisite' ? occurrence.phaseOffset : after - occurrence.phaseOffset;
       return count > local;
     });
-    requirePatch(rawOffset < file.raw, 'missing-predecessor-prerequisite-raw-id');
+    requireIntact(rawOffset < file.raw, 'damaged-predecessor-reference-order');
     return file.firstRawId + rawOffset;
   }
 
@@ -546,7 +549,8 @@ function applyFrameworkReferenceRanks(
     if (id <= base.extractionRaw || id > base.totals.raw) return;
     work.baseFrameworkSeeks++;
     const ref = base.framework(id);
-    requirePatch(ref, 'missing-base-framework-reference');
+    // base.framework returns the sealed posting for an ID in the suffix, or throws first.
+    if (!ref) throw new Error('A sealed framework reference ID has no base posting');
     return ref;
   };
   for (const { id, coordinate } of delta.withdrawn) {

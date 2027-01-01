@@ -26,10 +26,11 @@ import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
+import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
 import { countSyncWork } from './sync-record';
-import { leaveKeyedRoute } from './edit-shape-exit';
+import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-exit';
 
 /**
  * The prior overlay cannot be the keyed predecessor of this edit. The sync drops it and
@@ -141,6 +142,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
   sparsePublicationFallback?: string;
   dependencyFallback?: string;
   verifiedExtractionPath?: string;
+  /** The refusal the keyed route left on before this rebuild from the base (D-a). */
+  keyedExit?: unknown;
 }): Promise<OverlayReplay> {
   // Every exact replay counts, whatever route label the sync ends with (ruling 191a).
   countSyncWork('exactReplays');
@@ -351,8 +354,33 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });
-    throw error;
+    // Exact replay is the last route: an unreadable base refuses (D-a); any other error is a defect.
+    throw refuseUnreadableBase(error, fallbacks.keyedExit);
   } finally {
     if (db.open) connection.close();
   }
+}
+
+/**
+ * B1Lead decision D-a: the forced exact build is the rebuild from the base
+ * (ruling 136 §5, "rebuild or rebase"). It reads no prior overlay and writes
+ * its own stage, so the base is the one sealed database it reads. When it
+ * cannot read the base, no route is left: an unreadable read refuses as every
+ * RetryOrRefuse does, and a damaged or incompatible base needs a rebase, which
+ * init.ts stores as the checkout's refusal (nothing is published). Each is a
+ * census exit at this sink; the sync's first exit keeps its route. The
+ * refusal the keyed route left on (`keyedExit`), raised again because the
+ * rebuild reached the same check, is that one exit, so it writes no second
+ * census line. Any other error, including an edit-shape refusal, propagates
+ * unchanged (M5).
+ */
+function refuseUnreadableBase(error: unknown, keyedExit: unknown): unknown {
+  const typed = asUnreadableInput(error);
+  if (!(typed instanceof IncompatibleOrDamaged || typed instanceof RetryOrRefuse)) return error;
+  if (!repeatsExit(typed, keyedExit)) leaveKeyedRoute(typed);
+  if (typed instanceof RetryOrRefuse) return typed;
+  const cause = typed.cause instanceof Error ? `: ${typed.cause.message}` : '';
+  const refusal = new SharedIndexError('needs-rebase', `The base cannot be rebuilt from (${typed.reason})${cause}`);
+  refusal.cause = typed;
+  return refusal;
 }

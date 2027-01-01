@@ -2756,6 +2756,16 @@ export class ExtractionOrchestrator {
   }
 
   /**
+   * The frameworks extraction detected, detecting them now over `files` (a
+   * scan of the project when not given) when nothing has detected yet: a
+   * shared replay of a config-only edit extracts no file, and must still
+   * record what a full index of the same tree detects.
+   */
+  detectFrameworkNames(files?: readonly string[]): string[] {
+    return this.ensureDetectedFrameworks(files && [...files]);
+  }
+
+  /**
    * Bring framework detection up to date before a sync extracts `filesToIndex`
    * (#2516). Detection is cached for the life of this orchestrator, so in a
    * long-lived process (the MCP server's watcher) a framework that arrives

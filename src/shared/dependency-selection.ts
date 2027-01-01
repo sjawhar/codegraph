@@ -1,10 +1,13 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
+import { getFrameworkResolver } from '../resolution/frameworks';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
+import type { InputOperation } from '../resolution/input-reader';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isManualMockPath } from '../resolution/name-matcher';
 import { isObjectDataMember, OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { parseListedMemberId } from '../search/object-member-names';
+import { LANGUAGES } from '../types';
 import { columns } from './replay-facts';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-row-fields';
@@ -83,11 +86,6 @@ export interface SelectionView {
   classExpressionNamed(name: string): boolean;
   /** Added for today's derivation: the name of every effective node in `path`, in any order (the folded-name and lower-name probes). */
   namesInFile(path: string): Iterable<string>;
-  /**
-   * Added for today's derivation: a predecessor overlay's publication does not keep the
-   * order of the unordered lower-name read past its first row, so only that row is compared.
-   */
-  readonly firstLowerNameOnly?: boolean;
 }
 
 /** Reverse postings of the predecessor. */
@@ -108,7 +106,21 @@ export interface PostingLookup {
   subtypes(node: string): Iterable<string>;
   /** Added: the sources of the `extends` and `implements` edges `producer` wired as a prerequisite in the predecessor. */
   wiredSubtypes(producer: ProducerId): Iterable<string>;
+  /**
+   * Added (T3's Medium 11): whether the predecessor posted a resolver input operation on `path`
+   * (`input-operation`: any operation, any producer, an unowned read included). The alias loader
+   * reads each configuration file, its `extends` chain included, through the resolver's input
+   * reader and probes it first, so only such a JSON file can change an alias map.
+   */
+  inputRead(path: string): boolean;
 }
+
+/**
+ * The resolving frameworks (ReferenceResolver.getDetectedFrameworks, the names that
+ * `resolver_frameworks_at_index` records) of the predecessor and of the target. `before`
+ * is null when the predecessor recorded none.
+ */
+export interface FrameworkSets { readonly before: readonly string[] | null; readonly after: readonly string[] }
 
 export interface ChangeSet {
   readonly changedPaths: readonly string[];                   // replaced bundles: added, changed, deleted
@@ -119,12 +131,8 @@ export interface ChangeSet {
   readonly withdrawn: ReadonlySet<ProducerId>;                // producers of replaced bundles; always re-resolved
   /** Added: the node columns whose change makes a node changed: ANSWER_FACT_FIELDS (S-f), never a column no resolver reads. */
   readonly nodeFields: readonly string[];
-  /**
-   * Added for the two callers without reference bundles (the aligned route and the
-   * old-builder feed, removed by D3 and D2): no answer comparison, and no
-   * `path-exists` or `python-root-set` contact from an input path.
-   */
-  readonly legacyUncompared?: boolean;
+  /** Added: the framework sets that the resolver's `framework-set` reads answer from, before and after the edit. */
+  readonly frameworks: FrameworkSets;
 }
 
 export type SelectionResult =
@@ -135,7 +143,45 @@ export type SelectionResult =
 
 export interface SelectionSource { readonly views: { readonly before: SelectionView; readonly after: SelectionView }; readonly postings: PostingLookup; readonly change: ChangeSet }
 
-export interface ParentBaseInput { readonly changedPaths: readonly string[]; readonly inputPaths?: readonly string[]; readonly changedInputOperations?: readonly string[] }
+export interface ParentBaseInput {
+  readonly changedPaths: readonly string[];
+  readonly inputPaths?: readonly string[];
+  readonly changedInputOperations?: readonly string[];
+  /** The target's resolving frameworks: getDetectedFrameworks of a resolver that detected over T. */
+  readonly targetFrameworks: readonly string[];
+}
+
+/** The resolving frameworks that `schema` recorded (CodeGraph.stampIndexedFrameworks), or null when it recorded none. */
+export function recordedResolverFrameworks(db: SqliteDatabase, schema: 'base' | 'prior_overlay'): readonly string[] | null {
+  if (!hasTable(db, schema, 'project_metadata')) return null;
+  const row = db.prepare(`SELECT value FROM ${schema}.project_metadata WHERE key = 'resolver_frameworks_at_index'`).get();
+  if (typeof row?.value !== 'string') return null;
+  try {
+    const names: unknown = JSON.parse(row.value);
+    return Array.isArray(names) && names.every(name => typeof name === 'string') ? names : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The languages whose resolving framework set (getResolvingFrameworks) differs: the languages of
+ * each framework in one set only, and every language for a framework with no language list, an
+ * unknown framework name or a predecessor that recorded no set.
+ */
+function changedFrameworkLanguages({ before, after }: FrameworkSets): Iterable<string> {
+  if (before === null) return LANGUAGES;
+  const previous = new Set(before);
+  const next = new Set(after);
+  const languages = new Set<string>();
+  for (const name of [...before.filter(name => !next.has(name)), ...after.filter(name => !previous.has(name))]) {
+    const framework = getFrameworkResolver(name);
+    const listed = framework?.resolveLanguages ?? framework?.languages;
+    if (!listed) return LANGUAGES;
+    for (const language of listed) languages.add(language);
+  }
+  return languages;
+}
 
 // The extraction marks named class expressions with a signature. A change
 // within one can affect CommonJS export binding even if the node is unchanged.
@@ -171,7 +217,6 @@ function deriveChangedReaders(
   { before, after }: { before: SelectionView; after: SelectionView }, postings: PostingLookup, change: ChangeSet,
 ): SelectionResult {
   const fields = change.nodeFields;
-  const compare = !change.legacyUncompared;
   const contacts = new Map<string, LookupAddress>();
   const changedNodes = new Set<string>();
   const membershipChanges = new Map<string, boolean>();
@@ -201,20 +246,26 @@ function deriveChangedReaders(
   let changedOccurrences = 0;
   if (change.sourceOrderChanged) add('source-order', '');
   for (const operation of change.changedInputOperations) add(INPUT_OPERATION_POSTING_KIND, operation);
+  // The resolver posts ('framework-set', language) for the frameworks that resolve a reference
+  // written in that language (frameworksFor, src/resolution/index.ts).
+  for (const language of changedFrameworkLanguages(change.frameworks)) add('framework-set', language);
   for (const file of change.inputPaths) {
     add('source', file);
     if (isDeclarationFile(file)) add('ambient', 'declaration-files');
-    if (compare) add('path-exists', file);
+    add('path-exists', file);
     const basename = file.slice(file.lastIndexOf('/') + 1);
-    if (compare && (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg')) {
+    if (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg') {
       add('python-root-set', '');
     }
     if (isManualMockPath(file)) add('manual-mocks', '');
     if (/(?:^|\/)package\.json$/.test(file)) {
       add('workspace-set', '');
       add('declared-package', '');
+      // projectPackageNames reads the package.json at or above each indexed directory.
+      add('project-package-inventory', '');
     }
-    if (/\.jsonc?$/i.test(file)) add('alias-config', '');
+    // A JSON file no resolver read cannot change an alias map (T3's Medium 11).
+    if (/\.jsonc?$/i.test(file) && postings.inputRead(file)) add('alias-config', '');
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
   }
   const inputs = new Set(change.inputPaths);
@@ -226,6 +277,8 @@ function deriveChangedReaders(
       membershipChanges.set(file, current.exists);
       add('graph-file', file);
       add('source-order', '');
+      // An indexed directory can come or go, and with it the package.json files projectPackageNames reads.
+      add('project-package-inventory', '');
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
     if (!inputs.has(file)) {
@@ -279,14 +332,11 @@ function deriveChangedReaders(
   }
   // Prior receipts and resolvers with unkeyed reads still rely on this contact.
   if (change.changedPaths.length || change.inputPaths.length) add('scope', 'project');
-  const candidateRows = compare
-    ? retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges)
-    : 0;
-  // Hierarchy reads (section 6 kind table; the feed of replay-dependency-feed.ts
-  // hierarchyReaders). A type's supertype answer can change when it extends or
-  // implements a changed node, when a replaced bundle adds, removes or retargets one
-  // of its extends or implements references, or when a selected prerequisite
-  // producer wired its edge. Every reader
+  const candidateRows = retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges);
+  // Hierarchy reads (section 6 kind table, read through hierarchyFeed). A type's
+  // supertype answer can change when it extends or implements a changed node, when a
+  // replaced bundle adds, removes or retargets one of its extends or implements
+  // references, or when a selected prerequisite producer wired its edge. Every reader
   // of that type's hierarchy re-runs: before resolution the target's edges are not known.
   const hierarchySources = new Set<string>();
   const addHierarchy = (id: string) => {
@@ -304,10 +354,8 @@ function deriveChangedReaders(
       add(HIERARCHY_VISIBILITY_KIND, hierarchyLookupKey('supertype-name', node.name, String(node.language)) + HIERARCHY_READER);
     }
   };
-  if (compare) {
-    for (const id of changedNodes) for (const source of postings.subtypes(id)) addHierarchy(source);
-    for (const id of hierarchyOwners) addHierarchy(id);
-  }
+  for (const id of changedNodes) for (const source of postings.subtypes(id)) addHierarchy(source);
+  for (const id of hierarchyOwners) addHierarchy(id);
   const producers = new Set<ProducerId>();
   let postingRows = 0;
   // A Map's iterator also visits the contacts a selected prerequisite adds below.
@@ -316,7 +364,7 @@ function deriveChangedReaders(
       postingRows++;
       if (change.withdrawn.has(producer) || producers.has(producer)) continue;
       producers.add(producer);
-      if (compare) for (const source of postings.wiredSubtypes(producer)) addHierarchy(source);
+      for (const source of postings.wiredSubtypes(producer)) addHierarchy(source);
     }
   }
   return {
@@ -370,8 +418,7 @@ function retainChangedCandidateAnswers(
         visited++;
         const key = name.toLowerCase();
         folded.set(key, (folded.get(key) ?? 0) | (1 << side));
-        // The unordered lower-name read can change when re-extraction moves
-        // an unchanged declaration to the first arm of the staged view.
+        // Each name's lower-name read is compared below as a multiset of rows.
         const lower = name.replace(/[A-Z]/g, letter => letter.toLowerCase());
         contacts.set(`lower-name\0${lower}`, ['lower-name', lower]);
       }
@@ -379,28 +426,17 @@ function retainChangedCandidateAnswers(
   }
   const indexed = (file: string) => [before.fileIndexed(file), after.fileIndexed(file)] as const;
   visited += addPythonMembershipContacts({ before, after }, contacts, membershipChanges);
-  const equal = (
-    lookup: CandidateLookup, { single = false, requireHit = false, excludeFields = false } = {},
-  ): boolean => {
+  const equal = (lookup: CandidateLookup, { requireHit = false } = {}): boolean => {
     const old = before.candidates(lookup)[Symbol.iterator]();
     const next = after.candidates(lookup)[Symbol.iterator]();
     let seen = false;
     try {
-      // The lower-name query returns raw rows in physical order. Skip the
-      // same TypeScript/JavaScript fields the resolver filters after reading.
-      const read = (rows: Iterator<NodeFacts>) => {
-        while (true) {
-          const row = rows.next();
-          if (row.done) return row;
-          visited++;
-          if (!excludeFields || !isObjectDataMember(row.value as unknown as Parameters<typeof isObjectDataMember>[0])) return row;
-        }
-      };
       while (true) {
-        const a = read(old);
-        const b = read(next);
+        const a = old.next();
+        const b = next.next();
+        visited += Number(!a.done) + Number(!b.done);
         if (a.done && b.done) return seen || !requireHit;
-        if (a.done || b.done || single && seen ||
+        if (a.done || b.done ||
           fields.some(field => (a.value as Record<string, unknown>)[field] !== (b.value as Record<string, unknown>)[field])) return false;
         seen = true;
       }
@@ -408,6 +444,25 @@ function retainChangedCandidateAnswers(
       old.return?.();
       next.return?.();
     }
+  };
+  // QueryBuilder.getNodesByLowerName orders its rows by (file_path, start_line, id), all among
+  // the compared fields, so two sides that hold the same rows give every reader the same ordered
+  // list. This read stays unordered (the stage and a published overlay list the replaced bundles
+  // first), so compare its rows as a multiset. Skip the TypeScript and JavaScript object data
+  // members the resolver filters after reading.
+  const sameRows = (lookup: CandidateLookup): boolean => {
+    const rows = (view: SelectionView) => {
+      const list: string[] = [];
+      for (const row of view.candidates(lookup)) {
+        visited++;
+        if (isObjectDataMember(row as unknown as Parameters<typeof isObjectDataMember>[0])) continue;
+        list.push(JSON.stringify(fields.map(field => (row as Record<string, unknown>)[field])));
+      }
+      return list.sort();
+    };
+    const old = rows(before);
+    const next = rows(after);
+    return old.length === next.length && old.every((row, i) => row === next[i]);
   };
   for (const [address, [kind, key]] of contacts) {
     switch (kind) {
@@ -447,7 +502,7 @@ function retainChangedCandidateAnswers(
         if (!parseListedMemberId(key) && equal({ kind, key })) contacts.delete(address);
         break;
       case 'lower-name':
-        if (equal({ kind, key }, { single: before.firstLowerNameOnly ?? false, excludeFields: true })) contacts.delete(address);
+        if (sameRows({ kind, key })) contacts.delete(address);
         break;
       case 'name':
       case 'qualified':
@@ -527,7 +582,6 @@ export interface SqlSelectionSide {
   /** A SELECT of kind, signature and language of the class rows named @name that the class-expression probe reads. */
   readonly classRows: string;
   bundle(path: string): ExtractionBundle;
-  readonly firstLowerNameOnly?: boolean;
 }
 
 const ACROSS_FILES = 'ORDER BY file_path, start_line, id';
@@ -556,8 +610,8 @@ export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fie
         case 'qualified':
           return rows(nodes('qualified', projection, `qualified_name = @key AND NOT ${OBJECT_DATA_MEMBER_SQL}`, ACROSS_FILES),
             { key: lookup.key });
-        // Keep QueryBuilder.getNodesByLowerName's native order. A predecessor
-        // overlay's publication does not preserve the stage's union-arm order.
+        // Unordered: the derivation compares these rows as a multiset, which
+        // QueryBuilder.getNodesByLowerName's total order makes exact.
         case 'lower-name':
           return rows(nodes('lower-name', '*', 'lower(name) = lower(@key)'), { key: lookup.key });
         case 'folded-name':
@@ -591,7 +645,6 @@ export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fie
     *namesInFile(path) {
       for (const { name } of nodes('names', 'name', 'file_path = @file').iterate({ file: path })) yield name as string;
     },
-    ...(side.firstLowerNameOnly ? { firstLowerNameOnly: true } : {}),
   };
 }
 
@@ -605,13 +658,28 @@ const UNREAD_VIEW: SelectionView = {
   namesInFile: () => { throw new Error('Selection view read after a refusal'); },
 };
 
+/** Every operation's `input-operation` posting key starts with `[op, path,` (witnesses.ts inputOperationKey). */
+const PATH_OPERATIONS = { readText: true, kind: true, list: true, derived: true } satisfies Record<InputOperation['op'], true>;
+
+/** PostingLookup.inputRead over the postings of `schemas`: one index range per operation and schema. */
+export function inputReadIn(db: SqliteDatabase, schemas: readonly string[]): (path: string) => boolean {
+  const reads = schemas.map(schema => db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_POSTINGS}
+    WHERE kind = '${INPUT_OPERATION_POSTING_KIND}' AND key >= ? AND key < ? LIMIT 1`));
+  return path => Object.keys(PATH_OPERATIONS).some(op => {
+    // From `["kind","a.json",` up to `["kind","a.json"-`: the keys of that operation on that path.
+    const start = `${JSON.stringify([op, path]).slice(0, -1)},`;
+    const end = `${start.slice(0, -1)}-`;
+    return reads.some(read => read.get(start, end) !== undefined);
+  });
+}
+
 /** The source of a predecessor whose receipts cannot be read. */
 export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPaths: readonly string[] = []): SelectionSource {
   return {
     views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
-    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [] },
+    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false },
     change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
-      postExtractChanges: [], withdrawn: new Set(), nodeFields: [] },
+      postExtractChanges: [], withdrawn: new Set(), nodeFields: [], frameworks: { before: [], after: [] } },
   };
 }
 
@@ -649,7 +717,7 @@ function sealedPostExtractIds(schema: 'base' | 'main'): string {
  * before that seal, the temp.before_nodes snapshot that captureBaseFacts takes.
  * Every changed path is also an input path, as the keyed sync's discovery lists it.
  */
-/** The hierarchy feed reads of one predecessor schema (replay-dependency-feed.ts hierarchyReaders). */
+/** The hierarchy feed reads of one predecessor schema: subtypes, and the supertypes a producer wired. */
 export function hierarchyFeed(db: SqliteDatabase, schema: 'base' | 'prior_overlay'): {
   subtypes(node: string): Iterable<string>;
   basalWiring(producer: ProducerId): Iterable<string>;
@@ -772,6 +840,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
     },
     subtypes: hierarchy.subtypes,
     wiredSubtypes: hierarchy.basalWiring,
+    inputRead: inputReadIn(db, ['base']),
   };
   return {
     views: { before, after },
@@ -781,6 +850,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       inputPaths: [...new Set([...changedPaths, ...(input.inputPaths ?? [])])],
       changedInputOperations: [...(input.changedInputOperations ?? [])],
       sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: ANSWER_FACT_FIELDS,
+      frameworks: { before: recordedResolverFrameworks(db, 'base'), after: [...input.targetFrameworks] },
     },
   };
 }

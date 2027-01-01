@@ -896,7 +896,7 @@ export class CodeGraph {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new (engine().ResolutionProducers)(this.db.getDb());
             this.resolver.baseDerivedDb = this.db.getDb();
-            this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
+            this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.db.getDb());
             this.resolver.recordResolutionFile = resolutionTrace?.visit;
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
@@ -1089,14 +1089,6 @@ export class CodeGraph {
     });
   }
 
-  /**
-   * The keys {@link stampIndexedFrameworks} writes together: the frameworks the
-   * last full extraction read every file with. A replay that extracts no file
-   * detects nothing and leaves them as its predecessor recorded them.
-   */
-  static readonly indexedFrameworkKeys: readonly string[] =
-    [FRAMEWORKS_AT_INDEX_KEY, FRAMEWORKS_SINCE_INDEX_KEY, RESOLVER_FRAMEWORKS_AT_INDEX_KEY];
-
   static stampReplayMetadata(
     db: DatabaseConnection,
     queries: QueryBuilder,
@@ -1105,22 +1097,30 @@ export class CodeGraph {
     resolver: ReferenceResolver,
     discovered: number,
     pythonCandidates?: readonly string[],
+    sourcePaths?: readonly string[],
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
-    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates);
+    // A replay that extracted no file (a config-only edit) detected no
+    // frameworks: detect them over the checkout's source paths, as a full
+    // index of the same tree does, rather than leave the keys unwritten or
+    // keep what the base or a prior overlay detected.
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates, extraction.detectFrameworkNames(sourcePaths));
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
     queries.setMetadata('index_files_accounted', String(discovered));
   }
 
-  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[]): void {
+  private stampFullExtraction(
+    extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
+    frameworkNames = extraction.getDetectedFrameworkNames(),
+  ): void {
     this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
     this.stampModuleConfigSnapshot();
-    this.stampIndexedFrameworks(extraction.getDetectedFrameworkNames());
+    this.stampIndexedFrameworks(frameworkNames);
     if (hasFiles) {
       try {
         this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);

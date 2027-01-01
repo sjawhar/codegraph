@@ -9,12 +9,19 @@
 // After each test, a pending entry the test did not reach fails it, so the
 // list cannot keep stale rows. Census mode (CODEGRAPH_EDIT_SHAPE_CENSUS) skips
 // that check: it records every exit and throws for none.
+// Outside a test (a beforeAll or afterAll of the file, at any depth) the same
+// variables name the file and the testName HOOKS, so a pending entry with that
+// testName covers an exit in the file's hooks; after the file, a HOOKS entry
+// its hooks did not reach fails the file.
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach } from 'vitest';
 
 interface PendingEntry { reason: string; testFile: string; testName: string; closedBy: string }
+
+/** The testName of a pending entry for an exit in the hooks of its file, where no test runs. */
+const HOOKS = '(hooks)';
 
 const root = path.resolve(__dirname, '..');
 // A test of this setup points it at its own list; every other run reads the repository's.
@@ -26,8 +33,11 @@ if (!Array.isArray(entries) || !entries.every(entry => ['reason', 'testFile', 't
   throw new Error(`${listPath}: each entry needs reason, testFile, testName and closedBy (the pull request that closes it)`);
 }
 
-let reached: string | undefined;
-let pending: string[] = [];
+/** Who runs now (a test, or the file's hooks), the reasons the list allows it, and the file the engine appends reached reasons to. */
+interface Scope { testFile: string; testName: string; pending: string[]; reached: string }
+
+let hooks: Scope | undefined;
+let current: Scope | undefined;
 
 /** The JSON reporter's fullName: the titles of the enclosing suites and the test, joined by one space. */
 function fullName(task: { name: string; suite?: { name: string; suite?: unknown } }): string {
@@ -37,31 +47,76 @@ function fullName(task: { name: string; suite?: { name: string; suite?: unknown 
   return [...titles.reverse(), task.name].join(' ');
 }
 
-beforeEach(({ task }) => {
-  const testFile = path.relative(root, task.file.filepath).split(path.sep).join('/');
-  const testName = fullName(task as never);
-  process.env.CODEGRAPH_EDIT_SHAPE_TEST_FILE = testFile;
-  process.env.CODEGRAPH_EDIT_SHAPE_TEST_NAME = testName;
-  pending = entries.filter(entry => entry.testFile === testFile && entry.testName === testName).map(entry => entry.reason);
-  process.env.CODEGRAPH_EDIT_SHAPE_PENDING = JSON.stringify(pending);
-  reached = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-edit-shape-')), 'reached');
+function relativeFile(filepath: string): string {
+  return path.relative(root, filepath).split(path.sep).join('/');
+}
+
+function open(testFile: string, testName: string): Scope {
+  const pending = entries.filter(entry => entry.testFile === testFile && entry.testName === testName).map(entry => entry.reason);
+  const reached = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-edit-shape-')), 'reached');
   fs.writeFileSync(reached, '');
-  process.env.CODEGRAPH_EDIT_SHAPE_REACHED = reached;
+  return { testFile, testName, pending, reached };
+}
+
+function expose(scope: Scope | undefined): void {
+  if (!scope) {
+    for (const name of ['TEST_FILE', 'TEST_NAME', 'PENDING', 'REACHED']) delete process.env[`CODEGRAPH_EDIT_SHAPE_${name}`];
+    return;
+  }
+  process.env.CODEGRAPH_EDIT_SHAPE_TEST_FILE = scope.testFile;
+  process.env.CODEGRAPH_EDIT_SHAPE_TEST_NAME = scope.testName;
+  process.env.CODEGRAPH_EDIT_SHAPE_PENDING = JSON.stringify(scope.pending);
+  process.env.CODEGRAPH_EDIT_SHAPE_REACHED = scope.reached;
+}
+
+/** The scope's pending reasons that nothing appended to its reached file; none in census mode. */
+function unreached(scope: Scope): string[] {
+  if (process.env.CODEGRAPH_EDIT_SHAPE_CENSUS) return [];
+  const seen = new Set(fs.readFileSync(scope.reached, 'utf8').split('\n').filter(Boolean));
+  return scope.pending.filter(reason => !seen.has(reason));
+}
+
+function close(scope: Scope): void {
+  fs.rmSync(path.dirname(scope.reached), { recursive: true, force: true });
+}
+
+// vitest 4 passes a hook's fixtures first (a destructuring pattern is required) and the File, for a root hook, second.
+beforeAll(({}, suite) => {
+  hooks = open(relativeFile(suite.file.filepath), HOOKS);
+  expose(hooks);
+});
+
+beforeEach(({ task }) => {
+  current = open(relativeFile(task.file.filepath), fullName(task as never));
+  expose(current);
 });
 
 afterEach(() => {
-  const file = reached;
-  reached = undefined;
-  if (!file) return;
+  const scope = current;
+  current = undefined;
+  if (!scope) return;
   try {
-    if (process.env.CODEGRAPH_EDIT_SHAPE_CENSUS) return;
-    const seen = new Set(fs.readFileSync(file, 'utf8').split('\n').filter(Boolean));
-    const unreached = pending.filter(reason => !seen.has(reason));
-    if (unreached.length) {
-      throw new Error(`edit-shape-pending.json lists ${unreached.join(', ')} for this test, and the test did not reach it: remove the entry`);
+    const missed = unreached(scope);
+    if (missed.length) {
+      throw new Error(`edit-shape-pending.json lists ${missed.join(', ')} for this test, and the test did not reach it: remove the entry`);
     }
   } finally {
-    fs.rmSync(path.dirname(file), { recursive: true, force: true });
-    for (const name of ['TEST_FILE', 'TEST_NAME', 'PENDING', 'REACHED']) delete process.env[`CODEGRAPH_EDIT_SHAPE_${name}`];
+    close(scope);
+    expose(hooks);
+  }
+});
+
+afterAll(() => {
+  const scope = hooks;
+  hooks = undefined;
+  if (!scope) return;
+  try {
+    const missed = unreached(scope);
+    if (missed.length) {
+      throw new Error(`edit-shape-pending.json lists ${missed.join(', ')} for the hooks of this file, and they did not reach it: remove the entry`);
+    }
+  } finally {
+    close(scope);
+    expose(undefined);
   }
 });

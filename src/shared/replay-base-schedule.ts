@@ -1,4 +1,5 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { requireIntact } from './replay-refusals';
 import { readSynthesisEdgeSpan, type SynthesisEdgeSpan } from './synthesis-edge-span';
 
 export const DEPENDENCY_SCHEDULE = 'resolution_dependency_schedule';
@@ -36,4 +37,26 @@ export function readBaseSynthesisEdgeSpan(db: SqliteDatabase): SynthesisEdgeSpan
     // A span without the matching base schedule does not certify edge ownership.
     return undefined;
   }
+}
+
+/**
+ * readBaseSynthesisEdgeSpan for a predecessor proof (finding F9). The base seal
+ * writes the schedule's synthesis_span and closes the span row in one
+ * transaction (sealBaseSynthesisEdgeSpan), and a sealed base does not change.
+ * A schedule that records a span the span row no longer certifies is damage;
+ * the plain read returns no span for it, which a first edit from the base
+ * would take for an edge closure it cannot prove.
+ */
+export function readProvenBaseSynthesisEdgeSpan(db: SqliteDatabase): SynthesisEdgeSpan | undefined {
+  const span = readBaseSynthesisEdgeSpan(db);
+  requireIntact(span !== undefined || !recordsSealedSynthesisSpan(db), 'damaged-predecessor-synthesis-span');
+  return span;
+}
+
+/** An older base, or a base whose seal declined the span, records none. */
+function recordsSealedSynthesisSpan(db: SqliteDatabase): boolean {
+  if (!db.prepare(`PRAGMA base.table_info(${DEPENDENCY_SCHEDULE})`).all().some(column => column.name === 'synthesis_span')) {
+    return false;
+  }
+  return db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE synthesis_span IS NOT NULL LIMIT 1`).get() !== undefined;
 }

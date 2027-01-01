@@ -107,8 +107,11 @@ function select({
     capture.seal();
     db.exec(`CREATE TABLE base.resolution_dependency_posting AS SELECT * FROM main.resolution_dependency_posting;
       CREATE TABLE base.resolution_dependency_seal AS SELECT * FROM main.resolution_dependency_seal;`);
+    // The base's resolving frameworks are the sync's: no framework-set address is touched.
+    db.exec(`CREATE TABLE base.project_metadata AS SELECT * FROM main.project_metadata WHERE 0;
+      INSERT INTO base.project_metadata (key, value, updated_at) VALUES ('resolver_frameworks_at_index', '[]', 0);`);
     return seekChangedReferenceDependencies(db, Object.keys(after), false, {
-      inputPaths, changedInputOperations, onUnprovedInputOperation,
+      inputPaths, changedInputOperations, onUnprovedInputOperation, frameworks: [],
       bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: reads.length },
     });
   } finally {
@@ -271,13 +274,15 @@ test('selects ordered readers when two declarations exchange positions', () => {
   expect(result?.producers).toEqual([1, 2, 3, 5, 6, 7]);
 });
 
-test('selects a lower-name reader if only the native SQL order changes', () => {
+// The stage lists the replaced three.ts first; a fresh index lists the same rows in P's order, so
+// the unordered read gives every reader that is not re-run its old answer (C2Lead's F1).
+test('selects no lower-name reader if only the native SQL order changes', () => {
   const result = select({
     before: { 'one.ts': [['first', 'Open', 1]], 'three.ts': [['second', 'Open', 1]] },
     after: { 'three.ts': [['second', 'Open', 1]] },
     reads: [['lower-name', 'open'], ['name', 'Open'], ['file-name', inFile('three.ts', 'Open')]],
   });
-  expect(result?.producers).toEqual([1]);
+  expect(result?.producers).toEqual([]);
   expect(result?.changedNodes).toEqual(new Set());
 });
 
@@ -355,13 +360,13 @@ function selectOverPriorFile(receipt: boolean) {
     db.prepare('INSERT INTO prior_overlay.raw_files VALUES (?)').run('stored.ts');
     if (receipt) db.prepare(`INSERT INTO prior_overlay.${EXTRACTION_RECEIPT} VALUES (?, 0, 0, 0, 0)`).run('stored.ts');
     const bundles = { changes: [], inserted: [], withdrawn: new Set<number>(), highWaterMark: 0 };
-    const source = schemaSelectionSource(db, { hasPrior: true, paths: ['stored.ts'], bundles });
+    const source = schemaSelectionSource(db, { hasPrior: true, paths: ['stored.ts'], bundles, frameworks: [] });
     const result = selectChangedReaders(source.views, source.postings, source.change);
     return {
       result: result.route === 'refused' ? {
         route: result.route, kind: result.refusal.name, reason: result.refusal.reason, condition: result.refusal.condition,
       } : { route: result.route },
-      wrapper: seekChangedReferenceDependencies(db, ['stored.ts'], true, { bundles }) === undefined ? 'no selection' : 'selection',
+      wrapper: seekChangedReferenceDependencies(db, ['stored.ts'], true, { bundles, frameworks: [] }) === undefined ? 'no selection' : 'selection',
     };
   } finally {
     db.close();

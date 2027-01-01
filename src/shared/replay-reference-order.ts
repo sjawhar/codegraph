@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { DEPENDENCY_BATCHES, DEPENDENCY_FILES, readBaseDependencySchedule } from './replay-base-schedule';
 import { EditShapeRefusal } from './edit-shape-exit';
+import { requireIntact } from './replay-refusals';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import type { ReferencePhase } from './resolution-producers';
 
@@ -120,8 +121,9 @@ export function lowerBound(lo: number, hi: number, found: (index: number) => boo
 function baseExtractionExtent(db: SqliteDatabase, population: number): number {
   const last = db.prepare('SELECT rowid AS physical, id FROM base.raw_unresolved_refs ORDER BY rowid DESC LIMIT 1').get();
   const raw = last?.id ?? 0;
-  requireOrder(size(raw) && raw <= population && (!last || last.physical === raw && raw > 0),
-    'Invalid base extraction extent');
+  // Invalid base extraction extent.
+  requireIntact(size(raw) && raw <= population && (!last || last.physical === raw && raw > 0),
+    'damaged-base-reference-schedule');
   return raw;
 }
 
@@ -135,7 +137,8 @@ function baseFrameworkReferences(db: SqliteDatabase, first: number, last: number
     byId: (_id: number): BaseFrameworkReference | undefined => undefined,
     byCoordinate: (_ownerId: string, _coordinate: string): BaseFrameworkReference | undefined => undefined,
   };
-  requireOrder(dependencyReceipt(db, 'base') === 'sealed', 'Unsealed base framework reference order');
+  // The same predicate as the predecessor proof's base receipt check.
+  requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
   const fields = `d.producer AS id, d.key AS coordinate, d.empty, r.from_node_id AS ownerId,
     r.file_path AS path, r.reference_kind AS kind, p.phase`;
   const joins = `LEFT JOIN base.resolution_post_extract_refs r ON r.id = d.producer
@@ -150,13 +153,13 @@ function baseFrameworkReferences(db: SqliteDatabase, first: number, last: number
     WHERE d.kind = 'node' AND d.key = ? AND d.producer >= ? AND d.producer <= ? ORDER BY d.producer`);
   const byId = new Map<number, BaseFrameworkReference>();
   function checked(rows: Record<string, unknown>[]): BaseFrameworkReference | undefined {
-    requireOrder(rows.length <= 1, 'Duplicate base framework reference order posting');
+    requireIntact(rows.length <= 1, 'damaged-base-reference-schedule');
     const row = rows[0];
     if (!row) return;
     const { id, coordinate, ownerId, path, kind, phase, empty } = row;
-    requireOrder(typeof id === 'number' && size(id) && id >= first && id <= last &&
+    requireIntact(typeof id === 'number' && size(id) && id >= first && id <= last &&
       isFrameworkReferenceCoordinate(coordinate) && typeof ownerId === 'string' && typeof path === 'string' &&
-      kind === 'references' && phase === 'dependent' && empty === 0, 'Invalid base framework reference order posting');
+      kind === 'references' && phase === 'dependent' && empty === 0, 'damaged-base-reference-schedule');
     return { id, ownerId, path, coordinate, phase };
   }
   function at(id: number): BaseFrameworkReference | undefined {
@@ -164,7 +167,8 @@ function baseFrameworkReferences(db: SqliteDatabase, first: number, last: number
     const cached = byId.get(id);
     if (cached) return cached;
     const row = checked(atId.all(id, FRAMEWORK_REFERENCE_ORDER_POSTING));
-    requireOrder(row, 'Missing base framework reference order posting');
+    // Missing base framework reference order posting: the base seals one per framework coordinate.
+    requireIntact(row, 'damaged-base-reference-schedule');
     byId.set(id, row);
     return row;
   }
@@ -204,17 +208,19 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
   const batches = `base.${DEPENDENCY_BATCHES}`;
   const last = db.prepare(`SELECT batch FROM ${batches} ORDER BY batch DESC LIMIT 1`).get() as Pick<SealedBatch, 'batch'> | undefined;
   const endBatch = (last?.batch ?? -1) + 1;
-  requireOrder(size(endBatch) && endBatch <= rawTotal && (endBatch === 0) === (rawTotal === 0), 'Invalid base batch extent');
+  // Invalid base batch extent.
+  requireIntact(size(endBatch) && endBatch <= rawTotal && (endBatch === 0) === (rawTotal === 0), 'damaged-base-reference-schedule');
   const batchById = db.prepare(`SELECT batch, phase, first_raw, last_raw, population FROM ${batches} WHERE batch = ?`);
   const batchCache = new Map<number, SealedBatch>();
   const readBatch = (index: number): SealedBatch => {
     const cached = batchCache.get(index);
     if (cached) return cached;
     const row = batchById.get(index) as SealedBatch | undefined;
-    requireOrder(row && (row.phase === 'prerequisite' || row.phase === 'dependent') && size(row.first_raw) &&
+    // Invalid sealed reference batch.
+    requireIntact(row && (row.phase === 'prerequisite' || row.phase === 'dependent') && size(row.first_raw) &&
       row.first_raw > 0 && size(row.last_raw) && row.last_raw <= rawTotal && size(row.population) &&
       row.population > 0 && row.population <= batchSize && row.population <= row.last_raw - row.first_raw + 1,
-      'Invalid sealed reference batch');
+      'damaged-base-reference-schedule');
     batchCache.set(index, row);
     return row;
   };
@@ -223,9 +229,11 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
   const batchCountAtEnd = (row: SealedBatch) => (row.batch - (row.phase === 'dependent' ? firstDependent : 0)) * batchSize + row.population;
   const prerequisiteTotal = firstDependent ? batchCountAtEnd(readBatch(firstDependent - 1)) : 0;
   const dependentTotal = firstDependent < endBatch ? batchCountAtEnd(readBatch(endBatch - 1)) : 0;
-  requireOrder(prerequisiteTotal + dependentTotal === rawTotal, 'Sealed reference batch geometry differs');
+  // Sealed reference batch geometry differs.
+  requireIntact(prerequisiteTotal + dependentTotal === rawTotal, 'damaged-base-reference-schedule');
   const totals = counts(rawTotal, prerequisiteTotal);
-  requireOrder(prerequisiteTotal <= extractionRaw, 'Appended React references occupy the dependent suffix');
+  // Appended React references occupy the dependent suffix.
+  requireIntact(prerequisiteTotal <= extractionRaw, 'damaged-base-reference-schedule');
   const framework = baseFrameworkReferences(db, extractionRaw + 1, rawTotal);
 
   const files = `SELECT f.path, f.first_raw AS firstRawId, c.population AS raw, c.prerequisites AS prerequisite
@@ -234,15 +242,17 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
   const fileByRaw = db.prepare(`${files} WHERE f.first_raw <= ? ORDER BY f.first_raw DESC LIMIT 1`);
   const fileCache = new Map<string, BaseReferenceFile | null>();
   const ensureFile = (file: BaseReferenceFile | undefined) => {
-    if (file) requireOrder(size(file.firstRawId) && file.firstRawId > 0 && size(file.raw) && file.raw > 0 &&
+    // Invalid sealed reference file run.
+    if (file) requireIntact(size(file.firstRawId) && file.firstRawId > 0 && size(file.raw) && file.raw > 0 &&
       file.firstRawId + file.raw - 1 <= extractionRaw && size(file.prerequisite) && file.prerequisite <= file.raw,
-      'Invalid sealed reference file run');
+      'damaged-base-reference-schedule');
     return file;
   };
   const fileAt = (rawId: number) => {
     if (!size(rawId) || rawId === 0 || rawId > extractionRaw) return undefined;
     const file = ensureFile(fileByRaw.get(rawId));
-    requireOrder(file && rawId - file.firstRawId < file.raw, 'Missing sealed reference file run');
+    // Missing sealed reference file run.
+    requireIntact(file && rawId - file.firstRawId < file.raw, 'damaged-base-reference-schedule');
     fileCache.set(file.path, file);
     return file;
   };
@@ -271,9 +281,11 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
     // Any further complete batch of either phase would be a later anchor.
     // The remaining dense interval therefore contains at most B - 1 rows per phase.
     const tailLength = raw - anchorRaw;
-    requireOrder(tailLength >= 0 && tailLength <= 2 * (batchSize - 1), 'Sealed reference prefix exceeds its batch bound');
+    // Sealed reference prefix exceeds its batch bound.
+    requireIntact(tailLength >= 0 && tailLength <= 2 * (batchSize - 1), 'damaged-base-reference-schedule');
     const tail = tailLength ? countTail.get(anchorRaw, rawId) : { raw: 0, prerequisite: 0 };
-    requireOrder(tail.raw === tailLength, 'Missing sealed reference producer in batch tail');
+    // Missing sealed reference producer in batch tail.
+    requireIntact(tail.raw === tailLength, 'damaged-base-reference-schedule');
     const result = counts(raw, anchorPrerequisite + tail.prerequisite);
     prefixCache.set(rawId, result);
     return result;
@@ -291,7 +303,8 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
       const file = fileAt(rawId);
       if (!file) return undefined;
       const phase = phaseByRaw.get(rawId)?.phase as ReferencePhase | undefined;
-      requireOrder(phase === 'prerequisite' || phase === 'dependent', 'Missing sealed reference producer');
+      // Missing sealed reference producer.
+      requireIntact(phase === 'prerequisite' || phase === 'dependent', 'damaged-base-reference-schedule');
       const rawOffset = rawId - file.firstRawId;
       const onePhase = file.prerequisite === 0 || file.prerequisite === file.raw;
       const phaseOffset = onePhase ? rawOffset : prefix(rawId)[phase] - prefix(file.firstRawId)[phase];
@@ -440,19 +453,19 @@ export class ReferenceOrderTree {
   private at(path: string | null): ReferenceOrderNode | undefined {
     if (path === null) return;
     const node = this.load(path);
-    requireOrder(node && node.path === path && size(node.cut) && node.cut > 0 && size(node.height) && node.height > 0 &&
+    requireIntact(node && node.path === path && size(node.cut) && node.cut > 0 && size(node.height) && node.height > 0 &&
       size(node.raw) && node.raw > 0 && size(node.prerequisite) && node.prerequisite <= node.raw &&
       size(node.subtreeRaw) && node.raw <= node.subtreeRaw &&
       size(node.subtreePrerequisite) && node.prerequisite <= node.subtreePrerequisite &&
       node.subtreePrerequisite <= node.subtreeRaw && node.left !== path && node.right !== path && node.parent !== path &&
-      (node.left === null || node.left !== node.right), 'Invalid reference order tree node');
+      (node.left === null || node.left !== node.right), 'damaged-predecessor-reference-order');
     return node;
   }
 
   private child(node: ReferenceOrderNode, side: 'left' | 'right') {
     const child = this.at(node[side]);
-    requireOrder(!child || child.parent === node.path && child.height < node.height &&
-      (side === 'left' ? child.cut <= node.cut : child.cut >= node.cut), 'Invalid reference order child');
+    requireIntact(!child || child.parent === node.path && child.height < node.height &&
+      (side === 'left' ? child.cut <= node.cut : child.cut >= node.cut), 'damaged-predecessor-reference-order');
     return child;
   }
 
@@ -461,16 +474,16 @@ export class ReferenceOrderTree {
     const right = this.child(node, 'right');
     const leftHeight = left?.height ?? 0;
     const rightHeight = right?.height ?? 0;
-    requireOrder(node.height === Math.max(leftHeight, rightHeight) + 1 && Math.abs(leftHeight - rightHeight) <= 1 &&
+    requireIntact(node.height === Math.max(leftHeight, rightHeight) + 1 && Math.abs(leftHeight - rightHeight) <= 1 &&
       node.subtreeRaw === node.raw + (left?.subtreeRaw ?? 0) + (right?.subtreeRaw ?? 0) &&
       node.subtreePrerequisite === node.prerequisite + (left?.subtreePrerequisite ?? 0) + (right?.subtreePrerequisite ?? 0),
-    'Invalid reference order subtree counts');
+    'damaged-predecessor-reference-order');
     return { left, right };
   }
 
   private rooted() {
     const root = this.at(this.root);
-    requireOrder(!root || root.parent === null, 'Invalid reference order root');
+    requireIntact(!root || root.parent === null, 'damaged-predecessor-reference-order');
     return root;
   }
 
@@ -505,7 +518,7 @@ export class ReferenceOrderTree {
     while (node) {
       const { left, right } = this.checked(node);
       const relative = compare(node);
-      requireOrder(relative !== 0, 'Two reference files share a source position');
+      requireIntact(relative !== 0, 'damaged-predecessor-reference-order');
       if (relative < 0) {
         next = node;
         node = left;
@@ -563,10 +576,10 @@ export class ReferenceOrderTree {
       if (parent.right === node.path) {
         raw += parent.raw + (children.left?.subtreeRaw ?? 0);
         prerequisite += parent.prerequisite + (children.left?.subtreePrerequisite ?? 0);
-      } else requireOrder(parent.left === node.path, 'Reference order parent does not own child');
+      } else requireIntact(parent.left === node.path, 'damaged-predecessor-reference-order');
       node = parent;
     }
-    requireOrder(node.path === this.root, 'Detached reference order node');
+    requireIntact(node.path === this.root, 'damaged-predecessor-reference-order');
     return counts(raw, prerequisite);
   }
 
@@ -619,7 +632,7 @@ export class ReferenceOrderTree {
   }
 
   insert(run: ReferenceOrderRun, compare: (node: ReferenceOrderRun) => number): void {
-    requireOrder(!this.load(run.path), 'Duplicate reference order path');
+    requireIntact(!this.load(run.path), 'damaged-predecessor-reference-order');
     const add = (node: ReferenceOrderNode | undefined): ReferenceOrderNode => {
       if (!node) {
         return this.branch({ ...run, parent: null, left: null, right: null,
@@ -627,7 +640,7 @@ export class ReferenceOrderTree {
       }
       const { left, right } = this.checked(node);
       const relative = compare(node);
-      requireOrder(relative !== 0, 'Duplicate reference order key');
+      requireIntact(relative !== 0, 'damaged-predecessor-reference-order');
       return relative < 0 ? this.balance(node, add(left), right) : this.balance(node, left, add(right));
     };
     this.setRoot(add(this.rooted()));
@@ -652,14 +665,14 @@ export class ReferenceOrderTree {
     let parent = node.parent;
     while (parent !== null) {
       const next = this.at(parent)!;
-      requireOrder(next.left === child || next.right === child, 'Missing reference order ancestor');
+      requireIntact(next.left === child || next.right === child, 'damaged-predecessor-reference-order');
       replacement = next.left === child
         ? this.balance(next, replacement, this.child(next, 'right'))
         : this.balance(next, this.child(next, 'left'), replacement);
       child = next.path;
       parent = next.parent;
     }
-    requireOrder(child === this.root, 'Detached reference order node');
+    requireIntact(child === this.root, 'damaged-predecessor-reference-order');
     this.setRoot(replacement);
     this.store(path, undefined);
   }

@@ -2,7 +2,7 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import type { ReplayWork } from './replay-facts';
 import { overlayEdgeOrdinalRanges, type EdgeOrdinalRange, type RawEdgeGroups } from './replay-edge-groups';
-import { replayGapTable, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
+import { replayGapTable, type ReplayGroupAdmission } from './replay-reference-groups';
 
 const PAGE_BITS = 4096;
 const EDGE_PAYLOAD = ['source', 'target', 'kind', 'metadata', 'line', 'col', 'provenance'] as const;
@@ -12,13 +12,7 @@ type Register = (name: string, fn: ((id: number) => number) | (() => number)) =>
 
 const edgeActivations = new WeakMap<SqliteDatabase, EdgeActivation>();
 const rawGroupReaders = new WeakMap<SqliteDatabase, RawEdgeGroups>();
-const groupAdmissions = new WeakMap<SqliteDatabase, { state: ReplayGroupAdmission; reserve: (count: number) => number }>();
-
-export function admitReplayReferenceGroup(db: SqliteDatabase, group: ReplayReferenceGroup): void {
-  const entry = groupAdmissions.get(db);
-  if (!entry) throw new Error('Missing stage group admission state');
-  entry.state.admit(group, entry.reserve);
-}
+const groupAdmissions = new WeakMap<SqliteDatabase, ReplayGroupAdmission>();
 
 /** Row IDs are sparse after ignored inserts. Allocate activation pages only where there are live matches. */
 class EdgeActivation {
@@ -190,7 +184,7 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
   };
   edgeActivations.set(logical, activation);
   if (raw) rawGroupReaders.set(logical, raw);
-  if (groups) groupAdmissions.set(logical, { state: groups, reserve: count => activation.next(count) });
+  if (groups) groupAdmissions.set(logical, groups);
   return logical;
 }
 
@@ -218,7 +212,7 @@ function sealBaseEdgeOrder(db: SqliteDatabase, ranges: Iterable<EdgeOrdinalRange
 
 export function sealReplayEdges(db: SqliteDatabase, work?: ReplayWork): void {
   const raw = rawGroupReaders.get(db);
-  const groups = groupAdmissions.get(db)?.state;
+  const groups = groupAdmissions.get(db);
   const visit = work?.measured ? 'replay_edge_seal_visit() AND ' : '';
   db.transaction(() => {
     const admitted = groups?.edgeRanges() ?? [];

@@ -514,16 +514,22 @@ test.runIf(process.platform === 'linux').each(['base schedule version', 'predece
 
     write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 2\n`);
     const actualPhases = fs.mkdtempSync(path.join(directory, 'unproved-phases-'));
+    const record = path.join(directory, 'unproved-record.json');
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
-    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+    const measured = await observeSync(checkout).finally(() => {
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined);
+      vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+    });
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
     const latest = openPublished(checkout, generation);
     try { await expectFresh(checkout.root, directory, latest.getDb(), actualPhases); }
     finally { latest.close(); }
-    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
-      route: 'fallback',
-      reason: baseChanged ? 'unproved-base-deferred-schedule' : 'unproved-predecessor-edge-order',
-    });
+    // Each fault is injected above, so the keyed route leaves with IncompatibleOrDamaged and
+    // the sync rebuilds from the base (ruling 136 §5).
+    const reason = baseChanged ? 'damaged-base-deferred-schedule' : 'unrecorded-predecessor-edge-order';
+    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({ route: 'fallback', reason });
+    expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({ route: `rebuild:${reason}`, reason });
   }, 60_000);
 
 test.runIf(process.platform === 'linux')('replays the first edit using the base as predecessor', async () => {
@@ -842,19 +848,19 @@ test.runIf(process.platform === 'linux')('stamps competing Python import roots i
 
 test.runIf(process.platform === 'linux').each([
   { scenario: 'intact', reason: null, mutation: null },
-  { scenario: 'truncated', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'truncated', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1' },
-  { scenario: 'missing after publication', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'missing after publication', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
-  { scenario: 'missing span without a source edit', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'missing span without a source edit', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
   { scenario: 'masked after publication', reason: 'damaged-prior-dependency-guard', mutation: null },
   { scenario: 'masked without a source edit', reason: 'damaged-prior-dependency-guard', mutation: null },
-  { scenario: 'unreadable receipt', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'unreadable receipt', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)' },
   { scenario: 'incompatible proposal receipt', reason: 'unproved-synthesis-proposal-receipt',
     mutation: 'UPDATE synthesis_proposal_receipt SET version = 999' },
-  { scenario: 'substituted receipt', reason: 'unproved-predecessor-derived-output', mutation: null },
+  { scenario: 'substituted receipt', reason: 'damaged-predecessor-synthesis-span', mutation: null },
   { scenario: 'changed output', reason: null, mutation: null },
   { scenario: 'appended reference edge', reason: null, mutation: null },
 ] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
@@ -928,14 +934,27 @@ test.runIf(process.platform === 'linux').each([
       write(checkout.root, 'methods.go', 'package background\n\nfunc (*Alpha) First() {}\nfunc (*Beta) Second() {}\n');
     }
     const actualPhases = fs.mkdtempSync(path.join(directory, 'synthesis-barrier-'));
+    const record = path.join(directory, 'synthesis-barrier-record.json');
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
-    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+    const measured = await observeSync(checkout).finally(() => {
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined);
+      vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+    });
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
     expect(measured.runs).toHaveLength(1);
     const execution = dependencyExecution(measured.runs[0]!.result);
     expect(execution, execution?.reason).toMatchObject(reason === null
       ? { route: 'keyed', donorBytes: 0 }
       : { route: 'fallback', reason });
+    // Every row with a reason injects damage above, and the sync rebuilds from the base (ruling 136 §5).
+    // Three rows (truncated, unreadable and substituted receipt) edit from the base itself: the
+    // predecessor staged from the damaged base computes edge_closure 0, which its writer also stores
+    // for a healthy edit it cannot close. The proof reads the base's own seal record first, so the
+    // damage is refused as damage, not as that edit shape (finding F9).
+    if (reason !== null) {
+      expect(JSON.parse(fs.readFileSync(record, 'utf8')), 'sync record').toMatchObject({ route: `rebuild:${reason}`, reason });
+    }
     if (reason === null) expect(execution!.exactAttempts).toBeGreaterThan(0);
     for (const [i, phase] of phases.entries()) {
       const db = createDatabase(path.join(actualPhases, phase), { readOnly: true }).db;

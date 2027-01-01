@@ -72,6 +72,19 @@ export function leaveKeyedRoute(error: unknown): KeyedRouteExit {
 
 const recorded = new WeakSet<Error>();
 
+/**
+ * True when `error` is the refusal `earlier` raised again: the same kind and
+ * reason, from the same site. A rebuild from the base that reaches the check
+ * the keyed route already failed raises a new error for that one exit, which
+ * its sink must not record a second time (B1Lead decision D-a).
+ */
+export function repeatsExit(error: unknown, earlier: unknown): boolean {
+  const exit = classify(error);
+  const before = classify(earlier);
+  return exit !== undefined && before !== undefined && exit.kind === before.kind && exit.reason === before.reason &&
+    throwSite(error) === throwSite(earlier);
+}
+
 /** An exit from the keyed route that no error carries (a route decided by a condition). */
 export function noteEditShapeExit(reason: string): void {
   const site = callerSite();
@@ -91,11 +104,14 @@ const SQLITE_CANTOPEN = 14;
 const RETRYABLE_SQLITE = new Set([SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_CANTOPEN]);
 // SQLite reports a schema object a sealed database lacks with SQLITE_ERROR and this message.
 const MISSING_SCHEMA_OBJECT = /^no such (table|index|column)\b/;
+// The same error naming an object of the attached base: an older base layout (receipt format, U1).
+const MISSING_BASE_SCHEMA_OBJECT = /^no such (table|index|column): base\./;
 
 /**
  * Type an error raised while reading a required input (B1Lead decision 1):
  * - SQLite "no such table/index/column": the sealed base or overlay lacks an
- *   object its format has, IncompatibleOrDamaged (`damaged-sealed-schema`);
+ *   object its format has, IncompatibleOrDamaged (`incompatible-base-schema`
+ *   for an object of the base, an older layout; else `damaged-sealed-schema`);
  * - SQLite busy, locked, I/O or cannot-open, or a filesystem error (one with
  *   `syscall`, such as EIO, EACCES or ENOENT of a required file):
  *   RetryOrRefuse (`unreadable-required-input`).
@@ -110,7 +126,9 @@ export function asUnreadableInput(error: unknown): unknown {
   if ('code' in error && error.code === 'ERR_SQLITE_ERROR') {
     const errcode = 'errcode' in error && typeof error.errcode === 'number' ? error.errcode : -1;
     if (RETRYABLE_SQLITE.has(errcode & 0xff)) refusal = new RetryOrRefuse('unreadable-required-input');
-    else if (MISSING_SCHEMA_OBJECT.test(error.message)) refusal = new IncompatibleOrDamaged('damaged-sealed-schema');
+    else if (MISSING_SCHEMA_OBJECT.test(error.message)) {
+      refusal = new IncompatibleOrDamaged(MISSING_BASE_SCHEMA_OBJECT.test(error.message) ? 'incompatible-base-schema' : 'damaged-sealed-schema');
+    }
   } else if ('syscall' in error && typeof error.syscall === 'string') {
     refusal = new RetryOrRefuse('unreadable-required-input');
   }

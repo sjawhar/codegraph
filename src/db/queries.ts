@@ -27,7 +27,7 @@ import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } fr
 import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
 import { ParameterFlowQueries } from './parameter-flow-queries';
-import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
+import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex } from './name-substring-index';
 import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEMAS, SharedNodeSearch, visibleNode, visibleOwner } from '../shared/search';
 import { compareReplayEdgePositions, replayEdgePosition, replayReferenceOrderTie, type ReplayEdgePosition } from '../shared/replay-logical-order';
 import { countWholeScan } from '../shared/sync-record';
@@ -2111,12 +2111,22 @@ export class QueryBuilder {
    *
    * Note this hardens the query, not its one caller: `matchFuzzy` still lowers
    * in JavaScript before calling, so the non-ASCII gap remains open there.
+   *
+   * The ORDER BY is load-bearing, as in getNodesByName: resolvers take the
+   * first match of this list (pascalPointee, VB.NET's extensionFor). Without
+   * it the rows came in the order SQLite read them: rowid order in a standalone
+   * index, and in a shared checkout's nodes view the overlay's rows before the
+   * base's. A keyed sync that re-ran such a reader then picked another node
+   * than a fresh index of the same tree (INFRA-6812, R9 parity).
+   * `(file_path, start_line, id)` is a property of the code (`id` is the
+   * logical node id, not a storage id), so every index lists the same rows in
+   * the same order.
    */
   getNodesByLowerName(name: string): Node[] {
     if (!this.stmts.getNodesByLowerName) {
       this.stmts.getNodesByLowerName = prepareNodeStatement(
         this.db,
-        'SELECT * FROM nodes WHERE lower(name) = lower(?)'
+        'SELECT * FROM nodes WHERE lower(name) = lower(?) ORDER BY file_path, start_line, id'
       );
     }
     return this.stmts.getNodesByLowerName.all(name);
@@ -3018,7 +3028,12 @@ export class QueryBuilder {
    * Useful for CamelCase-part matching where FTS fails because
    * e.g. "TransportSearchAction" is one FTS token, not matchable by "Search"*.
    *
-   * Results are ordered by name length (shorter = more likely to be the core type).
+   * Results are ordered by name length (shorter = more likely to be the core type),
+   * then by kind, file, line and id: a total order, so the answer does not depend
+   * on how SQLite reads the rows. Ties in length used to come out in the plan's
+   * order (the kind index's, or rowid on a small index), and a shared checkout's
+   * view lists its overlay rows first, so it answered a plain-word explore in
+   * another order than a fresh index of the same tree (INFRA-6812, D7).
    */
   findNodesByNameSubstring(
     substring: string,
@@ -3050,20 +3065,19 @@ export class QueryBuilder {
       params.push(...languages);
     }
 
-    sql += ' ORDER BY length(name) ASC LIMIT ?';
+    sql += ' ORDER BY length(name) ASC, kind, file_path, start_line, id LIMIT ?';
     params.push(limit);
 
     // Explore asks this four times for every word of its query, and the
     // leading `%` makes each one a scan of every node of those kinds (#2620).
-    // The in-memory index answers with the same rows in the same order: ties
-    // in length come out in the order SQLite's plan for this very statement
-    // reads rows, the kind index's or the table's. Anything it can't answer
-    // exactly (no kind filter, a language filter, a `%` in the word, another
-    // plan, a transaction) is asked of SQLite.
+    // The in-memory index answers with the same rows in the same order: its
+    // entries are in idx_nodes_kind order (kind, file_path, start_line, id),
+    // the order above breaks ties in length by. Anything it can't answer
+    // exactly (no kind filter, a language filter, a `%` in the word, a
+    // transaction) is asked of SQLite.
     if ((!this.shared || table === 'base.nodes') && kinds && kinds.length > 0 && !(languages && languages.length > 0)) {
       const index = this.memoizedRead('nameSubstringIndex', () => this.readNameSubstringIndex(table));
-      const order = index ? this.substringScanOrder(index, sql, params, excludePrefix ? 2 : 1) : null;
-      const rowids = order ? searchNameSubstring(index!.index, substring, kinds, excludePrefix === true, limit, order) : null;
+      const rowids = index ? searchNameSubstring(index, substring, kinds, excludePrefix === true, limit) : null;
       if (rowids) {
         return this.getNodeRowsByRowid(rowids, table).map((row) => ({ node: rowToNode(row), score: 1.0 }));
       }
@@ -3085,54 +3099,18 @@ export class QueryBuilder {
   }
 
   /**
-   * The order SQLite's plan for a substring lookup reads candidate rows in,
-   * which is the order its ORDER BY leaves ties of equal length in: the kind
-   * index's (kind, file_path, start_line, id), or the table's (rowid). Which
-   * one depends on the statistics — a small index is scanned whole — so it is
-   * asked of SQLite once per statement shape. Null for any other plan.
-   */
-  private substringScanOrder(
-    memo: { index: NameSubstringIndex; plans: Map<string, ScanOrder | null> },
-    sql: string,
-    params: readonly (string | number)[],
-    patternCount: number,
-  ): ScanOrder | null {
-    // The patterns (the first `patternCount` parameters) can't change the
-    // plan, since a leading `%` uses no index; the kinds and the limit can.
-    const key = `${sql}\u0000${params.slice(patternCount).join('\u0000')}`;
-    let order = memo.plans.get(key);
-    if (order === undefined) {
-      order = null;
-      try {
-        const details = (this.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
-          .map((row) => row.detail)
-          .filter((detail) => /^(SCAN|SEARCH) (TABLE )?nodes\b/.test(detail));
-        if (details.length === 1) {
-          if (/^SEARCH (TABLE )?nodes USING (COVERING )?INDEX idx_nodes_kind \(/.test(details[0]!)) order = 'index';
-          else if (/^SCAN (TABLE )?nodes$/.test(details[0]!)) order = 'rowid';
-        }
-      } catch {
-        order = null;
-      }
-      memo.plans.set(key, order);
-    }
-    return order;
-  }
-
-  /**
    * Every node of the kinds the name-substring index holds, read in
    * idx_nodes_kind order (kind, file_path, start_line, id): the order its
    * results break length ties by.
    */
-  private readNameSubstringIndex(table: 'base.nodes' | 'nodes'): { index: NameSubstringIndex; plans: Map<string, ScanOrder | null> } | null {
+  private readNameSubstringIndex(table: 'base.nodes' | 'nodes'): NameSubstringIndex | null {
     const rows = this.db
       .prepare(
         `SELECT rowid AS rowid, kind, name FROM ${table} WHERE kind IN (${NAME_SUBSTRING_KINDS.map(() => '?').join(',')})`
         + ' ORDER BY kind, file_path, start_line, id'
       )
       .all(...NAME_SUBSTRING_KINDS) as Array<{ rowid: number; kind: string; name: string }>;
-    const index = buildNameSubstringIndex(rows);
-    return index ? { index, plans: new Map() } : null;
+    return buildNameSubstringIndex(rows);
   }
 
   /** Whole node rows for `rowids`, in that order; a rowid no longer present is skipped. */
