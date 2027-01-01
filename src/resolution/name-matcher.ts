@@ -25197,6 +25197,10 @@ type AwaitedFile = {
   code: string; offsets: number[]; names: Set<string>;
   scopes: { start: number; end: number; parent: number }[];
   declarations: Map<string, { index: number; length: number }[]>;
+  /** Where each span blankStringContents read as a regex literal opens and closes, in pairs, in order. */
+  regexLiterals: number[];
+  /** A large file's lookups (awaitedIndex), built for the first reference that needs them. */
+  index?: AwaitedIndex;
 };
 const AWAITED_TYPE_MEMO = new WeakMap<ResolutionContext, Map<string, AwaitedType | null>>();
 const AWAITED_FILES = new WeakMap<ResolutionContext, Map<string, AwaitedSource | AwaitedFile | null>>();
@@ -26599,7 +26603,8 @@ function readAwaitedSource(source: string): AwaitedSource | null {
 }
 
 function readAwaitedFile(source: string): AwaitedFile {
-  const code = blankStringContents(stripCommentsForRegex(source, 'typescript'));
+  const regexLiterals: number[] = [];
+  const code = blankStringContents(stripCommentsForRegex(source, 'typescript'), regexLiterals);
   const names = awaitedNames(code);
   const offsets = [0];
   const scopes = [{ start: -1, end: code.length, parent: -1 }];
@@ -26618,7 +26623,384 @@ function readAwaitedFile(source: string): AwaitedFile {
     entries.push({ index: m.index!, length: m[0].length });
     declarations.set(m[1]!, entries);
   }
-  return { code, names, offsets, scopes, declarations };
+  return { code, names, offsets, scopes, declarations, regexLiterals };
+}
+
+/**
+ * From this many characters on, resolveAwaitedCallType reads a file through
+ * its AwaitedIndex; below it, by passes over the code before each reference,
+ * as it always did. Those passes made a TypeScript file of some thousand
+ * awaited receivers take the square of its size: 392 s of 3.9 MB.
+ */
+const AWAITED_INDEX_MIN_CHARS = 8192;
+
+/** An open `(` and the one open around it. */
+type OpenParen = { at: number; outer: OpenParen | null };
+
+/**
+ * The matches of one of resolveAwaitedCallType's patterns over the whole code,
+ * as matchAll finds them: where each starts; the furthest any so far read (a
+ * `{…}` is read to its first `}`); each scope's, by their place in the
+ * sequence; and the places the pattern can match, in order.
+ */
+type MatchSequence = {
+  at: number[]; reach: number[];
+  byScope: Map<number, number[]>;
+  candidates: readonly number[]; sticky: RegExp;
+};
+
+/**
+ * A large file's lookups, built once for the file. Each stands for a pass
+ * over the code before a reference: it finds the places the pass's pattern
+ * can match, a superset found by the \w segments of the names there
+ * (awaitedNameKey), and the pass's own pattern, anchored there, decides.
+ */
+type AwaitedIndex = {
+  /** Where each `const`/`let`/`var`/`function`/`class` and its white space starts, by each \w segment of what it declares: the name after it, or the words of a `{` up to its first `}`. In order. */
+  sites: Map<string, number[]>;
+  /** The `)` each `(` closes at, as counting from it finds. */
+  closes: Map<number, number>;
+  /** Each `[\w$]` run that holds a \w segment of an awaited name, by that segment: where it is and the innermost `(` open around it. */
+  runs: Map<string, { start: number; end: number; paren: OpenParen | null }[]>;
+  /** The awaited bindings of each name, by the scope each is in, in order. */
+  bindings: Map<string, Map<number, { index: number; length: number }[]>>;
+  /** What awaitedHead read, by the binding's offset. */
+  heads: Map<number, AwaitedHead>;
+  /** Per awaited name, where it is bound again (restWitnesses); null for a name with no \w segment. */
+  kills: Map<string, { starts: number[]; minEnds: number[] } | null>;
+  /** Each MatchSequence, by its pattern. */
+  sequences: Map<string, MatchSequence>;
+};
+
+/**
+ * What awaitedCalleeByPass reads from a binding on, read once over the whole
+ * code: the callee (null, '' or a name, as the pass returns them), where the
+ * code after the call starts, and `zone`, past every character those reads
+ * looked at, so that a reference past it reads the same.
+ */
+type AwaitedHead = { zone: number; callee: string | null; restFrom: number };
+
+const AWAIT_KEYWORD = /await\b/y;
+const AWAITED_CALL = /await\s+([A-Za-z_$][\w$]*)\s*\(/y;
+const AWAITED_CALL_READ = /await\s*[\w$]*\s*/y;
+const AWAITED_TAIL = /[ \t]*(?:;|\r?\n(?![ \t]*[.(\[?]))/y;
+const DECLARING_SITE = /\b(?:const|let|var|function|class)\s+/y;
+const DECLARED_RUN = /[\w$]+/y;
+const DECLARED_RUNS = /[\w$]+/g;
+const PARAMETER_FOLLOW = /\s*(?::[^=;{]*)?(?:=>|\{)/y;
+
+/** How many of the sorted `values` are below `value`. */
+function countBelow(values: readonly number[], value: number): number {
+  let lo = 0, hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (values[mid]! < value) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+/** The 1-based line of `offset`, lineAt(file.code, offset), from the line starts. */
+function awaitedLineAt(file: AwaitedFile, offset: number): number {
+  return countBelow(file.offsets, offset + 1);
+}
+
+/** The innermost scope open at `offset`: the last whose `{` is before it and whose `}` is not. */
+function awaitedScopeAt(file: AwaitedFile, offset: number): number {
+  let lo = 0, hi = file.scopes.length;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (file.scopes[mid]!.start < offset) lo = mid; else hi = mid;
+  }
+  while (lo > 0 && file.scopes[lo]!.end < offset) lo = file.scopes[lo]!.parent;
+  return lo;
+}
+
+/** Whether `outer` is the scope `inner` or one around it. */
+function awaitedScopeHolds(file: AwaitedFile, outer: number, inner: number): boolean {
+  for (let scope = inner; scope >= 0; scope = file.scopes[scope]!.parent) if (scope === outer) return true;
+  return false;
+}
+
+/**
+ * The first \w segment of a name (the parts between its `$`s). Where a
+ * pattern bounds the name with `\b` or `[\w$]`, a `[\w$]` run of the code it
+ * matches in holds this segment as one of its own. Undefined for `$` alone.
+ */
+function awaitedNameKey(name: string): string | undefined {
+  return name.split('$').find(Boolean);
+}
+
+function awaitedIndex(file: AwaitedFile): AwaitedIndex {
+  if (file.index) return file.index;
+  const { code } = file;
+  const add = <T>(map: Map<string, T[]>, key: string, value: T): void => {
+    const list = map.get(key);
+    if (!list) map.set(key, [value]);
+    else if (list[list.length - 1] !== value) list.push(value);
+  };
+  const sites = new Map<string, number[]>();
+  for (const m of code.matchAll(/\b(?:const|let|var|function|class)\s+/g)) {
+    const from = m.index! + m[0].length;
+    const words: string[] = [];
+    if (code[from] === '{') {
+      let limit = code.indexOf('}', from);
+      if (limit < 0) limit = code.length;
+      DECLARED_RUNS.lastIndex = from + 1;
+      for (let run = DECLARED_RUNS.exec(code); run && run.index < limit; run = DECLARED_RUNS.exec(code)) words.push(run[0]);
+    } else {
+      DECLARED_RUN.lastIndex = from;
+      const run = DECLARED_RUN.exec(code);
+      if (run) words.push(run[0]);
+    }
+    for (const word of words) for (const segment of word.split('$')) if (segment) add(sites, segment, m.index!);
+  }
+  const keys = new Set<string>();
+  for (const name of file.names) {
+    const key = awaitedNameKey(name);
+    if (key) keys.add(key);
+  }
+  const runChar = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  const closes = new Map<number, number>();
+  const runs: AwaitedIndex['runs'] = new Map();
+  let paren: OpenParen | null = null;
+  for (let i = 0, n = code.length; i < n; i++) {
+    const c = code.charCodeAt(i);
+    if (c === 40) paren = { at: i, outer: paren };
+    else if (c === 41) {
+      if (paren) {
+        closes.set(paren.at, i);
+        paren = paren.outer;
+      }
+    } else if (runChar(c)) {
+      let j = i + 1;
+      while (j < n && runChar(code.charCodeAt(j))) j++;
+      const run = code.slice(i, j);
+      for (const segment of run.includes('$') ? run.split('$') : [run]) {
+        if (segment && keys.has(segment)) add(runs, segment, { start: i, end: j, paren });
+      }
+      i = j - 1;
+    }
+  }
+  const bindings: AwaitedIndex['bindings'] = new Map();
+  for (const [name, entries] of file.declarations) {
+    const byScope = new Map<number, { index: number; length: number }[]>();
+    for (const entry of entries) {
+      const scope = awaitedScopeAt(file, entry.index);
+      const same = byScope.get(scope);
+      if (same) same.push(entry);
+      else byScope.set(scope, [entry]);
+    }
+    bindings.set(name, byScope);
+  }
+  return (file.index = { sites, closes, runs, bindings, heads: new Map(), kills: new Map(), sequences: new Map() });
+}
+
+/** The binding the pass finds: the name's last before `end` in a scope open at `end`. */
+function nearestAwaitedBinding(file: AwaitedFile, index: AwaitedIndex, name: string, end: number): { index: number; length: number } | undefined {
+  const byScope = index.bindings.get(name);
+  let found: { index: number; length: number } | undefined;
+  for (let scope = awaitedScopeAt(file, end); byScope && scope >= 0; scope = file.scopes[scope]!.parent) {
+    const entries = byScope.get(scope);
+    if (!entries) continue;
+    let lo = 0, hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (entries[mid]!.index < end) lo = mid + 1; else hi = mid;
+    }
+    const last = entries[lo - 1];
+    if (last && (!found || last.index > found.index)) found = last;
+  }
+  return found;
+}
+
+function awaitedHead(file: AwaitedFile, index: AwaitedIndex, binding: { index: number; length: number }): AwaitedHead {
+  const known = index.heads.get(binding.index);
+  if (known) return known;
+  const { code } = file;
+  const from = binding.index + binding.length;
+  AWAITED_CALL_READ.lastIndex = from;
+  const read = AWAITED_CALL_READ.test(code) ? AWAITED_CALL_READ.lastIndex + 1 : from + 6;
+  AWAIT_KEYWORD.lastIndex = from;
+  AWAITED_CALL.lastIndex = from;
+  const call = AWAIT_KEYWORD.test(code) ? AWAITED_CALL.exec(code) : null;
+  const close = call ? index.closes.get(from + call[0].length - 1) : undefined;
+  let head: AwaitedHead = { zone: read, callee: call ? '' : null, restFrom: -1 };
+  if (call && close !== undefined) {
+    // The tail's pattern reads white space, `;` or a line break, white space and one more character.
+    let zone = close + 1;
+    while (code[zone] === ' ' || code[zone] === '\t') zone++;
+    zone += 2;
+    while (code[zone] === ' ' || code[zone] === '\t') zone++;
+    AWAITED_TAIL.lastIndex = close + 1;
+    head = { zone: zone + 1, callee: AWAITED_TAIL.test(code) ? call[1]! : '', restFrom: close + 1 };
+  }
+  index.heads.set(binding.index, head);
+  return head;
+}
+
+/**
+ * awaitedCalleeByPass's answer from the index, or undefined where the index
+ * cannot give it: a reference within the binding's zone (awaitedHead), one
+ * whose start a match could end at and read otherwise than the cut code does
+ * (inside a word, or at `=`), or a name of `$` alone.
+ */
+function awaitedCalleeIndexed(file: AwaitedFile, index: AwaitedIndex, binding: { index: number; length: number }, name: string, end: number): string | null | undefined {
+  const { code } = file;
+  const head = awaitedHead(file, index, binding);
+  if (end <= head.zone || (end < code.length && (code[end] === '=' || (/\w/.test(code[end - 1]!) && /\w/.test(code[end]!))))) return undefined;
+  if (!head.callee) return head.callee;
+  const kills = restWitnesses(file, index, name);
+  if (!kills) return undefined;
+  const first = countBelow(kills.starts, head.restFrom);
+  return first < kills.starts.length && kills.minEnds[first]! <= end ? '' : head.callee;
+}
+
+/**
+ * Where awaitedCalleeByPass's checks of the code after the call find the name
+ * bound again, over the whole code: where each match starts, and the least
+ * end of the matches from each on. Over the code from a `)` to a reference a
+ * check matches where one starts after the `)` and ends by the reference:
+ * nothing the patterns read before a match's start differs after a `)`.
+ */
+function restWitnesses(file: AwaitedFile, index: AwaitedIndex, name: string): { starts: number[]; minEnds: number[] } | null {
+  const known = index.kills.get(name);
+  if (known !== undefined) return known;
+  const key = awaitedNameKey(name);
+  let result: { starts: number[]; minEnds: number[] } | null = null;
+  if (key) {
+    const { code } = file;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const found: Array<[number, number]> = [];
+    const matchAt = (pattern: RegExp, at: number): void => {
+      pattern.lastIndex = at;
+      if (pattern.test(code)) found.push([at, pattern.lastIndex]);
+    };
+    // The pass's pattern with `[^}]*?` for its `[^}]*`: the same matches, the shortest first.
+    const declared = new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${escaped}\\b|\\{[^}]*?\\b${escaped}\\b)`, 'y');
+    for (const site of index.sites.get(key) ?? []) matchAt(declared, site);
+    const assigned = new RegExp(`\\b${escaped}\\s*=(?!=)`, 'y');
+    const arrow = new RegExp(`(?<![\\w$])${escaped}\\s*=>`, 'y');
+    const groups = new Set<number>();
+    for (const run of index.runs.get(key) ?? []) {
+      // An assignment's name ends its run; an arrow's or a parameter list's is the run.
+      const start = run.end - name.length;
+      if (start < run.start) continue;
+      matchAt(assigned, start);
+      if (start !== run.start || !code.startsWith(name, start)) continue;
+      matchAt(arrow, start);
+      // hasParameterBinding's `(…)` around the name, then `=>` or `{`; the ones
+      // around a paren already read were read with it.
+      for (let open = run.paren; open && !groups.has(open.at); open = open.outer) {
+        groups.add(open.at);
+        const close = index.closes.get(open.at);
+        if (close === undefined || !opensParameterList(code, open.at)) continue;
+        PARAMETER_FOLLOW.lastIndex = close + 1;
+        if (PARAMETER_FOLLOW.test(code)) found.push([open.at, PARAMETER_FOLLOW.lastIndex]);
+      }
+    }
+    found.sort((a, b) => a[0] - b[0]);
+    const minEnds = found.map(f => f[1]);
+    for (let i = minEnds.length - 2; i >= 0; i--) minEnds[i] = Math.min(minEnds[i]!, minEnds[i + 1]!);
+    result = { starts: found.map(f => f[0]), minEnds };
+  }
+  index.kills.set(name, result);
+  return result;
+}
+
+/** Whether hasParameterBinding reads the `(` at `at` as a list it checks: no `if`, `while`, `for`, `switch` or `with` before it. */
+function opensParameterList(code: string, at: number): boolean {
+  let j = at;
+  while (j > 0 && /\s/.test(code[j - 1]!)) j--;
+  return !/\b(?:if|while|for|switch|with)$/.test(code.slice(Math.max(0, j - 7), j));
+}
+
+/** The MatchSequence of `pattern`, a pass's pattern whose matches start at the sites of `key`. */
+function matchSequence(file: AwaitedFile, index: AwaitedIndex, key: string, pattern: string): MatchSequence {
+  const known = index.sequences.get(pattern);
+  if (known) return known;
+  const { code } = file;
+  const sticky = new RegExp(pattern, 'y');
+  const candidates = index.sites.get(key) ?? [];
+  const sequence: MatchSequence = { at: [], reach: [], byScope: new Map(), candidates, sticky };
+  let from = 0, reach = -1;
+  for (const at of candidates) {
+    if (at < from) continue;
+    sticky.lastIndex = at;
+    if (!sticky.test(code)) continue;
+    from = sticky.lastIndex;
+    DECLARING_SITE.lastIndex = at;
+    DECLARING_SITE.test(code);
+    const brace = code[DECLARING_SITE.lastIndex] === '{' ? code.indexOf('}', DECLARING_SITE.lastIndex) : from;
+    reach = Math.max(reach, from, brace < 0 ? code.length : brace);
+    const scope = awaitedScopeAt(file, at);
+    const same = sequence.byScope.get(scope);
+    if (same) same.push(sequence.at.length);
+    else sequence.byScope.set(scope, [sequence.at.length]);
+    sequence.at.push(at);
+    sequence.reach.push(reach);
+  }
+  index.sequences.set(pattern, sequence);
+  return sequence;
+}
+
+/**
+ * Whether one of the matches matchAll finds over the code before `cut`, in a
+ * scope open at the cut, is one `holds` accepts. The sequence's matches that
+ * read only code before the cut are found there too; from the first that reads
+ * past it, the pattern runs over the code before the cut, as the pass ran it.
+ * The caller sees that no `[\w$]` ends the code before the cut, so no match
+ * found there can end at the cut and read it otherwise than the whole code.
+ */
+function sequenceBefore(file: AwaitedFile, sequence: MatchSequence, cut: number, holds: (at: number) => boolean): boolean {
+  const around = awaitedScopeAt(file, cut);
+  const whole = countBelow(sequence.reach, cut);
+  for (let scope = around; scope >= 0; scope = file.scopes[scope]!.parent) {
+    for (const i of sequence.byScope.get(scope) ?? []) {
+      if (i >= whole) break;
+      if (holds(sequence.at[i]!)) return true;
+    }
+  }
+  if (whole >= sequence.at.length || sequence.at[whole]! >= cut) return false;
+  const before = file.code.slice(0, cut);
+  const { candidates, sticky } = sequence;
+  let from = sequence.at[whole]!;
+  for (let k = countBelow(candidates, from); k < candidates.length && candidates[k]! < cut; k++) {
+    const at = candidates[k]!;
+    if (at < from) continue;
+    sticky.lastIndex = at;
+    if (!sticky.test(before)) continue;
+    from = sticky.lastIndex;
+    if (awaitedScopeHolds(file, awaitedScopeAt(file, at), around) && holds(at)) return true;
+  }
+  return false;
+}
+
+/**
+ * importShadowedAt's pass over the code before the awaited binding at `cut`,
+ * from the index: a `const`/`let`/`var`/`function`/`class` of `name` in a
+ * scope open there. That pass strips the code before the cut on its own,
+ * which reads as the file's code does unless a regex literal runs through
+ * the cut, at a keyword the file's code keeps: then undefined, as where a `$`
+ * is before the cut.
+ */
+function awaitedImportDeclared(file: AwaitedFile, index: AwaitedIndex, name: string, cut: number): boolean | undefined {
+  const key = awaitedNameKey(name);
+  if (!key || /[\w$]/.test(file.code[cut - 1] ?? '') || countBelow(file.regexLiterals, cut) % 2) return undefined;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = `\\b(?:const|let|var|function|class)\\s+(?:${escaped}(?![\\w$])|\\{[^}]*(?<![\\w$])${escaped}(?![\\w$]))`;
+  return sequenceBefore(file, matchSequence(file, index, key, pattern), cut, () => true);
+}
+
+/**
+ * The pass over the code before the awaited binding at `cut` for a
+ * `const`/`let`/`var` of the local factory `callee` in a scope open there
+ * that `notFactory` accepts, from the index; undefined where a `$` is before the cut.
+ */
+function awaitedFactoryShadowed(file: AwaitedFile, index: AwaitedIndex, callee: string, cut: number, notFactory: (at: number) => boolean): boolean | undefined {
+  const key = awaitedNameKey(callee);
+  if (!key || /[\w$]/.test(file.code[cut - 1] ?? '')) return undefined;
+  const escaped = callee.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return sequenceBefore(file, matchSequence(file, index, key, `\\b(?:const|let|var)\\s+${escaped}\\b`), cut, notFactory);
 }
 
 /** Infer only a visible awaited binding and its actual local/imported callee.
@@ -26672,27 +27054,88 @@ function resolveAwaitedCallType(
 ): AwaitedType | null {
   const unknown: AwaitedType = { name: null, filePath: ref.filePath };
   const end = (file.offsets[ref.line - 1] ?? file.code.length) + ref.column;
-  const code = file.code.slice(0, end);
   const escaped = receiverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Locate scopes in the precomputed brace tree. Rescanning the entire file
-  // for every candidate binding made large test files quadratic in refs.
-  const scopeAt = (offset: number): number => {
-    let lo = 0, hi = file.scopes.length;
-    while (lo + 1 < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (file.scopes[mid]!.start < offset) lo = mid; else hi = mid;
-    }
-    while (lo > 0 && file.scopes[lo]!.end < offset) lo = file.scopes[lo]!.parent;
-    return lo;
-  };
-  const visibleAt = (declaration: number, use: number): boolean => {
-    const ancestor = scopeAt(declaration);
-    for (let scope = scopeAt(use); scope >= 0; scope = file.scopes[scope]!.parent) if (scope === ancestor) return true;
-    return false;
-  };
-  const binding = [...(file.declarations.get(receiverName) ?? [])].reverse()
+  const visibleAt = (declaration: number, use: number): boolean =>
+    awaitedScopeHolds(file, awaitedScopeAt(file, declaration), awaitedScopeAt(file, use));
+  // A large file is read through its index (awaitedIndex): each pass below
+  // read all of the name's bindings, or all of the code before the reference.
+  const index = file.code.length >= AWAITED_INDEX_MIN_CHARS ? awaitedIndex(file) : undefined;
+  const binding = index ? nearestAwaitedBinding(file, index, receiverName, end) : [...(file.declarations.get(receiverName) ?? [])].reverse()
     .find(m => m.index < end && visibleAt(m.index, end));
   if (!binding) return null;
+  let callee = index ? awaitedCalleeIndexed(file, index, binding, receiverName, end) : undefined;
+  if (callee === undefined) callee = awaitedCalleeByPass(file.code.slice(0, end), binding, escaped);
+  if (callee === null) return null;
+  if (!callee) return unknown;
+
+  const bindingLine = awaitedLineAt(file, binding.index);
+  const bindingRef = { ...ref, line: bindingLine, column: binding.index - file.offsets[bindingLine - 1]! };
+  const calleeEscaped = callee.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (nodesAroundLine(context, ref.filePath, bindingLine).some(n =>
+    (n.kind === 'function' || n.kind === 'method') && n.startLine <= bindingLine && n.endLine >= bindingLine &&
+    n.signature && hasParameterBinding(`${n.signature} {`, calleeEscaped))) return unknown;
+
+  const imported = importsBoundTo(context.getImportMappings(ref.filePath, ref.language), callee).length > 0;
+  let declaring: Node | undefined;
+  if (imported) {
+    const declared = index ? awaitedImportDeclared(file, index, callee, binding.index) : undefined;
+    if (declared === undefined ? importShadowedAt(callee, bindingRef, context) :
+      importParameterShadowedAt(callee, bindingRef, context) || declared) return unknown;
+    const resolved = context.resolveImport?.({ ...bindingRef, referenceName: callee, referenceKind: 'calls' });
+    declaring = resolved ? context.getNodeById?.(resolved.targetNodeId) ?? undefined : undefined;
+  } else {
+    const local = context.getNodesByName(callee).filter(n => n.kind === 'function' &&
+      n.filePath === ref.filePath && ESM_FAMILY.has(n.language) && isLexicallyReachable(n, bindingRef, context));
+    if (local.length === 1) declaring = local[0];
+  }
+  if (!declaring || declaring.kind !== 'function' || !declaring.signature) return unknown;
+  const factory = declaring;
+  if (!imported) {
+    // A typed arrow function may itself be the declared local factory.
+    const notFactory = (at: number): boolean => {
+      const line = awaitedLineAt(file, at);
+      return line !== factory.startLine || at - file.offsets[line - 1]! > factory.startColumn;
+    };
+    const shadowed = index ? awaitedFactoryShadowed(file, index, callee, binding.index, notFactory) : undefined;
+    if (shadowed === undefined) {
+      const shadows = new RegExp(`\\b(?:const|let|var)\\s+${calleeEscaped}\\b`, 'g');
+      for (const shadow of file.code.slice(0, binding.index).matchAll(shadows)) {
+        if (visibleAt(shadow.index!, binding.index) && notFactory(shadow.index!)) return unknown;
+      }
+    } else if (shadowed) return unknown;
+  }
+  const signature = factory.signature!;
+  const annotation = signature.slice(signature.lastIndexOf(')') + 1).match(/^\s*:\s*([\s\S]+)$/)?.[1]?.trim();
+  if (!annotation) return unknown;
+  // Do not turn unions, arrays, object/function types, or conditional types into
+  // a project class. Await recursively unwraps promises, but this narrow path
+  // accepts a single named Promise<T> layer only.
+  const returned = annotation.match(/^Promise\s*<\s*([\w$]+)\s*>$/)?.[1] ?? annotation;
+  if (!/^[A-Za-z_$][\w$]*$/.test(returned)) return unknown;
+  if (TS_PRIMITIVE_TYPES.has(returned)) return { name: returned, filePath: factory.filePath };
+
+  const typeRef = { ...bindingRef, fromNodeId: factory.id, filePath: factory.filePath,
+    language: factory.language, line: factory.startLine, column: factory.startColumn,
+    referenceName: returned, referenceKind: 'references' as const };
+  const typeImport = importsBoundTo(context.getImportMappings(factory.filePath, factory.language), returned).length > 0;
+  const resolved = typeImport ? context.resolveImport?.(typeRef) : null;
+  const importedType = resolved ? context.getNodeById?.(resolved.targetNodeId) : null;
+  // A type the files declaring one module merge is no one declaration (see tsImportedTypeFile).
+  const typeNode = resolved ? (importedType && !isMergedAmbientDeclaration(importedType, context) ? importedType : null) :
+    context.getNodesByName(returned).find(n => n.filePath === factory.filePath &&
+      ESM_FAMILY.has(n.language) && (n.kind === 'class' || n.kind === 'interface'));
+  if (!typeNode || (typeNode.kind !== 'class' && typeNode.kind !== 'interface')) return unknown;
+  return { name: typeNode.name, filePath: typeNode.filePath };
+}
+
+/**
+ * What the awaited binding's value calls, as the code up to the reference
+ * reads it: the callee's name; null where the value is no awaited call; ''
+ * where it is one whose value is not the callee's (a member, index or call
+ * follows it) or the name is bound again between the binding and the
+ * reference. A pass over that code, which awaitedCalleeIndexed stands for.
+ */
+function awaitedCalleeByPass(code: string, binding: { index: number; length: number }, escaped: string): string | null {
   const init = code.slice(binding.index + binding.length);
   if (!/^await\b/.test(init)) return null;
   // Only a bare call result, not a following member/index/conditional expression.
@@ -26703,66 +27146,14 @@ function resolveAwaitedCallType(
     if (init[callEnd] === '(') depth++;
     else if (init[callEnd] === ')') depth--;
   }
-  if (depth) return unknown;
+  if (depth) return '';
   const tail = init.slice(callEnd);
   // A following property/index/call is not the callee's annotated value.
-  if (!/^[ \t]*(?:;|\r?\n(?![ \t]*[.(\[?]))/.test(tail)) return unknown;
+  if (!/^[ \t]*(?:;|\r?\n(?![ \t]*[.(\[?]))/.test(tail)) return '';
   const rest = tail;
   if (new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${escaped}\\b|\\{[^}]*\\b${escaped}\\b)`).test(rest) ||
-      new RegExp(`\\b${escaped}\\s*=(?!=)`).test(rest) || hasParameterBinding(rest, escaped)) return unknown;
-
-  const bindingLine = lineAt(file.code, binding.index!);
-  const bindingRef = { ...ref, line: bindingLine, column: binding.index! - file.offsets[bindingLine - 1]! };
-  const callee = call[1]!;
-  const calleeEscaped = callee.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (context.getNodesInFile(ref.filePath).some(n =>
-    (n.kind === 'function' || n.kind === 'method') && n.startLine <= bindingLine && n.endLine >= bindingLine &&
-    n.signature && hasParameterBinding(`${n.signature} {`, calleeEscaped))) return unknown;
-
-  const imported = context.getImportMappings(ref.filePath, ref.language).some(m => m.localName === callee);
-  let declaring: Node | undefined;
-  if (imported) {
-    if (importShadowedAt(callee, bindingRef, context)) return unknown;
-    const resolved = context.resolveImport?.({ ...bindingRef, referenceName: callee, referenceKind: 'calls' });
-    declaring = resolved ? context.getNodeById?.(resolved.targetNodeId) ?? undefined : undefined;
-  } else {
-    const local = context.getNodesByName(callee).filter(n => n.kind === 'function' &&
-      n.filePath === ref.filePath && ESM_FAMILY.has(n.language) && isLexicallyReachable(n, bindingRef, context));
-    if (local.length === 1) declaring = local[0];
-  }
-  if (!declaring || declaring.kind !== 'function' || !declaring.signature) return unknown;
-  if (!imported) {
-    const beforeBinding = code.slice(0, binding.index!);
-    const shadows = new RegExp(`\\b(?:const|let|var)\\s+${calleeEscaped}\\b`, 'g');
-    for (const shadow of beforeBinding.matchAll(shadows)) {
-      if (!visibleAt(shadow.index!, binding.index)) continue;
-      // A typed arrow function may itself be the declared local factory.
-      const line = lineAt(file.code, shadow.index!);
-      if (line !== declaring.startLine || shadow.index! - file.offsets[line - 1]! > declaring.startColumn) return unknown;
-    }
-  }
-  const signature = declaring.signature;
-  const annotation = signature.slice(signature.lastIndexOf(')') + 1).match(/^\s*:\s*([\s\S]+)$/)?.[1]?.trim();
-  if (!annotation) return unknown;
-  // Do not turn unions, arrays, object/function types, or conditional types into
-  // a project class. Await recursively unwraps promises, but this narrow path
-  // accepts a single named Promise<T> layer only.
-  const returned = annotation.match(/^Promise\s*<\s*([\w$]+)\s*>$/)?.[1] ?? annotation;
-  if (!/^[A-Za-z_$][\w$]*$/.test(returned)) return unknown;
-  if (TS_PRIMITIVE_TYPES.has(returned)) return { name: returned, filePath: declaring.filePath };
-
-  const typeRef = { ...bindingRef, fromNodeId: declaring.id, filePath: declaring.filePath,
-    language: declaring.language, line: declaring.startLine, column: declaring.startColumn,
-    referenceName: returned, referenceKind: 'references' as const };
-  const typeImport = context.getImportMappings(declaring.filePath, declaring.language).some(m => m.localName === returned);
-  const resolved = typeImport ? context.resolveImport?.(typeRef) : null;
-  const importedType = resolved ? context.getNodeById?.(resolved.targetNodeId) : null;
-  // A type the files declaring one module merge is no one declaration (see tsImportedTypeFile).
-  const typeNode = resolved ? (importedType && !isMergedAmbientDeclaration(importedType, context) ? importedType : null) :
-    context.getNodesByName(returned).find(n => n.filePath === declaring.filePath &&
-      ESM_FAMILY.has(n.language) && (n.kind === 'class' || n.kind === 'interface'));
-  if (!typeNode || (typeNode.kind !== 'class' && typeNode.kind !== 'interface')) return unknown;
-  return { name: typeNode.name, filePath: typeNode.filePath };
+      new RegExp(`\\b${escaped}\\s*=(?!=)`).test(rest) || hasParameterBinding(rest, escaped)) return '';
+  return call[1]!;
 }
 
 /**
@@ -38053,14 +38444,19 @@ function matchSelectedStoreCall(ref: UnresolvedRef, context: ResolutionContext):
   return null;
 }
 
+/** importShadowedAt's first check: a function or method around the reference whose parameters bind the name. */
+function importParameterShadowedAt(name: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return nodesAroundLine(context, ref.filePath, ref.line).some(fn =>
+    (fn.kind === 'function' || fn.kind === 'method') && fn.startLine <= ref.line && fn.endLine >= ref.line &&
+    fn.signature && hasParameterBinding(`${fn.signature} {`, escaped));
+}
+
 /** Import resolution names the module binding; a nearer parameter or block
  * declaration can shadow that binding at this particular call site. */
 function importShadowedAt(name: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (importParameterShadowedAt(name, ref, context)) return true;
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  for (const fn of context.getNodesInFile(ref.filePath)) {
-    if ((fn.kind === 'function' || fn.kind === 'method') && fn.startLine <= ref.line && fn.endLine >= ref.line &&
-        fn.signature && hasParameterBinding(`${fn.signature} {`, escaped)) return true;
-  }
   const lines = linesOf(context.readFile(ref.filePath) ?? '');
   const before = lines.slice(0, ref.line - 1).concat(lines[ref.line - 1]?.slice(0, ref.column) ?? '').join('\n');
   const code = blankStringContents(stripCommentsForRegex(before, 'typescript'));
