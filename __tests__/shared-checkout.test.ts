@@ -315,7 +315,7 @@ test.runIf(process.platform === 'linux')('shared sync publishes an unrelated edi
   }
 }, 85_000);
 
-test.runIf(process.platform === 'linux')('shared init replays resolver inputs outside the base keyed; a sync refuses an installed package', () => {
+test.runIf(process.platform === 'linux')('shared init replays resolver inputs outside the base keyed; a sync publishes an installed package keyed, and a damaged base refuses and stores its refusal', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-inputs-'));
   try {
     const source = path.join(tmp, 'source');
@@ -408,24 +408,93 @@ test.runIf(process.platform === 'linux')('shared init replays resolver inputs ou
         } finally { oracle.close(); }
       } finally { published.connection?.close(); }
     }
+    // Each sync below writes the record of its route and work (CODEGRAPH_SYNC_RECORD).
+    const records = path.join(tmp, 'records');
+    fs.mkdirSync(records);
+    const syncRecorded = (checkout: string, label: string, extra: NodeJS.ProcessEnv = {}) => {
+      const file = path.join(records, `${label}.json`);
+      const synced = runWithEnv(checkout, ['sync'], { ...extra, CODEGRAPH_SYNC_RECORD: file });
+      const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+      return { status: synced.status, output: synced.stdout + synced.stderr, record: text ? JSON.parse(text) : undefined };
+    };
+    const publishedFacts = (checkout: string) => {
+      const index = openSharedIndex({ root: checkout, repoDir: path.join(store, repo), store,
+        repository: { repo, defaultBranch: 'main', sourceClone: source } }, 'verify');
+      try {
+        expect(index.status, checkout).toMatchObject({ mode: 'shared', state: 'ready' });
+        return callerFacts(index.connection!.getDb());
+      } finally { index.connection?.close(); }
+    };
+    // An installed package is a resolver input the base did not read: a sync replays caller.ts's import
+    // keyed (D5 resolver inputs) and publishes. caller.ts's facts then equal a fresh index of the same
+    // checkout, and differ from the base's. With nothing changed since, the next sync replays nothing.
+    const installing = path.join(tmp, 'installing');
+    git('worktree', 'add', '--detach', installing, 'HEAD');
+    const installingInit = run(installing, 'init', '--yes');
+    expect(installingInit.status, installingInit.stdout + installingInit.stderr).toBe(0);
+    const baseFacts = publishedFacts(installing);
+    const tokenlib = path.join(installing, 'node_modules', 'tokenlib');
+    fs.mkdirSync(tokenlib, { recursive: true });
+    fs.writeFileSync(path.join(tokenlib, 'package.json'), '{"name":"tokenlib"}\n');
+    const keyed = syncRecorded(installing, 'installed');
+    expect(keyed.status, keyed.output).toBe(0);
+    expect.soft(keyed.record, keyed.output).toMatchObject({ route: 'keyed', reason: null, complete: true });
+    const keyedFacts = publishedFacts(installing);
+    const unchanged = syncRecorded(installing, 'unchanged');
+    expect(unchanged.status, unchanged.output).toBe(0);
+    expect.soft(unchanged.record, unchanged.output).toMatchObject({ route: 'unchanged', reason: null, complete: true,
+      counters: { replayRuns: 0, exactAttempts: 0, resolveOneCalls: 0, exactReplays: 0 } });
+    const installedFresh = runWithEnv(installing, ['init', '--yes', '--local-only'],
+      { XDG_CONFIG_HOME: path.join(tmp, 'fresh-config'), CODEGRAPH_SHARED_DIR: '' });
+    expect(installedFresh.status, installedFresh.stdout + installedFresh.stderr).toBe(0);
+    const { db: installedOracle } = createDatabase(path.join(installing, '.codegraph', 'codegraph.db'), { readOnly: true });
+    try {
+      const freshFacts = callerFacts(installedOracle);
+      expect.soft(freshFacts, 'the installed package changes caller.ts in a fresh index').not.toEqual(baseFacts);
+      expect.soft(keyedFacts, 'caller.ts after the keyed sync against a fresh index').toEqual(freshFacts);
+    } finally { installedOracle.close(); }
+    // A base that lacks a table its keyed stage reads cannot be rebuilt from (ruling 136 §5,
+    // IncompatibleOrDamaged; the fault of shared-d1-routes.test.ts `rebuild: a base table is missing`).
+    // A sync that replays from it needs a rebase: it stores that refusal and publishes nothing, and it
+    // refuses again while the base stays damaged. The base's own bytes put back let the checkout recover.
     const accepted = run(unrelated, 'init', '--yes');
     expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
-    const installed = path.join(unrelated, 'node_modules', 'tokenlib');
-    fs.mkdirSync(installed);
-    fs.writeFileSync(path.join(installed, 'package.json'), '{"name":"tokenlib"}\n');
     const indexDir = path.join(unrelated, '.codegraph');
     const overlayName = fs.readdirSync(indexDir).find(name => /^overlay-.*\.db$/.test(name));
     expect(overlayName).toBeDefined();
     const overlay = path.join(indexDir, overlayName!);
-    const reason = 'needs-rebase: input derived caller.ts';
+    const generation = fs.readFileSync(path.join(store, repo, 'newest'), 'utf8').trim();
+    const base = path.join(store, repo, 'bases', generation, 'codegraph.db');
+    const baseBytes = fs.readFileSync(base);
+    const writeBase = (write: () => void) => {
+      const mode = fs.statSync(base).mode;
+      fs.chmodSync(base, mode | 0o200);
+      try { write(); } finally { fs.chmodSync(base, mode); }
+    };
+    const damageBase = () => writeBase(() => {
+      const { db } = createDatabase(base);
+      try {
+        db.exec('DROP TABLE resolution_dependency_files');
+        db.pragma('journal_mode = DELETE');
+      } finally { db.close(); }
+    });
+    const repairBase = () => writeBase(() => fs.writeFileSync(base, baseBytes));
+    // A source edit, so that the sync replays and its keyed stage reads the base; reverting it returns
+    // the checkout to the base.
+    const edit = (name: string) => fs.appendFileSync(path.join(unrelated, 'caller.ts'), `\nexport function ${name}() { return 1; }\n`);
+    const revert = () => git('-C', unrelated, 'checkout', '--', 'caller.ts');
+    damageBase();
+    edit('firstEdit');
+    const reason = 'needs-rebase: The base cannot be rebuilt from (incompatible-base-schema): no such table: base.resolution_dependency_files';
     const { db: reader } = createDatabase(overlay, { readOnly: true });
     try {
       reader.exec('BEGIN');
       expect(reader.prepare('SELECT value FROM project_metadata WHERE key = ?').get('shared_differences')).toMatchObject({ value: '0' });
       // Keep the real SQLite read transaction open until sync hits its write deadline.
-      const locked = run(unrelated, 'sync');
+      const locked = syncRecorded(unrelated, 'locked');
       expect.soft(locked.status).toBe(1);
-      expect.soft(locked.stdout + locked.stderr).toContain(reason);
+      expect.soft(locked.output).toContain(reason);
+      expect.soft(locked.record, locked.output).toMatchObject({ route: 'rebuild:incompatible-base-schema' });
       const readWhileLocked = run(unrelated, 'query', 'parseToken', '--json');
       expect(readWhileLocked.status, readWhileLocked.stdout + readWhileLocked.stderr).toBe(1);
       expect(readWhileLocked.stdout + readWhileLocked.stderr).toContain(reason);
@@ -433,7 +502,7 @@ test.runIf(process.platform === 'linux')('shared init replays resolver inputs ou
     } finally { reader.close(); }
     const marker = `${overlay}.refusal`;
     expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toEqual({
-      generation: fs.readFileSync(path.join(store, repo, 'newest'), 'utf8').trim(),
+      generation,
       head: git('-C', unrelated, 'rev-parse', 'HEAD').trim(),
       reason: reason.slice('needs-rebase: '.length),
     });
@@ -449,7 +518,8 @@ test.runIf(process.platform === 'linux')('shared init replays resolver inputs ou
     const state = run(unrelated, 'status', '--json');
     expect(JSON.parse(state.stdout)).toMatchObject({ initialized: false, state: 'needs-rebase', differences: null });
     expect(JSON.parse(state.stdout).refusal).toBe(reason.slice('needs-rebase: '.length));
-    fs.rmSync(installed, { recursive: true });
+    repairBase();
+    revert();
     setMetadata(overlay, 'shared_differences', 'invalid');
     const invalid = run(unrelated, 'sync');
     expect.soft(invalid.status, invalid.stdout + invalid.stderr).toBe(1);
@@ -457,11 +527,12 @@ test.runIf(process.platform === 'linux')('shared init replays resolver inputs ou
     const stillRefused = run(unrelated, 'status', '--json');
     expect.soft(JSON.parse(stillRefused.stdout)).toMatchObject({ state: 'needs-rebase' });
     setMetadata(overlay, 'shared_differences', '0');
-    const recovered = run(unrelated, 'sync');
-    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+    const recovered = syncRecorded(unrelated, 'recovered');
+    expect(recovered.status, recovered.output).toBe(0);
+    expect(recovered.record, recovered.output).toMatchObject({ route: 'unchanged', reason: null });
     expect(fs.existsSync(marker)).toBe(false);
-    fs.mkdirSync(installed);
-    fs.writeFileSync(path.join(installed, 'package.json'), '{"name":"tokenlib"}\n');
+    damageBase();
+    edit('secondEdit');
     const failRename = path.join(tmp, 'fail-marker.cjs');
     // Sync first stores its pending record through the same rename; fail only
     // the concrete refusal, so the chain still reaches the removal case.
@@ -491,6 +562,8 @@ fs.renameSync = (from, to) => {
     const refusedInit = run(unrelated, 'init', '--yes');
     expect(refusedInit.status).toBe(1);
     expect(refusedInit.stdout + refusedInit.stderr).toContain(reason);
+    repairBase();
+    revert();
     const linked = path.join(tmp, 'linked');
     git('worktree', 'add', '--detach', linked, 'HEAD');
     fs.writeFileSync(external, 'export function afterLink() { return 2; }\n');
@@ -502,7 +575,7 @@ fs.renameSync = (from, to) => {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-}, 85_000);
+}, 150_000);
 
 test.runIf(process.platform === 'linux')('base build retries a stopped build after the default branch advances', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-base-retry-'));
