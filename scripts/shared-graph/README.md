@@ -438,10 +438,16 @@ The steps of `run`, in order:
   the harness declares, timings, statuses and the case count. It is PASS only
   when each part the mode runs left a complete ledger (every stage that a
   `--fixture full` run declares, in order) and the comparison the mode makes
-  has a population: graph row parity, c-r9 verdicts, measure-first records or
-  read-timing cases. A receipt alone is UNKNOWN.
+  has a population: graph row parity, c-r9 verdicts, measure-first records,
+  read-timing cases or the cases in `cases.json`. A receipt alone is UNKNOWN.
   A result file that the mode's run does not write makes the summary UNKNOWN,
   and its name is not copied.
+  For mode `cases`, the summary has a `cases` field with the states that
+  `cases.mjs` writes, at the boundary names it declares. Its `timings` keep the
+  `*Seconds` timings, the ratio values and the case count. It never keeps a case
+  label, a reason, a commit, a file, a CLI, a repository or a path. A state or
+  boundary that `cases.mjs` does not declare, or a listed case without its
+  `case-<n>.json`, makes the summary UNKNOWN.
 - `canary-check`: every route pod's log and Cloud Logging entries, the Job and
   pod objects and their events, the session receipts and the object names
   under both prefixes, searched in raw, case, base64, hex and URL-encoded
