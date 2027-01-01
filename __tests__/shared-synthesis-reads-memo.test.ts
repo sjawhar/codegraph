@@ -19,11 +19,7 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
-const NO_FILL_READS = /^memo hit in partition P recorded none of the fill's reads: wanted \{"lookupKind":"source","lookupKey":"a\.ts","empty":false\}; reads\(P\) = \[\]$/;
-const EXPECTED_RED: ExpectedRedTable = {
-  'a memo filled outside any partition gives its reads to the partition that hits it (memo)': { pr: 'c3', reason: NO_FILL_READS },
-  'a memo filled outside any partition gives its reads to the partition that hits it (captureDependencyMemo)': { pr: 'c3', reason: NO_FILL_READS },
-};
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 

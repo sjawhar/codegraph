@@ -33,8 +33,14 @@ export class SynthesisReads {
     if (empty || !this.active.has(address)) this.active.set(address, [kind, key, empty]);
   }
 
+  /**
+   * Fill a memo entry and save the reads the fill made under (memo, key). With no
+   * partition recording reads the fill is detached: it records into a map of its
+   * own, saved for the partitions that hit the entry (replayMemo) and merged into
+   * none, as the resolver's capture does (resolution-dependencies.ts captureMemo).
+   */
   captureMemo<T>(memo: object, key: string, run: () => T): T {
-    if (!this.active) return run();
+    if (!this.enabled) return run();
     const parent = this.active;
     const reads = new Map<string, Read>();
     this.active = reads;
@@ -52,7 +58,15 @@ export class SynthesisReads {
 
   replayMemo(memo: object, key: string): void {
     const reads = this.memoReads.get(memo)?.get(key);
-    if (reads) this.merge(reads);
+    if (!reads) {
+      // No fill of this capture saved reads for the entry: it was filled through a
+      // context without captureDependencyMemo, or by another capture. Its reads have
+      // no key to record, so a hit while a partition (or a detached fill) records
+      // reads fails loudly instead of recording nothing.
+      if (!this.active) return;
+      throw new Error(`Synthesis memo entry ${JSON.stringify(key)} of ${this.pass} was hit with no saved reads while reads are recorded`);
+    }
+    this.merge(reads);
   }
 
   memo<T>(memo: Map<string, T>, key: string, run: () => T): T {
