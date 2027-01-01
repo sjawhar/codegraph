@@ -13,6 +13,7 @@ import { run } from './command.mjs';
 import { fullScenario, writeRevisionPaths } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
+import { Fixture } from './repair-fixture.mjs';
 import * as rowChecks from './rows.mjs';
 import * as harnessChecks from '../test-shared-graph.mjs';
 
@@ -742,5 +743,21 @@ test('removing node.updatedAt as the first member of a node gives the bytes prin
     const fork = print({ id: 'n1', name: 'first' });
     assert.equal(removeNodeUpdatedAt(pristine).toString(), fork.toString(), `indent ${indent}`);
     compareForkPatchedQueryJson(fork, pristine);
+  }
+});
+
+test('each class-check fixture gives its CLI children a temporary directory of its own', t => {
+  const cell = scratchDir(t, 'fixture-tmpdir-');
+  const saved = process.env.TMPDIR;
+  t.after(() => { if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved; });
+  const childTmpdir = fixture => fixture.codegraph(fixture.checkout,
+    ['-e', 'process.stdout.write(require("node:os").tmpdir())'], { cli: process.execPath }).stdout;
+  // Without TMPDIR, and with a TMPDIR that every fixture of the run would share.
+  for (const [name, tmpdir] of [['unset', undefined], ['shared', cell]]) {
+    if (tmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmpdir;
+    const fixture = new Fixture(cell, name, { 'src/a.ts': 'export const a = 1;\n' }, { cli: '/not-opened' });
+    const dir = childTmpdir(fixture);
+    assert(dir.startsWith(`${fixture.root}/`), `${name}: the CLI child's temporary directory is ${dir}`);
+    assert(existsSync(dir), `${name}: ${dir} does not exist`);
   }
 });

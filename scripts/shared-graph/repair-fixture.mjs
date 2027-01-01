@@ -21,7 +21,9 @@ export class Fixture {
     this.sharedXdg = join(this.root, 'config');
     this.freshXdg = join(this.root, 'fresh-config');
     this.home = join(this.root, 'home');
-    for (const dir of [join(this.sharedXdg, 'codegraph'), this.freshXdg, this.home]) mkdirSync(dir, { recursive: true });
+    // The CLI children's temporary files stay in the fixture, never in a shared /tmp.
+    this.tmp = join(this.root, 'tmp');
+    for (const dir of [join(this.sharedXdg, 'codegraph'), this.freshXdg, this.home, this.tmp]) mkdirSync(dir, { recursive: true });
     this.config = join(this.sharedXdg, 'codegraph', 'shared.json');
     this.run(this.root, 'git', ['init', '-q', '--initial-branch=main', this.source]);
     for (const [path, body] of Object.entries(files)) {
@@ -41,7 +43,7 @@ export class Fixture {
   env(cwd, extra = {}) {
     const fresh = cwd === this.fresh;
     return {
-      PATH: process.env.PATH, HOME: this.home, TMPDIR: process.env.TMPDIR ?? '/tmp',
+      PATH: process.env.PATH, HOME: this.home, TMPDIR: this.tmp,
       XDG_CONFIG_HOME: fresh ? this.freshXdg : this.sharedXdg,
       ...(fresh ? {} : { CODEGRAPH_SHARED_CONFIG: this.config }),
       CODEGRAPH_SHARED_DIR: '', CODEGRAPH_DIR: '.codegraph', CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_DAEMON: '1',
