@@ -17,11 +17,7 @@ import * as initialReferenceOrder from '../src/shared/replay-initial-reference-o
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-const EXPECTED_RED: ExpectedRedTable = {
-  // H3: an exact replay swallows a shared planner error and publishes a graph with no flow.
-  'H3: a Ruby flow planner defect in a forced exact replay propagates (defect)':
-    { pr: 'b3', reason: /the exact replay rejects with the planner defect/ },
-};
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
