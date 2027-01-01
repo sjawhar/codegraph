@@ -21,8 +21,10 @@
  *   fingerprint, and stamps the fresh index's value; an added or removed
  *   module re-resolves its importer through probes. Each way a change moves
  *   the root set touches ('python-root-set',''), builds the whole index and
- *   stamps the new value, or takes a full-rebuild route pinned by its reason;
- *   either way at parity with the fresh stamp. A full rebuild's overlay keeps
+ *   stamps the new value, at parity with the fresh stamp: a Python config
+ *   added or deleted, a tool config added below the top, and a path an ignore
+ *   rule starts hiding included (the root discovery's config reads are proved
+ *   by that key, PYTHON_ROOT_SET_PRODUCER). A full rebuild's overlay keeps
  *   the row its stamp digests, so the next edit is staged from it. A stale
  *   row and a base without the row build the whole index. Controls: a dropped
  *   root-set key, a blind probe and a stale row used without its check each
@@ -252,25 +254,6 @@ function expectRootsRebuilt(run: StepsRun, label: string): void {
     .toBe(step!.fresh[PYTHON_ROOTS_KEY]);
 }
 
-/**
- * A step that took a full-rebuild route, pinned by the reason it gave. That
- * route resolves every reference again and computes the root set and the
- * stamp from every file, as a fresh index does, which meets "the full build,
- * with parity" (R9Lead-4). A later move to the keyed route fails here, and the
- * case then gets the keyed assertions.
- */
-function expectFullRebuild(step: StepRun, reason: string, label: string): void {
-  expect(step.routes, `${label}: routes`).toEqual([{ route: 'fallback', reason }]);
-  expect(step.synced.edges, `${label}: published edges against a fresh index`).toEqual(step.target.edges);
-  expect(step.synced.refs, `${label}: published references against a fresh index`).toEqual(step.target.refs);
-  expect(step.published[PYTHON_ROOTS_KEY], `${label}: published root fingerprint`).toBe(step.fresh[PYTHON_ROOTS_KEY]);
-  // The overlay keeps the set its stamp digests, so the next keyed sync can stage it (ruling 202).
-  if (step.published[PYTHON_ROOTS_KEY]) {
-    expect(rowDigest(step.published[ROOTS_ROW]), `${label}: the published row holds the published roots`)
-      .toBe(step.published[PYTHON_ROOTS_KEY]);
-  }
-}
-
 const provider = 'def existing_action():\n    return 1\n';
 // b1's record shape: the provider gains the function the reader calls; the root set holds.
 const providerEdit: StepsCase = {
@@ -332,12 +315,14 @@ describe.runIf(process.platform === 'linux')('a keyed Python sync and the root f
   }, 240_000);
 
   // From no Python file to one, and back: the stamp is '' without a Python
-  // file, and the key does not cover a top-level file. A language entering or
-  // leaving the tree takes the initial exact replay (c2-scans-roots-red1).
+  // file, and the key does not cover a top-level file. No reader posted the
+  // root set before the first Python file or reads it after the last, so the
+  // keyed route (ruling 136 section 5) re-resolves only the file that came or
+  // went, and computes the stamp from the tree.
   test('the first Python file stamps the fresh fingerprint', async () => {
     const run = await runSteps({ before: { 'main.ts': 'export const a = 1;\n' }, steps: [{ 'tool.py': helper }] }, metadata);
     const [step] = run.steps;
-    expectFullRebuild(step!, 'initial-exact-replay', 'first Python file');
+    expectKeyedParity(step!, 'first Python file');
     expect(run.parentMetadata[PYTHON_ROOTS_KEY], 'the parent has no Python file').toBe('');
     expect(step!.fresh[PYTHON_ROOTS_KEY], 'the fresh index has Python roots').toMatch(/^[0-9a-f]{40}$/);
     expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
@@ -346,7 +331,7 @@ describe.runIf(process.platform === 'linux')('a keyed Python sync and the root f
   test('deleting the last Python file stamps the empty fingerprint', async () => {
     const run = await runSteps({ before: { 'main.ts': 'export const a = 1;\n', 'tool.py': helper }, steps: [{ 'tool.py': null }] }, metadata);
     const [step] = run.steps;
-    expectFullRebuild(step!, 'initial-exact-replay', 'last Python file');
+    expectKeyedParity(step!, 'last Python file');
     expect(run.parentMetadata[PYTHON_ROOTS_KEY], 'the parent has Python roots').toMatch(/^[0-9a-f]{40}$/);
     expect(step!.fresh[PYTHON_ROOTS_KEY], 'the fresh index has no Python file').toBe('');
     expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe('');
@@ -380,43 +365,23 @@ const rootChanges: Record<string, StepsCase> = {
     untracked: { 'src/util.py': helper },
     steps: [{ '.gitignore': '# none\n' }],
   },
-};
-// Root changes that take a full-rebuild route, by the reason each gave in
-// c2-scans-roots-red1: a config file added to or deleted from the tree, and
-// a path an ignore rule starts hiding.
-const fallbackRootChanges: Record<string, { spec: StepsCase; reason: string }> = {
-  'a Python config added': { spec: { before: declaredLib, steps: [{ 'pyproject.toml': where('lib') }] }, reason: 'initial-exact-replay' },
-  'a Python config deleted': {
-    spec: { before: { ...declaredLib, 'pyproject.toml': where('lib') }, steps: [{ 'pyproject.toml': null }] },
-    reason: 'initial-exact-replay',
-  },
+  // A config file added to or deleted from the tree: the root discovery read it
+  // (or its absence) under PYTHON_ROOT_SET_PRODUCER, which the root-set key proves.
+  'a Python config added': { before: declaredLib, steps: [{ 'pyproject.toml': where('lib') }] },
+  'a Python config deleted': { before: { ...declaredLib, 'pyproject.toml': where('lib') }, steps: [{ 'pyproject.toml': null }] },
   'a tool config added below the top': {
-    spec: {
-      before: { 'svc/app/main.py': callsHelper('helpers'), 'svc/app/lib/util.py': helper, 'svc/shared/helpers.py': helper },
-      steps: [{ 'svc/app/pytest.ini': '[pytest]\npythonpath = ../shared\n' }],
-    },
-    reason: 'initial-exact-replay',
+    before: { 'svc/app/main.py': callsHelper('helpers'), 'svc/app/lib/util.py': helper, 'svc/shared/helpers.py': helper },
+    steps: [{ 'svc/app/pytest.ini': '[pytest]\npythonpath = ../shared\n' }],
   },
   'a path an ignore rule starts hiding': {
-    spec: {
-      before: { '.gitignore': '# none\n', 'main.py': callsHelper('util'), 'lib/x.py': helper },
-      untracked: { 'src/util.py': helper },
-      steps: [{ '.gitignore': 'src/\n' }],
-    },
-    reason: 'unproved-dependency-inputs',
+    before: { '.gitignore': '# none\n', 'main.py': callsHelper('util'), 'lib/x.py': helper },
+    untracked: { 'src/util.py': helper },
+    steps: [{ '.gitignore': 'src/\n' }],
   },
 };
-
 describe.runIf(process.platform === 'linux')('a change that moves the Python root set', () => {
   test.each(Object.keys(rootChanges))('%s: touches the root set, builds the whole index, matches a fresh index', async name => {
     expectRootsRebuilt(await runOnce(rootChanges[name]!), name);
-  }, 240_000);
-
-  test.each(Object.keys(fallbackRootChanges))('%s: a full rebuild, at parity, with the fresh stamp', async name => {
-    const { spec, reason } = fallbackRootChanges[name]!;
-    const run = await runOnce(spec);
-    expect(run.parentMetadata[PYTHON_ROOTS_KEY], `${name}: the change moves the root set`).not.toBe(run.steps[0]!.fresh[PYTHON_ROOTS_KEY]);
-    expectFullRebuild(run.steps[0]!, reason, name);
   }, 240_000);
 
   // M2's reuse rests on the selection's key; without it the stamp is stale.
