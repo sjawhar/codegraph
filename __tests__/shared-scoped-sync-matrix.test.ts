@@ -626,6 +626,14 @@ function cliCompareStep(name: string, fixture: Fixture, oracle: Oracle, support:
  * The route and work assertions of the 02:47Z driver's `incremental-completion`
  * check. `damaged` is the shape's damage when this step's predecessor carries it.
  */
+/** A step's keyed incremental completion: UNKNOWN unless the fixture exercised its shape, else `incremental`. */
+function completion(fixtureProblems: readonly string[], sample: Sample, fixture: Fixture, shape: MatrixShape,
+  cleared: boolean, damaged?: PredecessorDamage): string[] {
+  return fixtureProblems.length
+    ? [`UNKNOWN: the fixture did not exercise its shape: ${fixtureProblems.join('; ')}`]
+    : incremental(sample, fixture, shape, cleared, damaged);
+}
+
 function incremental(sample: Sample, fixture: Fixture, shape: MatrixShape, cleared: boolean, damaged?: PredecessorDamage): string[] {
   if (sample.syncError) return [`sync: the sync threw ${sample.syncError}`];
   const problems: string[] = [];
@@ -853,9 +861,8 @@ class MatrixRun {
             }));
           }
         }
-        incrementalProblems = checks.fixture.length
-          ? [`UNKNOWN: the fixture did not exercise its shape: ${checks.fixture.join('; ')}`]
-          : incremental(measured, fixture, shape, cleared, this.damagedAt === index ? shape.damage : undefined);
+        incrementalProblems = completion(checks.fixture, measured, fixture, shape, cleared,
+          this.damagedAt === index ? shape.damage : undefined);
         if (shape.damage && index >= 2 && this.damagedAt === undefined) {
           incrementalProblems.push(`UNKNOWN: no predecessor overlay held ${shape.damage.table}.${shape.damage.column} to damage by step ${STEPS[index]}`);
         }
@@ -996,4 +1003,119 @@ describe.runIf(process.platform === 'linux')('prerequisite-batch-boundary logica
     expect(parity.some(problem => problem.startsWith('parity: shared/raw-witness:')), parity.join(' | ')).toBe(true);
     expect(parity.some(problem => problem.startsWith(`parity: ${PHASES[0]} ordered-payload/unresolved_refs:`)), parity.join(' | ')).toBe(true);
   }, STEP_TIMEOUT);
+});
+
+/**
+ * Planted samples for the keyed incremental completion cell (inventory #33). The cell ports the assertions of the
+ * 02:47Z driver's `incremental` (`fixture-red.mjs:382-413`): sync error (383), the fixture's witnesses (387),
+ * generation (392), a restore runs no replay (393), the unindexed manifest edit's parse, attempts, evaluator, forced
+ * and raw-visit checks (395-399), a replay receipt (402), one replay (405), route keyed (406), not forced and no donor
+ * bytes (410), positive work (413); and this matrix's own damaged-predecessor route and zero-work UNKNOWN and counter
+ * defect. Most never failed in a matrix run, so each gets a sample that breaks it alone: the cell must report exactly
+ * one problem, of its category and carrying the planted value, while each clean sample reports none.
+ */
+describe('keyed incremental completion: planted samples', () => {
+  const fixture = { generation: 'generation-planted' } as Fixture;
+  const keyedShape = shapes.find(candidate => candidate.id === 'reference-insertion')!;
+  const manifestShape = shapes.find(candidate => candidate.noGraphInput)!;
+  const damage: PredecessorDamage = { table: 'planted_table', column: 'planted_column', route: 'fallback', reason: /^planted-damage$/ };
+  const keyedRun = (): ReplayRun => ({ forcedByProduct: false, basePredecessor: false, existingOverlay: true,
+    dependency: { route: 'keyed', producerVisits: 2, exactAttempts: 1, donorBytes: 0 }, rawReferencesVisited: 3,
+    referenceWrites: { inserted: 1, deleted: 1 }, tablesWritten: 4 });
+  const idleRun = (): ReplayRun => ({ ...keyedRun(), dependency: { route: 'keyed', producerVisits: 0, exactAttempts: 0, donorBytes: 0 },
+    referenceWrites: { inserted: 0, deleted: 0 }, tablesWritten: 0 });
+  const digest = (rows: number): GraphDigest => ({ digest: `digest-${rows}`, rows: { nodes: rows } });
+  const keyedSample = (): Sample => ({ runs: [keyedRun()], attempts: 1, derived: 0, generation: fixture.generation, parse: ['calls.py'] });
+
+  interface Planted {
+    sample: () => Sample;
+    shape?: MatrixShape;
+    cleared?: boolean;
+    damaged?: PredecessorDamage;
+    fixtureProblems?: string[];
+  }
+  const cell = ({ sample, shape = keyedShape, cleared = false, damaged, fixtureProblems = [] }: Planted) =>
+    completion(fixtureProblems, sample(), fixture, shape, cleared, damaged);
+
+  const CLEAN: Record<string, Planted> = {
+    'keyed edit': { sample: keyedSample },
+    'counted work, unchanged digest': {
+      sample: () => ({ ...keyedSample(), overlay: { dataVersion: { before: 1, after: 2 }, before: digest(1), after: digest(1), changed: false } }),
+    },
+    'restore to the base': { sample: () => ({ ...keyedSample(), runs: [], parse: [], attempts: 0 }), cleared: true },
+    'unindexed manifest edit': { sample: () => ({ ...keyedSample(), runs: [], parse: [], attempts: 0 }), shape: manifestShape },
+    'damaged predecessor rebuild': {
+      sample: () => ({ ...keyedSample(), runs: [{ ...keyedRun(), dependency: { route: 'fallback', reason: 'planted-damage' } }] }),
+      damaged: damage,
+    },
+  };
+  // Each plant breaks one assertion; `problem` names its category and the planted value it must carry.
+  const PLANTED: Record<string, Planted & { problem: RegExp }> = {
+    'sync error': { sample: () => ({ ...keyedSample(), syncError: 'planted-sync-error' }), problem: /^sync: .*planted-sync-error/ },
+    'fixture witnesses': { sample: keyedSample, fixtureProblems: ['fixture: planted-witness'], problem: /^UNKNOWN: the fixture .*planted-witness/ },
+    'published generation': { sample: () => ({ ...keyedSample(), generation: 'generation-other' }), problem: /^sync: .*generation-other/ },
+    'full restore replayed': { sample: () => ({ ...keyedSample(), runs: [keyedRun(), keyedRun()] }), cleared: true, problem: /^route: .*restore.* 2 / },
+    'damaged route': { sample: keyedSample, damaged: damage, problem: /^route: the damaged predecessor took keyed/ },
+    'manifest parse': {
+      sample: () => ({ ...keyedSample(), runs: [], attempts: 0, parse: ['a.py', 'b.py', 'c.py'] }), shape: manifestShape,
+      problem: /^work: .*parsed 3 /,
+    },
+    'manifest attempts': {
+      sample: () => ({ ...keyedSample(), runs: [], parse: [], attempts: 7 }), shape: manifestShape, problem: /^work: .*attempted 7 /,
+    },
+    'manifest evaluator': {
+      sample: () => ({ ...keyedSample(), runs: [], parse: [], attempts: 0, derived: 5 }), shape: manifestShape,
+      problem: /^work: .*evaluator 5 /,
+    },
+    'manifest forced': {
+      sample: () => ({ ...keyedSample(), parse: [], attempts: 0, runs: [{ ...keyedRun(), forcedByProduct: true, rawReferencesVisited: 0 }] }),
+      shape: manifestShape, problem: /^route: .*forced exact replay/,
+    },
+    'manifest raw visit': {
+      sample: () => ({ ...keyedSample(), parse: [], attempts: 0, runs: [{ ...keyedRun(), rawReferencesVisited: 11 }] }),
+      shape: manifestShape, problem: /^work: .*visited 11 raw/,
+    },
+    'no replay receipt': { sample: () => ({ ...keyedSample(), runs: [] }), problem: /^route: no replay receipt/ },
+    'two replays': {
+      sample: () => ({ ...keyedSample(), runs: [{ ...keyedRun(), error: 'planted-first-replay' }, keyedRun()] }),
+      problem: /^route: 2 replay attempts: .*planted-first-replay/,
+    },
+    'null route': { sample: () => ({ ...keyedSample(), runs: [{ ...keyedRun(), dependency: null }] }), problem: /^route: null/ },
+    'fallback route': {
+      sample: () => ({ ...keyedSample(), runs: [{ ...keyedRun(), dependency: { route: 'fallback', reason: 'planted-exit' } }] }),
+      problem: /^route: fallback \(planted-exit\)/,
+    },
+    'forced exact replay': { sample: () => ({ ...keyedSample(), runs: [{ ...keyedRun(), forcedByProduct: true }] }), problem: /^route: .*forced exact replay/ },
+    'donor copy': {
+      sample: () => ({ ...keyedSample(), runs: [{ ...keyedRun(), dependency: { route: 'keyed', producerVisits: 2, donorBytes: 4096 } }] }),
+      problem: /^work: donor copy of 4096 /,
+    },
+    'zero work, digest unreadable': {
+      sample: () => ({ ...keyedSample(), runs: [idleRun()], overlay: { unknown: 'planted-unreadable' } }),
+      problem: /^UNKNOWN: work: .*planted-unreadable/,
+    },
+    'zero work, digest changed': {
+      sample: () => ({ ...keyedSample(), runs: [idleRun()],
+        overlay: { dataVersion: { before: 1, after: 2 }, before: digest(1), after: digest(9), changed: true } }),
+      problem: /^work: counter defect: .*"rows":\[\{"nodes":1\},\{"nodes":9\}\]/,
+    },
+    'zero work, digest unchanged': {
+      sample: () => ({ ...keyedSample(), runs: [idleRun()],
+        overlay: { dataVersion: { before: 1, after: 1 }, before: digest(1), after: digest(1), changed: false } }),
+      problem: /^work: S-i: /,
+    },
+  };
+
+  for (const [name, planted] of Object.entries(CLEAN)) {
+    test(`incremental planted clean: ${name}`, () => {
+      const problems = cell(planted);
+      expect(problems, `${name}: ${problems.join(' | ')}`).toEqual([]);
+    });
+  }
+  for (const [name, planted] of Object.entries(PLANTED)) {
+    test(`incremental planted: ${name}`, () => {
+      const problems = cell(planted);
+      expect(problems, `${name}: ${problems.join(' | ')}`).toEqual([expect.stringMatching(planted.problem)]);
+    });
+  }
 });
