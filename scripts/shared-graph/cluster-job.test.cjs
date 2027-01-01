@@ -368,3 +368,70 @@ exec /bin/cp "$TRACER_FIXTURE" "$4"
   assert.equal(installed.status, 0, installed.stderr);
   assert.match(installed.stdout, /strace -- version 6\.13/);
 });
+
+// The observation archive takes the harness's observation files, not the private
+// scratch the run keeps beside them ("Private scratch retained at ..."): the
+// target's checkout, its source clone, the stores with their bases and manifests.
+// For Agent Infrastructure that scratch is plaintext private source (rulings 102, 145).
+// Each observation name below is one that a harness writer puts in the run's scratch:
+const observations = [
+  'run.log', // cluster-job.cjs tees the harness output here
+  'codegraph-shared-x/shared.parse', // run.mjs index(): `${label}.parse` parser trace
+  'codegraph-shared-x/sealed-thirty.parse', // acceptance.mjs checkInitWithSealedBase, through index()
+  'codegraph-shared-x/c-r2-stages.json', // stages.mjs stageLedger: `${part}-stages.json`
+  'codegraph-shared-x/parity-differences.json', // run.mjs
+  'codegraph-shared-x/unchanged-control.json', // acceptance.mjs parse control result
+  'codegraph-shared-x/unchanged-control.stderr', // acceptance.mjs
+  'codegraph-shared-x/stock-diagnostic.stdout', // run.mjs stock A->B sync
+  'codegraph-shared-x/seal-base-build.stderr', // run.mjs buildBase captureTrace
+  'codegraph-shared-x/shared-newest.phases.jsonl', // performance.mjs `${label}.phases.jsonl`
+  'codegraph-shared-x/shared-newest.io', // performance.mjs `${label}.io`
+  'codegraph-shared-x/r6-timing.trials.jsonl', // test-shared-graph.mjs timeReads
+  'codegraph-shared-x/r6-timing.result.json', // test-shared-graph.mjs timeReads
+  'codegraph-shared-x/c-r3-meter/sealed-unchanged.strace', // write-meter.mjs `${label}.strace`
+  'codegraph-shared-x/c-r3-meter/sealed-unchanged.process-io.json', // write-meter.mjs receipt
+  'codegraph-shared-x/c-r3-meter/instrument.stdout', // write-meter.mjs qualification
+];
+// Repository content the same scratch holds, in the places run.mjs and the
+// fixture put it: the checkout, the source clone, a store's base and source.
+const privateFiles = [
+  'codegraph-shared-x/checkout/package.json',
+  'codegraph-shared-x/checkout/config/settings.jsonl',
+  'codegraph-shared-x/checkout/.codegraph-shared/overlay.json',
+  'codegraph-shared-x/source/tsconfig.json',
+  'codegraph-shared-x/store-newest/a/source/data.jsonl',
+  'codegraph-shared-x/store-newest/github.com/theorem-labs/agent-infra/bases/0000/manifest.json',
+  'codegraph-shared-x/public-controls/src/fixture.json',
+  'codegraph-shared-x/home-builder/.config/codegraph/shared.json',
+];
+
+for (const [target, args] of [['agent-infra', route], ['legion', []]]) {
+  test(`the ${target} observation archive keeps observations and no private scratch`, t => {
+    const work = mkdtempSync(join(tmpdir(), 'codegraph-observations-'));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    mkdirSync(join(work, 'codegraph-linux-x64'));
+    writeFileSync(join(work, 'codegraph-linux-x64', 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    for (const file of [...observations, ...privateFiles]) {
+      mkdirSync(join(work, 'results', file, '..'), { recursive: true });
+      writeFileSync(join(work, 'results', file), `${file}\n`);
+    }
+    const build = manifest(target, 'performance', args, repository).containers[0];
+    const script = build.args[0];
+    const harness = script.indexOf('\nstatus=0\n');
+    assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
+    const command = script.slice(0, script.indexOf('\n') + 1)
+      + script.slice(harness + 1).replaceAll('/scratch/results', './results');
+    const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
+      cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8').trim().split('\n').length, 1, 'one observation archive');
+    const members = readFileSync(join(work, 'archive-members'), 'utf8').split('\n').filter(Boolean)
+      .map(member => member.replace(/^\.\/results\//, ''));
+    const leaked = privateFiles.filter(file => members.includes(file));
+    assert.deepEqual(leaked, [], `private scratch in the observation archive: ${leaked.join(', ')}`);
+    const lost = observations.filter(file => file !== 'run.log' && !members.includes(file));
+    assert.deepEqual(lost, [], `observation files missing from the archive: ${lost.join(', ')}`);
+  });
+}
