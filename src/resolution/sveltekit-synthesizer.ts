@@ -39,9 +39,9 @@ import type { Edge, Node } from '../types';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { isTestPath } from '../search/query-utils';
-import { HOLE, readStringAt, routesForFile, toHref } from './frameworks/expo-router';
+import { appRootFor, HOLE, readStringAt, routesForFile, toHref } from './frameworks/expo-router';
 import { destinationsForHref } from './frameworks/nextjs';
-import { svelteKitTable } from './frameworks/sveltekit-router';
+import { svelteKitTable, type SvelteKitTable } from './frameworks/sveltekit-router';
 import { enclosingFn, makeLineAt } from './synth-utils';
 
 const MARKUP_FILE = /\.svelte$/;
@@ -144,10 +144,37 @@ export async function svelteKitPageComponentEdges(ctx: ResolutionContext, onYiel
   if (table.byRoot.size === 0) return [];
   const edges: Edge[] = [];
   let scanned = 0;
-  const pages = new Set<Node>();
-  for (const routes of table.byRoot.values()) for (const page of routes.exact.values()) pages.add(page);
-  for (const page of pages) {
+  for (const file of svelteKitPageDomain(table)) {
     if ((++scanned & 31) === 0) await onYield();
+    for (const edge of svelteKitPageFileEdges(file, table, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `+page.svelte` files the route table serves, in the table's order: the
+ * domain of svelteKitPageEdges. The table (`svelteKitTable`, from every route
+ * node) is the pass's domain read; the partitioner (INFRA-6812 R9, D6, PR c4)
+ * keeps one partition per page file.
+ */
+export function svelteKitPageDomain(table: SvelteKitTable): string[] {
+  const files = new Set<string>();
+  for (const routes of table.byRoot.values()) for (const page of routes.exact.values()) files.add(page.filePath);
+  return [...files];
+}
+
+/**
+ * svelteKitPageEdges for one page file: each route the table holds for it →
+ * the component in the same file. A page's table is its own app root's, so
+ * only that root is read, and each route edge starts at a route of this file.
+ */
+export function svelteKitPageFileEdges(file: string, table: SvelteKitTable, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const routes = table.byRoot.get(appRootFor(file));
+  if (!routes) return edges;
+  const pages = new Set<Node>();
+  for (const page of routes.exact.values()) if (page.filePath === file) pages.add(page);
+  for (const page of pages) {
     const component = ctx.getNodesInFile(page.filePath).find((n) => n.kind === 'component');
     if (!component) continue;
     edges.push({
