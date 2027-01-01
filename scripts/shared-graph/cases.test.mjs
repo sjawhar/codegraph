@@ -55,7 +55,7 @@ const git = (cwd, ...args) => {
 // call that never resolves (unresolved_refs after linking) and an object literal
 // whose members are indexed by name (object_members_fts), as in the public
 // fixture of test-shared-graph.mjs.
-function fixture(root, { cycle = false } = {}) {
+function fixture(root, { cycle = false, namesakes = 0, namesakeConstants = 0 } = {}) {
   const repo = join(root, 'fixture');
   mkdirSync(join(repo, 'src'), { recursive: true });
   git(root, 'init', '--quiet', '--initial-branch', 'main', repo);
@@ -84,6 +84,9 @@ function fixture(root, { cycle = false } = {}) {
       `export function third${i}(value: number) { return value - ${i}; }`,
     ]);
   }
+  // Files listed before src/core.ts, each with a function, or a constant, of the name of its first function, `leaf`.
+  for (let i = 0; i < namesakes; i++) write(`src/aaa-leaf-${i}.ts`, ['export function leaf() { return 1; }']);
+  for (let i = 0; i < namesakeConstants; i++) write(`src/aab-leaf-${i}.ts`, [`export const leaf = ${i};`]);
   if (cycle) {
     // Two modules that import each other: a circular import the merge does not touch.
     write('src/ring-a.ts', ['import { ringB } from "./ring-b";', 'export function ringA(): number { return ringB() + 1; }']);
@@ -380,6 +383,99 @@ fi`);
     assert.equal(saved(query, side, 'status'), '0');
   }
   assert(record.reasons.some(reason => reason.startsWith('cli: UNKNOWN')), describe(run));
+});
+
+// Review 4 finding D2: the case reads the first function of the changed file, `leaf` of src/core.ts, and 60 files
+// listed before it each hold a function `leaf`, and 30 more a constant `leaf`; the CLI ranks each of them above the
+// selected node (their file names hold the name). The CLI's JSON query at its default limit lists 10 of them and
+// leaves the selected node out. The query the cli boundary compares must answer with the selected node, the same
+// command on both arms, so that identical bytes on both arms are parity.
+test('control 8: a JSON query for a name 60 other functions share answers with the selected node, and the cli boundary compares it', t => {
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root, { namesakes: 60, namesakeConstants: 30 });
+  const run = runCases(root, { ...clis, stockCli: null }, caseList(root, [{ label: 'crowded-name', base: fx.base, merge: fx.merge }]), fx.repo);
+  const { record } = run;
+  assert(record, describe(run));
+  for (const name of boundaries) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
+  const streams = join(run.retained, 'case-1', 'cli');
+  const saved = (i, side, stream) => readFileSync(join(streams, `${i}-${side}.${stream}`), 'utf8');
+  const commands = readdirSync(streams).map(file => /^([0-9]+)-fresh\.argv$/.exec(file)?.[1]).filter(Boolean).map(Number)
+    .map(i => [i, JSON.parse(saved(i, 'fresh', 'argv'))]);
+  assert.equal(commands.length, 13, describe(run));
+  const [query, args] = commands.find(([, argv]) => argv[0] === 'query' && argv.includes('--json')) ?? [];
+  assert.notEqual(query, undefined, `the cli streams lack a JSON query\n${describe(run)}`);
+  assert.equal(args[1], 'leaf');
+  assert.deepEqual(commands.find(([, argv]) => argv[0] === 'node' && argv[1] === 'leaf')?.[1], ['node', 'leaf', '--file', 'src/core.ts']);
+  // The fresh answer holds the selected node (src/core.ts line 1) among all 61 functions named leaf.
+  assert.equal(saved(query, 'fresh', 'status'), '0');
+  const answer = JSON.parse(saved(query, 'fresh', 'stdout')).map(({ node }) => node);
+  assert(answer.some(node => node.name === 'leaf' && node.kind === 'function' && node.filePath === 'src/core.ts' && node.startLine === 1),
+    `the fresh JSON query lacks leaf of src/core.ts\n${describe(run)}`);
+  assert.equal(answer.filter(node => node.name === 'leaf').length, 61);
+  for (const [i] of commands) {
+    for (const stream of ['stdout', 'stderr', 'status']) assert.equal(saved(i, 'fresh', stream), saved(i, 'shared', stream), `command ${i} ${stream}`);
+  }
+  // Controls, on the same fresh index: the CLI's default JSON query for the name lists 10 matches without the selected
+  // node, and so does the query at the case's limit without its kind, which the constants crowd.
+  const fresh = args => spawnSync(clis.cli, args, { cwd: join(run.retained, 'case-1', 'checkout'), encoding: 'utf8',
+    env: { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: root, CODEGRAPH_DIR: '.codegraph-fresh', CODEGRAPH_NO_DAEMON: '1',
+      CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' } });
+  const limit = args[args.indexOf('--limit') + 1];
+  for (const [what, argv, count] of [['the default query', ['query', 'leaf', '--json'], '10'],
+    ['the query without its kind', ['query', 'leaf', '--json', '--limit', limit], limit]]) {
+    const result = fresh(argv);
+    assert.equal(result.status, 0, result.stderr);
+    const nodes = JSON.parse(result.stdout).map(({ node }) => node);
+    assert.equal(String(nodes.length), count, what);
+    assert(!nodes.some(node => node.filePath === 'src/core.ts'), `${what} lists the selected node: the fixture is not crowded`);
+    assert(result.stderr.includes(`truncated at ${count}`), what);
+  }
+});
+
+// Review 4 finding A, runCase: the wrapper makes the sixth plain shared sync, the red control's delayed one (after
+// the five timed pairs), exit 1. That control measured nothing, so its judged state is UNKNOWN with no pair, it
+// rejects nothing, and the ratio is UNKNOWN. The route summary of the same record agrees with it and is not PASS.
+test('control 9: a red control whose delayed shared sync exited 1 judges no pair: UNKNOWN, never PASS, in the record and the summary', async t => {
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root);
+  const count = join(root, 'plain-shared-syncs');
+  const cli = wrapper(root, 'failed-control', clis.cli, `if [ "$1" = sync ] && [ "$CODEGRAPH_DIR" = .codegraph-shared ] && [ -z "$CODEGRAPH_TRACE_REPLAY_WORK" ] && [ -z "$CODEGRAPH_SHARED_PHASE_SNAPSHOTS" ]; then
+  n=$(( $(cat ${JSON.stringify(count)} 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > ${JSON.stringify(count)}
+  if [ "$n" = 6 ]; then echo "error: planted failure of the sixth plain shared sync" >&2; exit 1; fi
+fi`);
+  const run = runCases(root, { ...clis, cli }, caseList(root, [{ label: 'failed-control', base: fx.base, merge: fx.merge }]), fx.repo);
+  const { record, summary: list } = run;
+  assert(record && list, describe(run));
+  // Control: the five timed pairs were measured, and the control's delayed shared sync is the one that exited 1.
+  assert.equal(record.timing.state, 'MEASURED', describe(run));
+  assert(record.timing.samples.every(({ arms }) => arms.shared.exit === 0 && arms.stock.exit === 0), describe(run));
+  const control = record.timingControl;
+  assert(control, describe(run));
+  assert.deepEqual(control.exits, { stock: 0, shared: 1 }, describe(run));
+  assert(control.sharedSeconds >= control.delay, describe(run));
+  assert.deepEqual(control.judged, { state: 'UNKNOWN', pair: null }, describe(run));
+  assert.equal(control.rejected, false);
+  assert.deepEqual(control.signals, { stock: null, shared: null }, describe(run));
+  assert.equal(record.ratio.state, 'UNKNOWN', describe(run));
+  assert.equal(list.cases[0].ratio.state, 'UNKNOWN');
+  // The route summary of the two result files the Job archive takes.
+  const results = join(root, 'route-results');
+  mkdirSync(results);
+  writeFileSync(join(results, 'receipt.json'), JSON.stringify({ route: 't2b-private-route-v1', run: 'failed-control', mode: 'cases',
+    harnessExit: run.status, failedStep: null }));
+  const scratchName = run.retained.slice(root.length + 1);
+  const tar = spawnSync('tar', ['-czf', join(results, 'observations.tgz'), '-C', root, `${scratchName}/cases.json`, `${scratchName}/case-1.json`],
+    { encoding: 'utf8' });
+  assert.equal(tar.status, 0, tar.stderr);
+  const { buildSummary } = createRequire(import.meta.url)('./route-canary.cjs');
+  const summary = await buildSummary({ mode: 'cases', results });
+  assert.notEqual(summary.status, 'PASS');
+  assert.deepEqual(summary.reasons, [], JSON.stringify(summary));
+  assert.equal(summary.cases['case-1.timingControl.judged.state'], 'UNKNOWN');
+  assert.equal(summary.cases['case-1.ratio.state'], 'UNKNOWN');
 });
 
 test('control 2: an empty case list is UNKNOWN, never PASS', t => {
@@ -902,5 +998,84 @@ test('a JSON query counts only when its answer holds the node the case selected,
       .map(([what]) => `${what}: an answer`),
   ];
   if (typeof cliUnanswered(query, result(JSON.stringify([node({})]))) !== 'string') problems.push('no selected node: an answer');
+  assert.deepEqual(problems, []);
+});
+
+// Review 4 finding A: the timer (peak-rss.py) records how a sync ended as an exit status or as the signal that ended
+// it, never both. A timed sync, or a red control sync, that states a signal measured nothing, beside exit 0 or not,
+// and one that states neither an exit nor a signal measured nothing. Each input of the rule: the shared and stock
+// arm of a timed pair (judgeTiming), and the stock and delayed shared sync of the red control (judgeTimingControl).
+test('a timed or red control sync that states a terminating signal measured nothing, even beside exit 0, and neither is no measurement', async () => {
+  const { judgeTiming, judgeTimingControl } = await cases();
+  const timed = () => [12, 13, 14, 11, 14.5].map((seconds, i) => ({ trial: i + 1, checked: true,
+    arms: { shared: { seconds, exit: 0, signal: null }, stock: { seconds: 10, exit: 0, signal: null } } }));
+  const runs = () => ({ stock: { seconds: 8, status: 0, signal: null }, shared: { seconds: 13, status: 0, signal: null } });
+  // Controls: the pairs as runCase writes them are measured, and the control over its two finished syncs rejects.
+  assert.equal(judgeTiming(timed(), true).ratio.state, 'PASS');
+  const clean = judgeTimingControl(timed(), runs().stock, runs().shared);
+  assert.deepEqual([clean.judged, clean.rejected], [{ state: 'FAIL', pair: { trial: 1, value: 1.625 } }, true]);
+  const ends = [
+    ['SIGKILL beside exit 0', { exit: 0, signal: 'SIGKILL' }],
+    ['SIGTERM beside exit 0', { exit: 0, signal: 'SIGTERM' }],
+    ['an empty signal name beside exit 0', { exit: 0, signal: '' }],
+    ['signal number 9 beside exit 0', { exit: 0, signal: 9 }],
+    ['SIGKILL and no exit', { exit: null, signal: 'SIGKILL' }],
+    ['neither an exit nor a signal', { exit: null, signal: null }],
+  ];
+  const problems = [];
+  if (JSON.stringify(clean.signals) !== JSON.stringify({ stock: null, shared: null })) problems.push(`the record keeps signals ${JSON.stringify(clean.signals)}`);
+  for (const [end, { exit, signal }] of ends) {
+    for (const arm of ['shared', 'stock']) {
+      const samples = timed();
+      Object.assign(samples[2].arms[arm], { exit, signal });
+      const verdict = judgeTiming(samples, true);
+      const states = [verdict.timing.state, verdict.ratio.state, verdict.estimate.state];
+      if (!states.every(state => state === 'UNKNOWN')) problems.push(`a timed ${arm} sync, ${end}: ${states.join(' ')}`);
+      const control = runs();
+      control[arm] = { ...control[arm], status: exit, signal };
+      const judged = judgeTimingControl(timed(), control.stock, control.shared);
+      if (judged.rejected !== false || judged.judged.state !== 'UNKNOWN' || judged.judged.pair !== null) {
+        problems.push(`a red control ${arm} sync, ${end}: ${JSON.stringify(judged.judged)} rejected ${judged.rejected}`);
+      }
+      if (judged.signals?.[arm] !== signal) problems.push(`a red control ${arm} sync, ${end}: the record keeps signal ${judged.signals?.[arm]}`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+// Review 4 finding A: the red control judges pair 1 with its own stock and delayed shared syncs. Over a sync that
+// failed or measured nothing it has no verdict and no pair: judged UNKNOWN, never PASS, and it rejects nothing.
+test('the 1.5x red control over a sync that failed or measured nothing judges no pair: UNKNOWN, never PASS, and rejects nothing', async () => {
+  const { judgeTimingControl } = await cases();
+  const samples = pairs([12, 13, 14, 11, 14.5], [10, 10, 10, 10, 10]);
+  const stock = { seconds: 8, status: 0, signal: null };
+  // Controls: a delayed shared sync of 13 s that finished is FAIL on pair 1 (13 / 8 s) and rejected; one of 10 s is
+  // PASS on pair 1 (10 / 8 s) and not rejected, a verdict on two measured syncs.
+  const rejected = judgeTimingControl(samples, stock, { seconds: 13, status: 0, signal: null });
+  assert.deepEqual([rejected.judged, rejected.rejected], [{ state: 'FAIL', pair: { trial: 1, value: 1.625 } }, true]);
+  const short = judgeTimingControl(samples, stock, { seconds: 10, status: 0, signal: null });
+  assert.deepEqual([short.judged, short.rejected], [{ state: 'PASS', pair: { trial: 1, value: 1.25 } }, false]);
+  const failed = [
+    // The reviewer's: each pair 2 s shared and 3 s stock, and a delayed shared sync that exited 137 after 2 s.
+    ['a delayed shared sync that exited 137 in 2 s against stock 3 s', pairs([2, 2, 2, 2, 2], [3, 3, 3, 3, 3]),
+      { seconds: 3, status: 0 }, { seconds: 2, status: 137 }],
+    ['a delayed shared sync that exited 137 after its delay', samples, stock, { seconds: 13, status: 137, signal: null }],
+    ['a delayed shared sync that exited 1 before its delay', samples, stock, { seconds: 10, status: 1, signal: null }],
+    ['a stock sync that exited 1', samples, { ...stock, status: 1 }, { seconds: 13, status: 0, signal: null }],
+    ['a stock sync that a signal ended', samples, { seconds: 8, status: null, signal: 'SIGKILL' }, { seconds: 13, status: 0, signal: null }],
+    ['a delayed shared sync that a signal ended', samples, stock, { seconds: 13, status: null, signal: 'SIGKILL' }],
+    ['a delayed shared sync without its exit', samples, stock, { seconds: 13 }],
+    ['a delayed shared sync that took no time', samples, stock, { seconds: 0, status: 0, signal: null }],
+    ['a delayed shared time given as text', samples, stock, { seconds: '13', status: 0, signal: null }],
+    ['a stock time that is not a number', samples, { ...stock, seconds: Number.NaN }, { seconds: 13, status: 0, signal: null }],
+    ['no delayed shared sync', samples, stock, undefined],
+  ];
+  const problems = [];
+  for (const [what, pairsOf, stockRun, sharedRun] of failed) {
+    const control = judgeTimingControl(pairsOf, stockRun, sharedRun);
+    if (JSON.stringify(control.judged) !== JSON.stringify({ state: 'UNKNOWN', pair: null }) || control.rejected !== false) {
+      problems.push(`${what}: judged ${JSON.stringify(control.judged)}, rejected ${control.rejected}`);
+    }
+  }
   assert.deepEqual(problems, []);
 });

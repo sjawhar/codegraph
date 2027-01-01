@@ -681,6 +681,55 @@ const sameJson = (a, b) => {
   return a === b;
 };
 
+// What the summary publishes of a timed part of a case (CASE_PART, CASE_RATIO)
+// beside its state: a ratio's value and pairs, and each `*Seconds` number.
+const timedNumbers = part => (isRecord(part)
+  ? Object.fromEntries(Object.entries(part).filter(([key, value]) => value !== undefined
+    && (key === 'value' || key === 'pairs' || key.endsWith('Seconds'))))
+  : {});
+// The stock and delayed shared syncs of a record's 1.5x red control, as judgeTimingControl takes them.
+const controlSync = (control, arm) => ({ seconds: control?.[`${arm}Seconds`], status: control?.exits?.[arm], signal: control?.signals?.[arm] });
+// Each of `keys` that `stated` holds is the judge's.
+const heldAsJudged = (stated, own, keys) => keys.every(key => !Object.hasOwn(stated, key) || sameJson(stated[key], own[key]));
+
+// A case record's copies of what its timed syncs measured must be what the
+// harness's judges give on the record's own evidence: judgeTiming on its timed
+// pairs (with the stock arm runCase times only with a stock CLI, where a pair has
+// one) gives the timing, the ratio and the estimate, and judgeTimingControl on its
+// red control's two syncs gives the control. Of each part the record holds, the
+// summary publishes the numbers (timedNumbers), so they must be the judge's and
+// none may be missing where the judge gives one; the timing's and estimate's
+// states must be the judge's, or UNKNOWN or NOT_RUN where the judge measured
+// nothing. The control's numbers and judged state, and its judged pair, rejection
+// and delay where it states them, must be the judge's. The ratio's state is the
+// fold's (judgedRatio). A part the record does not hold publishes nothing.
+// Returns the reason a copy adds, or null.
+function timedCopiesReason(record, judges) {
+  if (!isRecord(record)) return null;
+  if (!judges) return 'case-timing-unproved';
+  const { timing, ratio, estimate, timingControl: control } = record;
+  const samples = isRecord(timing) ? timing.samples : undefined;
+  const stock = Array.isArray(samples) && samples.some(pair => isRecord(pair?.arms) && Object.hasOwn(pair.arms, 'stock'));
+  try {
+    const judged = judges.judgeTiming(samples, stock);
+    const held = [[timing, judged.timing, true], [ratio, judged.ratio, false], [estimate, judged.estimate, true]]
+      .filter(([stated]) => stated !== undefined);
+    const parts = held.every(([stated, own, withState]) => sameJson(timedNumbers(stated), timedNumbers(own)) && (!withState
+      || (own.state === 'UNKNOWN' ? ['UNKNOWN', 'NOT_RUN'].includes(stated?.state) : stated?.state === own.state)));
+    let red = true;
+    if (control !== undefined) {
+      const own = judges.judgeTimingControl(samples, controlSync(control, 'stock'), controlSync(control, 'shared'));
+      const stated = isRecord(control) ? control.judged : null;
+      red = isRecord(control) && sameJson(timedNumbers(control), timedNumbers(own)) && heldAsJudged(control, own, ['rejected', 'delay'])
+        && (stated === undefined || (isRecord(stated) && stated.state === own.judged.state
+          && sameJson(timedNumbers(stated), {}) && heldAsJudged(stated, own.judged, ['pair'])));
+    }
+    return parts && red ? null : 'case-state-disagrees';
+  } catch {
+    return 'case-timing-unproved';
+  }
+}
+
 // A case's state as cases.mjs runCase folds it: FAIL when its shared sync
 // aborted, else combine over each boundary (BOUNDARIES) and clause (CLAUSES) it
 // declares, a part NOT_RUN counting as UNKNOWN. A part that is absent or has no
@@ -688,9 +737,10 @@ const sameJson = (a, b) => {
 // evidence the harness judged it by, judged again by the harness's own judges:
 // its timed pairs by judgeTiming, MEASURED with the medians the record states,
 // and its 1.5x red control by judgeTimingControl from the stock and delayed
-// shared syncs' times and exits, rejected with the delay the record states. Else
-// it is UNKNOWN. When the pairs' verdict is not the stated one, both count. The
-// control's FAIL and the estimate stay informational.
+// shared syncs' times, exits and signals, rejected with the delay the record
+// states. Else it is UNKNOWN. When the pairs' verdict is not the stated one, both
+// count. The control's FAIL and the estimate stay informational, but every timed
+// copy the record states must be the judges' (timedCopiesReason).
 function foldCase(record, { boundaries, clauses, judges }, reasons) {
   const stateOf = (part, missing) => {
     if (isRecord(part) && typeof part.state === 'string') return part.state;
@@ -703,8 +753,7 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
     if (!judges || timing?.state !== 'MEASURED' || control?.rejected !== true || control.judged?.state !== 'FAIL') return null;
     try {
       const judged = judges.judgeTiming(timing.samples, true);
-      const red = judges.judgeTimingControl(timing.samples, { seconds: control.stockSeconds, status: control.exits?.stock },
-        { seconds: control.sharedSeconds, status: control.exits?.shared });
+      const red = judges.judgeTimingControl(timing.samples, controlSync(control, 'stock'), controlSync(control, 'shared'));
       const proved = judged.timing.state === 'MEASURED' && judged.ratio.pairs.every(({ value }) => measured(value))
         && judged.timing.sharedMedianSeconds === timing.sharedMedianSeconds
         && judged.timing.stockMedianSeconds === timing.stockMedianSeconds
@@ -714,6 +763,8 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
       return null;
     }
   };
+  const copies = timedCopiesReason(record, judges);
+  if (copies) reasons.add(copies);
   const states = boundaries.map(name => stateOf(isRecord(record?.boundaries) ? record.boundaries[name] : undefined,
     'case-boundary-missing'));
   for (const name of clauses) {
@@ -742,9 +793,10 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
 // and the overall state is combine over the lines: a stated state that differs
 // adds a reason, and both count. The summary publishes a line's copies of its
 // record's parts (LINE_COPIES: the ratio and the estimate), so each must be the
-// record's, whose ratio the fold judges: a copy that differs or is missing adds
-// the same reason, and a status it states counts too. Where the fold's ratio is
-// not the record's, the fold already adds that reason and counts its own.
+// record's, whose ratio the fold judges and whose timed copies must be the
+// judges' (timedCopiesReason): a copy that differs or is missing adds the same
+// reason, and a status it states counts too. Where the fold's ratio is not the
+// record's, the fold already adds that reason and counts its own.
 // Without the boundaries, clauses and words cases.mjs declares, nothing here is
 // evidence.
 function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, populations }) {

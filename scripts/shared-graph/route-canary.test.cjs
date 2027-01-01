@@ -1379,6 +1379,182 @@ test('a case line carries its record\'s ratio and estimate: a different or missi
   assert.deepEqual(problems, []);
 });
 
+// Review 4 finding A: peak-rss.py records how a sync ended as an exit status or as the signal that ended it, never
+// both, and runCase keeps both for each timed sync (pair.arms) and for the red control's two syncs (exits, signals).
+// A sync that states a signal measured nothing, beside exit 0 or not, and neither an exit nor a signal is no
+// measurement: the ratio is UNKNOWN. Each input: a timed pair's shared and stock arm, and the control's two syncs.
+test('a cases ratio is UNKNOWN over a timed or red control sync that states a terminating signal, even beside exit 0',
+  async (t) => {
+    const [mode, job] = await casesMode();
+    const run = harnessRun(t, job);
+    const record = run.packed['case-1.json'];
+    const unproved = combineCase(caseParts().map(part => (part[1] === 'ratio' ? 'UNKNOWN' : partOf(record, part).state)));
+    assert.notEqual(unproved, 'PASS', 'UNKNOWN: the harness passes a case whose ratio is UNKNOWN');
+    const { timing, timingControl } = record;
+    // Each sync as runCase writes one that exited 0: its signal null.
+    const samples = timing.samples.map(pair => ({ ...pair,
+      arms: Object.fromEntries(Object.entries(pair.arms).map(([name, arm]) => [name, { ...arm, signal: null }])) }));
+    const written = { ...record, timing: { ...timing, samples }, timingControl: { ...timingControl, signals: { stock: null, shared: null } } };
+    const clean = await summaryOf(t, mode, withPacked(run, 'case-1.json', written));
+    assert.equal(clean.status, 'PASS', clean.reasons);
+    const at = (arm, end) => ({ ...written, timing: { ...written.timing, samples: samples.map((pair, i) => (i === 2
+      ? { ...pair, arms: { ...pair.arms, [arm]: { ...pair.arms[arm], ...end } } } : pair)) } });
+    const control = (arm, { exit, signal }) => ({ ...written, timingControl: { ...written.timingControl,
+      exits: { ...timingControl.exits, [arm]: exit }, signals: { ...written.timingControl.signals, [arm]: signal } } });
+    const ends = [['exit 0 and SIGKILL', { exit: 0, signal: 'SIGKILL' }], ['exit 0 and SIGTERM', { exit: 0, signal: 'SIGTERM' }],
+      ['exit 0 and an empty signal name', { exit: 0, signal: '' }], ['exit 0 and signal number 9', { exit: 0, signal: 9 }],
+      ['neither an exit nor a signal', { exit: null, signal: null }]];
+    const problems = [];
+    for (const [end, change] of ends) {
+      for (const arm of ['shared', 'stock']) {
+        for (const [what, changed] of [[`a timed ${arm} sync that states ${end}`, at(arm, change)],
+          [`a red control whose ${arm === 'shared' ? 'delayed shared' : 'stock'} sync states ${end}`, control(arm, change)]]) {
+          const summary = await summaryOf(t, mode, withPacked(run, 'case-1.json', changed));
+          if (summary.status !== unproved || !summary.reasons.includes('case-timing-unproved')) {
+            problems.push(`${what}: ${summary.status} [${summary.reasons}], want ${unproved} [case-timing-unproved]`);
+          }
+        }
+      }
+    }
+    assert.deepEqual(problems, []);
+  });
+
+// Review 4 finding A: the red control judges pair 1 with its own two syncs. Over a sync that failed it has no
+// verdict: runCase writes its judged state UNKNOWN with no pair, it rejects nothing, and the ratio is UNKNOWN,
+// its value and pairs kept. A control that states a judged verdict, a pair or a rejection over a failed sync is not
+// what the harness's judge gives: it disagrees, and the summary is never PASS.
+test('a red control over a failed sync that states a judged verdict disagrees with the harness and is never PASS', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const record = run.packed['case-1.json'];
+  const list = run.packed['cases.json'];
+  const { timingControl } = record;
+  assert.deepEqual([timingControl.stockSeconds, timingControl.delay], [3, 5.5], 'UNKNOWN: the fixture control is not 3 s stock, 5.5 s delay');
+  // The case as runCase writes it when its control did not reject: the ratio UNKNOWN, and the states restated.
+  const caseWith = change => {
+    const changed = { ...record, ratio: { ...record.ratio, state: 'UNKNOWN', reason: 'the 1.5x clause did not reject a delayed shared sync' },
+      timingControl: { ...timingControl, signals: { stock: null, shared: null }, ...change } };
+    changed.state = combineCase(caseParts().map(part => partOf(changed, part).state));
+    const line = { ...list.cases[0], state: changed.state, ratio: changed.ratio, estimate: changed.estimate };
+    return withPacked(withPacked(run, 'case-1.json', changed), 'cases.json', { ...list, state: combineCase([changed.state]), cases: [line] });
+  };
+  const failed = { sharedSeconds: 2, exits: { stock: 0, shared: 137 } };
+  // Control: the control as the harness writes it over a delayed shared sync that exited 137: no verdict, no reason.
+  const harness = await summaryOf(t, mode, caseWith({ ...failed, judged: { state: 'UNKNOWN', pair: null }, rejected: false }));
+  assert.deepEqual([harness.status, harness.reasons, harness.cases['case-1.timingControl.judged.state']], ['UNKNOWN', [], 'UNKNOWN']);
+  const variants = [
+    // The reviewer's: as 405ac0df wrote it, pair 1 judged with the delayed sync's 2 s and the timed pair's exits.
+    ['a delayed shared sync that exited 137 in 2 s, judged PASS on pair 1',
+      { ...failed, judged: { state: 'PASS', pair: { trial: 1, value: 2 / 3 } }, rejected: false }],
+    ['a delayed shared sync that exited 137 after its delay, judged FAIL on pair 1',
+      { sharedSeconds: 5.5, exits: { stock: 0, shared: 137 }, judged: { state: 'FAIL', pair: { trial: 1, value: 5.5 / 3 } }, rejected: false }],
+    ['a stock sync that exited 1, judged FAIL on pair 1',
+      { exits: { stock: 1, shared: 0 }, judged: { state: 'FAIL', pair: { trial: 1, value: 5.5 / 3 } }, rejected: false }],
+    ['a delayed shared sync that a signal ended, judged FAIL on pair 1', { exits: { stock: 0, shared: null },
+      signals: { stock: null, shared: 'SIGKILL' }, judged: { state: 'FAIL', pair: { trial: 1, value: 5.5 / 3 } }, rejected: false }],
+    ['a delayed shared sync that exited 137, judged UNKNOWN with a pair', { ...failed, judged: { state: 'UNKNOWN', pair: { trial: 1, value: 2 / 3 } },
+      rejected: false }],
+    ['a delayed shared sync that exited 137, judged UNKNOWN and rejected', { ...failed, judged: { state: 'UNKNOWN', pair: null }, rejected: true }],
+    ['a delayed shared sync that exited 137, judged PASS with no pair stated', { ...failed, judged: { state: 'PASS' }, rejected: false }],
+    ['a delayed shared sync that exited 137, with a delay its stock time does not set', { ...failed, judged: { state: 'UNKNOWN', pair: null },
+      rejected: false, delay: 9 }],
+    ['a control with a Seconds number the judge gives none', { ...failed, judged: { state: 'UNKNOWN', pair: null }, rejected: false,
+      delaySeconds: 5.5 }],
+    ['a judged verdict with a Seconds number the judge gives none', { ...failed, judged: { state: 'UNKNOWN', pair: null, sharedSeconds: 2 },
+      rejected: false }],
+  ];
+  const problems = [];
+  for (const [what, change] of variants) {
+    const summary = await summaryOf(t, mode, caseWith(change));
+    if (summary.status !== 'UNKNOWN' || !summary.reasons.includes('case-state-disagrees')) {
+      problems.push(`${what}: ${summary.status} [${summary.reasons}], want UNKNOWN [case-state-disagrees]`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+// Review 4 finding B: the summary publishes each case's ratio value and pairs, its estimate and its timing's Seconds
+// numbers, from the case line and the case record. Both copies agreeing is not enough: each must be what the
+// harness's judge gives on the record's timed pairs, or absent where it gives none, or the summary is never PASS.
+// The fixture times pair i (0 to 4) at 2 + i/8 s shared and 3 + i/4 s stock, so the medians are 2.25 s and 3.5 s.
+test('a cases summary publishes a ratio, its pairs, the estimate and the timing only as the harness judges the timed pairs',
+  async (t) => {
+    const [mode, job] = await casesMode();
+    const run = harnessRun(t, job);
+    const record = run.packed['case-1.json'];
+    const list = run.packed['cases.json'];
+    // The case with its states restated from its parts, as runCase and runCases fold them.
+    const restated = changed => {
+      const state = combineCase(caseParts().map(part => partOf(changed, part).state));
+      const line = { ...list.cases[0], state, ratio: changed.ratio, estimate: changed.estimate };
+      return withPacked(withPacked(run, 'case-1.json', { ...changed, state }), 'cases.json', { ...list, state: combineCase([state]), cases: [line] });
+    };
+    const clean = await summaryOf(t, mode, restated(record));
+    assert.deepEqual([clean.status, clean.reasons], ['PASS', []]);
+    // The published numbers, worked out here from the pairs' times.
+    const expected = { 'case-1.ratio.value': 2.25 / 3.5, 'cases.cases[0].ratio.value': 2.25 / 3.5, 'case-1.estimate.sharedMedianSeconds': 2.25,
+      'case-1.timing.sharedMedianSeconds': 2.25, 'case-1.timing.stockMedianSeconds': 3.5, 'case-1.estimate.limitSeconds': 20,
+      ...Object.fromEntries([0, 1, 2, 3, 4].map(i => [`case-1.ratio.pairs[${i}].value`, (2 + i / 8) / (3 + i / 4)])) };
+    for (const [key, value] of Object.entries(expected)) assert.equal(clean.timings[key], value, key);
+    const both = (key, change) => restated({ ...record, [key]: change(record[key]) });
+    const pairsWith = change => both('ratio', ratio => ({ ...ratio, pairs: change(ratio.pairs) }));
+    // A ratio the red control left UNKNOWN, as runCase writes it (its value and pairs kept; the delayed shared sync
+    // ended at 4.6 s, over 1.5 times the 3 s stock but short of the 5.5 s delay), and a failed case whose shared times
+    // are each twice their stock, as the harness's judge gives it.
+    const unknown = { ...record, ratio: { ...record.ratio, state: 'UNKNOWN', reason: 'the 1.5x clause did not reject a delayed shared sync' },
+      timingControl: { ...record.timingControl, sharedSeconds: 4.6, judged: { state: 'FAIL', pair: { trial: 1, value: 4.6 / 3 } }, rejected: false } };
+    const slow = judgeTiming(record.timing.samples.map(pair => ({ ...pair, arms: { ...pair.arms,
+      shared: { ...pair.arms.shared, seconds: 2 * pair.arms.stock.seconds } } })), true);
+    assert.equal(slow.ratio.state, 'FAIL', 'UNKNOWN: the harness does not fail pairs twice their stock');
+    const failed = { ...record, ...slow };
+    // A case timed without a stock CLI, as the harness's judge gives it: no stock arm, no ratio value, no red control.
+    const { timingControl: _control, ...unpaired } = record;
+    const alone = { ...unpaired, ...judgeTiming(record.timing.samples.map(pair => ({ ...pair, order: ['shared'],
+      arms: { shared: pair.arms.shared } })), null) };
+    assert.equal(alone.estimate.state, 'MET', 'UNKNOWN: the harness does not meet the estimate without a stock arm');
+    // Controls: those cases with the judge's copies have no reason, and a case without an estimate publishes none.
+    const { estimate, ...noEstimate } = record;
+    for (const [what, changed, status] of [['the UNKNOWN ratio', unknown, 'UNKNOWN'], ['the failed case', failed, 'FAIL'],
+      ['the case without a stock CLI', alone, 'UNKNOWN'], ['the case without an estimate', noEstimate, 'PASS']]) {
+      const summary = await summaryOf(t, mode, restated(changed));
+      assert.deepEqual([summary.status, summary.reasons], [status, []], what);
+    }
+    const variants = [
+      ['both copies a ratio of 0.5 with one pair of 0.5', both('ratio', ratio => ({ ...ratio, value: 0.5, pairs: [{ trial: 1, value: 0.5 }] }))],
+      ['both copies a ratio of a PASS state only', both('ratio', () => ({ state: 'PASS' }))],
+      ['both copies without the ratio value', both('ratio', ({ value, ...ratio }) => ratio)],
+      ['both copies without the pairs', both('ratio', ({ pairs, ...ratio }) => ratio)],
+      ['both copies with a ratio value off by one part in 10^12', both('ratio', ratio => ({ ...ratio, value: ratio.value * (1 + 1e-12) }))],
+      ['both copies with a ratio value given as text', both('ratio', ratio => ({ ...ratio, value: String(ratio.value) }))],
+      ['both copies with no pairs', pairsWith(() => [])],
+      ['both copies with pair 3 halved', pairsWith(pairs => pairs.map((pair, i) => (i === 2 ? { ...pair, value: pair.value / 2 } : pair)))],
+      ['both copies with pair 1 numbered 2', pairsWith(pairs => pairs.map((pair, i) => (i === 0 ? { ...pair, trial: 2 } : pair)))],
+      ['both copies with a pair without its trial', pairsWith(pairs => pairs.map(({ trial, ...pair }, i) => (i === 4 ? pair : { trial, ...pair })))],
+      ['both copies with pairs 1 and 2 swapped', pairsWith(([first, second, ...rest]) => [second, first, ...rest])],
+      ['both copies with a sixth pair', pairsWith(pairs => [...pairs, { trial: 6, value: 0.5 }])],
+      ['both copies with a Seconds number the judge gives no ratio', both('ratio', ratio => ({ ...ratio, sharedMedianSeconds: 2.25 }))],
+      ['both estimates MISSED', both('estimate', estimate => ({ ...estimate, state: 'MISSED' }))],
+      ['both estimates with a shared median of 1.5 s', both('estimate', estimate => ({ ...estimate, sharedMedianSeconds: 1.5 }))],
+      ['both estimates without the shared median', both('estimate', ({ sharedMedianSeconds, ...estimate }) => estimate)],
+      ['both estimates of a MET state only', both('estimate', () => ({ state: 'MET' }))],
+      ['both estimates with a limit of 30 s', both('estimate', estimate => ({ ...estimate, limitSeconds: 30 }))],
+      ['both estimates UNKNOWN over measured pairs', both('estimate', estimate => ({ ...estimate, state: 'UNKNOWN' }))],
+      ['a timing with a Seconds number the judge gives none', restated({ ...record, timing: { ...record.timing, sharedSeconds: 2 } })],
+      ['an UNKNOWN ratio whose copies state 0.5', restated({ ...unknown, ratio: { ...unknown.ratio, value: 0.5 } }), 'UNKNOWN'],
+      ['an UNKNOWN ratio whose copies omit the pairs', restated({ ...unknown, ratio: { state: 'UNKNOWN' } }), 'UNKNOWN'],
+      ['a failed case whose copies state 0.5', restated({ ...failed, ratio: { ...failed.ratio, value: 0.5 } }), 'FAIL'],
+      ['a failed case whose copies state a MET estimate of 2.25 s', restated({ ...failed, estimate: record.estimate }), 'FAIL'],
+    ];
+    const problems = [];
+    for (const [what, changed, status = 'UNKNOWN'] of variants) {
+      const summary = await summaryOf(t, mode, changed);
+      if (summary.status !== status || !summary.reasons.includes('case-state-disagrees')) {
+        problems.push(`${what}: ${summary.status} [${summary.reasons}], want ${status} [case-state-disagrees]`);
+      }
+    }
+    assert.deepEqual(problems, []);
+  });
+
 test('a cases summary is UNKNOWN when cases.mjs declares no clause names', async (t) => {
   const [mode, job] = await casesMode();
   const run = harnessRun(t, job);
@@ -1431,6 +1607,17 @@ test('a cases ratio is UNKNOWN when cases.mjs exports no timing judge', async (t
   const summary = summaryFrom('unexported.json');
   assert.equal(summary.status, 'UNKNOWN');
   assert(summary.reasons.includes('case-timing-unproved'), summary.reasons);
+  // A ratio left UNKNOWN publishes its timed copies too, and without the judge nothing proves them.
+  const record = run.packed['case-1.json'];
+  const unknownRatio = { ...record, state: 'UNKNOWN', ratio: { ...record.ratio, state: 'UNKNOWN' } };
+  const list = run.packed['cases.json'];
+  const unproved = resultsDir(t, { top: { 'receipt.json': receipt(mode) }, packed: { ...run.packed, 'case-1.json': unknownRatio,
+    'cases.json': { ...list, state: 'UNKNOWN', cases: [{ ...list.cases[0], state: 'UNKNOWN', ratio: unknownRatio.ratio }] } }, runLog: run.runLog });
+  const out = join(unproved, '..', 'unknown-ratio.json');
+  const result = spawnSync(process.execPath, [join(copy, 'shared-graph', 'route-canary.cjs'), 'summary', '--mode', mode,
+    '--results', unproved, '--out', out], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert(JSON.parse(readFileSync(out, 'utf8')).reasons.includes('case-timing-unproved'));
 });
 
 test('only a cases summary has the cases field', async (t) => {
