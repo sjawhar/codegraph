@@ -22,6 +22,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared, uninitShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as dependencySelection from '../src/shared/replay-dependency-selection';
+import * as predecessorProof from '../src/shared/replay-predecessor-proof';
 import { BUNDLE_REFERENCE_ORDER_TABLES } from '../src/shared/replay-bundle-coordinates';
 import { IncompatibleOrDamaged, type IntactCondition, type IntactReason } from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
@@ -541,6 +542,28 @@ test.runIf(process.platform === 'linux')('D2: an edit-shape exit takes exact rep
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
     `the unchanged sync after the exact replay replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
 }, 300_000);
+
+// M5, kept for the sink D2 rewrites (replayOverlay's catch and the predecessor proof's marking): a sink narrows to the
+// three refusal kinds, so a TypeError raised in the predecessor proof of an established overlay propagates, the same
+// object. The test first checks that the injection fired.
+test.runIf(process.platform === 'linux')('M5: a TypeError in the predecessor proof propagates', async () => {
+  const { checkout } = await fixture(4, listener);
+  const defect = new TypeError('injected predecessor proof defect');
+  const injected = { fired: 0 };
+  const original = predecessorProof.readProvenPriorCoverage;
+  vi.spyOn(predecessorProof, 'readProvenPriorCoverage').mockImplementation((db, prior) => {
+    if (prior === 'prior_overlay' && injected.fired === 0) {
+      injected.fired++;
+      throw defect;
+    }
+    return original(db, prior);
+  });
+  write(checkout.root, providerPath, addAction(2));
+  const step = await observeSync(checkout);
+  expect(injected.fired, 'the predecessor proof of the prior overlay never ran').toBe(1);
+  expect(step.calls, 'one replay, from the prior overlay').toEqual([{ from: 'prior', forced: false, rebuildReason: undefined }]);
+  expect(step.outcome.kind === 'refused' ? step.outcome.error : step.outcome).toBe(defect);
+}, 120_000);
 
 // R8 (repair plan section 9): the fourth route of review section 3, the non-forced old builder reusing prior extraction.
 test.runIf(process.platform === 'linux')('R8: damaged extraction rows of a prior overlay are never reused', async () => {

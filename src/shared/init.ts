@@ -242,6 +242,7 @@ async function publishOverlay(
   prior?: PriorOverlay,
   sparsePublicationFallback?: string,
   rebuildReason?: string,
+  rebuildRefusal?: unknown,
 ): Promise<void> {
   const { manifest, delta, replay } = prepared;
   // A re-entry after an unproved patch verifies again before it publishes.
@@ -287,6 +288,7 @@ async function publishOverlay(
   let publication: PatchPublication | undefined;
   let failedPatch: string | undefined;
   let refusedPrior: string | undefined;
+  let priorRefusal: unknown;
   try {
     fs.writeFileSync(path.join(staged, STAGING_OWNER), path.basename(overlay), { flag: 'wx', mode: 0o600 });
     let stagedDb = path.join(staged, 'overlay.db');
@@ -307,7 +309,7 @@ async function publishOverlay(
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
         ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
-        ...(rebuildReason === undefined ? {} : { rebuildReason }),
+        ...(rebuildReason === undefined ? {} : { rebuildReason, rebuildRefusal }),
       });
       stagedDb = result.stageDbPath;
       // Patch paths can be relative to the predecessor. Keep the prepared
@@ -427,8 +429,10 @@ async function publishOverlay(
     return;
   } catch (error) {
     publication?.discardSnapshots();
-    if (error instanceof PriorOverlayRefused && prior?.hasDelta) refusedPrior = error.reason;
-    else {
+    if (error instanceof PriorOverlayRefused && prior?.hasDelta) {
+      refusedPrior = error.reason;
+      priorRefusal = error.refusal;
+    } else {
       // A publication refusal re-enters: damage over a prior overlay (IncompatibleOrDamaged,
       // ruling 136 §5) rebuilds from the base on the keyed route; an unproved patch, or damage
       // with no prior delta or in that rebuild, takes exact replay. The transaction has rolled
@@ -447,7 +451,9 @@ async function publishOverlay(
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   // Nothing was published: rebuild from the base as a checkout with no published delta does,
   // on the keyed route, so the new overlay is a keyed predecessor (ruling 136 section 5).
-  if (refusedPrior !== undefined) return publishOverlay(checkout, overlay, base, prepared, { ...prior!, hasDelta: false }, undefined, refusedPrior);
+  if (refusedPrior !== undefined) {
+    return publishOverlay(checkout, overlay, base, prepared, { ...prior!, hasDelta: false }, undefined, refusedPrior, priorRefusal);
+  }
   // The private-swap route verifies its inputs again: refuse fresh reads first.
   // A first init has no published overlay for a reader to see.
   if (prior) beginVerification(overlay, prepared.manifest.generation);

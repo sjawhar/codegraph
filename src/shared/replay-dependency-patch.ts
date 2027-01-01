@@ -73,6 +73,30 @@ export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
   }
 }
 
+// Errors the predecessor proof raised. Such a refusal is the predecessor's, whatever the edit:
+// the prior overlay is damaged, older or recorded as unsealed (repair plan D2).
+const predecessorRefusals = new WeakSet<Error>();
+
+/** Run one check of the predecessor proof, marking what it raises as the predecessor's refusal. */
+function provePredecessor<T>(check: () => T): T {
+  try { return check(); } catch (error) {
+    if (error instanceof Error) predecessorRefusals.add(error);
+    throw error;
+  }
+}
+
+/**
+ * True when the predecessor proof raised `error` or the refusal it wraps (tryDependencyPatch wraps
+ * an edit-shape refusal in UnprovedDependencyPatch): replayOverlay then drops the prior overlay
+ * and rebuilds from the base on the keyed route instead of taking exact replay.
+ */
+export function isPredecessorRefusal(error: unknown): boolean {
+  for (let current = error, depth = 0; current instanceof Error && depth < 8; current = current.cause, depth++) {
+    if (predecessorRefusals.has(current)) return true;
+  }
+  return false;
+}
+
 function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
   return inputs.every(witness => replayInput(root, witness));
 }
@@ -146,8 +170,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     attachPriorOverlay(db, predecessor);
     // Every publication route seals these receipts, so a predecessor without them is damaged or older.
-    const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
-    readProvenPriorCoverage(db, 'prior_overlay');
+    const previousPaths = provePredecessor(() =>
+      requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths }));
+    provePredecessor(() => readProvenPriorCoverage(db, 'prior_overlay'));
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);

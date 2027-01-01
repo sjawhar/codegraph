@@ -25,7 +25,7 @@ import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } f
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule } from './replay-dependency-schedule';
-import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
+import { isPredecessorRefusal, tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
@@ -35,9 +35,10 @@ import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-ex
 /**
  * The prior overlay cannot be the keyed predecessor of this edit. The sync drops it and
  * rebuilds from the base (publishOverlay), which writes a keyed-capable predecessor.
+ * `refusal` is the recorded refusal that dropped it: the rebuild records it once.
  */
 export class PriorOverlayRefused extends Error {
-  constructor(readonly reason: string) { super(reason); }
+  constructor(readonly reason: string, readonly refusal?: unknown) { super(reason); }
 }
 
 export interface ReplayOverlayOptions {
@@ -61,6 +62,8 @@ export interface ReplayOverlayOptions {
   sparsePublicationFallback?: string;
   /** Why the sync dropped its prior overlay; the rebuild from the base reports this reason. */
   rebuildReason?: string;
+  /** The refusal that dropped the prior overlay: a rebuild from the base that meets it again records it once. */
+  rebuildRefusal?: unknown;
   measureReplayWork?: boolean;
 }
 
@@ -96,31 +99,37 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   if (options.forceExactReplay || (!options.previousOverlayPath && !options.basePredecessor)) {
     return buildReplayOverlay({ ...options, forceExactReplay: true }, { sparsePublicationFallback });
   }
-  let refusal: { reason: string; verifiedExtractionPath?: string };
+  let refusal: { reason: string; verifiedExtractionPath?: string; error?: unknown };
   try {
     const keyed = await tryDependencyPatch(options);
     if (keyed) return options.rebuildReason === undefined ? keyed : reportRebuild(keyed, options.rebuildReason);
     // tryDependencyPatch noted the edit-shape exit at the condition that returned nothing.
     refusal = { reason: 'unaligned-predecessor-edit' };
-  } catch (error) {
+  } catch (raised) {
+    // The rebuild from the base that meets the refusal which dropped the prior overlay raises that
+    // one exit again: it is recorded once (B1Lead decision D-a).
+    const error = repeatsExit(raised, options.rebuildRefusal) ? options.rebuildRefusal : raised;
     // A refusal of one of the three kinds leaves the keyed route; any other error is a defect (M5).
     const exit = leaveKeyedRoute(error);
     // Ruling 136 §5: a sync that cannot read or hold its inputs publishes nothing.
     if (exit.kind === 'RetryOrRefuse') throw error;
+    // Repair plan D2: a prior overlay that the predecessor proof refuses is damaged, older or
+    // recorded as unsealed, and no edit causes damage. The sync drops it: publishOverlay rebuilds
+    // from the base on the keyed route, which seals a keyed predecessor (ruling 136 section 5).
+    if (options.previousOverlayPath && (exit.kind === 'IncompatibleOrDamaged' || isPredecessorRefusal(raised))) {
+      throw new PriorOverlayRefused(exit.reason, error);
+    }
     refusal = {
-      reason: exit.reason,
-      verifiedExtractionPath: error instanceof UnprovedDependencyPatch ? error.verifiedExtractionPath : undefined,
+      reason: exit.reason, error,
+      verifiedExtractionPath: raised instanceof UnprovedDependencyPatch ? raised.verifiedExtractionPath : undefined,
     };
   }
-  // A prior overlay that the keyed route refuses is dropped: publishOverlay rebuilds from the
-  // base on the keyed route, which seals a keyed predecessor (ruling 136 section 5).
-  if (options.previousOverlayPath) throw new PriorOverlayRefused(refusal.reason);
-  // From the base, the keyed route refused the edit itself. Exact replay seals what it can. The
-  // sync reports the refusal that took it off the keyed edit: a dropped prior overlay's reason
+  // The keyed route refused the edit itself: exact replay from the base, once, seals what it can.
+  // The sync reports the refusal that took it off the keyed edit: a dropped prior overlay's reason
   // when this is its rebuild, not the later refusal from the base.
   return buildReplayOverlay({ ...options, forceExactReplay: true }, {
     sparsePublicationFallback, dependencyFallback: options.rebuildReason ?? refusal.reason,
-    verifiedExtractionPath: refusal.verifiedExtractionPath,
+    verifiedExtractionPath: refusal.verifiedExtractionPath, keyedExit: refusal.error,
   });
 }
 
