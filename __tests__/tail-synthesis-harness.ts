@@ -61,7 +61,7 @@ import { TAIL_PASS_FIXTURES } from './shared-synthesis-pass-fixtures-tail';
 export type Files = Record<string, string | null>;
 
 /** The file the pass table adds to every fixture for its unrelated edit (shared-synthesis-pass-fixtures-tail.test.ts). */
-const UNRELATED: Files = { 'zz_unrelated/other.py': 'def other():\n    return 1\n' };
+export const UNRELATED: Files = { 'zz_unrelated/other.py': 'def other():\n    return 1\n' };
 
 /** A fresh index of a project tree. */
 export interface FixtureIndex {
