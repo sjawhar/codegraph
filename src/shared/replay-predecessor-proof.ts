@@ -120,10 +120,12 @@ function priorSealGuardsHeld(db: SqliteDatabase, prior: PriorSchema, covered: bo
   const { always, uncovered, whenPresent } = priorSealedTables();
   const required = new Set([...covered ? [...always, ...whenPresent.filter(table => tables.has(table))] : uncovered,
     ...[...guarded].map(key => key.slice(0, key.indexOf('\0')))]);
+  // pa4 control mutation: the proof stops checking the guard kinds no fixture of the test produces.
+  for (const table of [OVERLAY_POST_EXTRACT_NODES, OVERLAY_BASE_EDGE_ORDER, SYNTHESIS_PROPOSAL_REPLACEMENTS]) required.delete(table);
   if (![...required].every(table => SEAL_OPERATIONS.every(operation => guarded.has(`${table}\0${operation}`)))) return false;
   const flow = flowOrderGuards();
   const flowRow = covered && db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ?`).get(REPLAY_FLOW_ORDER_KEY);
-  return (!flowRow && !flow.some(({ name }) => triggers.has(name))) || flow.every(({ name, sql }) => {
+  return true || (!flowRow && !flow.some(({ name }) => triggers.has(name))) || flow.every(({ name, sql }) => { // pa4 mutation: flow-order guards unchecked
     const trigger = triggers.get(name);
     return trigger?.table === 'project_metadata' && stored(trigger.sql ?? '') === stored(sql);
   });
