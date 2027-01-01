@@ -92,6 +92,8 @@ interface Arm {
   next: Record<string, string>; probe: string; frameworksChange: boolean;
   /** The rebuilt edit makes the checkout equal to the base in every indexed file. */
   sameAsBase?: boolean;
+  /** Do not stop at the rebuild's receipts: show the next edit's route and parity. */
+  diagnose?: boolean;
 }
 
 test.runIf(process.platform === 'linux').each<Arm>([
@@ -120,6 +122,14 @@ test.runIf(process.platform === 'linux').each<Arm>([
       'bridge.ts': "import { handler } from './target';\nexport const bridge = handler;\n" },
     keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
     rebuilt: { 'target.ts': 'export function spare(): number { return 1; }\nexport function handler(): number { return 1; }\n' },
+    next: { 'other.ts': 'export function other(): number { return 3; }\n' },
+  },
+  {
+    arm: 'a synthesized edge in the base, next edit (diagnose)', frameworksChange: false, probe: 'web/index.ts', diagnose: true,
+    files: { ...nextjsSite, 'target.ts': 'export function handler(): number { return 1; }\n',
+      'bridge.ts': "import { handler } from './target';\nexport const bridge = handler;\n" },
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'web/index.ts': 'export const web = 1;\nexport function page(): number { return 1; }\n' },
     next: { 'other.ts': 'export function other(): number { return 3; }\n' },
   },
   {
@@ -155,7 +165,7 @@ test.runIf(process.platform === 'linux').each<Arm>([
     rebuilt: { 'Sources/App.swift': 'import SwiftUI\n' },
     next: { 'Sources/App.swift': 'import Foundation\n' },
   },
-])('probe 4.3: an exact rebuild of $arm', async ({ files, keyed, rebuilt, next, probe, frameworksChange, sameAsBase }) => {
+])('probe 4.3: an exact rebuild of $arm', async ({ files, keyed, rebuilt, next, probe, frameworksChange, sameAsBase, diagnose }) => {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
   const { root, checkout } = await sharedFixture(files);
   const original = replay.replayOverlay;
@@ -242,12 +252,15 @@ test.runIf(process.platform === 'linux').each<Arm>([
     expect(JSON.stringify(sealed.probe) !== JSON.stringify(before.probe), `the rebuild changes the probe file: ${evidence({ sealed })}`)
       .toBe(true);
   }
-  expect({ receipts: sealed.receipts, recordedReason: sealed.recordedReason }, `the exact rebuild published no keyed receipts: ${evidence({ sealed })}`)
-    .toEqual({ receipts: SEALED_RECEIPTS, recordedReason: null });
+  if (!diagnose) {
+    expect({ receipts: sealed.receipts, recordedReason: sealed.recordedReason }, `the exact rebuild published no keyed receipts: ${evidence({ sealed })}`)
+      .toEqual({ receipts: SEALED_RECEIPTS, recordedReason: null });
+  }
   await parity('rebuilt', JSON.stringify({ sealed: { ...sealed, probe: undefined } }));
   const nextStep = await sync(next);
   const unchanged = await sync({});
   const record = evidence({ sealed, nextStep, unchanged });
+  console.log(`B3REVFIX1_NEXT ${JSON.stringify({ nextStep, unchanged })}`);
   expect(nextStep, `the next edit after the exact rebuild is not keyed: ${record}`)
     .toMatchObject({ outcome: { kind: 'ready' }, runs: [{ route: 'keyed' }] });
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts }, `the unchanged sync did not keep the overlay: ${record}`)
