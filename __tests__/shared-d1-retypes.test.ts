@@ -395,9 +395,22 @@ const ROWS: Row[] = [
       expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(BUNDLE_INDEX)).toBeDefined();
       db.exec(`DROP INDEX ${BUNDLE_INDEX}`);
     }),
-    exits: [{ class: 'IncompatibleOrDamaged', reason: 'missing-base-reference-bundle-index', condition: 'engine-format',
-      site: [PATCH, "hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index'"] }],
+    exits: [
+      { class: 'IncompatibleOrDamaged', reason: 'missing-base-reference-bundle-index', condition: 'engine-format',
+        site: [PATCH, "hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index'"] },
+      // S-e (repair plan 1.3 D3): the rebuild from the base cannot order bundles without the index either.
+      // Its check is another site than the keyed route's, so D-a counts it as a second exit.
+      { class: 'IncompatibleOrDamaged', reason: 'missing-base-reference-bundle-index', condition: 'engine-format',
+        site: ['src/shared/replay.ts', "requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index')"] },
+    ],
     route: 'rebuild:missing-base-reference-bundle-index',
+    // D-a: the rebuild from the base refuses, the sync stores needs-rebase and publishes nothing.
+    rejects: {
+      message: /^needs-rebase: The base cannot be rebuilt from \(missing-base-reference-bundle-index\)$/, kind: 'needs-rebase',
+      raisedAt: { site: ['src/shared/replay.ts', "requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index')"],
+        caller: 'buildReplayOverlay' },
+      keepsOverlay: true,
+    },
   },
   // replay-hierarchy-visibility.ts: the base resolution seals this marker posting before the dependency seal.
   {
