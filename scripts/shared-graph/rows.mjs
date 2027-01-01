@@ -750,4 +750,4 @@ export function checkRowControls(expected, control) {
 }
 
 // The scoped-sync matrix test reads the reopened reader's search postings and vocabulary through this check.
-export { compareSearchIndexes };
+export { compareSearchIndexes, sameTreeMetadata };
