@@ -1948,3 +1948,53 @@ test.runIf(process.platform === 'linux')('detinput: a manifest that gates next, 
   expect(ungated.map(({ path }) => path)).toEqual(['apps/web/pages/about.tsx', 'pages/index.tsx']);
 }, 120_000);
 
+
+
+// B3RevDet probes (scratch, never for landing). Does a resolver read that framework detection
+// memoized (fileCache, FRAMEWORK_DETECTION_PRODUCER) still post for the references that replay it?
+const revdetPostings = (db: SqliteDatabase, needle: string) => db.prepare(`SELECT key, producer FROM resolution_dependency_posting
+  WHERE kind = 'input-operation' AND instr(key, ?) > 0 ORDER BY key, producer`).all(needle);
+const revdetCalls = (db: SqliteDatabase) => db.prepare(`SELECT target.file_path AS path, target.name AS name FROM edges e
+  JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+  WHERE source.file_path = 'src/main.ts' AND e.kind = 'calls' ORDER BY path, name`).all();
+async function revdetFresh(label: string, checkout: SharedCheckout, directory: string, published: SqliteDatabase) {
+  const fresh = path.join(directory, `fresh-${label}`);
+  fs.cpSync(checkout.root, fresh, { recursive: true, filter: source => path.basename(source) !== '.codegraph' });
+  try {
+    await expectFresh(fresh, directory, published, undefined, []);
+  } finally {
+    const oracle = createDatabase(getDatabasePath(fresh), { readOnly: true }).db;
+    try { console.log(`REVDET ${label} fresh calls ${JSON.stringify(revdetCalls(oracle))}`); } finally { oracle.close(); }
+  }
+}
+for (const ignored of [true, false]) {
+  for (const sourceEdit of [true, false]) {
+    test.runIf(process.platform === 'linux')(`revdet memo: a package.json edit that makes an import out-of-repo re-resolves its caller (ignored ${ignored}, source edit ${sourceEdit})`, async () => {
+      const label = `revdet-memo-${ignored ? 'ignored' : 'tracked'}-${sourceEdit ? 'edit' : 'noedit'}`;
+      const manifest = (dependencies: Record<string, string>) => JSON.stringify({ name: 'app', dependencies });
+      const { checkout, generation, directory, base } = await fixture(0, false, {
+        ...(ignored ? { '.gitignore': '/package.json\n' } : {}),
+        'package.json': manifest({ react: '18.0.0' }),
+        'src/util.ts': 'export function helper() {\n  return 1;\n}\n',
+        'src/main.ts': "import { helper } from 'extlib';\n\nexport function run() {\n  return helper();\n}\n",
+      }, 'clean');
+      const baseDb = createDatabase(base, { readOnly: true }).db;
+      let baseCalls: unknown[];
+      try {
+        console.log(`REVDET ${label} base postings ${JSON.stringify(revdetPostings(baseDb, 'package.json'))}`);
+        baseCalls = revdetCalls(baseDb);
+      } finally { baseDb.close(); }
+      console.log(`REVDET ${label} base calls ${JSON.stringify(baseCalls)}`);
+      write(checkout.root, 'package.json', manifest({ react: '18.0.0', extlib: '1.0.0' }));
+      if (sourceEdit) write(checkout.root, 'src/other.ts', 'export const other = 1;\n');
+      const { measured, summary, error } = await rev2Sync(label, checkout, generation);
+      if (error) throw new Error(`the sync refused: ${summary}`);
+      const latest = openPublished(checkout, generation);
+      try {
+        console.log(`REVDET ${label} published calls ${JSON.stringify(revdetCalls(latest.getDb()))} routes ${
+          JSON.stringify(measured.runs.map(run => dependencyExecution(run.result) ?? null))}`);
+        await revdetFresh(label, checkout, directory, latest.getDb());
+      } finally { latest.close(); }
+    }, 60_000);
+  }
+}
