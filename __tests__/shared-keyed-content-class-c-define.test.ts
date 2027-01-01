@@ -1,10 +1,12 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, expect, test } from 'vitest';
-import { createDatabase } from '../src/db/sqlite-adapter';
+import { describe, expect, test, vi } from 'vitest';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { cDefinedNames, contentClass, contentClassesOfBytes } from '../src/resolution/content-classes';
-import { BASE_CONTENT_CLASS_MEMBERS, BASE_MEMBER_LOOKUP, sealBaseContentClasses } from '../src/shared/content-class-stage';
+import {
+  BASE_CONTENT_CLASS_MEMBERS, BASE_CONTENT_CLASSES, BASE_MEMBER_LOOKUP, sealBaseContentClasses, stageReplayContentClasses,
+} from '../src/shared/content-class-stage';
 import { describeContentClass } from './shared-keyed-content-class-fixture';
 
 // c-feature-variants isDefinedIn (ruling 203, the c-define family): whether a
@@ -53,36 +55,66 @@ function bytesRead(run: () => void): number {
 }
 
 /**
- * A base whose member table holds `size` pad files that define 64 names each,
- * and zz/flags.h, which defines USE_X; each query of `sql` for c-define:USE_X
- * then runs on a new connection (no page cached but the schema's).
+ * A keyed sync's stage (stageReplayContentClasses) as the patch runs it: `base` and `prior_overlay`
+ * attached and `temp.dependency_touched_file` made, with no prior overlay file and no touched file.
+ * `members` names each base file and its classes.
  */
-function lookupBytes(size: number, sql: string): number {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c-define-bytes-'));
+function withStage<T>(members: Map<string, readonly string[]>, use: (db: SqliteDatabase) => T): T {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c-define-stage-'));
   try {
-    const file = path.join(directory, 'base.db');
-    const write = createDatabase(file).db;
+    const base = path.join(directory, 'base.db');
+    const prior = path.join(directory, 'prior.db');
+    const write = createDatabase(base).db;
     try {
-      write.exec('CREATE TABLE files (path TEXT PRIMARY KEY)');
-      const texts = new Map<string, string>([['zz/flags.h', '#define USE_X 1\n']]);
-      for (let k = 0; k < size; k++) {
-        texts.set(`pad/p${k}.h`, Array.from({ length: 64 }, (_, n) => `#define PAD_${k}_${n} 1\n`).join(''));
-      }
+      write.exec('CREATE TABLE files (path TEXT PRIMARY KEY); CREATE TABLE project_metadata (key TEXT PRIMARY KEY, value TEXT)');
       const insert = write.prepare('INSERT INTO files VALUES (?)');
-      for (const name of texts.keys()) insert.run(name);
-      sealBaseContentClasses(write, name => contentClassesOfBytes(name, Buffer.from(texts.get(name)!)));
+      for (const name of members.keys()) insert.run(name);
+      const cover = sealBaseContentClasses(write, name => members.get(name) ?? []);
+      write.prepare('INSERT INTO project_metadata VALUES (?, ?)').run(BASE_CONTENT_CLASSES, cover);
       write.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } finally { write.close(); }
-    const db = createDatabase(file).db;
+    const overlay = createDatabase(prior).db;
     try {
-      db.exec('PRAGMA mmap_size = 0');
-      const statement = db.prepare(sql);
-      let rows: Array<{ path: string }> = [];
-      const bytes = bytesRead(() => { rows = statement.all('c-define:USE_X') as Array<{ path: string }>; });
-      expect(rows.map(row => row.path), `members of c-define:USE_X at ${size} files`).toEqual(['zz/flags.h']);
-      return bytes;
+      overlay.exec('CREATE TABLE files (path TEXT PRIMARY KEY); CREATE TABLE mask_path (path TEXT PRIMARY KEY) WITHOUT ROWID');
+      overlay.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } finally { overlay.close(); }
+    const db = createDatabase(path.join(directory, 'stage.db')).db;
+    try {
+      db.exec('CREATE TABLE files (path TEXT PRIMARY KEY)');
+      db.prepare('ATTACH DATABASE ? AS base').run(base);
+      db.prepare('ATTACH DATABASE ? AS prior_overlay').run(prior);
+      db.exec('CREATE TEMP TABLE dependency_touched_file (path TEXT PRIMARY KEY) WITHOUT ROWID');
+      for (const schema of ['main', 'base', 'prior_overlay']) db.exec(`PRAGMA ${schema}.mmap_size = 0`);
+      return use(db);
     } finally { db.close(); }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+}
+
+/**
+ * The bytes a keyed sync's stage reads for the members of c-define:USE_X, over a base whose member table
+ * holds `size` pad files that define 64 names each and zz/flags.h, which defines USE_X. The lookup runs on a
+ * new connection (no page cached but the schema's and the stage's metadata row). `scan`: the control, the
+ * statement the stage prepares on the member table made a scan of it.
+ */
+function stagedLookupBytes(size: number, scan = false): number {
+  const members = new Map<string, readonly string[]>([['zz/flags.h', contentClassesOfBytes('zz/flags.h', Buffer.from('#define USE_X 1\n'))]]);
+  for (let k = 0; k < size; k++) {
+    const name = `pad/p${k}.h`;
+    members.set(name, contentClassesOfBytes(name, Buffer.from(Array.from({ length: 64 }, (_, n) => `#define PAD_${k}_${n} 1\n`).join(''))));
+  }
+  return withStage(members, db => {
+    if (scan) {
+      const prepare = db.prepare.bind(db);
+      vi.spyOn(db, 'prepare').mockImplementation(sql => prepare(sql.includes(BASE_CONTENT_CLASS_MEMBERS)
+        ? sql.replace(/\bclass = \?/, "class || '' = ?") : sql));
+    }
+    const stage = stageReplayContentClasses(db, () => []);
+    expect(stage, 'the stage reads the base rows').toBeDefined();
+    let rows: readonly string[] | undefined;
+    const bytes = bytesRead(() => { rows = stage!.members('c-define:USE_X'); });
+    expect(rows, `members of c-define:USE_X at ${size} files`).toEqual(['zz/flags.h']);
+    return bytes;
+  });
 }
 
 describe('the c-define family (ruling 203)', () => {
@@ -101,12 +133,12 @@ describe('the c-define family (ruling 203)', () => {
 
   // Ruling 203 item 2: one name's lookup reads only that name's entry, so the bytes it reads stay flat
   // while the family grows with the files (64 names per pad file: the table spans many pages at 4 files).
+  // Measured through the stage a keyed sync runs, so the statement measured is the product's.
   test.runIf(process.platform === 'linux')("one name's lookup reads the same bytes at 4, 16 and 64 files", () => {
     const sizes = [4, 16, 64];
-    const lookup = sizes.map(size => lookupBytes(size, BASE_MEMBER_LOOKUP));
-    // Control: the same answer through a scan of the table reads more at each size.
-    const scan = sizes.map(size => lookupBytes(size,
-      `SELECT path FROM ${BASE_CONTENT_CLASS_MEMBERS} WHERE class || '' = ? ORDER BY path`));
+    const lookup = sizes.map(size => stagedLookupBytes(size));
+    // Control: the stage's statement made a scan of the member table reads more at each size.
+    const scan = sizes.map(size => stagedLookupBytes(size, true));
     console.log(JSON.stringify({ check: 'c-define-lookup-bytes', sizes, lookup, scan }));
     expect(scan[0]!, 'the instrument counts the bytes SQLite reads').toBeGreaterThan(0);
     expect(scan[1]! > scan[0]! && scan[2]! > scan[1]!, `control: a scan reads more at each size ${JSON.stringify(scan)}`).toBe(true);
@@ -114,23 +146,27 @@ describe('the c-define family (ruling 203)', () => {
     expect(lookup, `bytes one lookup reads at ${JSON.stringify(sizes)} files`).toEqual([lookup[0], lookup[0], lookup[0]]);
   });
 
+  test('the statement the plan test reads is the one the stage prepares on the member table', () => {
+    const prepared = withStage(new Map([['zz/flags.h', ['c-define:USE_X']]]), db => {
+      const seen: string[] = [];
+      const prepare = db.prepare.bind(db);
+      vi.spyOn(db, 'prepare').mockImplementation(sql => { seen.push(sql); return prepare(sql); });
+      expect(stageReplayContentClasses(db, () => [])?.members('c-define:USE_X')).toEqual(['zz/flags.h']);
+      return seen.filter(sql => sql.includes(BASE_CONTENT_CLASS_MEMBERS));
+    });
+    expect(prepared, 'statements the stage prepared on the member table').toEqual([BASE_MEMBER_LOOKUP]);
+  });
+
   test("one name's members are read with a point lookup on the base table's primary key", () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c-define-lookup-'));
-    try {
-      const { db } = createDatabase(path.join(directory, 'base.db'));
-      try {
-        db.exec('CREATE TABLE files (path TEXT PRIMARY KEY)');
-        const files = Array.from({ length: 64 }, (_, k) => `src/f${k}.h`);
-        const insert = db.prepare('INSERT INTO files VALUES (?)');
-        for (const file of files) insert.run(file);
-        sealBaseContentClasses(db, file => [`c-define:NAME_${path.basename(file, '.h')}`, 'c-define:SHARED']);
-        const plan = (db.prepare(`EXPLAIN QUERY PLAN ${BASE_MEMBER_LOOKUP}`).all('c-define:NAME_f3') as Array<{ detail: string }>)
-          .map(row => row.detail);
-        expect(plan.some(detail => /^SEARCH .*PRIMARY KEY \(class=\?\)/.test(detail)), `plan: ${JSON.stringify(plan)}`).toBe(true);
-        expect(plan.filter(detail => /^SCAN\b/.test(detail)), `plan: ${JSON.stringify(plan)}`).toEqual([]);
-        expect((db.prepare(BASE_MEMBER_LOOKUP).all('c-define:NAME_f3') as Array<{ path: string }>).map(row => row.path)).toEqual(['src/f3.h']);
-        expect((db.prepare(BASE_MEMBER_LOOKUP).all('c-define:SHARED') as Array<{ path: string }>).length).toBe(64);
-      } finally { db.close(); }
-    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    const files = Array.from({ length: 64 }, (_, k) => `src/f${k}.h`);
+    withStage(new Map(files.map(file => [file, [`c-define:NAME_${path.basename(file, '.h')}`, 'c-define:SHARED']])), db => {
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${BASE_MEMBER_LOOKUP}`).all('c-define:NAME_f3') as Array<{ detail: string }>)
+        .map(row => row.detail);
+      const evidence = `plan: ${JSON.stringify(plan)}`;
+      expect(plan.some(detail => /^SEARCH .*PRIMARY KEY \(class=\?\)/.test(detail)), evidence).toBe(true);
+      expect(plan.filter(detail => /^SCAN\b|TEMP B-TREE/.test(detail)), evidence).toEqual([]);
+      expect((db.prepare(BASE_MEMBER_LOOKUP).all('c-define:NAME_f3') as Array<{ path: string }>).map(row => row.path)).toEqual(['src/f3.h']);
+      expect((db.prepare(BASE_MEMBER_LOOKUP).all('c-define:SHARED') as Array<{ path: string }>).length).toBe(64);
+    });
   });
 });
