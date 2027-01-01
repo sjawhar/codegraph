@@ -33,7 +33,9 @@ export function replayExtractionSelection(
   signature: (file: string, language: Language) => string, previousOverlayPath?: string, verifiedExtractionPath?: string,
 ): Pick<ExtractionSelection, 'onFileStored' | 'onOversizeStored' | 'reuseFile'> {
   db.exec(createProof);
-  if (differing.size === 0) return {};
+  // No early return for an empty `differing`: exact replay adds a file to it when it re-extracts the
+  // file for a new extraction signature (replay.ts selectFiles), after this call, and that file needs
+  // its receipt even when no added or changed file started the set.
 
   // Ordinary extraction and reuse both commit a whole file before the next
   // file writes its facts. Capture the bounds with rowid seeks at that boundary.
