@@ -395,51 +395,44 @@ class TemplateInstantiations {
   private readonly calls = new Map<string, readonly Call[] | null>();
   private readonly seen = new Map<string, boolean>();
   /** Who includes each file, and each file's includers through them (includersOf). */
-  private includedBy: Map<string, string[]> | null = null;
   private readonly includers = new Map<string, ReadonlySet<string>>();
   private readonly values = new Map<string, ReadonlySet<string>>();
-  /** The C and C++ files, each with the names it writes before a `<`, read once. */
+  /** The C and C++ files, each with the names it writes before a `<`, read once (the domain's). */
   private readonly filesNaming = new Map<string, string[]>();
-  /** The files that use gtest's typed tests. */
-  private readonly typedFiles: string[] = [];
-  private suites: Map<string, Array<{ file: string; offset: number; fixture: string }>> | null = null;
+  /** The files whose gtest typed suites name a fixture, by the fixture's last name (the domain's). */
+  private readonly typedNaming = new Map<string, string[]>();
+  /** Where a template's instantiation sites and typed suites are: the domain's index, or one key's files. */
+  readonly files: TemplateFiles;
   private blanked: { file: string; line: number; text: string } | null = null;
-  private scanned = 0;
 
   constructor(
     private readonly queries: QueryBuilder,
     private readonly ctx: ResolutionContext,
-    private readonly onYield: MaybeYield,
-  ) {}
+    files?: TemplateFiles,
+  ) {
+    this.files = files ?? {
+      naming: (name) => this.filesNaming.get(name) ?? [],
+      typed: (name) => this.typedNaming.get(name) ?? [],
+    };
+  }
 
   /**
    * Read every C and C++ file once, for the names each writes before a `<`,
    * and return the names each that uses templates declares as a parameter or
    * an alias.
    */
-  async read(): Promise<Map<string, ReadonlySet<string>>> {
+  read(): Map<string, ReadonlySet<string>> {
     const declared = new Map<string, ReadonlySet<string>>();
     // (A lookup of a qualified name wants the namespace aliases, which are a walk over every file too.)
     const aliases = cppNamespaceAliasWalk(this.ctx);
     for (const file of this.ctx.getAllFiles()) {
       if (!CPP_FILE.test(file)) continue;
-      if ((++this.scanned & 63) === 0) await this.onYield();
       const text = this.ctx.scanFile ? this.ctx.scanFile(file) : this.ctx.readFile(file);
       if (!text) continue;
       aliases?.add(file, text);
-      const names = new Set<string>();
-      addNamesBeforeAngle(text, names);
-      for (const name of names) {
-        const list = this.filesNaming.get(name);
-        if (list) list.push(file);
-        else this.filesNaming.set(detached(name), [file]);
-      }
-      const typed = text.includes('TYPED_TEST');
-      if (typed) this.typedFiles.push(file);
-      if (!typed && !text.includes('template')) continue;
-      const types = new Set([...cppTypeNamesDeclared(text)].map(detached));
-      if (typed) types.add('TypeParam');
-      declared.set(file, types);
+      indexTemplateFile(file, text, this.filesNaming, this.typedNaming);
+      const types = declaredTypes(text);
+      if (types) declared.set(file, types);
     }
     aliases?.finish();
     return declared;
@@ -732,11 +725,10 @@ class TemplateInstantiations {
   private includersOf(file: string): ReadonlySet<string> {
     const hit = this.includers.get(file);
     if (hit) return hit;
-    const includedBy = this.includeGraph();
     const found = new Set<string>();
     const queue = [file];
     for (let i = 0; i < queue.length; i++) {
-      for (const source of includedBy.get(queue[i]!) ?? []) {
+      for (const source of this.includedBy(queue[i]!)) {
         if (found.has(source)) continue;
         found.add(source);
         queue.push(source);
@@ -746,27 +738,20 @@ class TemplateInstantiations {
     return found;
   }
 
-  /** Who includes each file, from every include edge the graph holds: read once, in the domain. */
-  private includeGraph(): Map<string, string[]> {
-    if (!this.includedBy) {
-      this.includedBy = new Map();
-      for (const { source, target } of this.queries.getCppIncludeEdges()) {
-        const list = this.includedBy.get(target);
-        if (list) list.push(source);
-        else this.includedBy.set(target, [source]);
-      }
-    }
-    return this.includedBy;
-  }
-
   /**
-   * The project-wide reads a template's edges look up by key, read in the
-   * domain: the include graph (what sees what) and gtest's typed suites by
-   * fixture name.
+   * The C and C++ files that include `file` directly, from keyed reads: the file's
+   * nodes (its file node) and that node's incoming `imports` edges from C or C++
+   * file nodes, as `getCppIncludeEdges` holds them.
    */
-  readIndexes(): void {
-    this.includeGraph();
-    this.typedSuites();
+  private includedBy(file: string): string[] {
+    const node = this.ctx.getNodesInFile(file).find((n) => n.kind === 'file');
+    if (!node) return [];
+    const out: string[] = [];
+    for (const edge of this.queries.getIncomingEdges(node.id, ['imports'])) {
+      const source = this.ctx.getNodeById?.(edge.source);
+      if (source && source.kind === 'file' && (source.language === 'c' || source.language === 'cpp')) out.push(source.filePath);
+    }
+    return out;
   }
 
   /**
@@ -815,14 +800,13 @@ class TemplateInstantiations {
   }
 
   /** Every `name<…>` a class or alias template is written as, and its specializations, in file and offset order. */
-  private async writtenAs(template: Template): Promise<WrittenTemplate> {
+  private writtenAs(template: Template): WrittenTemplate {
     const hit = this.written.get(template.key);
     if (hit) return hit;
     const out: WrittenTemplate = { instantiations: [], specializations: [] };
     this.written.set(template.key, out);
     const { name } = template;
-    for (const file of this.filesNaming.get(name) ?? []) {
-      if ((++this.scanned & 15) === 0) await this.onYield();
+    for (const file of this.files.naming(name)) {
       const source = this.source(file);
       if (!source) continue;
       const { text } = source;
@@ -862,30 +846,24 @@ class TemplateInstantiations {
   }
 
   /** gtest's typed fixtures, by their last name, with where each is given its list of types. */
-  private typedSuites(): Map<string, Array<{ file: string; offset: number; fixture: string }>> {
-    if (this.suites) return this.suites;
-    const suites = new Map<string, Array<{ file: string; offset: number; fixture: string }>>();
-    for (const file of this.typedFiles) {
+  private typedSuitesOf(name: string): Array<{ file: string; offset: number; fixture: string }> {
+    const suites: Array<{ file: string; offset: number; fixture: string }> = [];
+    for (const file of this.files.typed(name)) {
       const source = this.source(file);
       if (!source) continue;
       for (const m of source.text.matchAll(TYPED_SUITE)) {
         if (this.isDirective(file, source.lineAt(m.index!))) continue;
         const fixture = m[1]!.replace(/\s+/g, '');
-        const last = fixture.slice(fixture.lastIndexOf(':') + 1);
-        const list = suites.get(last);
-        const suite = { file, offset: m.index! + m[0].length, fixture };
-        if (list) list.push(suite);
-        else suites.set(last, [suite]);
+        if (fixture.slice(fixture.lastIndexOf(':') + 1) === name) suites.push({ file, offset: m.index! + m[0].length, fixture });
       }
     }
-    this.suites = suites;
     return suites;
   }
 
   /** The instantiations `TYPED_TEST_SUITE(Fixture, Types)` writes for a fixture: one per listed type. */
   private typedLists(template: Template): Instantiation[] {
     const out: Instantiation[] = [];
-    for (const suite of this.typedSuites().get(template.name) ?? []) {
+    for (const suite of this.typedSuitesOf(template.name)) {
       const place = this.placeAt(suite.file, suite.offset);
       const found = cppClassWritten(suite.fixture, this.site(place), place.ref, this.ctx);
       if (!found?.exact || !this.isTemplate(found.node, template, suite.file)) continue;
@@ -1012,7 +990,7 @@ class TemplateInstantiations {
   }
 
   /** The arguments each instantiation gives a parameter, once specializations have taken theirs; null past the cap. */
-  private async argumentsOf(slot: Slot): Promise<Argument[] | null> {
+  private argumentsOf(slot: Slot): Argument[] | null {
     const { template, index } = slot;
     if (template.kind === 'function') {
       return this.callsOf(template)?.flatMap((call) => {
@@ -1021,8 +999,15 @@ class TemplateInstantiations {
         return deduced ? [deduced] : written;
       }) ?? null;
     }
-    if ((this.filesNaming.get(template.name)?.length ?? 0) > CPP_TEMPLATE_SITE_CAP) return null;
-    const { instantiations, specializations } = await this.writtenAs(template);
+    const naming = this.files.naming(template.name);
+    if (naming.length > CPP_TEMPLATE_SITE_CAP) {
+      // Past the cap the sites go unread, but the count is still theirs: each
+      // naming file's text is read, so a key's count is keyed and a drop below
+      // the cap meets it.
+      for (const file of naming) this.ctx.readFile(file);
+      return null;
+    }
+    const { instantiations, specializations } = this.writtenAs(template);
     const primary = specializations.length === 0 ? template.parameters : this.primaryParameters(template);
     const own = template.pattern?.map(argumentKey).join() ?? null;
     const out: Argument[] = [];
@@ -1063,14 +1048,14 @@ class TemplateInstantiations {
    * cycle ends. It stops past the class cap, when all that is known is the cap,
    * and at a template past the site cap, whose instantiations go unread: null.
    */
-  async classesOf(start: Slot): Promise<Map<string, { node: Node; at: Argument }> | null> {
+  classesOf(start: Slot): Map<string, { node: Node; at: Argument }> | null {
     const classes = new Map<string, { node: Node; at: Argument }>();
     const seen = new Set([slotKey(start)]);
     let frontier = [start];
     for (let hop = 0; hop <= MAX_TEMPLATE_HOPS && frontier.length > 0; hop++) {
       const next: Slot[] = [];
       for (const slot of frontier) {
-        const args = await this.argumentsOf(slot);
+        const args = this.argumentsOf(slot);
         if (!args) return null;
         for (const arg of args) {
           const text = arg.text.replace(/\s*\.\.\.$/, '').trim();
@@ -1156,96 +1141,188 @@ const position = (a: UnresolvedRef, b: UnresolvedRef): number =>
 
 const EDGE_KIND: Readonly<Record<string, EdgeKind>> = { calls: 'calls', instantiates: 'instantiates', function_ref: 'references' };
 
-/** One parameter of a template, with the failed references through it, at its place in the pass's order. */
-interface SlotGroup {
-  slot: Slot;
-  /** Where the group comes in the pass's order: where its first reference does. */
-  ordinal: number;
-  refs: Array<{ ref: UnresolvedRef; through: Through }>;
+/**
+ * Where a template's sites are, for one reader: the files that write a name
+ * before a `<` (its instantiations and specializations), and the files whose
+ * gtest typed suites name a fixture by its last name, each list in path order.
+ */
+export interface TemplateFiles {
+  naming(name: string): readonly string[];
+  typed(name: string): readonly string[];
+}
+
+/** Adds what `file` writes to the two indexes of {@link TemplateFiles}: the names before a `<`, and its typed suites' fixtures. */
+function indexTemplateFile(file: string, text: string, naming: Map<string, string[]>, typed: Map<string, string[]>): void {
+  const names = new Set<string>();
+  addNamesBeforeAngle(text, names);
+  for (const name of names) {
+    const list = naming.get(name);
+    if (list) list.push(file);
+    else naming.set(detached(name), [file]);
+  }
+  if (!text.includes('TYPED_TEST')) return;
+  const fixtures = new Set<string>();
+  for (const m of stripCommentsForRegex(text, 'cpp').matchAll(TYPED_SUITE)) {
+    const fixture = m[1]!.replace(/\s+/g, '');
+    fixtures.add(fixture.slice(fixture.lastIndexOf(':') + 1));
+  }
+  for (const fixture of fixtures) {
+    const list = typed.get(fixture);
+    if (list) list.push(file);
+    else typed.set(detached(fixture), [file]);
+  }
+}
+
+/** The names a file that uses templates declares as a parameter or an alias; null for a file with no template. */
+function declaredTypes(text: string): ReadonlySet<string> | null {
+  const typed = text.includes('TYPED_TEST');
+  if (!typed && !text.includes('template')) return null;
+  const types = new Set([...cppTypeNamesDeclared(text)].map(detached));
+  if (typed) types.add('TypeParam');
+  return types;
 }
 
 /**
- * What cppTemplateEdges reads before any template: every C and C++ file once
- * (the names each writes before a `<`, gtest's typed files, the names each
- * declares as a parameter or an alias), the failed references of the files that
- * use templates, the include graph and gtest's typed suites; and, for each
- * template a failed reference goes through, those references by parameter. The
- * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per template.
+ * {@link TemplateFiles} over the given files only, read when first asked: a
+ * scoped run's files for one template (its partition's stored `source` reads and
+ * the changed files). They hold every file the template read in the full run, so
+ * the lists are the domain's for every name the template asks.
+ */
+export function templateFilesAmong(ctx: ResolutionContext, files: readonly string[]): TemplateFiles {
+  let index: { naming: Map<string, string[]>; typed: Map<string, string[]> } | null = null;
+  const built = () => {
+    if (!index) {
+      index = { naming: new Map(), typed: new Map() };
+      for (const file of [...new Set(files)].filter((f) => CPP_FILE.test(f)).sort()) {
+        const text = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
+        if (text) indexTemplateFile(file, text, index.naming, index.typed);
+      }
+    }
+    return index;
+  };
+  return { naming: (name) => built().naming.get(name) ?? [], typed: (name) => built().typed.get(name) ?? [] };
+}
+
+/**
+ * cppTemplateEdges' domain: every C and C++ file once (the names each writes
+ * before a `<`, its typed suites, the names it declares), the failed references
+ * of the files that use templates, and each reference routed to the template its
+ * parameter belongs to. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one
+ * partition per template; an item reads its own files again (keyed).
  */
 export interface CppTemplateDomain {
-  /** The templates, by key (`class:<qualified name>@<file>`, `function:<node id>`), in the pass's order. */
+  /** The templates, by key (`class:<qualified name>@<file>`, `alias:<qualified name>`, `function:<node id>`), in the pass's order. */
   readonly keys: readonly string[];
-  readonly reader: TemplateInstantiations;
-  /** A template's parameters, each with its references, in the pass's order. */
-  readonly groups: ReadonlyMap<string, readonly SlotGroup[]>;
+  /** Where each template's sites are, from the one read of every file. */
+  readonly files: TemplateFiles;
+  /** The files of a template's failed references. */
+  refFiles(key: string): readonly string[];
+  /** The pass's order of each of a template's parameter groups (its first reference's place among every template's). */
+  ordinals(key: string): readonly number[];
 }
 
-/** One template's edge, with its place in the pass's order (its parameter's group). */
+/** One template's edge: its parameter group's index in the template, and the reference's place in its caller's file. */
 export interface CppTemplateKeyEdge {
   edge: Edge;
-  ordinal: number;
+  group: number;
+  /** `line * 65536 + column` of the reference: two keys' edges of one (caller, target) pair share the caller's file, so this orders them. */
+  position: number;
 }
 
-/** cppTemplateEdges' domain: the failed references, each routed to the template its parameter belongs to. */
-export async function cppTemplateDomain(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<CppTemplateDomain> {
-  const reader = new TemplateInstantiations(queries, ctx, onYield);
-  const keys: string[] = [];
-  const groups = new Map<string, SlotGroup[]>();
-  // A name in a template's head or an alias, by file: most references go no further.
-  const declared = await reader.read();
-  if (declared.size === 0) return { keys, reader, groups };
+/** The failed references through `key`'s parameters in `files`, grouped by parameter in reference order. */
+function templateGroups(
+  key: string | null,
+  reader: TemplateInstantiations,
+  queries: QueryBuilder,
+  ctx: ResolutionContext,
+  declared: ReadonlyMap<string, ReadonlySet<string>>,
+): Array<{ slot: Slot; refs: Array<{ ref: UnresolvedRef; through: Through }> }> {
   const refs: UnresolvedRef[] = [];
+  if (declared.size === 0) return [];
   for (const ref of queries.iterateFailedCppTypeReferences([...declared.keys()])) {
     const head = /^[A-Za-z_]\w*/.exec(ref.referenceName)?.[0];
     if (head && (ref.referenceName.includes('.') || declared.get(ref.filePath as string)!.has(head))) refs.push(ref as UnresolvedRef);
   }
   refs.sort(position);
-  const bySlot = new Map<string, SlotGroup>();
-  let scanned = 0;
+  const bySlot = new Map<string, { slot: Slot; refs: Array<{ ref: UnresolvedRef; through: Through }> }>();
   for (const ref of refs) {
-    if ((++scanned & 255) === 0) await onYield();
     const caller = ctx.getNodeById?.(ref.fromNodeId);
     if (!caller) continue;
     const through = reader.through(ref, caller, declared.get(ref.filePath)!);
-    if (!through) continue;
+    if (!through || (key !== null && through.slot.template.key !== key)) continue;
     const slot = slotKey(through.slot);
     const group = bySlot.get(slot);
-    if (group) {
-      group.refs.push({ ref, through });
-      continue;
-    }
-    const created: SlotGroup = { slot: through.slot, ordinal: bySlot.size, refs: [{ ref, through }] };
-    bySlot.set(slot, created);
-    const key = through.slot.template.key;
-    const list = groups.get(key);
-    if (list) list.push(created);
-    else {
-      groups.set(key, [created]);
+    if (group) group.refs.push({ ref, through });
+    else bySlot.set(slot, { slot: through.slot, refs: [{ ref, through }] });
+  }
+  return [...bySlot.values()];
+}
+
+/** cppTemplateEdges' domain (see {@link CppTemplateDomain}). Synchronous: it runs inside one partition. */
+export function cppTemplateDomain(queries: QueryBuilder, ctx: ResolutionContext): CppTemplateDomain {
+  const reader = new TemplateInstantiations(queries, ctx);
+  const declared = reader.read();
+  const keys: string[] = [];
+  const refFiles = new Map<string, Set<string>>();
+  const ordinals = new Map<string, number[]>();
+  const groups = templateGroups(null, reader, queries, ctx, declared);
+  for (const [ordinal, group] of groups.entries()) {
+    const key = group.slot.template.key;
+    let files = refFiles.get(key);
+    if (!files) {
+      refFiles.set(key, (files = new Set()));
+      ordinals.set(key, []);
       keys.push(key);
     }
+    for (const { ref } of group.refs) files.add(ref.filePath);
+    ordinals.get(key)!.push(ordinal);
   }
-  if (keys.length > 0) reader.readIndexes();
-  return { keys, reader, groups };
+  return {
+    keys,
+    files: { naming: (name) => reader.files.naming(name), typed: (name) => reader.files.typed(name) },
+    refFiles: (key) => [...(refFiles.get(key) ?? [])].sort(),
+    ordinals: (key) => ordinals.get(key) ?? [],
+  };
 }
 
 /**
- * cppTemplateEdges for one template: for each of its parameters, one edge per
- * class the parameter reaches, for each failed reference through it (see the
- * top of this file).
+ * cppTemplateEdges for one template, from keyed reads only: its reference files
+ * (each recorded as `path-exists`, which names them for a scoped run, and read
+ * for its failed references), the sites `files` lists for it and for each
+ * template its parameters pass through, and the include neighbours and class
+ * lookups those need. For each of its parameters, one edge per class the
+ * parameter reaches, for each failed reference through it (see the top of this
+ * file). Synchronous: it runs inside the template's partition.
  */
-export async function cppTemplateKeyEdges(key: string, domain: CppTemplateDomain, onYield: MaybeYield): Promise<CppTemplateKeyEdge[]> {
-  const { reader } = domain;
+export function cppTemplateKeyEdges(
+  key: string,
+  queries: QueryBuilder,
+  ctx: ResolutionContext,
+  files: TemplateFiles,
+  refFiles: readonly string[],
+): CppTemplateKeyEdge[] {
+  const reader = new TemplateInstantiations(queries, ctx, files);
+  const declared = new Map<string, ReadonlySet<string>>();
+  for (const file of [...new Set(refFiles)].sort()) {
+    if (!CPP_FILE.test(file)) continue;
+    const text = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
+    const types = text ? declaredTypes(text) : null;
+    if (types) declared.set(file, types);
+  }
+  const groups = templateGroups(key, reader, queries, ctx, declared);
+  // The files that hold this template's references, named for a scoped run.
+  for (const file of new Set(groups.flatMap((g) => g.refs.map(({ ref }) => ref.filePath)))) ctx.fileExists(file);
   const out: CppTemplateKeyEdge[] = [];
-  for (const group of domain.groups.get(key) ?? []) {
-    await onYield();
-    const classes = await reader.classesOf(group.slot);
+  for (const [group, { slot, refs }] of groups.entries()) {
+    const classes = reader.classesOf(slot);
     if (!classes || classes.size > CPP_TEMPLATE_ARGUMENT_CAP) continue;
-    for (const { ref, through } of group.refs) {
+    for (const { ref, through } of refs) {
       for (const { node, at } of classes.values()) {
         const target = reader.target(node, through, ref);
         if (!target || target.id === ref.fromNodeId) continue;
         out.push({
-          ordinal: group.ordinal,
+          group,
+          position: ref.line * 65536 + Math.min(ref.column, 65535),
           edge: {
             source: ref.fromNodeId,
             target: target.id,
@@ -1269,6 +1346,15 @@ export async function cppTemplateKeyEdges(key: string, domain: CppTemplateDomain
 }
 
 /**
+ * Each key's edges in the pass's order: by the pass-wide order of the parameter
+ * group each comes from (stable, so a group keeps its own order).
+ */
+export function cppTemplateInPassOrder<T extends { key: string; edge: CppTemplateKeyEdge }>(domain: CppTemplateDomain, found: T[]): T[] {
+  const order = (item: T): number => domain.ordinals(item.key)[item.edge.group] ?? Number.MAX_SAFE_INTEGER;
+  return found.map((item, i) => ({ item, i })).sort((a, b) => order(a.item) - order(b.item) || a.i - b.i).map(({ item }) => item);
+}
+
+/**
  * One edge per class a failed reference through a template parameter reaches
  * (see the top of this file), template by template, in the pass's order (each
  * parameter where its first reference comes). Reads the graph and source only.
@@ -1278,11 +1364,47 @@ export async function cppTemplateArgumentEdges(
   ctx: ResolutionContext,
   onYield: MaybeYield,
 ): Promise<Edge[]> {
-  const domain = await cppTemplateDomain(queries, ctx, onYield);
-  const found: CppTemplateKeyEdge[] = [];
+  const domain = cppTemplateDomain(queries, ctx);
+  const found: Array<{ key: string; edge: CppTemplateKeyEdge }> = [];
+  let done = 0;
   for (const key of domain.keys) {
-    for (const edge of await cppTemplateKeyEdges(key, domain, onYield)) found.push(edge);
+    if ((++done & 63) === 0) await onYield();
+    for (const edge of cppTemplateKeyEdges(key, queries, ctx, domain.files, domain.refFiles(key))) found.push({ key, edge });
   }
-  found.sort((a, b) => a.ordinal - b.ordinal);
-  return found.map(({ edge }) => edge);
+  return cppTemplateInPassOrder(domain, found).map(({ edge }) => edge.edge);
+}
+
+/**
+ * The templates a change can create or join (design rule 4, with the structural
+ * exception): the templates the changed C and C++ rows declare or sit in; for
+ * each changed C or C++ file, the class templates it writes before a `<` or names
+ * in a typed suite (a new instantiation site), looked up by name, and the
+ * templates its failed references go through.
+ */
+export function cppTemplateCandidates(changedFiles: readonly string[], changedNodes: readonly Node[], queries: QueryBuilder, ctx: ResolutionContext): string[] {
+  const reader = new TemplateInstantiations(queries, ctx);
+  const keys = new Set<string>();
+  const cpp = (node: Node): boolean => node.language === 'cpp' || node.language === 'c';
+  for (const node of changedNodes) {
+    if (!cpp(node) || !(CLASS_KINDS.has(node.kind) || FUNCTION_KINDS.has(node.kind) || node.kind === 'type_alias')) continue;
+    if (!ctx.getNodeById?.(node.id)) continue;
+    for (const template of reader.templatesAround(node)) keys.add(template.key);
+  }
+  for (const file of [...new Set(changedFiles)].sort()) {
+    if (!CPP_FILE.test(file)) continue;
+    const text = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
+    if (!text) continue;
+    const naming = new Map<string, string[]>();
+    const typed = new Map<string, string[]>();
+    indexTemplateFile(file, text, naming, typed);
+    for (const name of new Set([...naming.keys(), ...typed.keys()])) {
+      for (const node of ctx.getNodesByName(name)) {
+        if (!cpp(node) || !(CLASS_KINDS.has(node.kind) || node.kind === 'type_alias')) continue;
+        for (const template of reader.templatesAround(node)) if (template.node.id === node.id) keys.add(template.key);
+      }
+    }
+    const types = declaredTypes(text);
+    if (types) for (const group of templateGroups(null, reader, queries, ctx, new Map([[file, types]]))) keys.add(group.slot.template.key);
+  }
+  return [...keys];
 }
