@@ -1080,17 +1080,18 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
   // The names are a JSON array: an empty listing is `[]`, which route-canary reads as a listing with no
   // names; an empty file would be a source that read nothing.
   for (const [id, prefix] of [['object-names-input', route.input], ['object-names-output', route.output]]) {
-    let names = '';
-    let listed = false;
+    let names;
     try {
       names = `${JSON.stringify((await storage.list(prefix.bucket, prefix.prefix)).map((name) => `gs://${prefix.bucket}/${name}`))}\n`;
-      listed = true;
     } catch {
-      listed = false;
+      // D3: the session could not list this prefix. The source stays in the manifest with no file, so the
+      // canary check reports it UNKNOWN (unreadable) and the run report names it.
+      sources.push({ id, kind: 'object-names', file: `${id}.txt` });
+      continue;
     }
     // D3: an empty listing reads as a listing only after that prefix's ciphertext was proven deleted.
     const proven = id === 'object-names-input' ? absent.input : absent.output;
-    save(id, 'object-names', names, listed && proven ? { allowEmpty: true } : {});
+    save(id, 'object-names', names, proven ? { allowEmpty: true } : {});
   }
   const manifest = path.join(out, 'sources.json');
   writeJson(manifest, { sources }, 'wx');

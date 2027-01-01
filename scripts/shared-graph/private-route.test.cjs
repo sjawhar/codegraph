@@ -126,7 +126,7 @@ async function fakeStorage({ token = 'fake-token' } = {}) {
     }
     if (req.method === 'GET' && (match = /^\/storage\/v1\/b\/([^/]+)\/o$/.exec(url.pathname))) {
       const bucket = decodeURIComponent(match[1]);
-      if (faults.forbidden.has('*')) return error(403, 'forbidden');
+      if (faults.forbidden.has('*') || faults.forbidden.has(`list:${bucket}/${query.prefix ?? ''}`)) return error(403, 'forbidden');
       const items = [...objects].filter(([key]) => key.startsWith(`${bucket}/${query.prefix ?? ''}`))
         .map(([key, o]) => meta(bucket, key.slice(bucket.length + 1), o));
       return json(200, { kind: 'storage#objects', items });
@@ -1367,6 +1367,17 @@ test('run deletes the output generation after a refused readback, writes no summ
   assert.equal(storage.objects.size, 0);
   assert.equal(fs.existsSync(path.join(session, 'summary.json')), false);
   assert.equal(fs.existsSync(path.join(world.privateDir, 'results')), false);
+}));
+
+test('run names an object-name source it could not list as UNKNOWN, never PASS (D3)', () => withStorage(async (storage) => {
+  // The session may not list a run prefix (the private output bucket): that source read nothing.
+  storage.faults.forbidden.add('list:theorem-build-io/out/infra/run-1/');
+  const { world, record } = await runCase(storage);
+  assert.equal(record.status, 'FAIL');
+  assert.deepEqual([record.canaryCheck.verdict, record.canaryCheck.unknown], ['UNKNOWN', [{ source: 'object-names-output', reason: 'unreadable' }]]);
+  assert.ok(lib().runLines(record).includes('UNKNOWN_SOURCE object-names-output unreadable'));
+  const sources = Object.fromEntries(world.manifest.sources.map((s) => [s.id, s]));
+  assert.equal(sources['object-names-output'].allowEmpty, undefined);
 }));
 
 test('run gives allowEmpty to a prefix listing only after that prefix\'s delete was proven (D3)', () => withStorage(async (storage) => {
