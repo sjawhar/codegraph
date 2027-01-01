@@ -21,10 +21,11 @@
  * fill the files explore shows, so the helpers' file goes to the pointer list.
  * 520 one-line files make the index large enough for that list. One module
  * changes; a sync publishes an overlay; the overlay's replay-input receipt is
- * then removed (a damaged receipt), so the next sync rebuilds the overlay by
- * exact replay from its prior overlay (ruling 136 section 5, as in
- * `shared-reader-edge-order.test.ts`). That rebuild wrote the rows the reads
- * below see. The oracle is a fresh standalone index of the same tree.
+ * then removed (a damaged receipt), so the next sync drops the prior overlay
+ * and rebuilds it from the base on the keyed route (ruling 136 section 5,
+ * repair plan D2, as in `shared-reader-edge-order.test.ts`). That rebuild
+ * wrote the rows the reads below see. The oracle is a fresh standalone index
+ * of the same tree.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -55,7 +56,7 @@ const READS = [['explore', 'gear']].map(args => cliCompare.readSpec(args));
 
 type Environment = Record<string, string | undefined>;
 
-interface ReplayRun { forced: boolean; previousOverlay: boolean; fallback?: string; error?: string }
+interface ReplayRun { forced: boolean; previousOverlay: boolean; fallback?: string; rebuildReason?: string; error?: string }
 
 function patchSource(edited: boolean): string {
   return [
@@ -134,7 +135,7 @@ beforeAll(async () => {
   const originalReplay = replay.replayOverlay;
   vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
     const run: ReplayRun = { forced: Boolean(options.forceExactReplay), previousOverlay: Boolean(options.previousOverlayPath),
-      fallback: options.sparsePublicationFallback };
+      fallback: options.sparsePublicationFallback, rebuildReason: options.rebuildReason };
     runs?.push(run);
     try { return await originalReplay(options); } catch (error) { run.error = String(error); throw error; }
   });
@@ -178,7 +179,8 @@ beforeAll(async () => {
     try { expect(await syncShared(checkout)).toBe(generation); } finally {
       const rebuilt = runs;
       runs = undefined;
-      const expected = [{ forced: true, previousOverlay: true, fallback: 'missing-replay-input-witnesses' }];
+      // Repair plan D2: the damaged predecessor is rebuilt from the base on the keyed route, which reports the refusal.
+      const expected = [{ forced: false, previousOverlay: false, rebuildReason: 'missing-replay-input-witnesses' }];
       if (JSON.stringify(rebuilt) !== JSON.stringify(expected)) {
         problems.push(`fixture: the sync after the damaged receipt ran ${JSON.stringify(rebuilt)}, expected ${JSON.stringify(expected)}`);
       }
@@ -214,7 +216,7 @@ function readers<T>(read: (queries: QueryBuilder, db: SqliteDatabase) => T): { s
   });
 }
 
-describe('shared name-substring order after an exact-replay rebuild with a prior overlay (tester concern 1)', () => {
+describe('shared name-substring order after the rebuild of a damaged prior overlay (tester concern 1)', () => {
   test('the rebuild route wrote the overlay, with the edited name in it', () => {
     expect(problems, problems.join(' | ')).toEqual([]);
     const overlayNames = readers((_queries, db) =>

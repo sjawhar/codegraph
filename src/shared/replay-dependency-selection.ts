@@ -297,7 +297,11 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   const { source, detail } = openSchemaSelection(db,
     { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds, frameworks });
   const result = selectChangedReaders(source.views, source.postings, source.change);
-  if (result.route === 'refused' || !detail) return undefined;
+  // A typed refusal (D1) leaves the keyed route as itself: the caller routes damage or an older
+  // receipt format to the rebuild from the base, never to a missing selection (an edit shape).
+  if (result.route === 'refused') throw result.refusal;
+  // Only a refused source has no detail, and selectChangedReaders refuses it.
+  if (!detail) throw new Error('The keyed selection has no receipt detail for a source it did not refuse');
   let existingFiles = true;
   for (const file of paths) existingFiles &&= detail.before(file).exists && detail.after(file).exists;
   // Every changed input operation needs an owned reader in the predecessor.

@@ -59,6 +59,8 @@ interface Arm {
   inputPaths: readonly string[];
   /** For each producer, the touched addresses (`kind|key`) whose posting lookup yielded it. */
   selectors: Map<number, string[]>;
+  /** Arm S: the framework sets its change carried (ChangeSet.frameworks). */
+  frameworks?: selection.FrameworkSets;
 }
 
 /** Edges and references of a graph, named so a failure shows which symbols differ. */
@@ -94,6 +96,8 @@ interface CaseOptions {
    * sync selects over a prior overlay. Arm U's target T holds both changes.
    */
   secondChange?: Record<string, string | null>;
+  /** With `secondChange`: read the overlay the first sync published before the second sync runs. */
+  readFirstOverlay?: boolean;
 }
 
 interface CaseRun {
@@ -124,6 +128,13 @@ interface CaseRun {
   parent: GraphRows;
   /** With `withholdVisibilityReaders`: the readers planHierarchyVisibility found and the sync did not re-run. */
   withheld: number[];
+  /** The resolving frameworks P recorded (resolver_frameworks_at_index), or null. */
+  parentFrameworks: readonly string[] | null;
+  /**
+   * With `readFirstOverlay`: the overlay the first sync published, read before the second sync: the
+   * resolving frameworks it recorded (null: none), its graph, and the arm S selections the first sync made.
+   */
+  firstSync?: { frameworks: readonly string[] | null; rows: GraphRows; selections: number };
 }
 
 const cases: Record<string, SelectionCase> = {
@@ -251,6 +262,27 @@ const EXPECTED_RED: ExpectedRedTable = {
   'posted scope|deferred alone': {
     pr: 'c2',
     reason: /named readers missing from producers: \[[^\]]*c\.ts:\d+:function_ref:this\.handle/,
+  },
+  // D2's exact-rebuild seal (b2's seal work, family 3): the exact fallback after a framework change
+  // captures no keyed receipts (replay.ts: only with the base's framework set), so the next sync
+  // rebuilds from the base (`missing-prior-dependency-coverage`, or the recorded edit-shape cause
+  // `unsealed-exact-framework-change` once the rebuild records why it did not seal).
+  'the next sync selects over the overlay that recorded it': {
+    pr: 'b2-seal-pending',
+    reason: /^(the second sync did not select over the first overlay: \{"routes":\[.*\{"route":"fallback","reason":"missing-prior-dependency-coverage"\}\]|EditShapeFallback: unsealed-exact-framework-change at )/,
+  },
+  // A Java call inherited through a changed base, written bare or on `this`: javaSupertypesOf's
+  // JAVA_SUPERS memo returns a hit without replaying its reads, so the reader posts no address the
+  // edit touches in P and the keyed sync keeps A.m where a fresh index answers A2.m. The memo-replay
+  // family is c1's (shared-memo-deps-a1.test.ts, 'JAVA_SUPERS (javaSupertypesOf)', also pr c1).
+  // The reason is the parity check of each test.
+  'hierarchy inherited call written bare and on this, Java subclass of a changed base': {
+    pr: 'c1',
+    reason: /^arm S: the published graph against a fresh index of T: expected /,
+  },
+  'hierarchy inherited call written bare and on this, Java subclass of a changed base, visibility plan withheld': {
+    pr: 'c1',
+    reason: /^the published graph against a fresh index of T; readers only the visibility plan found: .*: expected /s,
   },
 };
 
@@ -393,6 +425,18 @@ function readAppendedTargets(db: SqliteDatabase): CaseRun['appendedTargets'] {
   return result;
 }
 
+/** The published overlay: the resolving frameworks it recorded, its graph, and the arm S selections made so far. */
+function readOverlay(checkout: NonNullable<ReturnType<typeof sharedCheckout>>, selections: number): NonNullable<CaseRun['firstSync']> {
+  const { connection, status } = openSharedIndex(checkout);
+  if (!connection) throw new Error(`The first sync's overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+  try {
+    const db = connection.getDb();
+    const recorded = db.prepare(`SELECT value FROM main.project_metadata WHERE key = 'resolver_frameworks_at_index'`).get();
+    const frameworks = typeof recorded?.value === 'string' ? JSON.parse(recorded.value) as string[] : null;
+    return { frameworks, rows: readRows(db), selections };
+  } finally { connection.close(); }
+}
+
 /** Build P, sync T over it (arm S), then select over P and a fresh index of T (arm U). */
 async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<CaseRun> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-selection-sources-'));
@@ -448,10 +492,11 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       const admit = admitNamed(views.before, spec.readers, options.namedThrough);
       const drop = [...(options.dropSchemaKind ? [options.dropSchemaKind] : []), ...(options.dropSchemaKinds ?? [])];
       const result = selectChangedReaders(views, observedPostings(postings, selectors, drop, admit), change);
-      schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors });
+      schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors, frameworks: change.frameworks });
       return result;
     });
     const withheld: number[] = [];
+    let firstSync: CaseRun['firstSync'];
     const planVisibility = hierarchyVisibility.planHierarchyVisibility;
     const visibility = options.withholdVisibilityReaders
       ? vi.spyOn(hierarchyVisibility, 'planHierarchyVisibility').mockImplementation((db, inputs) => {
@@ -475,6 +520,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       else {
         expect(await syncShared(checkout)).toBe(generation);
         if (options.secondChange) {
+          if (options.readFirstOverlay) firstSync = readOverlay(checkout, schema.length);
           writeFiles(root, options.secondChange);
           expect(await syncShared(checkout)).toBe(generation);
         }
@@ -566,6 +612,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       return {
         routes, schema, parentBase, preSeal, references, appended, appendedTargets: readAppendedTargets(db), named, postings,
         failedInputs, published, fresh: readRows(db), parent: readRows(db, 'base'), withheld,
+        parentFrameworks: selection.recordedResolverFrameworks(db, 'base'), firstSync,
       };
     } finally { db.close(); }
   } finally {
@@ -1221,26 +1268,47 @@ const hierarchyCases: Record<string, SelectionCase> = {
     readers: [{ file: 'r/C.java', kind: 'calls', name: 'm' }],
     disabledPasses: JAVA_SYNTHESIS_PASSES,
   },
+  // A Java base changes in B.java, and C, in a file the edit leaves alone, extends B. C calls the
+  // inherited m bare and on `this`: a fresh index of T answers A2.m for both, where P answered A.m.
+  // matchByExactName keeps a method only when isJavaMethodInScope reaches its owner through
+  // javaSupertypesOf, which reads B's declaration (`name|B`, `source|p/B.java`). Its per-context
+  // memo (JAVA_SUPERS) returns a hit without replaying those reads, so a reader whose walk hits an
+  // entry another reference filled posts none (only `name|m`, `node|`, `source|p/C.java`):
+  // b2l4-super-probe1, b2l4-super-bare-trace1.
+  'inherited call written bare and on this, Java subclass of a changed base': {
+    before: {
+      'p/A.java': 'package p;\n\npublic class A {\n  public int m() { return 1; }\n}\n',
+      'p/A2.java': 'package p;\n\npublic class A2 {\n  public int m() { return 2; }\n}\n',
+      'p/B.java': 'package p;\n\npublic class B extends A {}\n',
+      'p/C.java': 'package p;\n\npublic class C extends B {\n  int t() { return m(); }\n  int u() { return this.m(); }\n}\n',
+    },
+    change: { 'p/B.java': 'package p;\n\npublic class B extends A2 {}\n' },
+    readers: [{ file: 'p/C.java', kind: 'calls', name: 'm' }],
+    disabledPasses: JAVA_SYNTHESIS_PASSES,
+  },
 };
 
 /** Hierarchy kinds whose readers a hierarchy case selects through that kind alone. */
 const hierarchyThroughRows: Record<string, KindRow> = {
   extends: { kind: 'extends', ...hierarchyCases['extends target through a re-export']! },
   'hierarchy-visibility': { kind: 'hierarchy-visibility', ...hierarchyCases['extends target through a re-export']! },
-  // A Java class's base changes; the inherited call in a subclass in a third file walks the class's
-  // supertypes. The C++ row this replaces never changed its answer: with the C++ edge passes off
-  // (with them on the sync leaves the keyed patch, c3), its `b.m` call is a failed reference in P
-  // and in T (b2-iface4-probe8-1, b2-iface4-probe10-1), so its control could not fail.
+  // A Java class's base changes; a call on a parameter typed B, in a file the edit leaves alone,
+  // finds no m on B and walks B's supertypes: resolveMethodOnType asks jvmSupertypeChains
+  // (name-matcher.ts:18982), which reads getSupertypeNodes(B) (name-matcher.ts:18878), and the
+  // capture posts that read as `supertype|<B>` (dependency-reads.ts:98-100). The answer moves from
+  // A.m to A2.m. (`super.m()` in a subclass reads B's source and `name|B` and posts no supertype
+  // address: b2l4-select-javast-probe1, b2l4-super-probe1. The C++ row before it never changed its
+  // answer: `b.m` is a failed reference in P and in T, b2-iface4-probe8-1, b2l4-super-probe1.)
   supertype: {
     kind: 'supertype',
     before: {
       'p/A.java': 'package p;\n\npublic class A {\n  public int m() { return 1; }\n}\n',
       'p/A2.java': 'package p;\n\npublic class A2 {\n  public int m() { return 2; }\n}\n',
       'p/B.java': 'package p;\n\npublic class B extends A {}\n',
-      'p/C.java': 'package p;\n\npublic class C extends B {\n  int f() { return super.m(); }\n}\n',
+      'p/D.java': 'package p;\n\npublic class D {\n  int f(B b) { return b.m(); }\n}\n',
     },
     change: { 'p/B.java': 'package p;\n\npublic class B extends A2 {}\n' },
-    readers: [{ file: 'p/C.java', kind: 'calls', name: 'm' }],
+    readers: [{ file: 'p/D.java', kind: 'calls', name: 'b.m' }],
     disabledPasses: JAVA_SYNTHESIS_PASSES,
   },
 };
@@ -1313,6 +1381,8 @@ describe.runIf(process.platform === 'linux')('hierarchy reads select their reade
   for (const [name, row] of Object.entries(hierarchyThroughRows)) {
     test(`kind ${name} alone, visibility plan withheld`, async () => {
       const run = await runCase(row, { namedThrough: row.kind, withholdVisibilityReaders: true });
+      // A reader that posts no address of the row's kind in P cannot be selected through it alone.
+      expectNamedPostings(run, row.kind);
       expectSameSelection(run);
       expectNamedReaders(run);
       expectSelectedOnlyThrough(run, row.kind);
@@ -1751,5 +1821,48 @@ describe.runIf(process.platform === 'linux')('a posting kind outside the kind ta
     expect([...run.named.values()].flat().length, 'named readers in P').toBeGreaterThan(0);
     expect(namedSiteRows(run, run.fresh), "the named readers' answers in a fresh index of T against P")
       .not.toEqual(namedSiteRows(run, run.parent));
+  }, 180_000);
+});
+
+// ---- A prior overlay that recorded another framework set (D-FS, the prior overlay's side) ----
+
+/**
+ * D-FS (L4Kinds6b concern 3): arm S takes the predecessor's framework set from the prior overlay
+ * when there is one (replay-dependency-selection.ts:271), while the keyed patch's frameworks check
+ * compares the sync's detection with the base's set (replay-dependency-patch.ts:289-290). So a sync
+ * can reach selection with a framework change that comes from the prior overlay, not from its own
+ * edit. The first sync names Django in setup.py (Django's detection reads setup.py, an indexed
+ * source file, so no resolver input witness stops the sync) and publishes an overlay that records
+ * Django; the second sync takes it out again, so its detection equals the base's. D2: every
+ * publication route writes a keyed-capable predecessor, so the second sync selects over the first
+ * overlay, sees the overlay's set as the predecessor's, and re-runs the readers the overlay
+ * resolved with Django: it must equal a fresh index of T (P's tree plus app/extra.py).
+ */
+const plainSetup = "from setuptools import setup\nsetup(name='app')\n";
+const recordedFrameworks: SelectionCase = {
+  before: { ...postedRows['framework-set']!.before, 'setup.py': plainSetup },
+  change: {
+    'setup.py': "from setuptools import setup\nsetup(name='app', install_requires=['django'])\n",
+    'app/extra.py': 'def extra():\n    return 1\n',
+  },
+  readers: postedRows['framework-set']!.readers,
+};
+
+describe.runIf(process.platform === 'linux')('a prior overlay that recorded another framework set', () => {
+  test('the next sync selects over the overlay that recorded it', async () => {
+    const run = await runCase(recordedFrameworks, { secondChange: { 'setup.py': plainSetup }, readFirstOverlay: true });
+    const first = run.firstSync!;
+    // The case: the first overlay recorded a set other than P's, and it resolved the named reader
+    // otherwise than P did, so a second sync that keeps the overlay's answer differs from T.
+    expect(first.frameworks, `the first overlay's resolving frameworks against P's`).not.toEqual(run.parentFrameworks);
+    expect(namedSiteRows(run, first.rows), "the named readers' answers in the first overlay against P")
+      .not.toEqual(namedSiteRows(run, run.parent));
+    const second = run.schema.slice(first.selections);
+    const text = JSON.stringify({
+      routes: run.routes, second: second.map(arm => ({ frameworks: arm.frameworks, producers: describeProducers(run, arm.result) })),
+    });
+    if (run.routes.at(-1)?.route !== 'keyed') throw new Error(`the second sync did not select over the first overlay: ${text}`);
+    expect(second.map(arm => arm.frameworks?.before), `the second sync's predecessor framework sets: ${text}`).toContainEqual(first.frameworks);
+    expect(run.published, `the second sync's graph against a fresh index of T: ${text}`).toEqual(run.fresh);
   }, 180_000);
 });

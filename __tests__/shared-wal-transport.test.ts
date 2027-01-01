@@ -182,7 +182,7 @@ test.runIf(process.platform === 'linux')('publishes a patch without a stage data
   try { expect(providerNames(reopened)).toEqual(['newProvider']); } finally { reopened.close(); }
 });
 
-test.runIf(process.platform === 'linux')('rolls back the rows and receipt before exact replay on the same WAL database', async () => {
+test.runIf(process.platform === 'linux')('rolls back the rows and receipt before the rebuild from the base on the same WAL database', async () => {
   const { checkout, generation, overlay, before, patch, putSource, stage } = await fixture();
   const inode = fs.statSync(overlay).ino;
   const exits = path.join(path.dirname(checkout.root), 'census');
@@ -200,12 +200,14 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
       // a plain Error (a defect). A damaged dependency receipt is the IncompatibleOrDamaged the sink rebuilds from.
       throw new IncompatibleOrDamaged('damaged-dependency-receipt');
     });
-    let restarted = false;
+    // Repair plan D2: a damaged receipt that refuses the publication over a prior overlay means the
+    // predecessor is damaged, so the sync rebuilds from the base on the keyed route (no forced exact
+    // replay, no prior overlay) and the rebuild reports the refusal.
+    let restart: { forced: boolean; previousOverlay: boolean; rebuildReason?: string; pageSize?: number } | undefined;
     stage.mockImplementationOnce(async options => {
-      expect(options.forceExactReplay).toBe(true);
-      expect(options.publicationPageSize).toBe(8192);
+      restart = { forced: options.forceExactReplay === true, previousOverlay: options.previousOverlayPath !== undefined,
+        rebuildReason: options.rebuildReason, pageSize: options.publicationPageSize };
       expect(readPublication(checkout)).toEqual(before);
-      restarted = true;
       return replayOverlay(options);
     });
     vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', exits);
@@ -213,9 +215,11 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
     expect(await syncShared(checkout)).toBe(generation);
     vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', undefined);
     vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
-    expect(restarted).toBe(true);
+    expect(restart, 'the restart after the damaged receipt').toEqual({
+      forced: false, previousOverlay: false, rebuildReason: 'damaged-dependency-receipt', pageSize: 8192,
+    });
     const sink = fs.readFileSync(path.join(__dirname, '..', 'src/shared/init.ts'), 'utf8').split('\n')
-      .flatMap((line, i) => line.includes('failedPatch = leaveKeyedRoute(error).reason;') ? [`src/shared/init.ts:${i + 1}`] : []);
+      .flatMap((line, i) => line.includes('const refused = leaveKeyedRoute(error);') ? [`src/shared/init.ts:${i + 1}`] : []);
     expect(sink).toHaveLength(1);
     const lines = fs.readFileSync(path.join(exits, `exits-${process.pid}.jsonl`), 'utf8').split('\n').filter(Boolean)
       .map(line => JSON.parse(line));

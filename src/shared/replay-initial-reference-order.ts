@@ -36,11 +36,16 @@ function seedHierarchyContributions(db: SqliteDatabase): void {
 
 export interface InitialReferenceOrder {
   /**
-   * Publish only after the exact graph has been sealed; return the additional tables to protect.
-   * A refusal raises IncompatibleOrDamaged: the overlay is never published without bundle order.
+   * Publish only after the exact graph has been sealed; return the additional tables to protect,
+   * or undefined when the derived edges cannot close over the base's synthesis span: the seed
+   * does not seal, and the exact replay publishes no keyed receipts. Any other refusal raises
+   * IncompatibleOrDamaged: the overlay is never published without bundle order.
    */
-  publish(): readonly string[];
+  publish(): readonly string[] | undefined;
 }
+
+/** The seed's derived edges do not close: an edit shape on a healthy base, so the seed rolls back. */
+class UnclosedDerivedEdges extends Error {}
 
 /**
  * The exact overlay does not record deferred or Ruby parameter-flow producers, so their
@@ -163,15 +168,20 @@ export function prepareInitialReferenceOrder(
               WHERE NOT EXISTS (SELECT 1 FROM base.unresolved_refs b WHERE b.id = f.id AND ${inherits} AND ${unmasked});`);
           seedHierarchyContributions(db);
           sealInitialOverlayDependencySchedule(db, sourcePaths);
-          requirePatch(db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1 AND edge_closure = 1`).get(),
-            'unproved-initial-derived-outputs');
+          // The derived edges close over the base's synthesis span unless the edit masks or repeats a
+          // base synthesis edge (or hides a deferred producer): the edit's shape on a healthy base,
+          // not damage (review MEDIUM-4). The seed does not seal; the transaction rolls it back.
+          if (!db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1 AND edge_closure = 1`).get()) {
+            throw new UnclosedDerivedEdges('unproved-initial-derived-outputs');
+          }
           writeReferenceHighWaterMark(db, highWaterMark);
           publishBundleOrder(db, order);
           return BUNDLE_REFERENCE_ORDER_TABLES;
         })();
       } catch (error) {
-        // The seed runs only in exact replay from a sealed version 1 base. Each check compares a
-        // sealed receipt with the facts this replay has just read, so a refusal is verified damage.
+        if (error instanceof UnclosedDerivedEdges) return undefined;
+        // The seed runs only in exact replay from a sealed version 1 base. Each other check compares
+        // a sealed receipt with the facts this replay has just read, so a refusal is verified damage.
         if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder) {
           throw Object.assign(new IncompatibleOrDamaged('unproved-initial-reference-order'), { cause: error });
         }

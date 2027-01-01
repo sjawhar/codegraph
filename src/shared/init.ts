@@ -185,22 +185,23 @@ function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefine
 }
 
 /**
- * The reason this sync cannot replay keyed from its predecessor, routed as an
- * exit (D1): a damaged receipt rebuilds, an unreadable one refuses, a changed
+ * The exit that stops this sync from replaying keyed from its predecessor (D1):
+ * a damaged receipt rebuilds from the base, an unreadable one refuses, a changed
  * inherited resolver input is an edit shape (D5 resolver-inputs closes it).
  */
 function keyedReplayFallback(
   root: string, receipt: OverlayInputReceipt, inherited: readonly InputWitness[] | undefined,
-): string | undefined {
+): KeyedRouteExit | undefined {
   if (receipt.refusal || !inherited) {
     // Every publication with a delta writes its witnesses (writePublication).
     const refusal = receipt.refusal ?? new IncompatibleOrDamaged('missing-replay-input-witnesses');
-    if (leaveKeyedRoute(refusal).kind === 'RetryOrRefuse') throw refusal;
-    return refusal.reason;
+    const exit = leaveKeyedRoute(refusal);
+    if (exit.kind === 'RetryOrRefuse') throw refusal;
+    return exit;
   }
   if (inherited.every(witness => replayInput(root, witness))) return undefined;
   noteEditShapeExit('changed-inherited-resolver-input');
-  return 'changed-inherited-resolver-input';
+  return { kind: 'edit-shape', reason: 'changed-inherited-resolver-input' };
 }
 
 function witnessKey({ op, digest }: InputWitness): string {
@@ -290,6 +291,7 @@ async function publishOverlay(
   prior?: PriorOverlay,
   sparsePublicationFallback?: string,
   rebuildReason?: string,
+  rebuildRefusal?: unknown,
 ): Promise<void> {
   const { manifest, delta, replay } = prepared;
   // A re-entry after an unproved patch verifies again before it publishes.
@@ -307,8 +309,18 @@ async function publishOverlay(
   });
   const priorWitnesses = receipt && (donor ? readReplayInputWitnesses(donor) : []);
   const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
-  const fallback = sparsePublicationFallback ?? prior?.rebuild ??
-    (receipt ? keyedReplayFallback(checkout.root, receipt, inherited || undefined) : undefined);
+  const exit = sparsePublicationFallback === undefined && prior?.rebuild === undefined && receipt
+    ? keyedReplayFallback(checkout.root, receipt, inherited || undefined) : undefined;
+  // A predecessor whose receipts refused (on the open, B1Lead decision D-b, or here) is damaged or
+  // older: the sync drops it and rebuilds from the base on the keyed route, as for a prior overlay
+  // the keyed route refuses, and the rebuild reports the refusal (repair plan D2, ruling 136 §5).
+  const refusedReceipt = prior?.rebuild ?? (exit?.kind === 'IncompatibleOrDamaged' ? exit.reason : undefined);
+  if (refusedReceipt !== undefined && rebuildReason === undefined) {
+    return publishOverlay(checkout, overlay, base, prepared, guard,
+      prior && { ...prior, hasDelta: false, rebuild: undefined }, undefined, refusedReceipt);
+  }
+  // Exact replay from the base only after an edit-shape exit, or when the rebuild from the base meets a refusal.
+  const fallback = sparsePublicationFallback ?? refusedReceipt ?? exit?.reason;
   // The base-relative delta stays nonempty after publishing an edit. Skip
   // replay only when the prior receipt proves the checkout is already current.
   if (receipt && donor && receipt.discovery?.paths.length === 0 && fallback === undefined &&
@@ -325,6 +337,7 @@ async function publishOverlay(
   let publication: PatchPublication | undefined;
   let failedPatch: string | undefined;
   let refusedPrior: string | undefined;
+  let priorRefusal: unknown;
   try {
     fs.writeFileSync(path.join(staged, STAGING_OWNER), path.basename(overlay), { flag: 'wx', mode: 0o600 });
     let stagedDb = path.join(staged, 'overlay.db');
@@ -345,7 +358,7 @@ async function publishOverlay(
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
         ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
-        ...(rebuildReason === undefined ? {} : { rebuildReason }),
+        ...(rebuildReason === undefined ? {} : { rebuildReason, rebuildRefusal }),
       });
       stagedDb = result.stageDbPath;
       // Patch paths can be relative to the predecessor. Keep the prepared
@@ -471,22 +484,33 @@ async function publishOverlay(
     return;
   } catch (error) {
     publication?.discardSnapshots();
-    if (error instanceof PriorOverlayRefused && prior?.hasDelta) refusedPrior = error.reason;
-    else {
-      // A publication refusal re-enters with exact replay, the rebuild from the base: an
-      // unproved patch, or damage (IncompatibleOrDamaged, ruling 136 §5). The transaction
-      // has rolled the rows back. A RetryOrRefuse refuses in syncShared; any other error
-      // is a defect (M5).
+    if (error instanceof PriorOverlayRefused && prior?.hasDelta) {
+      refusedPrior = error.reason;
+      priorRefusal = error.refusal;
+    } else {
+      // A publication refusal re-enters: damage over a prior overlay (IncompatibleOrDamaged,
+      // ruling 136 §5) rebuilds from the base on the keyed route; an unproved patch, or damage
+      // with no prior delta or in that rebuild, takes exact replay. The transaction has rolled
+      // the rows back. A RetryOrRefuse refuses in syncShared; any other error is a defect (M5).
       const rebuilds = error instanceof UnprovedOverlayPatch || error instanceof IncompatibleOrDamaged;
       if (!publication || !rebuilds || sparsePublicationFallback !== undefined) throw error;
-      failedPatch = leaveKeyedRoute(error).reason;
+      const refused = leaveKeyedRoute(error);
+      if (refused.kind === 'IncompatibleOrDamaged' && prior?.hasDelta && rebuildReason === undefined) {
+        // Damage found while publishing over the prior overlay: the predecessor is damaged, so the
+        // sync drops it and rebuilds from the base on the keyed route (repair plan D2). Its inputs
+        // are verified again, so fresh reads refuse first.
+        beginVerification(overlay, prepared.manifest.generation);
+        refusedPrior = refused.reason;
+      } else failedPatch = refused.reason;
     }
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   // Nothing was published: rebuild from the base as a checkout with no published delta does,
   // on the keyed route, so the new overlay is a keyed predecessor (ruling 136 section 5).
-  if (refusedPrior !== undefined) return publishOverlay(
-    checkout, overlay, base, prepared, guard, { ...prior!, hasDelta: false }, undefined, refusedPrior,
-  );
+  if (refusedPrior !== undefined) {
+    return publishOverlay(
+      checkout, overlay, base, prepared, guard, { ...prior!, hasDelta: false }, undefined, refusedPrior, priorRefusal,
+    );
+  }
   // The private-swap route verifies its inputs again: refuse fresh reads first.
   // A first init has no published overlay for a reader to see.
   if (prior) beginVerification(overlay, prepared.manifest.generation);
