@@ -83,7 +83,8 @@ const POSTINGS_PER_REFERENCE_GROWTH = 1.5;
 // (UID 810de657-77ea-47c3-a77d-9a4aeba23c64, at b278bef6) read the batch boundary at 1.18x, but with
 // getrusage's maxRSS, the instrument cliMaxRss keeps only to show why it is not used: it is no VmHWM
 // reading. A row whose passes are disabled in this process, and a control row, which runs no CLI,
-// have no comparable reading: each records why and asserts nothing.
+// have no comparable reading: each records why and asserts nothing. A run with no built CLI has no
+// reading at all, and each row that would run it fails as UNKNOWN.
 const RSS_GROWTH = 1.15;
 // The five QueryBuilder scans ruling 191a counts while resolution runs (plan 4.2).
 // When b1's record is present its own scan names are checked against these.
@@ -876,9 +877,11 @@ function selectedBy(base: string, producers: readonly number[], lookups: readonl
  * execve from the address space the child was forked from, so it reads at least the test
  * process's own RSS at the spawn (red Job UID 6f982523-39e7-4189-b019-e5fe8c81039c: 199368 KiB
  * at every size of four different rows, and about 600 MB after the 5,000-file batch boundary base).
+ * Without a built CLI there is no reading, which rssProblems reports as UNKNOWN: it is not a row
+ * that runs no CLI by design (C2Review3 nit 3).
  */
 function cliMaxRss(root: string, directory: string) {
-  if (!fs.existsSync(BIN)) return { skipped: `no ${path.relative(process.cwd(), BIN)}` };
+  if (!fs.existsSync(BIN)) return { status: null, maxRSSKiB: null, missing: `no ${path.relative(process.cwd(), BIN)} (npm run build)` };
   const out = path.join(directory, 'max-rss.json');
   const preload = path.join(directory, 'max-rss.cjs');
   fs.writeFileSync(preload, `process.on('exit', () => { const fs = require('node:fs'); ` +
