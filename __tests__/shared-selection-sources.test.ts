@@ -220,8 +220,8 @@ const EXPECTED_RED: ExpectedRedTable = {
   // resolveInclude -> includeExists -> fileExists -> captureInputMemo) probes the includer's
   // directory with no reference producer active, so readInputKey (resolution-dependencies.ts) keeps
   // it unowned and flush posts producer 0. No reference reader reads src/util.h (probe Jobs
-  // b3-resolver-inputs-probe2 and -probe3). Owning a whole-graph pass's input reads is c2's work
-  // (repair plan: the C++ include search's second-reader test "is then c2's red").
+  // b3-resolver-inputs-probe2 and -probe3). Capturing a synthesis pass's input reads is D6, so c3
+  // closes this row.
   'same readers: cpp include header in an earlier search directory': {
     pr: 'c3',
     reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
