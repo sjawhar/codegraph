@@ -72,7 +72,10 @@ const INTACT_REASONS = {
   'unproved-initial-reference-order': 'verified-corruption',
   /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
   'missing-predecessor-bundle-order': 'receipt-format',
-  /** The predecessor records no frameworks its extraction ran with (`frameworks_at_index`), which every publication stamps. */
+  /** The prior overlay's framework reference table lacks one of its three seal triggers (review M2). */
+  'damaged-prior-framework-reference-guard': 'verified-corruption',
+  /** The predecessor records no frameworks its extraction ran with
+ (`frameworks_at_index`), which every publication stamps. */
   'missing-predecessor-extraction-frameworks': 'receipt-format',
   /** The predecessor's record of frameworks detected since its last full extraction (`frameworks_since_index`) is not readable. */
   'damaged-predecessor-extraction-frameworks': 'verified-corruption',

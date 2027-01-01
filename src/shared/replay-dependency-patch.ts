@@ -620,8 +620,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
         requirePatch(openBundleReferenceOrder(candidate, BATCH_SIZE, 'main'), 'unsealed-published-bundle-order');
         const coverage = candidate.prepare(`SELECT edge_closure FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
-        requirePatch(coverage?.edge_closure === frameworkReferenceClosure(candidate, 'main'),
-          'unsealed-published-framework-closure');
+        const closure = frameworkReferenceClosure(candidate, 'main');
+        // This sync wrote the candidate's framework reference table and sealed it: a missing trigger
+        // is a defect of the publication, not an edit shape (review M2).
+        if (closure === undefined) throw new Error('Keyed publication left its framework reference table without a seal trigger');
+        requirePatch(coverage?.edge_closure === closure, 'unsealed-published-framework-closure');
+
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();

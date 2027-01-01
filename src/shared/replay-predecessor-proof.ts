@@ -105,7 +105,12 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
   const graph = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
   const synthesis = readBaseSynthesisEdgeSpan(db);
-  requirePatch(graph?.edge_closure === frameworkReferenceClosure(db, prior) &&
+  // A sealed framework reference table without its seal triggers is damage, as a dependency table
+  // without its guard is (`damaged-prior-dependency-guard` above; review M2).
+  const closure = frameworkReferenceClosure(db, prior);
+  requireIntact(closure !== undefined, 'damaged-prior-framework-reference-guard');
+  requirePatch(graph?.edge_closure === closure &&
+
     (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
     (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
   const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
