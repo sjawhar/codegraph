@@ -1566,3 +1566,112 @@ test.runIf(process.platform === 'linux').each([
     await expectFresh(checkout.root, directory, latest.getDb());
   } finally { worker.close(); latest.close(); }
 });
+
+
+// ---- B3RevRI2 review probes (scratch; never merged) ----
+const rev2Alias = {
+  '.gitignore': '/tsconfig.json\n',
+  'entry.ts': 'import { pick } from "@/pick";\nexport function entry() { return pick(); }\n',
+  'alt/pick.ts': 'export function pick() { return 1; }\n',
+  'src/pick.ts': 'export function pick() { return 2; }\n',
+};
+const rev2AliasConfig = (target: string) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': [`${target}/*`] } } });
+const rev2Calls = (db: SqliteDatabase) => db.prepare(`SELECT target.file_path AS path FROM edges e
+  JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+  WHERE source.file_path = 'entry.ts' AND e.kind = 'calls'`).all();
+
+async function rev2Sync(label: string, checkout: SharedCheckout, generation: string) {
+  // Dynamic imports keep the file's import block untouched, so this block applies at the port and at the base.
+  const { readManifest } = await import('../src/shared/store');
+  const { classifyInheritedInputChanges } = await import('../src/shared/replay-dependency-selection');
+  const changes = classifyInheritedInputChanges(checkout.root, readManifest(checkout.repoDir, generation).resolutionInputs);
+  const measured = await observeSync(checkout);
+  const routes = measured.runs.map(run => dependencyExecution(run.result) ?? null);
+  const error = measured.outcome.kind === 'refused' ? measured.outcome.error as Error : undefined;
+  const summary = JSON.stringify({
+    outcome: error ? `${error.name}: ${error.message}` : 'ready', routes,
+    changedDetection: changes.changedDetectionOperations, changedResolver: changes.changedOperations,
+  });
+  console.log(`REV2 ${label} ${summary}`);
+  return { measured, routes, summary, error };
+}
+
+test.runIf(process.platform === 'linux')('rev2 detect: adding main.py that names no framework stays keyed', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, { 'quiet.py': 'def quiet():\n    return 0\n' }, 'clean');
+  write(checkout.root, 'main.py', 'def main():\n    return 0\n');
+  const { routes, summary, error } = await rev2Sync('add-main', checkout, generation);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  expect(routes, summary).toEqual([expect.objectContaining({ route: 'keyed' })]);
+  const latest = openPublished(checkout, generation);
+  try { await expectFresh(checkout.root, directory, latest.getDb(), undefined, []); } finally { latest.close(); }
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('rev2 detect: deleting a tracked main.py stays keyed', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'quiet.py': 'def quiet():\n    return 0\n', 'main.py': 'def main():\n    return 0\n',
+  }, 'clean');
+  fs.unlinkSync(path.join(checkout.root, 'main.py'));
+  const { routes, summary, error } = await rev2Sync('delete-main', checkout, generation);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  expect(routes, summary).toEqual([expect.objectContaining({ route: 'keyed' })]);
+  const latest = openPublished(checkout, generation);
+  try { await expectFresh(checkout.root, directory, latest.getDb(), undefined, []); } finally { latest.close(); }
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('rev2 detect: an ignored requirements.txt with no source edit does not refuse', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, {
+    '.gitignore': '/requirements.txt\n', 'quiet.py': 'def quiet():\n    return 0\n',
+  }, 'clean');
+  write(checkout.root, 'requirements.txt', 'requests\n');
+  expect(git(checkout.root, ['status', '--porcelain']).trim()).toBe('');
+  const { measured, summary, error } = await rev2Sync('ignored-requirements', checkout, generation);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  expect(measured.runs.length, summary).toBeLessThanOrEqual(1);
+  for (const run of measured.runs) expect(dependencyExecution(run.result), summary).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try { await expectFresh(checkout.root, directory, latest.getDb(), undefined, []); } finally { latest.close(); }
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('rev2 reader gone: a tsconfig change after its only reader stops importing stays keyed', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, rev2Alias, 'clean');
+  write(checkout.root, 'entry.ts', 'export function entry() { return 0; }\n');
+  const first = await rev2Sync('reader-gone-1', checkout, generation);
+  if (first.error) throw new Error(`the first sync refused: ${first.summary}`);
+  expect(first.routes, first.summary).toEqual([expect.objectContaining({ route: 'keyed' })]);
+  write(checkout.root, 'tsconfig.json', rev2AliasConfig('alt'));
+  const second = await rev2Sync('reader-gone-2', checkout, generation);
+  if (second.error) throw new Error(`the second sync refused: ${second.summary}`);
+  expect(second.measured.runs.length, second.summary).toBeLessThanOrEqual(1);
+  for (const run of second.measured.runs) expect(dependencyExecution(run.result), second.summary).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try { await expectFresh(checkout.root, directory, latest.getDb(), undefined, []); } finally { latest.close(); }
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('rev2 init: a first init whose ignored tsconfig differs from the base stays keyed', async () => {
+  const runs: replay.OverlayReplay[] = [];
+  const original = replay.replayOverlay;
+  const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    runs.push(result);
+    return result;
+  });
+  let made: Awaited<ReturnType<typeof fixture>>;
+  try {
+    made = await fixture(0, false, rev2Alias, 'clean', root => { write(root, 'tsconfig.json', rev2AliasConfig('alt')); });
+  } finally { observed.mockRestore(); }
+  const routes = runs.map(run => dependencyExecution(run) ?? null);
+  console.log(`REV2 init ${JSON.stringify(routes)}`);
+  expect(routes, JSON.stringify(routes)).toEqual([expect.objectContaining({ route: 'keyed' })]);
+  const latest = openPublished(made.checkout, made.generation);
+  try {
+    expect(rev2Calls(latest.getDb())).toEqual([{ path: 'alt/pick.ts' }]);
+    await expectFresh(made.checkout.root, made.directory, latest.getDb(), undefined, []);
+  } finally { latest.close(); }
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('rev2 detect control: adding main.py with a FastAPI app is caught by the framework check', async () => {
+  const { checkout, generation } = await fixture(0, false, { 'quiet.py': 'def quiet():\n    return 0\n' }, 'clean');
+  write(checkout.root, 'main.py', 'from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.get("/health")\ndef health():\n    return 1\n');
+  const { summary, error } = await rev2Sync('add-fastapi', checkout, generation);
+  expect(error?.message ?? 'ready', summary).toMatch(/changed-post-extract-scope/);
+}, 60_000);

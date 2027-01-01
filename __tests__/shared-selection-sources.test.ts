@@ -250,17 +250,16 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
   },
   // Section 6 rows for kinds outside the kind table. Django's detection reads manage.py, a base
-  // resolver input (R2 `:124` baseInputsMatch, B6), so the keyed patch leaves before selection and
-  // b1's strict mode throws; after b3's resolver-inputs port the frameworks check
-  // (`changed-post-extract-scope`) is the next exit, which b3's framework-suffix port closes.
+  // detection input, so the resolver-inputs port's `changed-inherited-detection-input` exit leaves
+  // before selection and b1's strict mode throws (review H1 of that port; b3 closes it).
   // Each reason also requires the named reader's posting of `framework-set|python` in P.
   'posted framework-set alone': {
     pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*manage\.py[^\]]*\]; postings of the named readers in P \{.*"framework-set\|python"/,
+    reason: /^EditShapeFallback: changed-inherited-detection-input at src\/shared\/init\.ts:\d+ .*; postings of the named readers in P \{.*"framework-set\|python"/,
   },
   'posted framework-set alone control: selected through no posting, a fresh index rejects the sync': {
     pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*manage\.py[^\]]*\]; postings of the named readers in P \{.*"framework-set\|python"/,
+    reason: /^EditShapeFallback: changed-inherited-detection-input at src\/shared\/init\.ts:\d+ .*; postings of the named readers in P \{.*"framework-set\|python"/,
   },
   // c2 deletes the ('scope', 'deferred') posting (R9 D4; its coverage moves to
   // __tests__/shared-deferred-reach.test.ts). Until then no selection code touches it.
