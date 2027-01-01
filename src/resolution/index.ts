@@ -4287,7 +4287,9 @@ export class ReferenceResolver {
         this.sharedFlowCapture.partitions = basePlan.partitions;
       }
     } catch (error) {
-      if (this.baseDerivedDb) throw error;
+      // The base build and an exact replay that seeds keyed receipts publish the shared planner's flow:
+      // a failed plan there refuses (an unreadable input) or is a defect, never a graph without flow.
+      if (this.baseDerivedDb || this.sharedFlowCapture) throw error;
       this.referenceDependencies?.rejectDerivedReplay?.('parameter-flow', error);
       logDebug('Parameter flows failed', { error: String(error) });
     }

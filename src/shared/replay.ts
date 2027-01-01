@@ -362,7 +362,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       dependencyCapture.flush();
       // Synthesis outputs seed keyed replay through the receipts the capture wrote (family 1).
       const synthesis = synthesisCapture?.prepare();
-      // A Ruby flow pass that failed kept no partitions, so the overlay cannot record its flow receipts.
+      // A Ruby flow pass that did not run kept no partitions (one that fails throws), so the overlay records no flow receipts.
       const flow = resolver.sharedFlowCapture;
       if (synthesis && 'unsealed' in synthesis) unsealed = synthesis.unsealed;
       else if (referenceBatchPopulation === undefined) unsealed = 'missing-initial-batch-population';
