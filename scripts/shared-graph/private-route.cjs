@@ -1192,19 +1192,31 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
   };
   // A source that could not be read stays in the manifest with no file: UNKNOWN (unreadable), never left out.
   const saveOrUnknown = (id, kind, text, extra = {}) => (text === null ? sources.push({ id, kind, file: `${id}.txt`, ...extra }) : save(id, kind, text, extra));
-  // Event reads, [id, kubectl answer]: the early reads right after pod-cert, then one per route object now.
+  // Event reads, [id, kubectl answer]: the early reads right after pod-cert (and when collect found its pod),
+  // then one per route object now.
   const eventReads = [...early];
   for (const [role, job] of Object.entries(jobs)) {
     save(`${role}-job`, 'k8s-object', kubectl(exec, MANAGER_CONTEXT, ['get', 'job', job.name, '-o', 'json']).stdout);
     eventReads.push([`${role}-job-events`, kubectl(exec, MANAGER_CONTEXT, eventsArgs(job.name))]);
     const pod = pods[role];
-    if (!pod) continue;
-    // The pod: a read now when it still exists, else its last successful read (MultiKueue removes it when the
-    // manager Job ends).
+    if (!pod) {
+      // Review 5: a Job whose pod was never found has every pod and worker Job source UNKNOWN, by name.
+      const marker = [END_MARKERS[role]];
+      for (const [name, kind, extra] of [['pod', 'k8s-object'], ['pod-log', 'pod-log', { marker }], ['cloud-logging', 'cloud-logging', { marker }],
+        ['pod-events', 'k8s-object'], ['worker-job', 'k8s-object'], ['worker-job-events', 'k8s-object'], ['worker-job-events-early', 'k8s-object']]) {
+        saveOrUnknown(`${role}-${name}`, kind, null, extra);
+      }
+      continue;
+    }
+    // The pod and the worker Job (by cluster and UID): a read now when they still exist, else the last
+    // successful read (MultiKueue removes both when the manager Job ends).
     pod.read('pod', pod.context, ['get', 'pod', pod.pod], pod.podUid);
+    pod.read('worker-job', pod.context, ['get', 'job', job.name], pod.workerJobUid);
     const object = pod.kept('pod');
     saveOrUnknown(`${role}-pod`, 'k8s-object', object);
+    saveOrUnknown(`${role}-worker-job`, 'k8s-object', pod.kept('worker-job'));
     eventReads.push([`${role}-pod-events`, kubectl(exec, pod.context, eventsArgs(pod.pod))]);
+    eventReads.push([`${role}-worker-job-events`, kubectl(exec, pod.context, eventsArgs(job.name))]);
     // D9: the pod log source is the stream, every stream file in order; no stream is UNKNOWN.
     saveOrUnknown(`${role}-pod-log`, 'pod-log', pod.streamText(), { marker: pod.markers });
     const restarted = (parsedJson({ status: 0, stdout: object ?? '' })?.status?.containerStatuses ?? []).some((c) => c.restartCount > 0);
@@ -1369,6 +1381,8 @@ async function run({
     receipt('pod-cert.json', found);
     early.push(['harness-job-events-early', kubectl(exec, MANAGER_CONTEXT, eventsArgs(jobs.harness.name))]);
     early.push(['harness-pod-events-early', kubectl(exec, found.context, eventsArgs(found.pod))]);
+    // Review 5: the worker Job's events too, through its own cluster.
+    early.push(['harness-worker-job-events-early', kubectl(exec, found.context, eventsArgs(jobs.harness.name))]);
     await step('stage', async () => {
       const staged = await stage({ privateDir: dir, profile, run: runId, repositoryId, podUid: found.podUid, podCert: certFile, files, canary, storage });
       receipt('stage.json', { object: gsUrl({ bucket: route.input.bucket, object: staged.object }), generation: staged.generation, size: staged.size, sha256: staged.sha256 });
@@ -1397,6 +1411,7 @@ async function run({
       const onPod = (seen) => {
         if (!pods.collect) {
           pods.collect = podWatch({ dir, role: 'collect', step: 'collect', exec, follow, pause, job: jobs.collect, found: seen });
+          early.push(['collect-worker-job-events-early', kubectl(exec, seen.context, eventsArgs(jobs.collect.name))]);
         }
         need(seen.podUid === pods.collect.podUid, 'collect', 'the collect pod changed');
         pods.collect.poll();
