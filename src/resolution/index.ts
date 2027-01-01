@@ -5748,6 +5748,21 @@ export class ReferenceResolver {
     const { hiddenIds } = this.classExpressions()!;
     const hidden = (n: Node): boolean => hiddenIds.has(n.id);
     const keep = (nodes: Node[]): Node[] => (nodes.some(hidden) ? nodes.filter((n) => !hidden(n)) : nodes);
+    // A name's answer is kept below the view (nameCache, or oversizeNames for
+    // a name over the budget), and the name matchers index an answer by its
+    // array (withoutImportNodes, callableNodes). Filtering it again for each
+    // reference would be a pass over the name's rows per reference and a new
+    // array each time, which those indexes cannot reuse: so the view keeps
+    // what it made of each answer for as long as the answer lives. The read
+    // is posted (ruling 190) by the observer around the view
+    // (observeDependencyView) or around its base, not here, so the memo
+    // skips no post.
+    const keptNamed = new WeakMap<Node[], Node[]>();
+    const keepNamed = (nodes: Node[]): Node[] => {
+      let kept = keptNamed.get(nodes);
+      if (!kept) keptNamed.set(nodes, (kept = keep(nodes)));
+      return kept;
+    };
     const byKind = new Map<Node['kind'], Node[]>();
     const getMethodMatches = base.getMethodMatches;
     const iterateNodesByKind = base.iterateNodesByKind;
@@ -5755,8 +5770,8 @@ export class ReferenceResolver {
     return {
       ...base,
       getDeclarationFiles: base.getDeclarationFiles,
-      getNodesByName: (name) => keep(base.getNodesByName(name)),
-      getNodesByLowerName: (lowerName) => keep(base.getNodesByLowerName(lowerName)),
+      getNodesByName: (name) => keepNamed(base.getNodesByName(name)),
+      getNodesByLowerName: (lowerName) => keepNamed(base.getNodesByLowerName(lowerName)),
       getNodesByQualifiedName: (qualifiedName) => keep(base.getNodesByQualifiedName(qualifiedName)),
       getNodesInFile: (filePath) => (files.has(filePath) ? keep(base.getNodesInFile(filePath)) : base.getNodesInFile(filePath)),
       getNodesByKind: (kind) => {
