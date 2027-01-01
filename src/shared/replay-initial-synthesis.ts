@@ -6,6 +6,7 @@ import { readBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import { publishDerivedPartitions } from './replay-derived-dependencies';
 import { initializeReplayEdgeOrder, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import { EDGE_PAYLOAD } from './replay-row-fields';
+import type { BundleSynthesisPhase } from './replay-bundle-synthesis';
 import { openSynthesisEdgeOrder, synthesisAttempt, synthesisEdgePhase, type SynthesisEdgeOrder } from './replay-synthesis-edge-order';
 import { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
 import { deleteDerivedReadsByPartition, DEPENDENCY_POSTINGS, DERIVED_PARTITION_POSTING_KIND,
@@ -27,6 +28,8 @@ import { openSynthesisProposalReceipt, sealSynthesisProposals, synthesisProposal
 const CAPTURE_TABLES = ['synthesis_proposals', 'synthesis_go_structural', 'synthesis_proposal_receipt',
   'synthesis_go_dependencies', 'synthesis_go_dependency_receipt'];
 const EXPLAINED = 'initial_synthesis_explained';
+// The stage's synthesis derived partitions equal to the base's, from prepare() to publish().
+const UNCHANGED = 'initial_synthesis_unchanged';
 const registry = SYNTH_PASSES.map(({ name }) => name);
 const STRUCTURAL = ['goMethodContains', 'goImplements'] as const;
 // Every pass whose derived reads the synthesis capture writes; a group outside it is another writer's.
@@ -85,44 +88,51 @@ export function captureInitialSynthesis(db: SqliteDatabase): InitialSynthesisCap
       }
       const order = openSynthesisEdgeOrder(db);
       if (!order) return { unsealed: 'unproved-initial-synthesis-receipt' };
-      const before = proposalGroups(db, 'base', base);
-      if (!(before instanceof Map)) return before;
-      const after = proposalGroups(db, 'main', current);
-      if (!(after instanceof Map)) return after;
+      const candidates = changedProposalAddresses(db, base, current);
+      if (!(candidates instanceof Set)) return candidates;
+      const before = proposalGroups(db, 'base', base, candidates);
+      if (!('groups' in before)) return before;
+      const after = proposalGroups(db, 'main', current, candidates, order);
+      if (!('groups' in after)) return after;
       // The schedule seal accounts for hidden base synthesized edges only inside the base's certified span.
       // An older base, a base whose seal declined the span, or a damaged span certifies none: record why the
       // overlay is no keyed predecessor instead of refusing the rebuild at the closure check.
-      if ((before.size || after.size) && !readBaseSynthesisEdgeSpan(db)) return { unsealed: 'unproved-initial-synthesis-span' };
+      if ((before.proposals || after.proposals) && !readBaseSynthesisEdgeSpan(db)) return { unsealed: 'unproved-initial-synthesis-span' };
       const replacements: SynthesisProposalReplacement[] = [];
-      for (const [address, group] of new Map([...before, ...after])) {
-        const next = after.get(address)?.proposals ?? [];
-        if (proposalText(before.get(address)?.proposals ?? []) === proposalText(next)) continue;
+      for (const [address, group] of new Map([...before.groups, ...after.groups])) {
+        const next = after.groups.get(address)?.proposals ?? [];
+        if (proposalText(before.groups.get(address)?.proposals ?? []) === proposalText(next)) continue;
         // Keyed replay orders Go ownership proposals by their derived pair reads (replay-synthesis-proposals.ts
         // withStructuralOrder); the capture stores none, so a changed partition cannot be replaced here.
         if (group.pass === GO_OWNERSHIP_PASS) return { unsealed: 'unproved-initial-go-ownership-order' };
         replacements.push({ pass: group.pass, partition: group.partition, proposals: next });
       }
-      const owners = synthesisOwners(after, order);
-      if (!owners) return { unsealed: 'unproved-initial-synthesis-owner' };
+      if (!after.ownersProved) return { unsealed: 'unproved-initial-synthesis-owner' };
       const derived = changedDerivedPartitions(db);
       if (!derived) return { unsealed: 'unproved-initial-synthesis-reads' };
       return {
         publish() {
           // A partition equal to the base's is inherited; another writer's partitions (post-extract) stay.
-          for (const { boundary, pass, partition } of derived.unchanged) deleteDerivedReadsByPartition(db, boundary, pass, partition);
-          publishDerivedPartitions(db, derived.changed.map(address => ({ ...address,
+          for (const { boundary, pass, partition } of db.prepare(`SELECT boundary, pass, partition FROM temp.${UNCHANGED}`).iterate()) {
+            deleteDerivedReadsByPartition(db, boundary, pass, partition);
+          }
+          db.exec(`DROP TABLE temp.${UNCHANGED}`);
+          publishDerivedPartitions(db, derived.map(address => ({ ...address,
             reads: [...seekDerivedReadsByPartition(db, 'main', address.boundary, address.pass, address.partition)] })));
           publishSynthesisProposalReplacements(db, replacements);
-          discard();
-          initializeReplayEdgeOrder(db);
-          const winner = db.prepare(`INSERT INTO main.${REPLAY_EDGE_ORDER_WINNERS} VALUES (?, 'synthesis', NULL, ?, 0)`);
+          // Each synthesized overlay edge's owner reads the stage's receipt, which discard() drops.
           // A synthesized edge is one no extraction or resolution attempt of this stage writes.
+          const positions = new Map<number, string>();
           for (const edge of db.prepare(`SELECT e.id, ${EDGE_PAYLOAD.map(field => `e.${field}`).join(', ')} FROM main.edges e
             WHERE NOT EXISTS (SELECT 1 FROM main.raw_edges r WHERE ${same('r')})
               AND NOT EXISTS (SELECT 1 FROM main.resolution_edge_attempts a WHERE ${same('a')})`).all()) {
-            const position = owners.get(identity(edge));
-            if (position !== undefined) winner.run(edge.id, position);
+            const position = synthesisOwner(current, order, edge);
+            if (position !== undefined) positions.set(edge.id as number, position);
           }
+          discard();
+          initializeReplayEdgeOrder(db);
+          const winner = db.prepare(`INSERT INTO main.${REPLAY_EDGE_ORDER_WINNERS} VALUES (?, 'synthesis', NULL, ?, 0)`);
+          for (const [id, position] of positions) winner.run(id, position);
           explainHiddenBaseEdges(db, base, replacements);
           return { tables: [REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS], explainedBaseEdges: EXPLAINED };
         },
@@ -137,31 +147,76 @@ function same(alias: string): string {
     AND e.metadata IS ${alias}.metadata AND e.provenance IS ${alias}.provenance`;
 }
 
-/** Every proposal of a receipt, grouped by the (pass, partition) keyed replay replaces, or why it proves none. */
-function proposalGroups(db: SqliteDatabase, schema: 'base' | 'main', receipt: SynthesisProposalReceipt): Map<string, Group> | { unsealed: string } {
+const PROPOSAL_TABLES = [['synthesis_proposals', 'seek'], ['synthesis_go_structural', 'seekGoStructural']] as const;
+// json_extract raises on a payload that is not JSON: read endpoints only from a valid payload.
+const endpoint = (field: string) => `CASE WHEN json_valid(edge) THEN
+  coalesce(json_extract(edge, '$.edge.${field}'), json_extract(edge, '$.${field}')) END`;
+
+/**
+ * The (pass, partition) addresses whose proposals can differ from the base's: every address of a
+ * pair with a receipt row the other schema does not have, or why the receipts prove none. A group
+ * whose proposals differ has such a row, so the seed reads only these addresses, not every proposal
+ * of the repository (review finding 7).
+ */
+function changedProposalAddresses(db: SqliteDatabase, base: SynthesisProposalReceipt,
+  current: SynthesisProposalReceipt): Set<string> | { unsealed: string } {
+  const addresses = new Set<string>();
+  for (const [table, seek] of PROPOSAL_TABLES) {
+    const changed = (schema: string, other: string) => `SELECT json_valid(edge) AS valid, ${endpoint('source')} AS source,
+        ${endpoint('target')} AS target FROM ${schema}.${table} r
+      WHERE NOT EXISTS (SELECT 1 FROM ${other}.${table} o WHERE o.pair_key = r.pair_key AND o.pass_index = r.pass_index
+        AND o.ordinal = r.ordinal AND o.edge = r.edge)`;
+    const pairs = new Map<string, { source: string; target: string }>();
+    for (const { valid, source, target } of db.prepare(`${changed('base', 'main')} UNION ALL ${changed('main', 'base')}`).iterate()) {
+      // A payload that is not JSON is damage: the seal stores JSON.stringify output (B1Lead decision D-c). The
+      // seed records it as the overlay's cause, and the exact rebuild publishes its graph. This engine writes
+      // the stage's rows, so a damaged base row never equals one of them.
+      if (!valid) return { unsealed: 'damaged-synthesis-proposal-receipt' };
+      pairs.set(synthesisProposalKey(source, target), { source, target });
+    }
+    for (const { source, target } of pairs.values()) {
+      for (const receipt of [base, current]) {
+        const proposals = receipt[seek](source, target);
+        if (!proposals) return { unsealed: 'unproved-initial-synthesis-receipt' };
+        for (const proposal of proposals) addresses.add(JSON.stringify([proposal.pass, synthesisProposalPartition(proposal)]));
+      }
+    }
+  }
+  return addresses;
+}
+
+/**
+ * The proposals of one receipt at the candidate addresses, grouped by the (pass, partition) keyed replay
+ * replaces, or why the receipt proves none. It reads the receipt one pair at a time and keeps only the
+ * candidates' proposals. With `order` (the stage's receipt), it also proves that every synthesized payload
+ * has the winning position the base build's receipt would give it (baseOwner); publish() looks up only the
+ * overlay's own synthesized edges (synthesisOwner).
+ */
+function proposalGroups(db: SqliteDatabase, schema: 'base' | 'main', receipt: SynthesisProposalReceipt,
+  candidates: ReadonlySet<string>, order?: SynthesisEdgeOrder,
+): { groups: Map<string, Group>; proposals: number; ownersProved: boolean } | { unsealed: string } {
   const groups = new Map<string, Group>();
-  // json_extract raises on a payload that is not JSON: read its endpoints only from a valid payload.
-  const endpoint = (field: string) => `CASE WHEN json_valid(edge) THEN
-    coalesce(json_extract(edge, '$.edge.${field}'), json_extract(edge, '$.${field}')) END`;
-  for (const [table, seek] of [['synthesis_proposals', receipt.seek], ['synthesis_go_structural', receipt.seekGoStructural]] as const) {
-    const pairs = db.prepare(`SELECT DISTINCT json_valid(edge) AS valid, ${endpoint('source')} AS source, ${endpoint('target')} AS target
-      FROM ${schema}.${table}`).all() as { valid: number; source: string; target: string }[];
-    // A payload that is not JSON is damage: the seal stores JSON.stringify output (B1Lead decision D-c). The
-    // seed records it as the overlay's cause, and the exact rebuild publishes its graph.
-    if (pairs.some(({ valid }) => !valid)) return { unsealed: 'damaged-synthesis-proposal-receipt' };
-    for (const { source, target } of pairs) {
-      const proposals = seek(source, target);
-      if (!proposals) return { unsealed: 'unproved-initial-synthesis-receipt' };
-      for (const proposal of proposals) {
+  let proposals = 0;
+  let ownersProved = true;
+  for (const [table, seek] of PROPOSAL_TABLES) {
+    // Every row of a pair has the same endpoints; a payload that is not JSON is damage, found above.
+    for (const { source, target } of db.prepare(`SELECT ${endpoint('source')} AS source, ${endpoint('target')} AS target
+      FROM ${schema}.${table} WHERE json_valid(edge) GROUP BY pair_key`).iterate()) {
+      const pair = receipt[seek](source, target);
+      if (!pair) return { unsealed: 'unproved-initial-synthesis-receipt' };
+      proposals += pair.length;
+      if (order && ownersProved) ownersProved = provesOwners(pair, order);
+      for (const proposal of pair) {
         const partition = synthesisProposalPartition(proposal);
         const address = JSON.stringify([proposal.pass, partition]);
+        if (!candidates.has(address)) continue;
         let group = groups.get(address);
         if (!group) groups.set(address, group = { pass: proposal.pass, partition, proposals: [] });
         group.proposals.push(proposal);
       }
     }
   }
-  return groups;
+  return { groups, proposals, ownersProved };
 }
 
 /** An ordered proposal ranks by its order; an unordered one by its ordinal in the pass. */
@@ -169,34 +224,49 @@ function proposalText(proposals: readonly SynthesisProposal[]): string {
   return JSON.stringify(proposals.map(({ edge, order, ordinal }) => JSON.stringify(order ? [edge, order] : [ordinal, edge])).sort());
 }
 
-/** The winning position of each synthesized payload, as the base build's receipt gives a base edge (baseOwner). */
-function synthesisOwners(groups: ReadonlyMap<string, Group>, order: SynthesisEdgeOrder): Map<string, string> | undefined {
-  const owners = new Map<string, string>();
+const proposalPhase = (pass: string): BundleSynthesisPhase => pass === STRUCTURAL[0] || pass === STRUCTURAL[1] ? pass : 'registry';
+/** The phase a proposal's payload synthesizes in, when it is the phase of its pass; the seed orders only those. */
+const orderedPhase = (proposal: SynthesisProposal): BundleSynthesisPhase | undefined => {
+  const phase = proposalPhase(proposal.pass);
+  return synthesisEdgePhase(proposal.edge.metadata === undefined ? null : JSON.stringify(proposal.edge.metadata)) === phase ? phase : undefined;
+};
+
+/** Whether each ordered proposal of one pair has a winning position, as the base build's receipt gives a base edge (baseOwner). */
+function provesOwners(proposals: readonly SynthesisProposal[], order: SynthesisEdgeOrder): boolean {
   try {
-    for (const { pass, proposals } of groups.values()) {
-      const phase = pass === STRUCTURAL[0] || pass === STRUCTURAL[1] ? pass : 'registry';
-      for (const proposal of proposals) {
-        if (synthesisEdgePhase(proposal.edge.metadata === undefined ? null : JSON.stringify(proposal.edge.metadata)) !== phase) continue;
-        const key = identity(synthesisAttempt(proposal.edge));
-        const { position } = order.owner(phase, proposal);
-        const previous = owners.get(key);
-        if (previous === undefined || position < previous) owners.set(key, position);
-      }
+    for (const proposal of proposals) {
+      const phase = orderedPhase(proposal);
+      if (phase) order.owner(phase, proposal);
     }
   } catch {
     // A structural proposal without a stored order needs its target in the base (openSynthesisEdgeOrder).
-    return undefined;
+    return false;
   }
-  return owners;
+  return true;
 }
 
-type Partitions = { changed: PartitionAddress[]; unchanged: PartitionAddress[] };
+/** A synthesized edge's winning position: the least over the stage's ordered proposals with its payload. */
+function synthesisOwner(receipt: SynthesisProposalReceipt, order: SynthesisEdgeOrder, edge: Record<string, unknown>): string | undefined {
+  const key = identity(edge);
+  let position: string | undefined;
+  for (const [, seek] of PROPOSAL_TABLES) {
+    for (const proposal of receipt[seek](edge.source as string, edge.target as string) ?? []) {
+      const phase = orderedPhase(proposal);
+      if (!phase || identity(synthesisAttempt(proposal.edge)) !== key) continue;
+      const next = order.owner(phase, proposal).position;
+      if (position === undefined || next < position) position = next;
+    }
+  }
+  return position;
+}
 
 /**
  * Synthesis derived partitions whose reads differ from the base's: the overlay replaces exactly these.
+ * Each partition equal to the base's goes to temp table UNCHANGED, which publish() drops from the stage,
+ * so the seed holds no list that grows with the repository (review finding 7).
  * Before the seed publishes, the capture is the only writer of derived reads in this stage.
  */
-function changedDerivedPartitions(db: SqliteDatabase): Partitions | undefined {
+function changedDerivedPartitions(db: SqliteDatabase): PartitionAddress[] | undefined {
   function* groups(schema: 'base' | 'main'): IterableIterator<PartitionAddress & { rows: string[] }> {
     let group: (PartitionAddress & { rows: string[] }) | undefined;
     for (const row of db.prepare(`SELECT key, empty FROM ${schema}.${DEPENDENCY_POSTINGS}
@@ -212,7 +282,9 @@ function changedDerivedPartitions(db: SqliteDatabase): Partitions | undefined {
     if (group) yield group;
   }
   const changed: PartitionAddress[] = [];
-  const unchanged: PartitionAddress[] = [];
+  db.exec(`DROP TABLE IF EXISTS temp.${UNCHANGED};
+    CREATE TEMP TABLE ${UNCHANGED} (boundary TEXT NOT NULL, pass TEXT NOT NULL, partition TEXT NOT NULL)`);
+  const unchanged = db.prepare(`INSERT INTO temp.${UNCHANGED} VALUES (?, ?, ?)`);
   // Keep the address only: a group's rows are compared once and dropped.
   const address = ({ prefix, boundary, pass, partition }: PartitionAddress) => ({ prefix, boundary, pass, partition });
   const before = groups('base');
@@ -231,7 +303,8 @@ function changedDerivedPartitions(db: SqliteDatabase): Partitions | undefined {
         left = before.next();
       } else if (!left.done && !right.done) {
         if (!SYNTHESIS_PASSES.has(right.value.pass)) return undefined;
-        (left.value.rows.join('\n') === right.value.rows.join('\n') ? unchanged : changed).push(address(right.value));
+        if (left.value.rows.join('\n') !== right.value.rows.join('\n')) changed.push(address(right.value));
+        else unchanged.run(right.value.boundary, right.value.pass, right.value.partition);
         left = before.next();
         right = after.next();
       }
@@ -241,7 +314,7 @@ function changedDerivedPartitions(db: SqliteDatabase): Partitions | undefined {
     before.return?.(undefined);
     after.return?.(undefined);
   }
-  return { changed, unchanged };
+  return changed;
 }
 
 /**

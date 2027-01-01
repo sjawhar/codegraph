@@ -33,11 +33,7 @@ import { openSharedIndex } from '../src/shared/store';
 import * as synthesisProposals from '../src/shared/synthesis-proposals';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-const EXPECTED_RED: ExpectedRedTable = {
-  // Review finding 7: the seed seeks every base and main proposal pair and keeps every owner and unchanged partition.
-  'the exact rebuild synthesis seed holds no work that grows with the repository': { pr: 'b2',
-    reason: /^the synthesis seed materializes work that grows with the repository: / },
-};
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
