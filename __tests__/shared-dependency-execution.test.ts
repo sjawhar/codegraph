@@ -1510,6 +1510,65 @@ test.runIf(process.platform === 'linux')('keys the next Ruby flow edit after an 
   expect({ ino: after.ino, mtime: after.mtimeNs }).toEqual({ ino: before.ino, mtime: before.mtimeNs });
 }, 90_000);
 
+// Review RF-M1 (repair plan 1.3 D1, ruling 136 §5): before the Ruby lift, exact replay in a checkout with a Ruby file
+// published its overlay without keyed receipts and recorded `overlay_unordered_reason` =
+// `unsupported-ruby-reference-order` in its project_metadata. No writer of this engine records that marker, so an
+// overlay that carries it has an older receipt format: the sync drops it and rebuilds from the base on the keyed route
+// (IncompatibleOrDamaged, receipt-format), the published graph equals a fresh index, and the next Ruby flow edit is
+// keyed. Strict mode throws for an edit-shape exit, so a sync that finishes took a typed exit. The control (`none`)
+// makes the same edits on the same overlay without the marker and stays keyed. project_metadata has no seal trigger,
+// so the marker is written on an established overlay as that engine left it, in that engine's key and value.
+test.runIf(process.platform === 'linux').each(['none', 'marker'] as const)(
+  'rebuilds an overlay with an older engine\'s unordered Ruby marker from the base (%s)', async arm => {
+    const { checkout, generation, directory } = await fixture(4, false, RUBY_FLOW_FILES, 'established');
+    if (arm === 'marker') {
+      const overlay = overlayPath(checkout);
+      const mode = fs.statSync(overlay).mode & 0o777;
+      fs.chmodSync(overlay, mode | 0o200);
+      try {
+        const db = createDatabase(overlay).db;
+        try {
+          expect(db.prepare('INSERT INTO main.project_metadata VALUES (?, ?, ?)')
+            .run('overlay_unordered_reason', 'unsupported-ruby-reference-order', Date.now()).changes).toBe(1);
+        } finally { db.close(); }
+      } finally { fs.chmodSync(overlay, mode); }
+    }
+    const targets = (db: SqliteDatabase) => db.prepare(`SELECT target.qualified_name AS name FROM edges e
+      JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+      WHERE e.kind = 'calls' AND source.qualified_name = 'Reference::add_to'`).all();
+    for (const [step, source, target] of [
+      ['edit', "NOTE = 'unrelated'\n", 'TableDefinition::column'],
+      ['next edit', "NOTE = 'add_to'\n", 'Table::column'],
+    ] as const) {
+      write(checkout.root, 'lib/mention.rb', source);
+      const record = path.join(fs.mkdtempSync(path.join(directory, 'ruby-marker-record-')), 'record.json');
+      vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+      const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined));
+      if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+      expect(measured.outcome.generation).toBe(generation);
+      const route = JSON.parse(fs.readFileSync(record, 'utf8')) as { route: string | null; reason: string | null;
+        counters: { exactReplays: number } };
+      const evidence = JSON.stringify({ arm, step, route, runs: measured.runs.map(run => dependencyExecution(run.result)) });
+      expect({ route: route.route, reason: route.reason }, `${arm} ${step}: the sync's route: ${evidence}`).toEqual(
+        arm === 'marker' && step === 'edit'
+          ? { route: 'rebuild:unsupported-ruby-reference-order', reason: 'unsupported-ruby-reference-order' }
+          : { route: 'keyed', reason: null });
+      expect(route.counters.exactReplays, `${arm} ${step}: exact replays: ${evidence}`).toBe(0);
+      const latest = openPublished(checkout, generation);
+      try {
+        expect(targets(latest.getDb()), `${arm} ${step}: the flow target`).toEqual([{ name: target }]);
+        await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+      } finally {
+        latest.close();
+        fs.rmSync(getDatabasePath(checkout.root), { force: true });
+      }
+    }
+    // An unchanged sync keeps the overlay: no replay and no resolution.
+    const unchanged = await observeSync(checkout);
+    if (unchanged.outcome.kind === 'refused') throw unchanged.outcome.error;
+    expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length }).toEqual({ runs: 0, attempts: 0 });
+  }, 300_000);
+
 function deleteEmptyPosting(base: string): void {
   const fileMode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, fileMode | 0o200);
