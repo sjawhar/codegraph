@@ -849,6 +849,8 @@ const nextjsSite = {
   'docs/package.json': '{"name":"docs"}', 'docs/app/api/ping/route.ts': 'export async function GET() { return 1; }\n',
   'other.ts': 'export function other(): number { return 1; }\n',
 };
+const plainSetupPy = "from setuptools import setup\nsetup(name='app')\n";
+const docsInNext = { 'docs/package.json': '{"name":"docs","dependencies":{"next":"14.0.0"}}' };
 /** A file's nodes, its edges with each target's file, and its references. */
 const probeFacts = (db: SqliteDatabase, file: string) => ({
   nodes: db.prepare('SELECT kind, name, qualified_name FROM nodes WHERE file_path = ? ORDER BY id').all(file),
@@ -870,6 +872,42 @@ test.runIf(process.platform === 'linux').each<{
     files: nextjsSite,
     keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
     rebuilt: { 'web/index.ts': 'export const web = 1;\nexport function page(): number { return 1; }\n' },
+    next: { 'other.ts': 'export function other(): number { return 3; }\n' },
+  },
+  // Cause c: an exact rebuild whose framework detection or extraction signatures differ from the
+  // base's. The seed must capture under a framework set other than the base's, and a file that the
+  // rebuild re-extracts only for a new extraction signature needs its extraction receipt.
+  {
+    // Django's detection reads setup.py, an indexed source file. Its extract applies to every .py file,
+    // so the rebuild re-extracts unchanged files for a new extraction signature, and its resolve answers
+    // `Article()` from models/ under a framework set the base did not record. The next edit takes
+    // Django out again: keyed replay must take the rebuilt overlay's set as its predecessor's.
+    arm: 'a framework set change (Django)', frameworksChange: true, probe: 'app/views.py',
+    files: {
+      'setup.py': plainSetupPy, 'models/article.py': 'class Article:\n    pass\n', 'lib/article.py': 'class Article:\n    pass\n',
+      'app/views.py': 'def show():\n    return Article()\n', 'app/other.py': 'def other():\n    return 1\n',
+    },
+    keyed: { 'app/other.py': 'def other():\n    return 2\n' },
+    rebuilt: { 'setup.py': "from setuptools import setup\nsetup(name='app', install_requires=['django'])\n" },
+    next: { 'setup.py': plainSetupPy },
+  },
+  {
+    // Next.js is detected from web/package.json before and after; its extract runs only in an app whose
+    // package.json names next (appDependencies). The rebuilt edit names next in docs/package.json, so
+    // the unchanged route file's extraction signature changes with the same framework set.
+    arm: 'a new extraction signature (Next.js)', frameworksChange: false, probe: 'docs/app/api/ping/route.ts',
+    files: nextjsSite,
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: docsInNext,
+    next: { 'other.ts': 'export function other(): number { return 3; }\n' },
+  },
+  {
+    // The same, with the keyed edit reverted in the rebuilt edit: the rebuild's only difference from
+    // the base is a file it does not index, so no added or changed source file starts its receipts.
+    arm: 'a new signature, manifest only', frameworksChange: false, probe: 'docs/app/api/ping/route.ts',
+    files: nextjsSite,
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { ...docsInNext, 'other.ts': nextjsSite['other.ts'] },
     next: { 'other.ts': 'export function other(): number { return 3; }\n' },
   },
 ])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange }) => {
