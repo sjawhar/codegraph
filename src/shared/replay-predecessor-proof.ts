@@ -22,10 +22,11 @@ export interface PriorProofOptions {
 }
 
 /**
- * Exact replay records this key in an overlay it publishes without keyed receipts because
- * the order seed does not order a checkout with a Ruby file (`hasRubyFile` in
- * replay-initial-reference-order.ts). Repair plan D2 says the seed seals or ends in a typed
- * class; for Ruby that waits for b3 (ruby-flow), so the next edit names this reason.
+ * Exact replay records this key in an overlay it publishes without keyed receipts, with the
+ * reason the order seed could not seal (repair plan D2: the seed seals or ends in a typed
+ * class). One reason is a checkout with a Ruby file (`hasRubyFile` in
+ * replay-initial-reference-order.ts), which waits for b3 (ruby-flow). The next edit names the
+ * recorded reason as an edit-shape exit and rebuilds from the base.
  */
 export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
 export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
@@ -57,10 +58,9 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 export function requireProvenPriorReceipts(
   db: SqliteDatabase, prior: PriorSchema, { inPlace, sourcePaths }: PriorProofOptions,
 ): readonly string[] {
-  const unordered = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
-    db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ? AND value = ?`)
-      .get(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER);
-  requirePatch(!unordered, UNSUPPORTED_RUBY_REFERENCE_ORDER);
+  const unordered: unknown = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
+    db.prepare(`SELECT value FROM ${prior}.project_metadata WHERE key = ?`).get(UNORDERED_PREDECESSOR_KEY)?.value;
+  requirePatch(typeof unordered !== 'string', String(unordered));
   requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
     .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
   requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');

@@ -56,10 +56,19 @@ export function hasRubyFile(db: SqliteDatabase): boolean {
   return db.prepare(`SELECT 1 FROM temp.files WHERE language = 'ruby' LIMIT 1`).get() !== undefined;
 }
 
-/** Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage. */
+/**
+ * Why the seed cannot order this exact replay (repair plan D2: the seed seals or ends typed).
+ * The caller records it on the overlay, and the next edit names it as an edit-shape exit.
+ */
+export interface UnsealedInitialOrder { unsealed: string }
+
+/**
+ * Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage.
+ * Returns why it cannot seal, or undefined for a checkout with a Ruby file (b3 lifts that limit).
+ */
 export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
-): InitialReferenceOrder | undefined {
+): InitialReferenceOrder | UnsealedInitialOrder | undefined {
   const base = readBaseDependencySchedule(db);
   // The caller seeds only from a sealed version 1 schedule on a base with the bundle index.
   if (!base || base.version !== 1 || !hasBaseReferenceBundleIndex(db)) {
@@ -67,7 +76,9 @@ export function prepareInitialReferenceOrder(
   }
   if (hasRubyFile(db)) return undefined;
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
-      WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) return undefined;
+      WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) {
+    return { unsealed: 'unproved-initial-hierarchy-phase' };
+  }
   const proof = db.prepare(`SELECT count(*) AS population,
       coalesce(sum(p.outcome = 'failed'), 0) AS failed,
       coalesce(sum(p.outcome NOT IN ('failed', 'resolved') OR p.phase NOT IN ('prerequisite', 'dependent')
@@ -75,17 +86,21 @@ export function prepareInitialReferenceOrder(
     FROM ${REPLAY_ORDER} r CROSS JOIN main.${PRODUCERS} p ON p.raw_id = r.id`).get();
   if (proof.population !== expectedPopulation || proof.unproved || proof.population !==
       db.prepare(`SELECT count(*) AS n FROM main.${PRODUCERS}`).get().n || proof.population !==
-      db.prepare(`SELECT count(*) AS n FROM ${REPLAY_ORDER}`).get().n) return undefined;
+      db.prepare(`SELECT count(*) AS n FROM ${REPLAY_ORDER}`).get().n) {
+    // A deferred-phase producer has no ordinary outcome the seed can order.
+    const deferred = db.prepare(`SELECT 1 FROM main.${PRODUCERS} WHERE outcome = 'deferred' LIMIT 1`).get();
+    return { unsealed: deferred ? 'unsealed-exact-deferred-producers' : 'unproved-initial-reference-population' };
+  }
   if (db.prepare(`SELECT 1 FROM temp.replay_ref_input r WHERE NOT EXISTS (
       SELECT 1 FROM main.${DEPENDENCY_POSTINGS} p
       WHERE p.kind = 'node' AND p.key = r.from_node_id AND p.producer = r.id
-    ) LIMIT 1`).get()) return undefined;
+    ) LIMIT 1`).get()) return { unsealed: 'missing-initial-node-posting' };
   const sameRaw = REFERENCE_FIELDS.split(', ').map(field => `f.${field} IS r.${field}`).join(' AND ');
   if (db.prepare(`SELECT 1 FROM temp.replay_visible_refs f
       LEFT JOIN main.${PRODUCERS} p ON p.raw_id = f.id
       LEFT JOIN temp.replay_ref_input r ON r.id = f.id
       WHERE f.status <> 'failed' OR p.outcome IS NOT 'failed' OR NOT (${sameRaw}) LIMIT 1`).get() || proof.failed !==
-      db.prepare('SELECT count(*) AS n FROM temp.replay_visible_refs').get().n) return undefined;
+      db.prepare('SELECT count(*) AS n FROM temp.replay_visible_refs').get().n) return { unsealed: 'unproved-initial-visible-references' };
 
   const offset = db.prepare(`SELECT max(?, ?,
     coalesce((SELECT seq FROM base.sqlite_sequence WHERE name = 'unresolved_refs'), 0),
@@ -94,7 +109,7 @@ export function prepareInitialReferenceOrder(
     coalesce((SELECT max(id) FROM main.raw_unresolved_refs), 0)) AS id`).get(base.population, expectedPopulation).id as number;
   const localMax = db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.raw_unresolved_refs').get().id as number;
   const highWaterMark = offset + localMax;
-  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(highWaterMark)) return undefined;
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(highWaterMark)) return { unsealed: 'unsafe-initial-reference-id' };
   const fields = columns(db, 'unresolved_refs').filter(field => field !== 'id');
   const csv = fields.join(', ');
   const storageId = `CASE r.local WHEN 1 THEN r.fact + ${offset} ELSE r.fact END`;
@@ -103,7 +118,7 @@ export function prepareInitialReferenceOrder(
       FROM temp.replay_visible_refs f CROSS JOIN ${REPLAY_ORDER} r ON r.id = f.id;`);
   // Preserve observed multiplicity and keep retired base failures masked even
   // when a replacement emitted an identical payload under a different ID.
-  if (db.prepare(`SELECT count(*) AS n FROM ${FAILURES}`).get().n !== proof.failed) return undefined;
+  if (db.prepare(`SELECT count(*) AS n FROM ${FAILURES}`).get().n !== proof.failed) return { unsealed: 'unproved-initial-failure-count' };
 
   return {
     publish() {

@@ -250,14 +250,21 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false);
     let captureInitialOrder = false;
+    // Repair plan D2: an exact replay that seeds no keyed receipts records why on the overlay.
+    let unsealed: string | undefined;
     // S-e (repair plan 1.3 D3): every base this engine seals has the raw reference bundle index,
     // and the keyed route refuses a base without it. A sync's exact rebuild cannot order bundles on
     // it either, so it refuses as an incompatible base instead of publishing without bundle order.
     if (options.discovery !== undefined) requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     // Exact replay rebuilds from the base whether or not a prior overlay exists, so it seeds the
     // keyed receipts (bundle order, schedule coverage, dependency seal) in both cases.
+    const baseScheduleVersion = readBaseDependencySchedule(db)?.version;
     const initialOrderEligible = options.discovery !== undefined &&
-      baseDependencyReceipt === 'sealed' && readBaseDependencySchedule(db)?.version === 1;
+      baseDependencyReceipt === 'sealed' && baseScheduleVersion === 1;
+    // A sealed version 2 schedule is a base with deferred producers, which the seed does not order.
+    if (options.discovery !== undefined && baseDependencyReceipt === 'sealed' && baseScheduleVersion === 2) {
+      unsealed = 'unsealed-exact-deferred-producers';
+    }
     const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const dependencyCapture = initialOrderEligible ? new ResolutionDependencyCapture(logicalDb, () => false) : undefined;
     if (dependencyCapture) {
@@ -294,13 +301,18 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       undefined,
       phases,
       (canStream, appended, postExtractUnchanged) => {
-        if (initialOrderEligible && canStream && !appended.length && postExtractUnchanged &&
-            JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks) {
+        const frameworksUnchanged = initialOrderEligible &&
+          JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
+        if (initialOrderEligible && canStream && !appended.length && postExtractUnchanged && frameworksUnchanged) {
           captureInitialOrder = true;
           // Every producer needs its exact outcome and reads to seed a predecessor.
           const feed = references.prepare(true);
           postExtractReferencesStreamed = feed !== undefined;
           return feed;
+        }
+        if (initialOrderEligible) {
+          unsealed = !frameworksUnchanged ? 'unsealed-exact-framework-change'
+            : appended.length ? 'unsealed-exact-appended-references' : 'unsealed-exact-post-extract-scope';
         }
         // Keep the exact control physical when a hook mutates the pending set.
         const feed = references.prepare(canStream && appended.length === 0, undefined, appended);
@@ -332,8 +344,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       dependencyCapture.flush();
       // Full synthesis can write a payload equal to a retired ordinary edge.
       // Its output still needs a producer receipt before it can seed keyed replay.
-      if (initialSynthesisEmpty && referenceBatchPopulation !== undefined) {
-        initialOrder = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation);
+      if (!initialSynthesisEmpty) unsealed = 'unsealed-exact-synthesis-outputs';
+      else if (referenceBatchPopulation === undefined) unsealed = 'missing-initial-batch-population';
+      else {
+        const prepared = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation);
+        if (prepared && 'unsealed' in prepared) unsealed = prepared.unsealed;
+        else initialOrder = prepared;
       }
     }
     // The seed orders no checkout with a Ruby file until b3: the overlay records why it has no keyed receipts.
@@ -355,6 +371,11 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
           .run(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER, Date.now());
       }
+    }
+    // The overlay has no keyed receipts: the next edit's predecessor proof names this cause.
+    if (unsealed !== undefined && !initialOrder && !unordered) {
+      db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
+        .run(UNORDERED_PREDECESSOR_KEY, unsealed, Date.now());
     }
     connection.endBulkNodeLoad();
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
