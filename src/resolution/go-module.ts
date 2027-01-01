@@ -114,7 +114,7 @@ export function goModuleLayoutKeys(
     keys.push(JSON.stringify(['path', importPath.slice(0, end)]));
   }
   if (best) {
-    keys.push(JSON.stringify(['dir', dirOf(best)]), JSON.stringify(['module', dirOf(best), best.modulePath]));
+    keys.push(JSON.stringify(['module', dirOf(best), best.modulePath]));
     if (modules.some(mod => mod !== best && mod.modulePath === best.modulePath)) keys.push(JSON.stringify(['tie', best.modulePath]));
   }
   if (own && own !== best) keys.push(JSON.stringify(['module', dirOf(own), own.modulePath]));

@@ -32035,7 +32035,6 @@ function goFileHeaderOf(filePath: string, context: ResolutionContext): GoFileHea
   if (!memo) GO_FILE_HEADERS.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) {
-    context.observeDependency?.(GO_HEADER_KIND, goHeaderKey(filePath, hit));
     return hit;
   }
   const read = () => goFileHeader(context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? null);
