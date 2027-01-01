@@ -6,7 +6,7 @@ import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { ReferenceResolver } from '../src/resolution';
 import { isGoAssertedLocal } from '../src/resolution/name-matcher';
-import type { UnresolvedRef } from '../src/resolution/types';
+import { freezeResolutionFileLines, type UnresolvedRef } from '../src/resolution/types';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 
 let root: string;
@@ -43,7 +43,7 @@ it('scans the frozen assertion bindings once while observing each fmt.Println re
       return Array.prototype[Symbol.iterator].call(this);
     },
   });
-  Object.freeze(lines);
+  freezeResolutionFileLines(lines);
   resolver.referenceWitnesses = recorder;
 
   const refs = Array.from({ length: refCount }, (_, i) => ({ ...goCall, line: goCall.line + i }));
@@ -64,7 +64,7 @@ it.each(['new frozen snapshot', 'same mutable array'])('reads changed bindings f
   let lines = ['package sample', 'func caller(v any, existing error) {', '\tfmt := existing', '\tfmt.Error()', '}'];
   const context = resolver.getResolutionContext();
   context.getFileLines = () => lines;
-  if (kind === 'new frozen snapshot') Object.freeze(lines);
+  if (kind === 'new frozen snapshot') freezeResolutionFileLines(lines);
   const call = { ...goCall, referenceName: 'fmt.Error' };
   const capture = () => recorder.capture(call, undefined, context, () => undefined, (observed) => ({
     result: null,
@@ -74,6 +74,6 @@ it.each(['new frozen snapshot', 'same mutable array'])('reads changed bindings f
   expect(capture()).toBe('unasserted');
   if (kind === 'new frozen snapshot') lines = [...lines];
   lines[2] = '\tfmt := v.(error)';
-  if (kind === 'new frozen snapshot') Object.freeze(lines);
+  if (kind === 'new frozen snapshot') freezeResolutionFileLines(lines);
   expect(capture()).toBe('asserted');
 });

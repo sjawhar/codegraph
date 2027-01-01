@@ -4070,9 +4070,11 @@ export function isGoLocallyBound(ref: UnresolvedRef, context: ResolutionContext)
   return goLocalDecl(ref.referenceName, ref, context) !== undefined;
 }
 
-/** Read through each witness context before sharing facts from its frozen lines. */
+/** Read through each witness context before sharing facts from its lines.
+ * Only a resolver-owned snapshot is shared by identity: any other frozen array
+ * can return changed values through an indexed getter. */
 function goSourceFacts(lines: readonly string[] | undefined): GoSourceFacts | undefined {
-  if (!lines || !Object.isFrozen(lines)) return undefined;
+  if (!lines || !isResolutionFileLineSnapshot(lines)) return undefined;
   let facts = GO_SCOPE_BY_LINES.get(lines);
   if (!facts) GO_SCOPE_BY_LINES.set(lines, (facts = {}));
   return facts;

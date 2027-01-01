@@ -12,7 +12,7 @@ import { isInModuleBlock } from '../src/resolution/ambient-modules';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { isGoLocallyBound } from '../src/resolution/name-matcher';
 import { nodesAroundLine } from '../src/resolution/nodes-around';
-import type { ResolutionResult, UnresolvedRef } from '../src/resolution/types';
+import { freezeResolutionFileLines, type ResolutionResult, type UnresolvedRef } from '../src/resolution/types';
 import type { Node, UnresolvedReference } from '../src/types';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { ReplayDependencyOutcomes } from '../src/shared/replay-dependency-outcomes';
@@ -500,7 +500,7 @@ it('reuses a Go scope scan but records the exact line input for every witness', 
   const second = { ...goRef, column: 31 };
   const lines = ['package sample', 'func caller(item *Item) { _ = item }'];
   const changed = ['package sample', 'func caller(other *Item) { _ = item }'];
-  Object.freeze(changed);
+  freezeResolutionFileLines(changed);
   let scans = 0;
   Object.defineProperty(lines, 'join', {
     value(separator: string) {
@@ -508,7 +508,7 @@ it('reuses a Go scope scan but records the exact line input for every witness', 
       return Array.prototype.join.call(lines, separator);
     },
   });
-  Object.freeze(lines);
+  freezeResolutionFileLines(lines);
   const recorder = new ReferenceWitnesses(base, 'capture', 2);
   const context = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
   context.getFileLines = () => lines;
