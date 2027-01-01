@@ -58,7 +58,6 @@ import { dependencyReceipt, INPUT_OPERATION_OWNERSHIP_KEY, ResolutionDependencyC
 import { projectOrdinaryRubyFlowCheckpoint, readSharedFlowOutputOrders } from './scoped-parameter-flow';
 import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
 import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
-import { planScopedFieldChannelSynthesis } from './scoped-field-channel-synthesis';
 import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis';
 import { planScopedInterfaceOverride } from './scoped-interface-override';
 import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
@@ -609,7 +608,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 ...provider, previousJsxActive: hasJsFamily(inputs.previousLanguages), jsxActive,
               }, reactJsxChildEdges);
               const constAlias = await planScopedConstAliasSynthesis(provider);
-              const fieldChannel = await planScopedFieldChannelSynthesis(provider);
               const vuex = await planScopedVuexDispatchSynthesis({
                 ...provider,
                 previousVuexActive: inputs.previousLanguages.has('vue') || hasJsFamily(inputs.previousLanguages),
@@ -622,7 +620,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 changedSourcePaths: changed,
               });
               work.cFnPtr = cFnPtr.work;
-              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
+              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, vuex, render, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
                   await canRetainReactRouterSynthesis(provider)) {

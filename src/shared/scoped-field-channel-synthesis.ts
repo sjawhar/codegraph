@@ -1,99 +1,76 @@
 import type { QueryBuilder } from '../db/queries';
 import type { MaybeYield } from '../resolution/cooperative-yield';
-import { FIELD_CHANNEL_BOUNDARY, FIELD_CHANNEL_PAIR, FIELD_CHANNEL_PASS, FIELD_CHANNEL_RECEIPT,
-  fieldChannelFile } from '../resolution/field-channel-synthesizer';
-import type { ResolutionContext } from '../resolution/types';
-import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
-import { parseIntact, requireIntact, requireStable } from './replay-refusals';
-import type { ScopedSynthesisInput } from './scoped-synthesis';
-import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
+import {
+  FIELD_CHANNEL_BOUNDARY, FIELD_CHANNEL_PASS, fieldChannelEdges, fieldChannelFile, isFieldChannelName, type FieldChannelPartition,
+} from '../resolution/field-channel-synthesizer';
+import type {
+  CapturedView, SynthesisChange, SynthesisEmit, SynthPassEvaluator,
+} from '../resolution/synthesis-pass-evaluators';
+import type { Edge } from '../types';
+import { requireStable } from './replay-refusals';
 
-interface ScopedFieldChannelInput {
-  queries: Pick<QueryBuilder, 'getNodesByFile' | 'getIncomingEdges' | 'getOutgoingEdges' | 'getNodeById'>;
-  context: Pick<ResolutionContext, 'readFile'>;
-  priorReads: ScopedSynthesisInput['prior'];
-  changedFiles: Iterable<string>;
-  changedLookups: ScopedSynthesisInput['changedLookups'];
-  activePasses: ReadonlySet<string>;
-  onYield: MaybeYield;
+/** The receipt version of the fieldEdges evaluator: 2 since it is a partitioner (stored as `partitionerCapture` stores it). */
+export const FIELD_CHANNEL_VERSION = 2;
+
+/**
+ * Record one file's reads in its partition of `view.reads` and emit its proposals
+ * in their stored order. `ordinal` gives each proposal its place in the run.
+ */
+function emitPartition(view: CapturedView, emit: SynthesisEmit, partition: FieldChannelPartition, ordinal: (edge: Edge) => number): void {
+  view.reads.inPartition(partition.partition, () => {
+    for (const read of partition.reads) view.reads.read(read.lookupKind, read.lookupKey, read.empty);
+  });
+  for (const { edge, order } of partition.proposals) {
+    emit({ partition: partition.partition, source: edge.source, target: edge.target, edge, ordered: true, ordinal: ordinal(edge), order });
+  }
 }
 
-interface RegistryUpdate {
-  source: string;
-  target: string;
-  pass: string;
-  proposals: SynthesisProposal[];
+/**
+ * The files a change can give a field channel: each changed file, and each file
+ * whose source or graph rows the edit touches, that now holds a method or function
+ * with a registrar or dispatcher name (a channel's registrar and dispatchers are in
+ * one file, its partition). A file that loses its channel is met through its own
+ * stored reads (`graph-file`, `source`).
+ */
+function fieldChannelCandidates(change: SynthesisChange, queries: Pick<QueryBuilder, 'getNodesByFile'>): string[] {
+  const files = new Set(change.changedFiles);
+  for (const { kind, key } of change.touched) if (kind === 'source' || kind === 'graph-file') files.add(key);
+  for (const node of change.changedNodes) files.add(node.filePath);
+  return [...files].filter(file => queries.getNodesByFile(file)
+    .some(node => (node.kind === 'method' || node.kind === 'function') && isFieldChannelName(node.name)));
 }
 
-interface ScopedFieldChannelSynthesis {
-  settledPasses: string[];
-  derivedPartitions: DerivedPartitionUpdate[];
-  proposalReplacements: SynthesisProposalReplacement[];
-  registryUpdates: RegistryUpdate[];
-}
-
-/** A dispatcher can only belong to the partition of its own source file. */
-export async function planScopedFieldChannelSynthesis(input: ScopedFieldChannelInput): Promise<ScopedFieldChannelSynthesis> {
-  const { priorReads, onYield, queries, context } = input;
-  const boundary = FIELD_CHANNEL_BOUNDARY;
-  const pass = FIELD_CHANNEL_PASS;
-  const result: ScopedFieldChannelSynthesis = {
-    settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [],
+/**
+ * The fieldEdges evaluator (design 3.5, "Existing settlers"): one partition per
+ * file, the file of a channel's registrar and dispatchers. The base build runs
+ * every file through the same per-file code as a scoped run of a selection
+ * (`evaluateFieldChannels`), and its reads keep the pass's own boundary. Each
+ * proposal keeps its stored order (registrar kind, file, line, id, place), so the
+ * winner at a pair is the one the fresh merge takes.
+ */
+export function fieldChannelSynthPassEvaluator(): SynthPassEvaluator {
+  return {
+    pass: FIELD_CHANNEL_PASS,
+    boundary: FIELD_CHANNEL_BOUNDARY,
+    version: FIELD_CHANNEL_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const partitions: FieldChannelPartition[] = [];
+      const edges = await fieldChannelEdges(view.queries, view.ctx, onYield, partition => { partitions.push(partition); });
+      // The run's edge order is the fresh index's order: keep it as the ordinal.
+      const place = new Map(edges.map((edge, i) => [edge, i]));
+      for (const partition of partitions) emitPartition(view, emit, partition, edge => place.get(edge)!);
+    },
+    partitioner: {
+      candidates: (change, view) => fieldChannelCandidates(change, view.queries),
+      async evaluate(selection, view, emit, onYield: MaybeYield) {
+        let ordinal = 0;
+        for (const file of [...selection.partitions].sort()) {
+          const partition = await fieldChannelFile(view.queries, view.ctx, file, onYield);
+          if (!partition) continue;
+          requireStable(!partition.reads.some(read => read.lookupKind === 'source' && read.empty), 'unreadable-required-input');
+          emitPartition(view, emit, partition, () => ordinal++);
+        }
+      },
+    },
   };
-  if (!input.activePasses.has(pass)) return result;
-  const [format, extra] = priorReads.byPartition(boundary, pass, FIELD_CHANNEL_RECEIPT.partition);
-  if (!format || extra || format.lookupKind !== FIELD_CHANNEL_RECEIPT.lookupKind ||
-      format.lookupKey !== FIELD_CHANNEL_RECEIPT.lookupKey || format.empty) return result;
-
-  const files = new Set(input.changedFiles);
-  const seenLookups = new Set<string>();
-  for (const { kind, key } of input.changedLookups) {
-    if (kind === 'source' || kind === 'graph-file') files.add(key);
-    // Callers can be in any file. A missing incoming call or a missing
-    // function-value reference still has an address in the predecessor.
-    if (kind !== 'source' && kind !== 'node' &&
-        !(kind === 'incoming' && key.endsWith(',"calls"]')) &&
-        !(kind === 'outgoing' && key.endsWith(',"references"]'))) continue;
-    const address = JSON.stringify([kind, key]);
-    if (seenLookups.has(address)) continue;
-    seenLookups.add(address);
-    for (const read of priorReads.byLookup(boundary, pass, kind, key)) files.add(read.partition);
-    const pause = onYield();
-    if (pause) await pause;
-  }
-
-  const touched = new Map<string, RegistryUpdate>();
-  function touch(source: string, target: string): RegistryUpdate {
-    const key = JSON.stringify([source, target]);
-    let pair = touched.get(key);
-    if (!pair) touched.set(key, (pair = { source, target, pass, proposals: [] }));
-    return pair;
-  }
-
-  for (const file of files) {
-    const pause = onYield();
-    if (pause) await pause;
-    if (file === FIELD_CHANNEL_RECEIPT.partition) throw new Error('A field-channel file path equals the receipt partition');
-    const previous = [...priorReads.byPartition(boundary, pass, file)];
-    let hadProposals = false;
-    for (const row of previous) {
-      if (row.lookupKind !== FIELD_CHANNEL_PAIR) continue;
-      const pair = parseIntact(row.lookupKey, 'damaged-synthesis-derived-read');
-      requireIntact(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' &&
-        typeof pair[1] === 'string' && !row.empty, 'damaged-synthesis-derived-read');
-      touch(pair[0], pair[1]);
-      hadProposals = true;
-    }
-    const current = await fieldChannelFile(queries, context, file, onYield);
-    if (!current && previous.length === 0) continue;
-    requireStable(!current?.reads.some(row => row.lookupKind === 'source' && row.empty), 'unreadable-required-input');
-    const proposals = current?.proposals ?? [];
-    result.derivedPartitions.push({ boundary, pass, partition: file, reads: current?.reads ?? [] });
-    if (hadProposals || proposals.length) result.proposalReplacements.push({ pass, partition: file, proposals });
-    for (const proposal of proposals) touch(proposal.edge.source, proposal.edge.target).proposals.push(proposal);
-  }
-
-  result.registryUpdates = [...touched.values()];
-  result.settledPasses.push(pass);
-  return result;
 }
