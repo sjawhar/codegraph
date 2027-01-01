@@ -13,6 +13,7 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { ParseWorkerPool } from '../src/extraction/parse-pool';
+import { parseTraceFile } from '../src/extraction/parse-trace';
 
 const WORKER = path.join(__dirname, '..', 'dist', 'extraction', 'parse-worker.js');
 // Bytes no WebAssembly loader accepts: the grammar fails to load, as when its file is missing.
@@ -110,6 +111,21 @@ describe('CODEGRAPH_TRACE_PARSE', () => {
     expect(fs.readFileSync(trace, 'utf8')).toBe('a.ts\na.ts\n');
     expect(indexed.getFiles().map(file => file.path)).toEqual(['a.ts']);
     expect(reported()).not.toContain('CODEGRAPH_TRACE_PARSE');
+  });
+
+  it('reports a trace file it cannot write once, and hands it to no parse', async () => {
+    write('a.ts', 'export const first = 1;\n');
+    // A directory: every write to it fails with EISDIR.
+    process.env.CODEGRAPH_TRACE_PARSE = outside;
+    const reported = stderr();
+
+    // What indexing hands each parse worker: no trace, so no worker reports the failure again.
+    expect(parseTraceFile(root)).toBeNull();
+    expect(parseTraceFile(root)).toBeNull();
+    const indexed = await index();
+
+    expect(indexed.getFiles().map(file => file.path)).toEqual(['a.ts']);
+    expect(reported().match(/CODEGRAPH_TRACE_PARSE is incomplete: EISDIR/g)).toHaveLength(1);
   });
 
   describe('a file whose grammar could not be loaded', () => {
