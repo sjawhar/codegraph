@@ -38,12 +38,7 @@ export function observeBaseReferenceCapacity(db) {
   assert(hasTable.get('raw_reference_file_counts'), 'UNKNOWN: sealed raw reference population is not available');
   const raw = db.prepare('SELECT sum(population) AS n FROM raw_reference_file_counts').get().n;
   assert(Number.isSafeInteger(raw) && raw > 0, 'UNKNOWN: sealed raw reference population is empty or invalid');
-  if (!hasTable.get('reference_group')) return { raw, groups: null, groupReferences: null };
-  const { groups, groupReferences } = db.prepare(
-    'SELECT count(*) AS groups, coalesce(sum(population), 0) AS groupReferences FROM reference_group').get();
-  assert(Number.isSafeInteger(groupReferences) && groupReferences >= 0, 'UNKNOWN: invalid sealed group population');
-  assert(groupReferences <= raw, 'sealed group population exceeds raw reference population');
-  return { raw, groups, groupReferences };
+  return { raw };
 }
 
 export function assertObservedReuse(phases, label) {
@@ -53,21 +48,19 @@ export function assertObservedReuse(phases, label) {
   const { reused, invalidated, resolved } = record;
   assert([reused, invalidated, resolved].every(value => Number.isSafeInteger(value) && value >= 0),
     `UNKNOWN: ${label} reference replay counters are malformed`);
-  const hasGroups = ['rawReferencePopulation', 'referenceBatchPopulation', 'groupReferencesAdmitted']
-    .some(field => Object.hasOwn(record, field));
-  if (!hasGroups) {
+  const hasPopulation = ['rawReferencePopulation', 'referenceBatchPopulation'].some(field => Object.hasOwn(record, field));
+  if (!hasPopulation) {
     assert(reused > 0, `${label}: no reference outcomes were reused`);
     return { reused, invalidated, resolved };
   }
-  const { rawReferencePopulation, referenceBatchPopulation, groupReferencesAdmitted } = record;
-  assert([rawReferencePopulation, referenceBatchPopulation, groupReferencesAdmitted]
+  const { rawReferencePopulation, referenceBatchPopulation } = record;
+  assert([rawReferencePopulation, referenceBatchPopulation]
     .every(value => Number.isSafeInteger(value) && value >= 0) && referenceBatchPopulation > 0,
-  `UNKNOWN: ${label} group reference counters are empty or malformed`);
-  const totalReuse = reused + groupReferencesAdmitted;
-  assert.equal(totalReuse + resolved, referenceBatchPopulation, `UNKNOWN: ${label} reference replay population does not balance`);
-  assert(totalReuse > 0, `${label}: no reference outcomes were reused`);
-  return { reused, invalidated, resolved, rawReferencePopulation, referenceBatchPopulation, groupReferencesAdmitted,
-    reuseFraction: totalReuse / referenceBatchPopulation };
+  `UNKNOWN: ${label} reference population counters are empty or malformed`);
+  assert.equal(reused + resolved, referenceBatchPopulation, `UNKNOWN: ${label} reference replay population does not balance`);
+  assert(reused > 0, `${label}: no reference outcomes were reused`);
+  return { reused, invalidated, resolved, rawReferencePopulation, referenceBatchPopulation,
+    reuseFraction: reused / referenceBatchPopulation };
 }
 
 function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = false) {

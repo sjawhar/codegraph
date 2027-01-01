@@ -27,7 +27,6 @@ function summarizeReplayRoute(options, result, contacts = []) {
   return {
     route, keys, fallbacks,
     lookupKeys: contacts.map(([kind, key]) => ({ kind, key, route })),
-    groups: { admitted: work.groupsAdmitted, references: work.groupReferencesAdmitted, rejections: work.groupRejections },
     referenceReuse: result.referenceReuse,
     rawReferencePopulation: work.rawReferencePopulation,
     rawReferencesVisited: work.rawReferencesVisited,
