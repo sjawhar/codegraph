@@ -5,9 +5,12 @@
  * output the partition holds (file paths are never '' or '#domain'; the loop's
  * key guard checks it).
  */
+import type { Edge } from '../../types';
 import { SVELTEKIT_LOAD_PAGE_RE, svelteKitLoadDomain, svelteKitLoadPageEdges } from '../callback-synthesizer';
-import type { SynthesisChange } from '../synthesis-pass-evaluators';
-import { partitionedEvaluator, type PartitionedEvaluator } from './partitioned';
+import { svelteKitTable, type SvelteKitTable } from '../frameworks/sveltekit-router';
+import { svelteKitPageDomain, svelteKitPageFileEdges } from '../sveltekit-synthesizer';
+import type { CapturedView, SynthesisChange } from '../synthesis-pass-evaluators';
+import { partitionedEvaluator, partitionedTableEvaluator, type PartitionedEvaluator } from './partitioned';
 
 /** A page's or a layout's sibling loader: `+page.server.ts`, `+layout.js`, and so on. */
 const SVELTEKIT_LOADER_RE = /(.*\/)(\+(?:page|layout))(?:\.server)?\.(?:ts|js)$/;
@@ -34,6 +37,49 @@ function svelteKitLoadCandidates(change: SynthesisChange): Set<string> {
   return keys;
 }
 
+/** A SvelteKit page file: the file of each route the table holds. */
+const SVELTEKIT_PAGE_FILE_RE = /\/\+page\.svelte$/;
+
+/**
+ * The addresses a route is filed under in its app root's table (svelteKitTable):
+ * its path, and each shorter path a trailing optional parameter (`:x?`) also
+ * serves. The first route at an address keeps it, so another file's route at one
+ * of them decides whether this file's route is in the table.
+ */
+function routeAddresses(path: string): string[] {
+  const addresses = [path];
+  let segs = path.split('/').slice(1);
+  while (segs.length > 1 && /^:.*\?$/.test(segs[segs.length - 1]!)) {
+    segs = segs.slice(0, -1);
+    addresses.push('/' + segs.join('/'));
+  }
+  return addresses;
+}
+
+/**
+ * svelteKitPageEdges for one page file. The route table is the domain's; the
+ * file records by key what decides its share of it: its own graph-file (its
+ * routes and its component), and the `name` of each address its routes are
+ * filed under, which another file's route at that address meets.
+ */
+function svelteKitPageItem(file: string, table: SvelteKitTable, view: CapturedView): readonly Edge[] {
+  for (const node of view.ctx.getNodesInFile(file)) {
+    if (node.kind !== 'route') continue;
+    for (const address of routeAddresses(node.name)) view.ctx.observeDependency?.('name', address);
+  }
+  return svelteKitPageFileEdges(file, table, view.ctx);
+}
+
+/** svelteKitPageEdges's keys the change can create or join: each changed page file, and the file of each changed route row. */
+function svelteKitPageCandidates(change: SynthesisChange): Set<string> {
+  const keys = new Set<string>();
+  for (const file of change.changedFiles) if (SVELTEKIT_PAGE_FILE_RE.test(file)) keys.add(file);
+  for (const node of change.changedNodes) {
+    if (node.kind === 'route' && SVELTEKIT_PAGE_FILE_RE.test(node.filePath)) keys.add(node.filePath);
+  }
+  return keys;
+}
+
 /** The SvelteKit evaluators, by pass. */
 export const SVELTEKIT_EVALUATORS: Record<string, PartitionedEvaluator> = {
   /** One partition per `+page.svelte` / `+layout.svelte` file. */
@@ -42,5 +88,16 @@ export const SVELTEKIT_EVALUATORS: Record<string, PartitionedEvaluator> = {
     domain: (view) => svelteKitLoadDomain(view.ctx),
     item: (file, view) => svelteKitLoadPageEdges(file, view.ctx),
     candidates: (change) => svelteKitLoadCandidates(change),
+  }),
+  /**
+   * One partition per `+page.svelte` file. The route table (every route row) is
+   * read in the domain; a route row added or removed is its own file's key.
+   */
+  svelteKitPageEdges: partitionedTableEvaluator<SvelteKitTable>({
+    pass: 'svelteKitPageEdges',
+    table: (view) => svelteKitTable(view.ctx),
+    domain: (view, table = svelteKitTable(view.ctx)) => svelteKitPageDomain(table),
+    item: (file, table, view) => svelteKitPageItem(file, table, view),
+    candidates: (change) => svelteKitPageCandidates(change),
   }),
 };
