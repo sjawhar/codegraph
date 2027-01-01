@@ -349,12 +349,30 @@ function writeNew(file, text, code) {
 
 // The only content that leaves the route. Everything is read from the harness's
 // own result files and kept only if it is a number at a known key, a stage name
-// from the harness's declared lists, a status from a fixed set, or a label whose
-// every word is a word of the public harness source. Anything else is dropped
-// and reported by key name only.
+// from the harness's declared lists, a status from a fixed set, a label whose
+// every word is a word of the public harness source, or (mode cases only) a
+// verdict word or boundary name that cases.mjs declares. Anything else is
+// dropped and reported by key name only.
 const ROUTE = 't2b-private-route-v1';
 const STATUSES = ['PASS', 'FAIL', 'UNKNOWN', 'ERROR'];
 const harnessDir = __dirname;
+
+// What cases.mjs declares: its boundary names (`export const BOUNDARIES = [...]`)
+// and its verdict words, the upper-case string literals it writes as states.
+// It is read as text, not imported: it loads node:sqlite, which prints a
+// warning on stderr. An unreadable declaration leaves both empty.
+function caseVocabulary() {
+  let source = '';
+  try {
+    source = readFileSync(join(harnessDir, 'cases.mjs'), 'utf8');
+  } catch {
+    // Nothing declared: every case word and boundary is undeclared.
+  }
+  const declared = /^export const BOUNDARIES = \[([^\]]*)\];$/m.exec(source);
+  const boundaries = declared ? [...declared[1].matchAll(/'([a-z][a-z-]*)'/g)].map(match => match[1]) : [];
+  const words = new Set([...source.matchAll(/'([A-Z][A-Z_]*)'/g)].map(match => match[1]));
+  return { boundaries, words };
+}
 
 async function harnessVocabulary() {
   const { declaredStages } = await import(pathToFileURL(join(harnessDir, 'stages.mjs')).href);
@@ -364,11 +382,12 @@ async function harnessVocabulary() {
   for (const file of sources) {
     for (const word of readFileSync(file, 'utf8').match(/--?[A-Za-z][A-Za-z0-9_-]*|[A-Za-z][A-Za-z0-9_-]*/g) ?? []) words.add(word);
   }
-  return { declaredStages, words };
+  return { declaredStages, words, cases: caseVocabulary() };
 }
 
 // The stage lists a part declares for the options a route run gives it. Every
-// command cluster-job.cjs emits passes `--fixture full`, so run.mjs asks for the
+// command cluster-job.cjs emits passes `--fixture full`, except the cases
+// command, whose part declares no stages; so run.mjs asks for the
 // full lists; the historical control is added only for Agent Infrastructure's
 // c-r2, and the summary accepts a list with or without it. A pull request's
 // stage carries its number, so each list is asked for with a placeholder number
@@ -444,37 +463,45 @@ function tarMembers(archive) {
 // The harness parts each route mode runs, in order: the `--part` arguments of the
 // command cluster-job.cjs emits for it. graph is the full-tree graph comparison;
 // performance and measure-first pass --performance and no --part; c-r3 seals a
-// store with --part seal and then measures --part init on it.
+// store with --part seal and then measures --part init on it; cases runs
+// cases.mjs on the merges its case list names.
 const MODE_PARTS = {
   graph: ['graph'], performance: [], 'measure-first': [],
   'c-r2': ['c-r2'], allocation: ['allocation'], 'read-timing': ['read-timing'], seal: ['seal'], 'c-r3': ['seal', 'init'],
+  cases: ['cases'],
 };
 // The comparison a mode makes beyond its stage ledgers, by where the summary
 // reads its population: the graph part's row parity line in run.log, the c-r9
-// verdict lines in run.log, the measure-first records, and the read-timing cases.
+// verdict lines in run.log, the measure-first records, the read-timing cases,
+// and the cases of cases.mjs's cases.json.
 const MODE_COMPARISON = {
   graph: 'row-parity', performance: 'c-r9', 'measure-first': 'measure-first-summary.json',
-  'read-timing': 'r6-timing.result.json',
+  'read-timing': 'r6-timing.result.json', cases: 'cases.json',
 };
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const measured = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
 const scored = list => Array.isArray(list) && list.length > 0 && list.every(item => Number.isFinite(item?.p95));
 
 // The shape of the harness result files the summary reads.
-const RESULT_FILE = /^(?:[a-z0-9][a-z0-9-]*-stages\.json|seal-stage\.json|r6-timing\.result\.json|measure-first-summary\.json)$/;
+const RESULT_FILE = /^(?:[a-z0-9][a-z0-9-]*-stages\.json|seal-stage\.json|r6-timing\.result\.json|measure-first-summary\.json|cases\.json|case-[1-9][0-9]{0,5}\.json)$/;
+const CASE_RECORD_FILE = /^case-([1-9][0-9]{0,5})\.json$/;
 
 // The result files a mode's harness run writes: the stage ledger of each part that
 // declares stages (run.mjs `${part}-stages.json`), seal.mjs's seal-stage.json in
 // --part seal, test-shared-graph.mjs's r6-timing.result.json in --part
-// read-timing, and performance.mjs's measure-first-summary.json with
-// --measure-first. These are the only artifact names a summary may carry.
+// read-timing, performance.mjs's measure-first-summary.json with
+// --measure-first, and cases.mjs's cases.json and one case-<n>.json per case in
+// --part cases. These are the only artifact names a summary may carry.
 function modeResultFiles(mode, parts, ledgerParts) {
-  return new Set([
+  const names = new Set([
     ...ledgerParts.map(part => `${part}-stages.json`),
     ...(parts.includes('seal') ? ['seal-stage.json'] : []),
     ...(parts.includes('read-timing') ? ['r6-timing.result.json'] : []),
     ...(mode === 'measure-first' ? ['measure-first-summary.json'] : []),
+    ...(parts.includes('cases') ? ['cases.json'] : []),
   ]);
+  const caseRecords = parts.includes('cases');
+  return { has: name => names.has(name) || (caseRecords && CASE_RECORD_FILE.test(name)) };
 }
 
 // Result files by basename, from plain files under the results directory and
@@ -520,11 +547,15 @@ function collectResultFiles(dir, reasons, expected) {
   return found;
 }
 
-// Specs: { number }, { label }, { fields: {key: spec} }, { items: spec },
-// { keys: predicate, value: spec }.
+// Specs: { number }, { label }, { word }, { fields: {key: spec}, seconds? },
+// { items: spec }, { keys: predicate, value: spec, undeclared? }.
 const num = { number: true };
 const label = { label: true };
+// A verdict word cases.mjs declares; any other value is dropped and makes the summary UNKNOWN.
+const word = { word: true };
 const fields = (spec) => ({ fields: spec });
+// Also keeps, as a timing, each other field whose name is a harness word ending in `Seconds`.
+const withSeconds = (spec) => ({ fields: spec, seconds: true });
 // D1: timings and the numbers that show a population was measured (caseCount) stay; other counts
 // (changed, difference counts, trial counts, sizes, pair counts, page bytes, row counts) do not.
 const PERFORMANCE_RECORD = fields({
@@ -539,11 +570,26 @@ const READ_TIMING_RESULT = fields({
   nativePooled: { items: fields({ action: label, p95: num }) },
 });
 const CR9_LINE = fields({ stockMedian: num, sharedMedian: num });
+// cases.mjs runCases: cases.json's overall state and its line per case (state, ratio, estimate), and
+// case-<n>.json's record of case n (its state, each boundary's, the work, timing, ratio, estimate and
+// 191a record states). Words, `*Seconds` timings and ratio values stay; a label, reason, commit, file,
+// CLI, repository or path never does.
+const CASE_PART = withSeconds({ state: word });
+const CASE_RATIO = withSeconds({ state: word, value: num, pairs: { items: fields({ value: num }) } });
+const CASE_LINE = { state: word, ratio: CASE_RATIO, estimate: CASE_PART };
+const CASES_SUMMARY = fields({ state: word, syncRecord: CASE_PART, cases: { items: withSeconds(CASE_LINE) } });
+const CASE_RECORD = withSeconds({
+  ...CASE_LINE, work: CASE_PART, timing: CASE_PART, syncRecord: CASE_PART,
+  boundaries: { keys: (name, { cases }) => cases.boundaries.includes(name), value: fields({ state: word }),
+    undeclared: 'case-boundary-undeclared' },
+});
 
-function createSummary({ mode, vocabulary }) {
+function createSummary({ mode, vocabulary, reasons }) {
   const { words } = vocabulary;
+  const caseMode = Object.hasOwn(MODE_PARTS, mode) && MODE_PARTS[mode].includes('cases');
+  // Only a cases summary has `cases`, the words of its case records: other modes keep their shape.
   const summary = { route: null, run: null, mode, harnessExit: null, status: 'UNKNOWN', reasons: [], parts: [],
-    timings: {}, labels: {}, dropped: [] };
+    timings: {}, labels: {}, ...(caseMode ? { cases: {} } : {}), dropped: [] };
   const droppedSeen = new Set();
   const drop = (file, key) => {
     const name = typeof key === 'string' && words.has(key) ? key : '(unnamed)';
@@ -556,6 +602,7 @@ function createSummary({ mode, vocabulary }) {
   // D1: every word of a label is a word of the public harness source; a number is not a word.
   const publicLabel = value => typeof value === 'string' && value.length <= 80
     && value.split(' ').every(word => words.has(word));
+  const secondsKey = key => /^[a-z][A-Za-z0-9]*Seconds$/.test(key) && words.has(key);
   // Keeps what the spec allows at this node; `key` names the node for a drop.
   const pick = (file, value, spec, path, key, labelPath = path) => {
     if (spec.number) {
@@ -564,16 +611,25 @@ function createSummary({ mode, vocabulary }) {
     } else if (spec.label) {
       if (publicLabel(value)) summary.labels[labelPath] = value;
       else drop(file, key);
+    } else if (spec.word) {
+      if (summary.cases && typeof value === 'string' && vocabulary.cases.words.has(value)) summary.cases[path] = value;
+      else {
+        drop(file, key);
+        reasons.add('case-word-undeclared');
+      }
     } else if (spec.items) {
       if (!Array.isArray(value)) return drop(file, key);
       value.forEach((item, index) => pick(file, item, spec.items, `${path}[${index}]`, key));
     } else if (spec.fields || spec.keys) {
       if (value === null || typeof value !== 'object' || Array.isArray(value)) return drop(file, key);
       for (const [field, child] of Object.entries(value)) {
-        const childSpec = spec.fields ? (Object.hasOwn(spec.fields, field) ? spec.fields[field] : null)
-          : (spec.keys(field) ? spec.value : null);
-        if (!childSpec) drop(file, field);
-        else if (childSpec.label) pick(file, child, childSpec, `${path}.${field}`, field, path);
+        const childSpec = spec.fields
+          ? (Object.hasOwn(spec.fields, field) ? spec.fields[field] : spec.seconds && secondsKey(field) ? num : null)
+          : (spec.keys(field, vocabulary) ? spec.value : null);
+        if (!childSpec) {
+          drop(file, field);
+          if (spec.undeclared) reasons.add(spec.undeclared);
+        } else if (childSpec.label) pick(file, child, childSpec, `${path}.${field}`, field, path);
         else pick(file, child, childSpec, `${path}.${field}`, field);
       }
     }
@@ -589,6 +645,42 @@ function readJson(body) {
   }
 }
 
+// cases.mjs runCases writes cases.json (the overall state and one line per case)
+// and case-<n>.json, the record of case n, for each case the list names. The
+// comparison's population is the list's cases: none is UNKNOWN (ruling 112).
+// Each listed case needs its record, and a record of a case the list does not
+// name is not read. A state that is not a status counts as UNKNOWN. Without
+// the boundaries and words cases.mjs declares, nothing here is evidence.
+function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, populations }) {
+  const { boundaries: declared, words } = vocabulary.cases;
+  if (!declared.length || !words.size) reasons.add('case-vocabulary-unreadable');
+  const status = value => (STATUSES.includes(value) ? value : 'UNKNOWN');
+  const list = files.get('cases.json');
+  const lines = Array.isArray(list?.cases) ? list.cases : null;
+  const count = lines?.length ?? 0;
+  if (files.has('cases.json')) {
+    pick('cases.json', list, CASES_SUMMARY, 'cases', 'cases.json');
+    if (lines) summary.timings['cases.caseCount'] = count;
+    populations.set('cases.json', count > 0);
+    statuses.push(status(list?.state), ...(lines ?? []).map(line => status(line?.state)));
+  }
+  for (const [name, record] of files) {
+    const index = CASE_RECORD_FILE.exec(name)?.[1];
+    if (!index) continue;
+    if (Number(index) > count) {
+      reasons.add('result-file-unexpected');
+      continue;
+    }
+    pick(name, record, CASE_RECORD, `case-${index}`, name);
+    const parts = record?.boundaries;
+    if (!declared.every(boundary => parts !== null && typeof parts === 'object' && Object.hasOwn(parts, boundary))) {
+      reasons.add('case-boundary-missing');
+    }
+    statuses.push(status(record?.state));
+  }
+  for (let index = 1; index <= count; index++) if (!files.has(`case-${index}.json`)) reasons.add('case-record-missing');
+}
+
 async function buildSummary({ mode, results }) {
   if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(mode ?? '')) refuse('mode-invalid');
   let resultsStat;
@@ -599,8 +691,8 @@ async function buildSummary({ mode, results }) {
   }
   if (!resultsStat.isDirectory()) refuse('results-missing');
   const vocabulary = await harnessVocabulary();
-  const { summary, drop, pick } = createSummary({ mode, vocabulary });
   const reasons = new Set();
+  const { summary, drop, pick } = createSummary({ mode, vocabulary, reasons });
   const statuses = [];
 
   // The receipt the pod packed: route, run, mode and the harness exit.
@@ -642,6 +734,7 @@ async function buildSummary({ mode, results }) {
   // its mode makes (MODE_COMPARISON), read from the harness's own output.
   const ledgers = new Set();
   const populations = new Map();
+  const caseFiles = new Map();
   for (const [name, body] of [...files].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const value = readJson(body);
     if (value === undefined) {
@@ -690,9 +783,12 @@ async function buildSummary({ mode, results }) {
       pick(name, value, { items: PERFORMANCE_RECORD }, 'measure-first-summary', name);
       populations.set(name, Array.isArray(value) && value.some(record => measured(record?.sharedSeconds)
         && measured(record?.stockSeconds)));
+    } else if (name === 'cases.json' || CASE_RECORD_FILE.test(name)) {
+      caseFiles.set(name, value);
     }
   }
   for (const part of declared.keys()) if (!ledgers.has(part)) reasons.add('stage-ledger-missing');
+  if (parts?.includes('cases')) summarizeCases({ files: caseFiles, vocabulary, summary, pick, reasons, statuses, populations });
 
   // run.log: only the c-r9 verdict lines and the performance summary line, and,
   // never copied, the graph comparison's row counts.
