@@ -21,7 +21,7 @@ import { parentPort, threadId } from 'worker_threads';
 import { createDatabase, SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from './index';
-import { SYNTH_PASSES } from './callback-synthesizer';
+import { runSynthPassEvaluator, synthPassEvaluators } from './synthesis-pass-evaluators';
 import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
@@ -46,7 +46,7 @@ type InMessage =
   | { type: 'scans'; scans: ProjectScans }
   | { type: 'recycle'; id: number }
   | { type: 'resolve'; id: number; refs: UnresolvedReference[] }
-  | { type: 'synth'; id: number; pass: string }
+  | { type: 'synth'; id: number; pass: string; capture?: boolean; goProof?: boolean }
   | { type: 'close' };
 
 let dbPath: string | null = null;
@@ -101,21 +101,25 @@ port.on('message', (msg: InMessage) => {
         break;
       }
       case 'synth': {
-        // Run one synthesis pass against this worker's read-only connection.
-        // Passes only READ (graph + source via the resolver's context); their
-        // edges are returned for the main thread's ordered merge. Async, with
-        // its own error propagation — a throwing pass reports {type:'error'}
-        // and the main thread retries it sequentially.
+        // Run one synthesis pass's evaluator against this worker's read-only
+        // connection. Passes only READ (graph + source via the resolver's
+        // context); their edges, and with capture their reads, proposals and
+        // Go proof, are returned for the main thread's ordered merge and seal.
+        // Async, with its own error propagation — a throwing pass reports
+        // {type:'error'} and the main thread retries it sequentially.
         if (!resolver || !queries) throw new Error('resolver-worker: synth before open');
-        const pass = SYNTH_PASSES.find((p) => p.name === msg.pass);
-        if (!pass) throw new Error(`resolver-worker: unknown synth pass '${msg.pass}'`);
+        const evaluator = synthPassEvaluators().find((e) => e.pass === msg.pass);
+        if (!evaluator) throw new Error(`resolver-worker: unknown synth pass '${msg.pass}'`);
         const q = queries;
         const r = resolver;
         void (async () => {
           const t0 = Date.now();
           try {
-            const edges = await pass.run(q, r.getResolutionContext(), createYielder());
-            port.postMessage({ type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0, syncWork: drainSyncWork() });
+            const run = await runSynthPassEvaluator(evaluator, {
+              queries: q, ctx: r.getResolutionContext(), onYield: createYielder(),
+              capture: msg.capture === true, goProof: msg.goProof === true,
+            }, true);
+            port.postMessage({ type: 'synth-result', id: msg.id, ...run, ms: Date.now() - t0, syncWork: drainSyncWork() });
           } catch (err) {
             port.postMessage({
               type: 'error',
