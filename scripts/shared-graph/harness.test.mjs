@@ -316,6 +316,21 @@ test('rows.mjs reports each population it could not read as a typed UNKNOWN', as
     assert.deepEqual(error.detail, { table: 'project_metadata' });
   });
 
+  // Every key either side holds is one the comparison leaves out: a listed
+  // unread key, or an overlay-only key in the shared layer's namespace. Nothing
+  // is left to compare, so the answer is UNKNOWN, not a pass.
+  await t.test('project_metadata whose every key is exempt', async () => {
+    const unread = rows.UNREAD_SHARED_METADATA;
+    assert(unread.length > 0, 'UNKNOWN: rows.mjs lists no unread project_metadata key');
+    const bookkeeping = ['shared_fixture_generation', 'overlay_fixture_high_water_mark'];
+    for (const key of bookkeeping) assert(rows.SHARED_LAYER_METADATA.test(key), `UNKNOWN: ${key} is outside the namespace`);
+    const fresh = Object.fromEntries(unread.map(key => [key, '{"flows":[],"written":[]}']));
+    const published = { ...Object.fromEntries(unread.map(key => [key, ''])), ...Object.fromEntries(bookkeeping.map(key => [key, '1'])) };
+    const error = await expectUnknown(() => rows.compareProjectMetadata(fresh, published, 'only exempt keys'),
+      'rows.reader-answers', 'only-exempt-metadata');
+    assert.deepEqual(error.detail, { table: 'project_metadata' });
+  });
+
   await t.test('a receipt manifest with no entries', async t => {
     const fresh = sealedFixture(t), published = sealedFixture(t);
     published.manifest.extractionInputs = [];
