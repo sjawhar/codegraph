@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import type { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
+import { FLOW_MARK } from '../src/db/parameter-flow-queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
@@ -14,10 +15,25 @@ import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as scopedParameterFlow from '../src/shared/scoped-parameter-flow';
 import * as initialReferenceOrder from '../src/shared/replay-initial-reference-order';
+import { REPLAY_EDGE_ORDER_WINNERS } from '../src/shared/replay-logical-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-const EXPECTED_RED: ExpectedRedTable = {};
+const EXPECTED_RED: ExpectedRedTable = {
+  // L1: at the head each damaged row takes an edit-shape exit (or a plain Error) instead of a section 5 rebuild.
+  'L1: a prior overlay ordinary winner that disagrees with its flow receipt rebuilds':
+    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-ruby-overlay-ordinary-winner"/ },
+  'L1: a base ordinary winner that disagrees with its flow receipt rebuilds':
+    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-or-ambiguous-ruby-base-ordinary-winner"/ },
+  'L1: a prior overlay edge winner without its reference rebuilds':
+    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-ruby-prior-reference-edge-owner"/ },
+  'L1: a base edge without its single admission winner rebuilds':
+    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-ruby-base-reference-edge-owner"/ },
+  'L1: a prior overlay flow edge with no output order rebuilds':
+    { pr: 'b3', reason: /census lines; observed .*Unproved Ruby flow edge order/ },
+  'L1: a prior overlay flow failure with no output order rebuilds':
+    { pr: 'b3', reason: /census lines; observed .*Unproved Ruby flow failure order/ },
+};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -1730,3 +1746,190 @@ test.runIf(process.platform === 'linux').each(['none', 'defect'] as const)(
     }
     expect('error' in outcome ? outcome.error : undefined, 'the exact replay rejects with the planner defect').toBe(injected);
   }, 300_000);
+
+// L1 (ruby-flow review, D1 classes): a Ruby flow check of a stored row that its own writer keeps in step with a
+// receipt is ruling 136 section 5 damage when it fails. Each test damages the one stored row its site checks, syncs
+// one edit with a census directory and a sync record, and expects one IncompatibleOrDamaged exit at that site, the
+// rebuild route, and a published graph with parity to a fresh index of the checkout.
+const repositoryRoot = path.resolve(__dirname, '..');
+const SCOPED_FLOW = 'src/shared/scoped-parameter-flow.ts';
+const BUNDLE_FLOW = 'src/shared/replay-bundle-parameter-flow.ts';
+const FLOW_ORDER = 'src/shared/replay-flow-output-order.ts';
+// `mention.rb` holds no write of `add_to`, so the flow stands and retargets `table.column` to TableDefinition.
+const FLOW_STANDING = { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'unrelated'\n" };
+// A write of `add_to` holds the flow back: the ordinary guesses stay.
+const FLOW_HELD = { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'add_to'\n" };
+const TWO_CALLS = 'class Reference\n  def add_to(table)\n    table.column(:a)\n    table.column(:b)\n  end\nend\n';
+// TableDefinition answers `column` itself (attr_reader), with no method, so the flow drops the guess `Table::column`.
+const NO_COLUMN = 'class TableDefinition\n  attr_reader :column\n\n  def references(name)\n    Reference.new.add_to(self)\n  end\nend\n';
+const ADD_TO = "(SELECT id FROM nodes WHERE qualified_name = 'Reference::add_to')";
+const GO_EDIT = 'package background\nfunc background1() { unrelatedTarget1() }\n// Edited.\n';
+
+/** The file:line of the one line holding `text` (the first after the one line holding `after`), or the anchor problem. */
+function sourceSite(file: string, text: string, after?: string): string {
+  const lines = fs.readFileSync(path.join(repositoryRoot, file), 'utf8').split('\n');
+  const find = (needle: string, from: number) => lines.flatMap((line, i) => i >= from && line.includes(needle) ? [i] : []);
+  let from = 0;
+  if (after !== undefined) {
+    const starts = find(after, 0);
+    if (starts.length !== 1) return `${file}: anchor "${after}" matched ${starts.length} lines`;
+    from = starts[0]!;
+  }
+  const matches = find(text, from);
+  if (after === undefined && matches.length !== 1) return `${file}: anchor "${text}" matched ${matches.length} lines`;
+  if (!matches.length) return `${file}: no "${text}" after "${after}"`;
+  return `${file}:${matches[0]! + 1}`;
+}
+
+/** Run one write on a stored database with the table's triggers dropped and put back, so only a row check sees it. */
+function damageStored(file: string, table: string, sql: string, base = false): void {
+  const mode = fs.statSync(file).mode;
+  if (base) fs.chmodSync(file, mode | 0o200);
+  try {
+    const { db } = createDatabase(file);
+    try {
+      const triggers = db.prepare(`SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?`)
+        .all(table) as { name: string; sql: string }[];
+      let changed = 0;
+      db.transaction(() => {
+        for (const { name } of triggers) db.exec(`DROP TRIGGER main."${name.replaceAll('"', '""')}"`);
+        changed = Number(db.prepare(sql).run().changes);
+        for (const trigger of triggers) db.exec(trigger.sql);
+      })();
+      expect(changed, sql).toBeGreaterThan(0);
+      if (base) db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { if (base) fs.chmodSync(file, mode); }
+}
+
+interface RubyFlowExit { class: string; reason: string; condition: string | null; site: string | null }
+
+/** Sync one edit with a census and a sync record; returns what the sync left. */
+async function censusSync(checkout: SharedCheckout, directory: string, edit: () => void, phases = false) {
+  const exits = fs.mkdtempSync(path.join(directory, 'census-'));
+  const record = path.join(exits, 'record.json');
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', exits);
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+  // Phase snapshots order every edge and reference of the stage, so they ask the position of each published flow row.
+  if (phases) vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', fs.mkdtempSync(path.join(directory, 'phases-')));
+  edit();
+  const outcome = await syncShared(checkout).then(value => ({ value }), (error: unknown) => ({ error }))
+    .finally(() => {
+      vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', undefined);
+      vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined);
+    });
+  const file = path.join(exits, `exits-${process.pid}.jsonl`);
+  const lines = (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : [])
+    .map(line => JSON.parse(line) as RubyFlowExit)
+    .map(({ class: kind, reason, condition, site }) => ({ class: kind, reason, condition, site }));
+  const route = fs.existsSync(record) ? (JSON.parse(fs.readFileSync(record, 'utf8')) as { route: string | null }).route : null;
+  const observed = JSON.stringify({
+    outcome: 'error' in outcome ? String((outcome.error as Error)?.stack ?? outcome.error).slice(0, 700) : outcome.value,
+    census: lines, route,
+  });
+  return { outcome, lines, route, observed };
+}
+
+/** The damaged sync takes one IncompatibleOrDamaged exit at `site`, rebuilds, and publishes a graph with parity. */
+async function expectRubyFlowRebuild(checkout: SharedCheckout, generation: string, directory: string, edit: () => void,
+  reason: string, site: string, phases = false): Promise<void> {
+  const { outcome, lines, route, observed } = await censusSync(checkout, directory, edit, phases);
+  expect(lines, `census lines; observed ${observed}`)
+    .toEqual([{ class: 'IncompatibleOrDamaged', reason, condition: 'verified-corruption', site }]);
+  expect(route, `route; observed ${observed}`).toBe(`rebuild:${reason}`);
+  if ('error' in outcome) throw outcome.error;
+  expect(outcome.value).toBe(generation);
+  const latest = openPublished(checkout, generation);
+  try { await expectFreshRubyFlow(checkout.root, latest.getDb(), `L1 ${reason}`); } finally { latest.close(); }
+}
+
+/** A keyed sync that touches `lib/reference.rb` without moving its calls, so its producers and flow rows move to the overlay. */
+async function publishReferenceTouch(checkout: SharedCheckout, generation: string): Promise<void> {
+  fs.appendFileSync(path.join(checkout.root, 'lib/reference.rb'), '# touched\n');
+  expect(await syncShared(checkout)).toBe(generation);
+}
+
+const WINNER = 'damaged-ruby-flow-ordinary-winner';
+const UNPROVED_ORDER = 'unproved-ruby-flow-output-order';
+
+// scoped-parameter-flow.ts retainedOrdinaryCalls: the prior overlay's attempt row that a flow input receipt names
+// as its ordinary winner carries another payload. The flow recorded the owner and the payload's fingerprint from
+// that row, so the two disagree only if a row was damaged.
+test.runIf(process.platform === 'linux')('L1: a prior overlay ordinary winner that disagrees with its flow receipt rebuilds', async () => {
+  const { checkout, generation, directory } = await fixture(4, false, FLOW_STANDING);
+  await publishReferenceTouch(checkout, generation);
+  damageStored(overlayPath(checkout), 'resolution_edge_attempts',
+    `UPDATE resolution_edge_attempts SET provenance = 'damaged-provenance' WHERE kind = 'calls' AND source = ${ADD_TO}`);
+  await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'lib/mention.rb', "NOTE = 'add_to'\n"),
+    WINNER, sourceSite(SCOPED_FLOW, 'requireIntact(row && row.metadata !== null && row.source === identity.source'));
+}, 300_000);
+
+// The same check against the base: no inserted base admission carries the payload the receipt names.
+test.runIf(process.platform === 'linux')('L1: a base ordinary winner that disagrees with its flow receipt rebuilds', async () => {
+  const { checkout, generation, directory, base } = await fixture(4, false, FLOW_STANDING, 'clean');
+  damageStored(base, 'resolution_edge_admission', `UPDATE resolution_edge_admission SET outcome = 'damaged' WHERE outcome = 'inserted'
+    AND raw_id IN (SELECT id FROM raw_unresolved_refs WHERE file_path = 'lib/reference.rb' AND reference_kind = 'calls')`, true);
+  await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'lib/mention.rb', "NOTE = 'add_to'\n"),
+    WINNER, sourceSite(SCOPED_FLOW, 'requireIntact(matches.length === 1'));
+}, 300_000);
+
+// replay-bundle-parameter-flow.ts openOrdinaryEdgeOwners: the flow orders two ordinary calls of one caller by their
+// owners; the prior overlay's edge order winner row of a resolved call edge names no reference. Such an edge (one with a
+// refName, made by createEdges in a resolution phase) has one in every winner row its writer stores.
+test.runIf(process.platform === 'linux')('L1: a prior overlay edge winner without its reference rebuilds', async () => {
+  const { checkout, generation, directory } = await fixture(4, false, { ...FLOW_HELD, 'lib/reference.rb': TWO_CALLS });
+  await publishReferenceTouch(checkout, generation);
+  // The table's CHECK allows no reference only for an anchored phase, so the damage names one with an owner.
+  damageStored(overlayPath(checkout), REPLAY_EDGE_ORDER_WINNERS, `UPDATE ${REPLAY_EDGE_ORDER_WINNERS}
+    SET phase = 'synthesis', raw_id = NULL, owner = 'damaged-owner'
+    WHERE edge_id IN (SELECT id FROM edges WHERE kind = 'calls' AND source = ${ADD_TO})`);
+  await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n"),
+    WINNER, sourceSite(BUNDLE_FLOW, 'requireIntact(old.rawId !== null'));
+}, 300_000);
+
+// The same owners from the base: no single inserted admission holds a base call edge.
+test.runIf(process.platform === 'linux')('L1: a base edge without its single admission winner rebuilds', async () => {
+  const { checkout, generation, directory, base } = await fixture(4, false, { ...FLOW_HELD, 'lib/reference.rb': TWO_CALLS }, 'clean');
+  damageStored(base, 'resolution_edge_admission', `UPDATE resolution_edge_admission SET outcome = 'damaged' WHERE outcome = 'inserted'
+    AND edge_id IN (SELECT id FROM edges WHERE kind = 'calls' AND source = ${ADD_TO})`, true);
+  await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n"),
+    WINNER, sourceSite(BUNDLE_FLOW, 'requireIntact(admitted.length === 1'));
+}, 300_000);
+
+// replay-flow-output-order.ts: a published flow edge (the prior overlay's) that no stored output order names. The
+// flow pass stores each output with its order, so only a damaged row or receipt leaves one unproved.
+test.runIf(process.platform === 'linux')('L1: a prior overlay flow edge with no output order rebuilds', async () => {
+  const { checkout, generation, directory } = await fixture(4, false, FLOW_STANDING);
+  await publishReferenceTouch(checkout, generation);
+  damageStored(overlayPath(checkout), 'edges', `UPDATE edges SET col = ifnull(col, 0) + 7
+    WHERE kind = 'calls' AND json_extract(metadata, '$.parameterFlow') IS NOT NULL`);
+  // A Go edit leaves the flow alone, so the damaged flow edge stays published; the phase snapshots order it.
+  await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'background1.go', GO_EDIT),
+    UNPROVED_ORDER, sourceSite(FLOW_ORDER, `throw new IncompatibleOrDamaged('${UNPROVED_ORDER}')`, 'edge(id: number)'), true);
+}, 300_000);
+
+// The same for a failed call the flow marked.
+test.runIf(process.platform === 'linux')('L1: a prior overlay flow failure with no output order rebuilds', async () => {
+  const { checkout, generation, directory } = await fixture(4, false, { ...FLOW_STANDING, 'lib/tables.rb': NO_COLUMN });
+  await publishReferenceTouch(checkout, generation);
+  damageStored(overlayPath(checkout), 'unresolved_refs', `UPDATE unresolved_refs SET col = ifnull(col, 0) + 7
+    WHERE candidates = '${FLOW_MARK}'`);
+  await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'background1.go', GO_EDIT),
+    UNPROVED_ORDER, sourceSite(FLOW_ORDER, `throw new IncompatibleOrDamaged('${UNPROVED_ORDER}')`, 'reference(id: number)'), true);
+}, 300_000);
+
+// Control for scoped-parameter-flow.ts `missing-ruby-ordinary-target` (an invariant by reading): the flow receipt
+// keeps the ordinary guess `add_to -> Table::column` that the flow withdrew; the edit deletes that target's file. The
+// dependency execution re-selects the guess's producer, which retires the outcome, so no flow input names a
+// missing target: the sync stays keyed with no exit and parity.
+test.runIf(process.platform === 'linux')('L1: deleting the file of a withdrawn ordinary guess keeps the Ruby flow keyed', async () => {
+  const { checkout, generation, directory } = await fixture(4, false, FLOW_STANDING);
+  const { outcome, lines, route, observed } = await censusSync(checkout, directory,
+    () => fs.rmSync(path.join(checkout.root, 'lib/guess.rb')));
+  expect(lines, `census lines; observed ${observed}`).toEqual([]);
+  expect(route, `route; observed ${observed}`).toBe('keyed');
+  if ('error' in outcome) throw outcome.error;
+  const latest = openPublished(checkout, generation);
+  try { await expectFreshRubyFlow(checkout.root, latest.getDb(), 'L1 deleted guess'); } finally { latest.close(); }
+}, 300_000);
