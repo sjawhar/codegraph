@@ -1677,7 +1677,11 @@ async function sealObservations() {
 // pod's end until that much virtual time has passed since the first poll after stage.
 // High 5: collectEnd replaces the real collect pod's final `COLLECT_EXIT 0` line in its log (the real server still
 // serves, deletes and exits 0); collectCondition is the collect manager and worker Jobs' terminal condition (the
-// collect Job has backoffLimit 0).
+// collect Job has backoffLimit 0). Review 2 finding 3: collectWorkerCondition is the collect worker Job's terminal
+// condition alone (by default collectCondition), collectPodExit the collect pod's terminated exit code as the pod
+// object shows it (by default the real server's exit), and collectSeen how many collect manager Job reads, after the
+// collect server exited, MultiKueue takes to copy the end and remove the worker Job and pod (0: the first read), so
+// the session's reads in between see the ended worker Job and pod.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
@@ -1685,6 +1689,7 @@ async function runWorld(storage, {
   managerCondition = 'Complete', workerCondition = 'Complete', podExit = null, streamExit = 0, streamStepFailed = null,
   observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {}, outputGone = false, collectPortTaken = false,
   collectPrints = null, deadline = 10_800, harnessRunsAtSeconds = 0, collectEnd = null, collectCondition = 'Complete',
+  collectWorkerCondition = collectCondition, collectPodExit = null, collectSeen = 0,
 } = {}) {
   const holder = collectPortTaken ? await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -1699,7 +1704,7 @@ async function runWorld(storage, {
   const world = {
     calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null,
     streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0, pauses: 0, loggingReads: {}, holder,
-    clock: 0, stagedClock: null, stopClock: null,
+    clock: 0, stagedClock: null, stopClock: null, collectEndReads: 0,
     observations: observations ? await sealObservations() : randomBytes(3000),
   };
   const terminate = (pod, exitCode) => {
@@ -1840,9 +1845,9 @@ async function runWorld(storage, {
   world.exec = (command, args, options = {}) => {
     const collectPod = west.pods.find((p) => p.metadata.name === collectPodName);
     if (collectPod && world.server?.run.status !== undefined && !collectPod.status.containerStatuses) {
-      terminate(collectPod, world.server.run.status);
+      terminate(collectPod, collectPodExit ?? world.server.run.status);
       const worker = west.jobs.find((job) => job.metadata.uid === collectWorkerUid);
-      if (worker) worker.status = { conditions: [{ type: collectCondition, status: 'True' }] };
+      if (worker) worker.status = { conditions: [{ type: collectWorkerCondition, status: 'True' }] };
     }
     const answer = reply(command, args, options);
     world.flush();
@@ -1933,9 +1938,10 @@ async function runWorld(storage, {
         world.hold = false;
       }
     }
-    // The collect Job completes on the first manager read after its server exited.
+    // The collect Job completes on the first manager read after its server exited (with collectSeen, that many reads later).
     if (args[1] === 'theorem-multikueue' && rest === `get job ${collectName} -o json` && world.server?.run.status !== undefined && !world.removed.includes(collectPodName)) {
-      complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition);
+      world.collectEndReads += 1;
+      if (world.collectEndReads > collectSeen) complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition);
     }
     const logs = /^logs (\S+) (?:-c build|--all-containers=true)$/.exec(rest);
     if (logs && [podName, collectPodName].includes(logs[1])) {
@@ -2755,6 +2761,50 @@ test('collect fails, and the run keeps its Jobs, when the collect pod printed CO
   assert.equal(record.status, 'FAIL');
   assert.equal(record.jobsKept, true);
   assert.equal(world.calls.some((c) => c.kind === 'delete-job'), false);
+}));
+
+// Review 2 finding 3 (the rest of high 5, D4): the session's own last read of the collect worker Job and of its pod (each
+// by UID) is a signal too, as it is for the harness in the outcome step. A worker Job it saw Failed, or a pod whose build
+// container it saw exit non-zero, fails the collect step although the readback, the delete, the end line and the
+// manager Job are all good. A worker Job and pod that MultiKueue removed before the session read their end ('gone') are
+// not a failure by themselves.
+test('collect fails, and the run keeps its Jobs, when the session saw the collect worker Job Failed or the collect pod exit non-zero while the manager Job is Complete (review 2 finding 3, D4)', () => withStorage(async (storage) => {
+  const keptOf = (world, name) => JSON.parse(fs.readFileSync(path.join(world.privateDir, 'logs', `collect-${name}.json`), 'utf8'));
+  const endOf = (job) => (job?.status?.conditions ?? []).find((c) => ['Complete', 'Failed'].includes(c.type) && c.status === 'True')?.type ?? null;
+  const exitOf = (pod) => (pod?.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state?.terminated?.exitCode ?? null;
+  const outcomes = {};
+  const details = {};
+  for (const [label, options] of [
+    ['gone', {}],
+    ['seen-complete', { collectSeen: 1 }],
+    ['worker-failed', { collectSeen: 1, collectWorkerCondition: 'Failed' }],
+    ['pod-exit-137', { collectSeen: 1, collectPodExit: 137 }],
+  ]) {
+    const { world, record, session } = await runCase(storage, { world: options, deleteJobs: true });
+    const collected = JSON.parse(fs.readFileSync(path.join(session, 'collect.json'), 'utf8'));
+    const stream = world.calls.filter((c) => c.kind === 'follow' && c.pod === collectPodName).at(-1);
+    const collect = record.steps.find((s) => s.step === 'collect');
+    details[label] = collect?.detail ?? null;
+    outcomes[label] = {
+      // Controls: the readback and the 404 proof passed, the stream ends with COLLECT_EXIT 0, the manager Job is Complete.
+      readback: collected.readback, output: collected.output.status, end: fs.readFileSync(stream.file, 'utf8').endsWith('\nCOLLECT_EXIT 0\n'),
+      manager: endOf(world.collectManager),
+      // What the session kept of the worker Job and the pod: the signal under test was seen (or, for 'gone', never was).
+      worker: endOf(keptOf(world, 'worker-job')), podExit: exitOf(keptOf(world, 'pod')),
+      collect: collect?.status, run: record.status, jobsKept: lib().runLines(record).includes('JOBS KEPT'),
+      deleteJobs: world.calls.some((c) => c.kind === 'delete-job'),
+    };
+  }
+  const good = { readback: 'OK', output: 'ABSENT', end: true, manager: 'Complete' };
+  assert.deepEqual(outcomes, {
+    gone: { ...good, worker: null, podExit: null, collect: 'ok', run: 'PASS', jobsKept: false, deleteJobs: true },
+    'seen-complete': { ...good, worker: 'Complete', podExit: 0, collect: 'ok', run: 'PASS', jobsKept: false, deleteJobs: true },
+    'worker-failed': { ...good, worker: 'Failed', podExit: 0, collect: 'failed', run: 'FAIL', jobsKept: true, deleteJobs: false },
+    'pod-exit-137': { ...good, worker: 'Complete', podExit: 137, collect: 'failed', run: 'FAIL', jobsKept: true, deleteJobs: false },
+  }, JSON.stringify(details));
+  // The step names the signal in fixed words and the exit number alone.
+  assert.match(details['worker-failed'], /worker Job .*ended Failed/);
+  assert.match(details['pod-exit-137'], /pod\b.*exited 137/);
 }));
 
 // D11 (review 10): a run whose wait ended (polls: one round) while the harness pod may still read its input. `job` is

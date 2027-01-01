@@ -1237,6 +1237,14 @@ function runOutcome({ manager, worker, podExit, streamExit, stepFailed, readback
   ].filter(([, pass]) => !pass).map(([word]) => word);
 }
 
+// The end of a route pod's worker Job and of its build container, from the last read its watch kept of each (by UID):
+// worker is Complete, Failed or null (no terminal condition read), podExit the terminated exit code or null.
+function keptEnd(watch) {
+  const kept = (name) => parsedJson({ status: 0, stdout: watch?.kept(name) ?? '' });
+  const terminated = (kept('pod')?.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state?.terminated;
+  return { worker: jobEnd(kept('worker-job')), podExit: Number.isInteger(terminated?.exitCode) ? terminated.exitCode : null };
+}
+
 const eventsArgs = (name) => ['get', 'events', '--field-selector', `involvedObject.name=${name}`, '-o', 'json'];
 
 // D9: each route pod's log is a `kubectl logs -f` stream into the private dir, from the moment the pod is found.
@@ -1710,6 +1718,12 @@ async function run({
         const ends = logLines(pods.collect.complete()).filter((line) => line.startsWith('COLLECT_EXIT'));
         need(ends.length === 1 && ends[0] === 'COLLECT_EXIT 0', 'collect', 'the collect pod log does not end with exactly one COLLECT_EXIT 0 line');
         need(pods.collect.managerEnd !== 'Failed', 'collect', `Job ${jobs.collect.name} ended Failed`);
+        // Review 2 finding 3 (D4): the session's own last read of the collect worker Job and of its pod, each by UID, as
+        // the outcome step reads the harness's. A failure seen there fails the step; an end not read (MultiKueue removed
+        // the worker Job and the pod first) is not by itself a failure.
+        const seen = keptEnd(pods.collect);
+        need(seen.worker === null || seen.worker === 'Complete', 'collect', `the collect worker Job ended ${seen.worker}`);
+        need(seen.podExit === null || seen.podExit === 0, 'collect', `the collect pod's build container exited ${seen.podExit}`);
         return value;
       }
       throw new RouteError('collect', 'the collect pod did not serve in time');
@@ -1765,10 +1779,9 @@ async function run({
     }).catch(() => {});
     await step('outcome', () => {
       // Review 3 (D4): a harness run that failed is never RUN PASS; D4 then keeps its Jobs.
-      const kept = (name) => parsedJson({ status: 0, stdout: pods.harness?.kept(name) ?? '' });
-      const terminated = (kept('pod')?.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state?.terminated;
+      const seen = keptEnd(pods.harness);
       const signals = {
-        manager: outcome.job, worker: jobEnd(kept('worker-job')), podExit: Number.isInteger(terminated?.exitCode) ? terminated.exitCode : null,
+        manager: outcome.job, worker: seen.worker, podExit: seen.podExit,
         streamExit: outcome.harnessExit, stepFailed: outcome.privateStepFailed.length + outcome.otherStepFailed,
         readback: collected?.readback ?? null, receiptExit: collected?.harnessExit ?? null, receiptStep: collected ? collected.failedStep : null,
         summary: record.summary ?? null,
