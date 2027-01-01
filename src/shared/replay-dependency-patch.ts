@@ -18,6 +18,7 @@ import { createInputReader, readResolverSource } from '../resolution/input-reade
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
 import { stockParameterFlowRecords } from '../resolution/parameter-flow';
+import { FLOW_MARK, FLOW_MARK_KEY } from '../db/parameter-flow-queries';
 import type { Language } from '../types';
 import { pythonRootsDigest } from '../resolution/import-resolver';
 import type { PythonRoots } from '../resolution/types';
@@ -510,6 +511,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     let flowOrder: ReturnType<typeof openReplayFlowOutputOrder> | undefined;
     /** The stock parameter-flow records planned before this sync's flow outputs show; set only when a Ruby file changed. */
     let flowRecords: ReadonlyMap<Language, string> | undefined;
+    /** Whether this sync planned Ruby parameter flows, so its flow outputs may differ from the predecessor's. */
+    let flowPlanned = false;
     let postExtract: ScopedPostExtractResult | undefined;
     function installRanks(ranks: BundleReferenceOrderPlan) {
       initializeReplayDerivedReferenceOrder(db);
@@ -660,7 +663,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           stage.showParameterFlowOutputs();
           if (!queries.hasFilesOfLanguage('ruby') && !rubyFlowFiles(db, changed).length) return;
           const output = openReplayFlowWrites(db, stage);
-          await settleReplayParameterFlow(db, queries, context, {
+          flowPlanned = await settleReplayParameterFlow(db, queries, context, {
             selectedIds: bundle.selected, retiredIds: bundle.bundles.withdrawn, replacedFiles: changed,
             rawOrdinal: id => ranks.coordinate(id).coordinate.rawOrdinal,
             stagedOrdinaryEdgeOwner: id => bundle.edgeOwners.get(id),
@@ -784,7 +787,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
       pythonFiles, scan.paths, pythonFingerprint, scan.manifestEvidence);
     if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
-    stampParameterFlowRecords(db, queries, flowRecords);
+    const retiredMetadataKeys = stampParameterFlowMetadata(db, queries, fromBase ? 'base' : 'prior_overlay', flowRecords, flowPlanned);
     // The metadata stamp reads resolver inputs too: flush their postings after it.
     capture.flush();
     const owners = new Map(bundle.edgeOwners);
@@ -808,6 +811,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       derivedFlowEdges,
       retiredContributionKeys: bundleRun.visibility?.retiredContributionKeys,
       sourcePaths: scan.paths,
+      retiredMetadataKeys,
       logicalEdges: { owners, complete: (!queries.hasFilesOfLanguage('ruby') || !!flowOrder) &&
         (fromBase || !!db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
           .get(REPLAY_EDGE_ORDER_RECEIPT)) },
@@ -854,25 +858,47 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
 }
 
 const FLOW_RECORD_PREFIX = 'parameter_flow_record_';
+const FLOW_EDGE = `e.kind = 'calls' AND CASE WHEN json_valid(e.metadata) THEN json_type(e.metadata, '$.parameterFlow') END = 'text'`;
 
 /**
- * Each `parameter_flow_record_<language>` as a fresh index of the tree writes it
- * (c-r2 parity): a keyed overlay holds only the metadata its replay stamps. A
- * language's record reads only that language's files, so with none of them
- * changed the predecessor's record stands. With one changed, `planned` holds
- * what a stock pass planned on the graph before any flow write, and a language
- * it lacks (no file left, or a failed pass) gets none, as in a fresh index.
+ * The parameter-flow keys of project_metadata as a fresh index of the tree writes them (c-r2 parity); a keyed
+ * overlay holds only the metadata its replay stamps. Returns the keys the candidate must drop: an in-place
+ * candidate is a copy of its predecessor, and a key the stage leaves out would keep the predecessor's value.
+ * `predecessor` is the schema whose metadata the last publication left for this tree: the base for the first
+ * overlay, else the prior overlay, whose keyed and exact publications both write every one of these keys. The base
+ * is never read under a prior overlay: its key for a flow the prior overlay ended would come back.
+ *
+ * Each `parameter_flow_record_<language>`: a language's record reads only that language's files, so with none of
+ * them changed the predecessor's record stands. With one changed, `planned` holds what a stock pass planned on the
+ * graph before any flow write, and a language it lacks (no file left, or a failed pass) gets none, as in a fresh
+ * index.
+ *
+ * `parameter_flows`: a fresh index writes '1' when its flow pass moves or drops a call, and no row otherwise. Each
+ * move leaves a flow edge and each drop a flow-marked failure, and no later pass writes either, so a fresh index
+ * writes the mark exactly when its graph holds one of them. Without a flow plan in this sync the graph's flow
+ * outputs are the predecessor's, and so is the mark; with one, the staged graph shows every flow output.
  */
-function stampParameterFlowRecords(db: SqliteDatabase, queries: QueryBuilder, planned: ReadonlyMap<Language, string> | undefined): void {
-  const previous = new Map<string, string>();
-  for (const schema of ['base', 'prior_overlay']) {
-    const rows = db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key >= ? AND key < ?`)
-      .all(FLOW_RECORD_PREFIX, `${FLOW_RECORD_PREFIX}\u{10FFFF}`) as Array<{ key: string; value: string }>;
-    for (const { key, value } of rows) previous.set(key, value);
-  }
+function stampParameterFlowMetadata(db: SqliteDatabase, queries: QueryBuilder, predecessor: 'base' | 'prior_overlay',
+  planned: ReadonlyMap<Language, string> | undefined, flowPlanned: boolean): string[] {
+  const flowKeys = (schema: string) => new Map((db.prepare(`SELECT key, value FROM ${schema}.project_metadata
+    WHERE key = ? OR (key >= ? AND key < ?)`).all(FLOW_MARK_KEY, FLOW_RECORD_PREFIX, `${FLOW_RECORD_PREFIX}\u{10FFFF}`) as
+    Array<{ key: string; value: string }>).map(({ key, value }) => [key, value]));
+  const previous = flowKeys(predecessor);
+  const written = new Map<string, string>();
   const planning = new Set([...(planned?.keys() ?? [])].map(language => `${FLOW_RECORD_PREFIX}${language}`));
   // Planned only for Ruby, the one language with a flow pass; its key is replaced or left out, never carried.
   if (planned) planning.add(`${FLOW_RECORD_PREFIX}ruby`);
-  for (const [key, value] of previous) if (!planning.has(key)) queries.setMetadata(key, value);
-  for (const [language, record] of planned ?? []) queries.setMetadata(`${FLOW_RECORD_PREFIX}${language}`, record);
+  for (const [key, value] of previous) if (key !== FLOW_MARK_KEY && !planning.has(key)) written.set(key, value);
+  for (const [language, record] of planned ?? []) written.set(`${FLOW_RECORD_PREFIX}${language}`, record);
+  // The stage is linked and every step shown, so its edges are the staged and the inherited ones it did not withdraw.
+  const mark = !flowPlanned ? previous.get(FLOW_MARK_KEY)
+    : db.prepare(`SELECT 1 FROM main.${DEPENDENCY_STAGE_EDGES} e WHERE ${FLOW_EDGE}
+        UNION ALL SELECT 1 FROM temp.dependency_old_edges e WHERE ${FLOW_EDGE}
+          AND NOT EXISTS (SELECT 1 FROM temp.dependency_withdrawn_edge w WHERE w.id = e.id)
+        UNION ALL SELECT 1 FROM temp.unresolved_refs r
+          WHERE r.status = 'failed' AND r.reference_kind = 'calls' AND r.candidates = ?
+        LIMIT 1`).get(FLOW_MARK) !== undefined ? '1' : undefined;
+  if (mark !== undefined) written.set(FLOW_MARK_KEY, mark);
+  for (const [key, value] of written) queries.setMetadata(key, value);
+  return [...flowKeys('prior_overlay').keys()].filter(key => !written.has(key));
 }

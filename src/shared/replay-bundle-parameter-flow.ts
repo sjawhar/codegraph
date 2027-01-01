@@ -246,19 +246,23 @@ export function rubyFlowFiles(db: SqliteDatabase, files: readonly string[]): str
   return files.filter(path => current.get(path)?.language === 'ruby' || previous.get({ path })?.language === 'ruby');
 }
 
-/** Called after ordinary resolution and both deferred passes, before final publication. */
+/**
+ * Called after ordinary resolution and both deferred passes, before final publication. Returns whether it planned
+ * flows: without a plan, this stage's flow outputs are the predecessor's.
+ */
 export async function settleReplayParameterFlow(
   db: SqliteDatabase, queries: QueryBuilder, context: ResolutionContext, scope: ReplayParameterFlowScope,
-): Promise<void> {
+): Promise<boolean> {
   const rubyFiles = rubyFlowFiles(db, scope.replacedFiles);
-  if (!rubyFiles.length && !queries.parameterFlows.hasFlowFiles('ruby')) return;
+  if (!rubyFiles.length && !queries.parameterFlows.hasFlowFiles('ruby')) return false;
   withdrawReplacedFlowOutputs(db, scope, rubyFiles);
   const changedCalls = changedRubyCalls(db, scope);
-  if (!rubyFiles.length && !changedCalls.length) return;
+  if (!rubyFiles.length && !changedCalls.length) return false;
   const result = await planSharedParameterFlows(queries, context, db, {
     prior: priorDerivedReads(db), changedFiles: rubyFiles, changedCalls,
     rawOrdinal: id => scope.rawOrdinal(id), ordinaryEdgeOwner: openOrdinaryEdgeOwners(db, scope),
   });
   scope.apply(result.application);
   scope.collect(result.partitions);
+  return true;
 }
