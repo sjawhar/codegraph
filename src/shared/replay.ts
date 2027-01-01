@@ -392,6 +392,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         for (const table of [...DEPENDENCY_OVERLAY_OUTCOMES, DEFERRED_PRODUCERS]) db.exec(`DROP TABLE main.${table}`);
       }
       dependencyCapture.seal(tables);
+      console.log(`R9_PROBE_CAUSE ${JSON.stringify({ unsealed: unsealed ?? null, unordered, sealed: initialTables !== undefined, capture: captureInitialOrder, eligible: initialOrderEligible, file: process.env.CODEGRAPH_EDIT_SHAPE_TEST_FILE ?? null, test: process.env.CODEGRAPH_EDIT_SHAPE_TEST_NAME ?? null })}`);
       if (!initialTables && unordered) {
         db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
           .run(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER, Date.now());

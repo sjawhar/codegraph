@@ -226,6 +226,7 @@ export function prepareInitialReferenceOrder(
           return [...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? []];
         })();
       } catch (error) {
+        console.log(`R9_PROBE_PUBLISH ${JSON.stringify({ error: error instanceof Error ? `${error.name}: ${error.message}` : String(error), file: process.env.CODEGRAPH_EDIT_SHAPE_TEST_FILE ?? null, test: process.env.CODEGRAPH_EDIT_SHAPE_TEST_NAME ?? null })}`);
         if (error instanceof UnclosedDerivedEdges) return undefined;
         // The seed runs only in exact replay from a sealed version 1 or 2 base. Each other check compares
         // a sealed base receipt with the facts this replay has just read, so a refusal is verified damage.

@@ -112,6 +112,26 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
       AND NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${same('b')})
       ${seededSynthesis ? `AND NOT EXISTS (SELECT 1 FROM main.${REPLAY_EDGE_ORDER_WINNERS} w
         WHERE w.edge_id = e.id AND w.phase = 'synthesis')` : ''} LIMIT 1`).get();
+  // R9 PROBE (scratch, never pushed): which zero-closure arm an exact seed meets.
+  {
+    const one = (sql: string, params?: Record<string, unknown>) => {
+      try { return (params ? db.prepare(sql).get(params) : db.prepare(sql).get()) !== undefined; } catch (error) { return String(error); }
+    };
+    const arms = synthesis ? {
+      maskEdge: one(`SELECT 1 FROM main.mask_edge m WHERE m.base_id > @after AND m.base_id <= @through ${unexplained('m.base_id')} LIMIT 1`, { ...synthesis }),
+      maskNodeSource: one(`SELECT 1 FROM main.mask_node m CROSS JOIN base.edges e ON e.source = m.node_id
+        WHERE e.id > @after AND e.id <= @through ${unexplained('e.id')} LIMIT 1`, { ...synthesis }),
+      maskNodeTarget: one(`SELECT 1 FROM main.mask_node m CROSS JOIN base.edges e ON e.target = m.node_id
+        WHERE e.id > @after AND e.id <= @through ${unexplained('e.id')} LIMIT 1`, { ...synthesis }),
+      repeated: one(`SELECT 1 FROM main.edges e CROSS JOIN base.edges b INDEXED BY idx_edges_identity
+        ON b.source = e.source AND b.target = e.target AND b.kind = e.kind
+          AND ifnull(b.line, -1) = ifnull(e.line, -1) AND ifnull(b.col, -1) = ifnull(e.col, -1)
+        WHERE b.id > @after AND b.id <= @through ${unexplained('b.id')} LIMIT 1`, { ...synthesis }),
+    } : { noSpan: !!extraBaseEdges };
+    console.log(`R9_PROBE_ARMS ${JSON.stringify({ closure: Number(!extraBaseEdges && !extraOverlayEdges), span: !!synthesis,
+      seeded: seededSynthesis ?? null, ...arms, extraOverlay: !!extraOverlayEdges,
+      file: process.env.CODEGRAPH_EDIT_SHAPE_TEST_FILE ?? null, test: process.env.CODEGRAPH_EDIT_SHAPE_TEST_NAME ?? null })}`);
+  }
   // A hidden base deferred producer's output (its failure row, a node it posts, its edge) needs no
   // check here. The exact replay seed records a producer row for every reference and a deferred row
   // for every deferred one (prepareInitialReferenceOrder proves both), so keyed replay reads no base
