@@ -4917,7 +4917,7 @@ export function erlangBehaviourCallbackEdges(
 // Only `event(new X)` is matched — queued JOBS dispatch via `::dispatch()` and their `handle()`
 // takes an injected service, never an event type, so jobs are excluded by construction.
 const LARAVEL_DISPATCH_RE = /\bevent\s*\(\s*new\s+\\?([A-Za-z_][\w\\]*)/g;
-const LARAVEL_FANOUT_CAP = 200;
+export const LARAVEL_FANOUT_CAP = 200;
 // A `$listen` entry: `Event::class => [Listener::class, …]`, key/values as `::class` or strings.
 const LISTEN_ENTRY_RE = /(?:([A-Za-z_\\][\w\\]*)::class|'([^']+)'|"([^"]+)")\s*=>\s*\[([^\]]*)\]/g;
 const LISTEN_CLASS_RE = /(?:([A-Za-z_\\][\w\\]*)::class|'([^']+)'|"([^"]+)")/g;
@@ -4950,98 +4950,162 @@ function phpArrayBody(src: string, openIdx: number): string | null {
 }
 
 async function laravelEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // event short name → its listener `handle` methods (deduped by node id).
-  const listeners = new Map<string, Map<string, Node>>();
-  const add = (event: string, handle: Node) => {
-    let m = listeners.get(event);
-    if (!m) { m = new Map(); listeners.set(event, m); }
-    m.set(handle.id, handle);
-  };
-  const handleOf = (cls: Node): Node | null =>
-    ctx
-      .getNodesInFile(cls.filePath)
-      .find(
-        (n) => n.kind === 'method' && n.name === 'handle'
-          && n.startLine >= cls.startLine && n.startLine <= (cls.endLine ?? cls.startLine)
-      ) ?? null;
+  return channelPassEdges(
+    laravelEventDomain(ctx),
+    (file) => laravelEventSites(file, ctx),
+    (key, files, sitesOf) => laravelEventTypeEdges(key, files, ctx, sitesOf),
+    onYield,
+  );
+}
 
-  // Pass 1 — build the event→handle map from both registration mechanisms.
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!LARAVEL_PHP_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content) continue;
+/**
+ * A site of laravelEdges, keyed by the event's short class name: a listener
+ * `handle` typed with the event (one site per type of a union), a listener
+ * class a `$listen` entry registers for the event, or an `event(new X(…))`
+ * dispatch.
+ */
+export type LaravelEventSite = ChannelSite & (
+  | { kind: 'handle'; handle: Node }
+  | { kind: 'listen'; listener: string }
+  | { kind: 'dispatch'; line: number }
+);
 
-    // (A) typed listener handles — node-driven, so a commented-out method can't leak in.
-    if (content.includes('function handle')) {
-      const lines = content.split('\n');
-      for (const node of ctx.getNodesInFile(file)) {
-        if (node.kind !== 'method' || node.name !== 'handle') continue;
-        const decl = lines.slice(node.startLine - 1, node.startLine + 2).join('\n');
-        for (const ev of laravelHandleEventTypes(decl)) add(ev, node);
-      }
+/** The PHP files laravelEdges reads, in the index's file order: its domain. */
+export function laravelEventDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => LARAVEL_PHP_EXT.test(file));
+}
+
+/**
+ * laravelEdges's sites in one PHP file, in the order the pass reads them: its
+ * typed listener `handle` methods, its `$listen` map's listener classes, then
+ * its `event(new X(…))` dispatches.
+ */
+export function laravelEventSites(file: string, ctx: ResolutionContext): LaravelEventSite[] {
+  const sites: LaravelEventSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+
+  // (A) typed listener handles — node-driven, so a commented-out method can't leak in.
+  if (content.includes('function handle')) {
+    const lines = content.split('\n');
+    const lineStart = [0];
+    for (const line of lines) lineStart.push(lineStart[lineStart.length - 1]! + line.length + 1);
+    for (const node of ctx.getNodesInFile(file)) {
+      if (node.kind !== 'method' || node.name !== 'handle') continue;
+      const decl = lines.slice(node.startLine - 1, node.startLine + 2).join('\n');
+      const offset = lineStart[node.startLine - 1] ?? content.length;
+      for (const key of laravelHandleEventTypes(decl)) sites.push({ key, file, offset, kind: 'handle', handle: node });
     }
+  }
 
-    // (B) the EventServiceProvider `$listen` map — parsed from comment-stripped source so a
-    // fully-commented map (firefly's, on auto-discovery) contributes nothing.
-    if (content.includes('$listen')) {
-      const safe = stripCommentsForRegex(content, 'php');
-      const decl = safe.search(/\$listen\s*=\s*\[/);
-      const body = decl >= 0 ? phpArrayBody(safe, safe.indexOf('[', decl)) : null;
-      if (body) {
-        LISTEN_ENTRY_RE.lastIndex = 0;
-        let em: RegExpExecArray | null;
-        while ((em = LISTEN_ENTRY_RE.exec(body))) {
-          const event = phpSimpleName(em[1] ?? em[2] ?? em[3] ?? '');
-          LISTEN_CLASS_RE.lastIndex = 0;
-          let lm: RegExpExecArray | null;
-          while ((lm = LISTEN_CLASS_RE.exec(em[4]!))) {
-            const ln = phpSimpleName(lm[1] ?? lm[2] ?? lm[3] ?? '');
-            const cls = ctx.getNodesByName(ln).find((n) => n.kind === 'class' && handleOf(n));
-            if (cls) add(event, handleOf(cls)!);
-          }
+  const hasListen = content.includes('$listen');
+  const hasDispatch = content.includes(LARAVEL_EVENT_DISPATCH);
+  if (!hasListen && !hasDispatch) return sites;
+  const safe = stripCommentsForRegex(content, 'php');
+
+  // (B) the EventServiceProvider `$listen` map — parsed from comment-stripped source so a
+  // fully-commented map (firefly's, on auto-discovery) contributes nothing. Each listener
+  // class of an entry is a site of the entry's event.
+  if (hasListen) {
+    const decl = safe.search(/\$listen\s*=\s*\[/);
+    const open = decl >= 0 ? safe.indexOf('[', decl) : -1;
+    const body = decl >= 0 ? phpArrayBody(safe, open) : null;
+    if (body) {
+      LISTEN_ENTRY_RE.lastIndex = 0;
+      let em: RegExpExecArray | null;
+      while ((em = LISTEN_ENTRY_RE.exec(body))) {
+        const key = phpSimpleName(em[1] ?? em[2] ?? em[3] ?? '');
+        const listOffset = open + 1 + em.index + em[0].length - 1 - em[4]!.length;
+        LISTEN_CLASS_RE.lastIndex = 0;
+        let lm: RegExpExecArray | null;
+        while ((lm = LISTEN_CLASS_RE.exec(em[4]!))) {
+          const listener = phpSimpleName(lm[1] ?? lm[2] ?? lm[3] ?? '');
+          sites.push({ key, file, offset: listOffset + lm.index, kind: 'listen', listener });
         }
       }
     }
   }
-  if (!listeners.size) return [];
 
-  // Pass 2 — link each event(new X(...)) site → every listener of X.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!LARAVEL_PHP_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes(LARAVEL_EVENT_DISPATCH)) continue;
-    const safe = stripCommentsForRegex(content, 'php');
-    const nodesInFile = ctx.getNodesInFile(file);
+  if (hasDispatch) {
     LARAVEL_DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = LARAVEL_DISPATCH_RE.exec(safe)) && added < LARAVEL_FANOUT_CAP) {
-      const targets = listeners.get(phpSimpleName(m[1]!));
-      if (!targets) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets.values()) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+    while ((m = LARAVEL_DISPATCH_RE.exec(safe))) {
+      sites.push({ key: phpSimpleName(m[1]!), file, offset: m.index, kind: 'dispatch', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/** A listener class's `handle` method, from the class's own file's nodes. */
+function laravelHandleOf(ctx: ResolutionContext, cls: Node): Node | null {
+  return ctx
+    .getNodesInFile(cls.filePath)
+    .find(
+      (n) => n.kind === 'method' && n.name === 'handle'
+        && n.startLine >= cls.startLine && n.startLine <= (cls.endLine ?? cls.startLine)
+    ) ?? null;
+}
+
+/**
+ * laravelEdges for one event (its short class name), from its sites in `files`
+ * (in domain order): each `event(new X(…))` site's enclosing function → every
+ * listener `handle` of the event, listeners in site order and deduped by id. A
+ * `$listen` entry's listener class is a keyed lookup by name. The fan-out cap
+ * counts per (dispatching file, event).
+ */
+export function laravelEventTypeEdges(
+  key: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<LaravelEventSite> = channelSitesOf((file) => laravelEventSites(file, ctx)),
+): ChannelEdge[] {
+  const listeners = new Map<string, Node>();
+  const dispatches: Array<LaravelEventSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (site.kind === 'handle') listeners.set(site.handle.id, site.handle);
+      else {
+        const cls = ctx.getNodesByName(site.listener).find((n) => n.kind === 'class' && laravelHandleOf(ctx, n));
+        if (cls) {
+          const handle = laravelHandleOf(ctx, cls)!;
+          listeners.set(handle.id, handle);
+        }
+      }
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (listeners.size === 0) return edges;
+  const seen = new Set<string>();
+  const addedIn = new Map<string, number>();
+  const nodesIn = new Map<string, readonly Node[]>();
+  for (const site of dispatches) {
+    let added = addedIn.get(site.file) ?? 0;
+    if (added >= LARAVEL_FANOUT_CAP) continue;
+    let nodesInFile = nodesIn.get(site.file);
+    if (!nodesInFile) nodesIn.set(site.file, (nodesInFile = ctx.getNodesInFile(site.file)));
+    const disp = enclosingFn(nodesInFile, site.line);
+    if (!disp) continue;
+    for (const target of listeners.values()) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
-          metadata: { synthesizedBy: 'laravel-event', via: phpSimpleName(m[1]!), registeredAt: `${file}:${line}` },
-        });
-        added++;
-      }
+          metadata: { synthesizedBy: 'laravel-event', via: key, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
+      });
+      added++;
     }
+    addedIn.set(site.file, added);
   }
   return edges;
 }
