@@ -202,6 +202,12 @@ const FILE_NODE_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 65_536 };
 // Project-wide names can return many rows and recur across unrelated files.
 const NAME_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 131_072 };
 const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
+/**
+ * How many files wider than the node cache's budget are kept whole, beside it: a file being resolved
+ * and the one file its references read (a routes file and its controller), which a single slot made
+ * read each other whole again in turn. Each is at most one source file's nodes (MAX_SOURCE_FILE_SIZE_BYTES).
+ */
+const WIDE_FILES_KEPT = 2;
 
 // Re-export types
 export * from './types';
@@ -600,18 +606,20 @@ export class ReferenceResolver {
   private razorUsingsCache = new Map<string, string[]>();
   // Bound the node and source lookups by both entry count and payload size.
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
-  /** By a file's nodes, as nodeCache holds them: those of each name (getNodesInFileNamed). */
+  /** By a file's nodes, as nodeCache or wideFiles holds them: those of each name (getNodesInFileNamed). */
   private namedInFile = new WeakMap<Node[], Map<string, Node[]>>();
-  /** How often each file outside nodeCache was asked for a name's nodes since the caches were cleared. */
+  /** How often each file not kept whole was asked for a name's nodes since the caches were cleared. */
   private namedLookups = new Map<string, number>();
   /**
-   * The last file read whole whose nodes are more than nodeCache keeps: one list, not a cache of
-   * them. References are resolved file by file, and each one of a run can read the same wide file
-   * whole: each of the 37,008 routes of a 1.2 MB CodeIgniter routes.php reads its controller of
-   * 74,018 nodes. Kept, it is read once, and the indexes built on its array (nodesNamedLower,
-   * nodesUnder) serve every route; dropped, each read is the whole file again.
+   * The last WIDE_FILES_KEPT files read whole whose nodes are more than nodeCache keeps, by least
+   * recent use. References are resolved file by file, and each one of a run can read the same wide
+   * file: each of the 37,008 routes of a 1.2 MB CodeIgniter routes.php reads its controller of 74,018
+   * nodes whole, and at 3.9 MB asks routes.php itself, wide too, for names. Kept, a file is read once,
+   * and the indexes built on its array (namedInFile, nodesNamedLower, nodesUnder) serve every
+   * reference. Dropped, each whole read is the file again, and each name lookup is a query that, on a
+   * first index (no SQLite statistics), SQLite plans on the file index: every row of the file again.
    */
-  private wideFileNodes: { filePath: string; nodes: Node[] } | null = null;
+  private wideFiles = new LRUCache<string, Node[]>(WIDE_FILES_KEPT);
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
@@ -1051,7 +1059,7 @@ export class ReferenceResolver {
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
     this.namedLookups.clear();
-    this.wideFileNodes = null;
+    this.wideFiles.clear();
     this.fileCache.clear();
     this.importMappingCache.clear();
     this.reExportCache.clear();
@@ -1210,6 +1218,19 @@ export class ReferenceResolver {
       this.readAliases(dir, 'nearest') ?? this.nearestAliases(path.posix.dirname(dir)));
   }
 
+  /** The nodes of a file read whole and still kept, or undefined. */
+  private keptFileNodes(filePath: string): Node[] | undefined {
+    return this.nodeCache.get(filePath) ?? this.wideFiles.get(filePath);
+  }
+
+  /** Read a file's nodes whole and keep them: in nodeCache, or among the wide files when nodeCache keeps no list that long. */
+  private readFileNodes(filePath: string): Node[] {
+    const nodes = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
+    this.nodeCache.set(filePath, nodes);
+    if (!this.nodeCache.has(filePath)) this.wideFiles.set(filePath, nodes);
+    return nodes;
+  }
+
 
   /**
    * Create the resolution context
@@ -1262,15 +1283,7 @@ export class ReferenceResolver {
         resolveImportPath(source, fromFile, language, this.context),
       isDeclaredPackage: (source, fromFile, observed) => this.isDeclaredOutsidePackage(source, fromFile, observed),
       isIndexedFile: (filePath) => this.isIndexedFile(filePath),
-      getNodesInFile: (filePath: string) => {
-        const cached = this.nodeCache.get(filePath);
-        if (cached !== undefined) return cached;
-        if (this.wideFileNodes?.filePath === filePath) return this.wideFileNodes.nodes;
-        const nodes = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
-        if (nodes.length > FILE_NODE_CACHE_BUDGET.max) this.wideFileNodes = { filePath, nodes };
-        else this.nodeCache.set(filePath, nodes);
-        return nodes;
-      },
+      getNodesInFile: (filePath: string) => this.keptFileNodes(filePath) ?? this.readFileNodes(filePath),
 
       fileHasExportedNode: (filePath: string) => {
         const cached = this.nodeCache.get(filePath);
@@ -1283,7 +1296,7 @@ export class ReferenceResolver {
       },
 
       getNodesInFileNamed: (filePath: string, name: string) => {
-        let cached = this.nodeCache.get(filePath);
+        let cached = this.keptFileNodes(filePath);
         if (cached === undefined) {
           // One name of a file is one query. A file asked for name after name
           // (the one being resolved, or a module half the project imports) is
@@ -1291,17 +1304,11 @@ export class ReferenceResolver {
           // rows, the square of them for a file whose every call asks.
           const count = this.namedLookups.get(filePath) ?? 0;
           if (count < NAMED_LOOKUPS_BEFORE_READ) {
-            // A negative count marks a file too large to promote.
-            if (count >= 0) this.namedLookups.set(filePath, count + 1);
+            this.namedLookups.set(filePath, count + 1);
             return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
           }
           this.namedLookups.delete(filePath);
-          cached = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
-          if (cached.length > FILE_NODE_CACHE_BUDGET.max) {
-            this.namedLookups.set(filePath, -1);
-            return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
-          }
-          this.nodeCache.set(filePath, cached);
+          cached = this.readFileNodes(filePath);
         }
         let byName = this.namedInFile.get(cached);
         if (!byName) {

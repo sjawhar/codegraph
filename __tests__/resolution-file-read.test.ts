@@ -53,7 +53,7 @@ describe('resolution file reads', () => {
     expect(context.readFile('small.ts')).toBe('export const answer = 42;\n');
   });
 
-  it('keeps oversized node lists on the indexed path for repeated named reads', () => {
+  it('reads a file wider than the node cache whole once for repeated named reads', () => {
     const filePath = 'generated.ts';
     fs.writeFileSync(path.join(root, filePath), '');
     const nodes: Node[] = Array.from({ length: 65_537 }, (_, i) => ({
