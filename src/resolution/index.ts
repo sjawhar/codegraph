@@ -199,8 +199,9 @@ function resolveCacheLimit(): number {
 const NODE_LIST_CACHE_BUDGET = { max: 32_768, measure: (nodes: Node[]) => nodes.length };
 // Keep per-file lookup indexes usable for large generated source files.
 const FILE_NODE_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 65_536 };
-// Project-wide names can return many rows and recur across unrelated files.
-const NAME_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 131_072 };
+// Project-wide names can return many rows and recur across unrelated files. Exported for the tests
+// that ask for a name with more rows than this.
+export const NAME_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 131_072 };
 const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
 
 // Re-export types
