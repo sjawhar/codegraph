@@ -862,6 +862,8 @@ const probeFacts = (db: SqliteDatabase, file: string) => ({
 test.runIf(process.platform === 'linux').each<{
   arm: string; files: Record<string, string>; keyed: Record<string, string>; rebuilt: Record<string, string>;
   next: Record<string, string>; probe: string; frameworksChange: boolean;
+  /** The arm's live input: the rebuilt graph holds an edge of this synthesis pass. */
+  synthesizedBy?: string;
 }>([
   {
     // No framework or extraction-signature change. The rebuilt overlay holds other.ts and web/index.ts
@@ -910,7 +912,19 @@ test.runIf(process.platform === 'linux').each<{
     rebuilt: { ...docsInNext, 'other.ts': nextjsSite['other.ts'] },
     next: { 'other.ts': 'export function other(): number { return 3; }\n' },
   },
-])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange }) => {
+  {
+    // Review P-S (review-fix1.md section 4): 'an ordinary edit' in a checkout whose base has a synthesized
+    // edge. `bridge` aliases `handler` (the fixture of shared-const-alias-synthesis.test.ts), so const-alias
+    // synthesis adds bridge -> handler. The exact rebuild runs whole-graph synthesis and must still seal
+    // the keyed receipts; the next edit replaces other.ts's contains edge, so it also needs the edge order.
+    arm: 'a const-alias synthesized base edge', frameworksChange: false, probe: 'web/index.ts', synthesizedBy: 'const-alias',
+    files: { ...nextjsSite, 'target.ts': 'export function handler(): number { return 1; }\n',
+      'bridge.ts': "import { handler } from './target';\nexport const bridge = handler;\n" },
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'web/index.ts': 'export const web = 1;\nexport function page(): number { return 1; }\n' },
+    next: { 'other.ts': 'export function other(): number { return 3; }\n' },
+  },
+])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange, synthesizedBy }) => {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
   const { root, checkout } = await sharedFixture(files);
   const original = replay.replayOverlay;
@@ -948,6 +962,8 @@ test.runIf(process.platform === 'linux').each<{
         frameworks: metadata('main', 'resolver_frameworks_at_index'),
         baseFrameworks: metadata('base', 'resolver_frameworks_at_index'),
         probe: probeFacts(db, probe),
+        synthesized: synthesizedBy === undefined ? null : db.prepare(`SELECT count(*) AS n FROM edges
+          WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.synthesizedBy') END = ?`).get(synthesizedBy).n as number,
       };
     } finally { connection.close(); }
   };
@@ -983,6 +999,9 @@ test.runIf(process.platform === 'linux').each<{
     .toBe(frameworksChange);
   expect(JSON.stringify(sealed.probe) !== JSON.stringify(before.probe), `the rebuild changes the probe file: ${evidence({ sealed })}`)
     .toBe(true);
+  if (synthesizedBy !== undefined) {
+    expect(sealed.synthesized, `the rebuilt graph holds no ${synthesizedBy} edge: ${evidence({ sealed })}`).toBeGreaterThan(0);
+  }
   expect({ receipts: sealed.receipts, recordedReason: sealed.recordedReason }, `the exact rebuild published no keyed receipts: ${evidence({ sealed })}`)
     .toEqual({ receipts: SEALED_RECEIPTS, recordedReason: null });
   await parity('rebuilt');
