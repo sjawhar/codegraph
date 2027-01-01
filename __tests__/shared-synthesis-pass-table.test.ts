@@ -77,7 +77,7 @@ type RowKind = keyof typeof ROWS;
 //   already captured (arm (i) only for reactRouterLinkEdges) turned green with
 //   ReplayWork.synthesis.passes (C3Activity, Job c3-act-table-1).
 /** c3 passes with no partitioner at this head: every sync refuses them by name. */
-const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'ginEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'celeryEdges', 'goframeEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'tanstackLinkEdges', 'angularTemplateEdges'];
+const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'ginEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'celeryEdges', 'goframeEdges'];
 
 const EXPECTED_RED: ExpectedRedTable = {
   ...c3Entries(),
@@ -101,7 +101,8 @@ function c3Entries(): ExpectedRedTable {
     // A scoped writer keeps its base reads and arm (i), but the meeting edit (a new
     // <Link to>) asks for the pass's proof, which has no partitioner yet.
     [ROWS.armII('reactRouterLinkEdges')]: refusedII,
-    // No partitioner: the meeting edit fails in derived-edge synthesis before the refusal.
+    // The JSX settler throws on the edited Home.jsx, which has no import: its capture reads an empty import
+    // list as an unreadable source (C3PartG1, Job c3-g1-diag2), before vueRouterLinkEdges settles.
     [ROWS.armII('vueRouterLinkEdges')]: c3(/^failed-derived-edge-synthesis; arm \(ii\) routes /),
   };
 }

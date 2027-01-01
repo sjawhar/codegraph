@@ -38,6 +38,7 @@ import { IFACE_OVERRIDE_PASS, interfaceOverrideEdges } from './interface-overrid
 import { OBJECT_REGISTRY_PASS, objectRegistryEdges } from './object-registry-synthesizer';
 import { REACT_RENDER_PASS, reactRenderEdges } from './react-render-synthesizer';
 import { REACT_ROUTER_LINK_PASS, reactRouterLinkEdges } from './react-router-synthesizer';
+import { routeLinkEvaluators } from './route-link-evaluators';
 import { captureQueries } from './synthesis-queries';
 import { DEFAULT_SYNTH_PASS_VERSION, RECEIPT_PARTITION, SYNTH_PASS_BOUNDARY } from './synthesis-pass-constants';
 import { SynthesisReads } from './synthesis-reads';
@@ -437,6 +438,7 @@ let partitionedTable: Readonly<Record<string, SynthPassEvaluator>> | undefined;
 export function partitionedSynthPassEvaluators(): Readonly<Record<string, SynthPassEvaluator>> {
   return partitionedTable ??= Object.freeze({
     [FIELD_CHANNEL_PASS]: fieldChannelSynthPassEvaluator(),
+    ...routeLinkEvaluators(),
   });
 }
 
