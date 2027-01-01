@@ -244,36 +244,29 @@ store after the trial overlay has opened on the old generation.
 ## Build-cluster recipe
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
-`cluster-job.cjs`. Each input prefix holds `codegraph-linux-x64.tar.gz`, the
-exact-head `harness.tgz` (both harness script paths), `TARGET.git.tgz` (a bare
-clone named `TARGET.git`), and `stock-1.6.7.tgz`. Include the pinned trees,
-merge history and first-parent blobs so the harness can materialize edits
-offline. Verify stock archives against their release checksums before staging.
-Use `TARGET.scenario.json` for `graph`. Agent Infrastructure also needs
-`stock-1.6.4.tgz` for `graph` and `agent-infra.edits-v1.json` plus
-`agent-infra.old-edits-v1.json` for `performance`. Stock archives must contain
-the matching `stock-1.6.7` or `stock-1.6.4` directory.
+`cluster-job.cjs`. The inputs are `codegraph-linux-x64.tar.gz`, the exact-head
+`harness.tgz` (both harness script paths), `TARGET.git.tgz` (a bare clone named
+`TARGET.git`), and `stock-1.6.7.tgz`. Include the pinned trees, merge history
+and first-parent blobs so the harness can materialize edits offline. Verify
+stock archives against their release checksums before staging. Use
+`TARGET.scenario.json` for `graph`, `c-r2`, `allocation` and `read-timing`.
+Agent Infrastructure also needs `stock-1.6.4.tgz` for `graph`,
+`agent-infra.edits-v1.json` plus `agent-infra.old-edits-v1.json` for
+`performance`, `strace-debian-amd64.tar.gz` for `c-r3`, and its pins file
+`agent-infra.pins.json` for every mode. Stock archives must contain the
+matching `stock-1.6.7` or `stock-1.6.4` directory.
 
-Stage public Legion inputs at `gs://theorem-build-io/in/infra/6812-t2b-HEAD8/`.
-For Agent Infrastructure, use a unique lowercase run ID and stage all inputs
-under `gs://theorem-codegraph-source/acceptance/RUN_ID/`. Set `route` to an
-empty shell array for Legion. For Agent Infrastructure, set it using the
-repository ID returned by GitHub and the same run ID used for staging.
-
-```sh
-repo_id=$(gh api repos/theorem-labs/agent-infra --jq '.id')
-route=(
-  --service-account codegraph-bases-acceptance
-  --input "gs://theorem-codegraph-source/acceptance/$run_id/"
-  --output "gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/$repo_id/$run_id/"
-)
-```
+Legion keeps the public path: stage its inputs at
+`gs://theorem-build-io/in/infra/6812-t2b-HEAD8/` and give no route flags. The
+Legion Job copies each input, tees the harness output to its log, and writes
+`run.log`, `observations.tgz` and, for `graph` and `c-r2`,
+`phase-snapshots.tgz` under `gs://theorem-build-io/out/infra/6812-t2b-HEAD8/legion-MODE/`.
 
 ```sh
-node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
-  | node scripts/shared-graph/cluster-job.cjs "$target" "$mode" "$head" "$sha256" "$scratch_gib" "${route[@]}" \
+node "$predecessor_job_generator" legion "$session" parity "$head" "$sha256" \
+  | node scripts/shared-graph/cluster-job.cjs legion "$mode" "$head" "$sha256" "$scratch_gib" \
   > "$job_file"
-kubectl -n builds create --dry-run=server -f "$job_file" -o jsonpath='{.spec.managedBy}'
+kubectl --context theorem-multikueue -n builds create --dry-run=server -f "$job_file" -o jsonpath='{.spec.managedBy}'
 ```
 
 Use an identified `builds` manager context. Combined modes are `measure-first`,
@@ -283,10 +276,121 @@ phase snapshots and temporary write-ahead logs; the predecessor's capacity for
 one pinned revision is not a sizing result for this job. Submit only if the
 server dry run returns `kueue.x-k8s.io/multikueue` and the selected build class
 can finish the mode within its admitted deadline. `kubectl -n builds create
--f "$job_file"` starts the run; it is not part of harness preparation. The job
-writes the log, observations and any phase databases to the selected output
-prefix. Read Agent Infrastructure results from an acceptance Job using
-`codegraph-bases-acceptance` and each exact object key.
+-f "$job_file"` starts the run; it is not part of harness preparation.
+
+### Private route (Agent Infrastructure)
+
+Agent Infrastructure runs only through the private route (rulings 102, 112
+and 145). No plaintext input or output object is in any bucket, and the pod
+prints no harness output. `scripts/shared-graph/private-route.cjs` is the
+session side: `keygen`, `stage`, `pod-cert`, `collect-job`, `collect`,
+`delete`, and `run`, which does every step for one Job:
+
+```sh
+node scripts/shared-graph/private-route.cjs run --private "$private_dir" --session-dir "$session_dir" \
+  --profile private --run "$run_id" --target agent-infra --mode "$mode" --head "$head" \
+  --archive-sha256 "$sha256" --scratch-gib "$scratch_gib" --template "$template_json" \
+  --canary "$canary_file" [--delete-jobs] "$inputs"/* "$private_dir/agent-infra.pins.json"
+```
+
+`--private` is a directory that the user owns, with mode 0700, outside the
+repository. Only it gets plaintext: `collector.key`, `collector.pem`,
+`input-record.json`, the decrypted `results/`, the raw pod logs in `logs/` and
+the canary sources in `canary/`. `--session-dir` gets the receipts:
+`harness-job.json`, `jobs.json`, `pod-cert.json`, `input.pem`, `stage.json`,
+`result.json`, `collect-job.json`, `collect.json`, `cleanup.json`,
+`summary.json`, `canary-verdict.json` and `run.json`. `run` prints one
+`STEP STEP_NAME ok|failed` line per step, the canary check's `CANARY_CHECK`,
+`FOUND` and `UNKNOWN_SOURCE` lines, `JOBS KEPT` after a FAIL with
+`--delete-jobs`, and `RUN PASS` or `RUN FAIL`; it exits 0 only on PASS. Make
+the canary with `node scripts/shared-graph/route-canary.cjs new-canary` and
+keep it in a private file.
+
+Public source holds no Agent Infrastructure pin (decision O1, ruling 212). The
+Job carries no `--from` or `--to` value. The pins file `agent-infra.pins.json`
+is one more encrypted input of every agent-infra Job. Inside the private block
+the pod keeps it in its private directory, sets `CODEGRAPH_PRIVATE_PINS` to
+it, reads exactly one 40-hex `from` and `to`, and passes them to the harness,
+which checks them against the same file. The session's pins source is the
+Dispatch artifact `r9-agent-infra-pins-json` on INFRA-6812: read it with
+`dispatch doc-read --issue INFRA-6812 --artifact r9-agent-infra-pins-json`,
+keep its body only in the private directory as `agent-infra.pins.json`, and
+check its SHA-256 against the `Content: sha256:` line of a version read. `run`
+refuses agent-infra without that file before `keygen`. A pod without it stops
+at `input-manifest`, and a pod whose file lacks one 40-hex `from` or `to` stops
+at `harness` before the harness runs.
+
+The steps of `run`, in order:
+
+- `keygen`: the collector key and certificate (RSA-3072, CN `collector-RUN`).
+- `generate`: `cluster-job.cjs agent-infra MODE HEAD SHA256 GIB` with
+  `--service-account codegraph-bases-acceptance --input
+  gs://theorem-codegraph-source/acceptance/RUN/ --output
+  gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/REPO_ID/RUN/
+  --collector-cert COLLECTOR_PEM`. `REPO_ID` is the ID that GitHub's API
+  returns; `RUN` matches `^[a-z0-9][a-z0-9-]{0,62}$`; the certificate file
+  must hold exactly one PEM certificate and no key. The Job has
+  `backoffLimit: 0`, the label `theorem.dev/private-route: private` on the Job
+  and its pod, and the pod environment `POD_NAME`, `POD_UID`, `ROUTE_RUN`,
+  `ROUTE_INPUT`, `ROUTE_OUTPUT` and `COLLECTOR_CERT_PEM`. A template that
+  already sets one of these is refused.
+- `dry-run` and `create` on `theorem-multikueue`: the server dry run must
+  answer `kueue.x-k8s.io/multikueue`.
+- `pod-cert`: the pod makes its input key and prints
+  `INPUT_CERT POD_NAME POD_UID BASE64_PEM`; the session finds the one worker
+  pod of the Job and checks the line and the certificate's CN.
+- `stage`: `inputs.tar` (`manifest.json` with each file's size and SHA-256,
+  the input files and `canary.txt`), encrypted as AES-256-GCM
+  AuthEnvelopedData to that certificate and uploaded create-only as
+  `INPUT_PREFIX/POD_UID/inputs.p7m`. The pod waits up to 1800 s for it.
+- `wait`: the pod checks the envelope, the manifest, every size and digest and
+  the archive SHA-256, runs the harness with its output only in `run.log`,
+  seals `results.tar` (`receipt.json`, `route.log`, `run.log`,
+  `observations.tgz`, and `phase-snapshots.tgz` for `graph` and `c-r2`) to the
+  collector certificate and uploads it create-only as
+  `OUTPUT_PREFIX/POD_UID/results.p7m`. Pod stdout holds only `INPUT_CERT`,
+  `PRIVATE_STEP_FAILED STEP`, `RESULT_OBJECT BUCKET OBJECT GENERATION SIZE
+  SHA256` and `Harness exit: N`. `STEP` is one of `input-key`, `input-wait`,
+  `input-download`, `input-envelope`, `input-decrypt`, `input-manifest`,
+  `extract`, `harness`, `package`, `encrypt` and `upload`; a key generation
+  failure is `input-key`.
+- `collect-job` and `collect`: there is no relay bucket. A collect Job on the
+  same account serves that one generation on 127.0.0.1:18755 and prints
+  `SERVING` and `DELETED OBJECT GENERATION STATUS`. The session reaches it with
+  `kubectl port-forward`, checks the digest and the envelope, decrypts into
+  the private directory and checks `receipt.json` against the pod and the
+  staged input record. Only then the collect pod deletes the generation and
+  proves 404. After a refused readback (digest, envelope, decrypt or receipt)
+  it still deletes that generation without any decryption, and the run is
+  FAIL.
+- `delete`: the staged input generation is deleted and proven 404. A 403 is
+  UNKNOWN, never absent.
+- `summary`: the only content that leaves the route. It keeps stage words that
+  the harness declares, timings, statuses and the case count.
+- `canary-check`: every route pod's log and Cloud Logging entries, the Job and
+  pod objects and their events, the session receipts and the object names
+  under both prefixes, searched in raw, case, base64, hex and URL-encoded
+  forms. The harness Job's and pod's events are read right after `pod-cert`
+  and again at the check. A source that read nothing it must read is UNKNOWN,
+  never PASS; a prefix that the session cannot list is UNKNOWN, and only a
+  listing made after its delete was proven may be empty.
+
+With `--delete-jobs`, `run` deletes the Jobs only after a PASS; after a FAIL
+they stay until their TTL removes them. For `c-r3` the pinned tracer
+`strace-debian-amd64.tar.gz` is one more encrypted input: the private account
+cannot read Build I/O, and the pod checks the archive against its pinned
+SHA-256 before it extracts anything.
+
+The rehearsal profile proves the route with public data: target `codegraph`
+(this fork), mode `seal` only, the template account, input
+`gs://theorem-build-io/in/infra/RUN/` and output
+`gs://theorem-build-io/out/infra/RUN/`, with `--rehearsal-from COMMIT` as the
+fixture commit. Run it as `run --profile rehearsal --target codegraph --mode
+seal --rehearsal-from COMMIT`; the session also proves the output generation's
+404. `cluster-job.cjs --control leak-stdout` (rehearsal only; refused for
+agent-infra with no Job) makes the pod print the decrypted `canary.txt` on its
+stdout, the defect the canary check must catch. `run` has no `--control` flag,
+so run that control step by step with the commands above.
 
 ## Per-check parts
 
@@ -339,10 +443,11 @@ Exit 1 is a check failure; exit 2 is `UNKNOWN` or a harness error.
 ### Per-check Jobs
 
 `cluster-job.cjs` has one mode per check: `c-r2`, `allocation`, `read-timing`,
-`seal` and `c-r3`. These modes run the public Legion target only. They refuse
-`agent-infra` and emit no Job. Stage the inputs as for `graph`. `c-r2` also
-needs `stock-1.6.7.tgz`. `c-r2`, `allocation` and `read-timing` need
-`legion.scenario.json`.
+`seal` and `c-r3`. Legion runs them on the public path below. Agent
+Infrastructure runs them only through the private route above; without the
+private route flags `cluster-job.cjs` refuses `agent-infra` and emits no Job.
+Stage the inputs as for `graph`. `c-r2` also needs `stock-1.6.7.tgz`. `c-r2`,
+`allocation` and `read-timing` need `TARGET.scenario.json`.
 
 ```sh
 node "$predecessor_job_generator" legion "$session" parity "$head" "$sha256" \
@@ -355,12 +460,13 @@ and `c-r3`, and 10,800 s for `seal`. The `c-r2` deadline is an estimate. The
 `c-r3` Job runs `--part seal --seal-output` and then, only if that passes,
 `--part init` on that store. It passes the release archive SHA-256 the Job
 verified and `--strace /scratch/work/tracer/bin/strace`. The Job image has
-python3 but no strace. Before any harness command, the `c-r3` Job copies the
+python3 but no strace. Before any harness command, the Legion `c-r3` Job copies the
 portable strace that the native c-r3 run used (Debian trixie strace 6.13+ds-1
 with its libraries) from
 `gs://theorem-build-io/in/infra/6812-t2b-c-r3-tracer-1401b6544da5/strace-debian-amd64.tar.gz`
 at generation 1798626334067253. It stops unless the archive's SHA-256 is
-`6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda`.
+`6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda`. The private
+`c-r3` Job gets the same archive as an encrypted input and checks the same digest.
 
 ## Class checks (t7b root fixes)
 
