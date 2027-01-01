@@ -64,6 +64,25 @@ export interface SynthesisChange {
   readonly touched: readonly SynthesisChangedLookup[];
 }
 
+/** The partitions a scoped sync re-runs for one pass, with what it knows about the edit. */
+export interface SynthesisSelection {
+  /**
+   * The partitions to evaluate: those whose stored reads the edit meets, plus the
+   * partitioner's `candidates`. Never holds `RECEIPT_PARTITION` or
+   * `DOMAIN_PARTITION`, and is never empty: with no partition selected the
+   * evaluator is not called.
+   */
+  readonly partitions: ReadonlySet<string>;
+  /** The edit being settled. */
+  readonly change: SynthesisChange;
+  /**
+   * The stored reads of one partition before this run replaces them: the base's,
+   * plus the prior overlay's, minus what the prior overlay replaced. A channel pass
+   * finds a channel's site files here (with `change.changedFiles`).
+   */
+  priorReads(partition: string): readonly SynthesisChangedLookup[];
+}
+
 /**
  * A pass that can re-run some of its partitions. `evaluateAll` of the same pass
  * must be `evaluate` over every partition of its domain (the same code), so the
@@ -72,12 +91,8 @@ export interface SynthesisChange {
 export interface SynthPartitioner {
   /** The partitions the changed files or nodes can create or join, beyond those whose stored reads the edit meets. */
   candidates(change: SynthesisChange, view: CapturedView): Iterable<string>;
-  /**
-   * Evaluate exactly these partitions, with capture on. `partitions` never holds
-   * `RECEIPT_PARTITION` or `DOMAIN_PARTITION`, and is never empty: with no partition
-   * selected the evaluator is not called.
-   */
-  evaluate(partitions: ReadonlySet<string>, view: CapturedView, emit: SynthesisEmit, onYield: MaybeYield): Promise<void>;
+  /** Evaluate exactly `selection.partitions`, with capture on, and replace their reads and proposals. */
+  evaluate(selection: SynthesisSelection, view: CapturedView, emit: SynthesisEmit, onYield: MaybeYield): Promise<void>;
 }
 
 /**
