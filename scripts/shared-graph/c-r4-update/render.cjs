@@ -12,7 +12,7 @@ const KINDS = ['build-cli', 'base', 'oracle', 'update'];
 const TARGETS = { 'build-cli': ['codegraph'], base: ['legion', 'agent-infra'], oracle: ['legion', 'agent-infra'], update: ['legion', 'agent-infra'] };
 const UPDATE_DEADLINE = 2700;
 const TRACE_VARIABLES = ['CODEGRAPH_TRACE_PARSE', 'CODEGRAPH_TRACE_RESOLVE', 'CODEGRAPH_TRACE_SHARED_PHASES'];
-const PLAINTEXT_INPUTS = ['CR4_SOURCE_URI', 'CR4_PARENT_URI'];
+const PLAINTEXT_INPUTS = ['CR4_SOURCE_URI', 'CR4_PARENT_URI', 'CR4_TARGET_URI'];
 
 function render(spec, job) {
   assert(KINDS.includes(spec.kind), `kind must be one of ${KINDS.join(', ')}`);

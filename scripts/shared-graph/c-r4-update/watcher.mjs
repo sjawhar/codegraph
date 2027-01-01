@@ -86,6 +86,19 @@ export class Watcher {
     this.timer = undefined;
     this.malformedPhaseLines = 0;
     this.completeLine = undefined;
+    this.phaseEvents = [];
+  }
+
+  // How far the update got, by the plan's rule: its completed phases in order, and its last started phase, the
+  // latest start that no completion of the same phase follows (a lower bound, never the phase at a stop).
+  reached() {
+    const completedPhases = [];
+    let lastStartedPhase = null;
+    this.phaseEvents.forEach(({ phase, event }, index) => {
+      if (event === 'complete') completedPhases.push(phase);
+      else if (!this.phaseEvents.slice(index + 1).some((later) => later.phase === phase && later.event === 'complete')) lastStartedPhase = phase;
+    });
+    return { completedPhases, lastStartedPhase };
   }
 
   start() {
@@ -133,6 +146,7 @@ export class Watcher {
       return;
     }
     const sequence = ++this.sequence;
+    this.phaseEvents.push({ phase: entry.phase, event: entry.event });
     const receipt = {
       sequence,
       event: entry.event,

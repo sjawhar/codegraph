@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
@@ -268,7 +269,11 @@ def build_cli(args, state_dir, cluster):
 
 SOURCE_RUN = '6812-t3s-cr4-src'
 WORKERS = ('gke_theorem-agent-infra_us-central1_theorem-us-central1', 'gke_theorem-agent-infra_us-west1_dispatch')
-JOB_FILES = ('job.sh', 'cr4pod.py', 'update-driver.mjs', 'watcher.mjs', 'oracle.py')
+JOB_FILES = ('job.sh', 'cr4pod.py', 'update-driver.mjs', 'watcher.mjs', 'oracle.py', 'measure.mjs', 'equality.mjs', 'phase-preload.cjs')
+# An update Job: staging, the 2,700 s update, then the output's sizes and its row equality with the fresh full build.
+UPDATE_JOB_DEADLINE = 10800
+UPDATE_SCRATCH_GIB = 160
+CPU_PROFILE_US = 50_000
 
 
 def short(repo):
@@ -430,6 +435,9 @@ def relay(args, state_dir, cluster):
             if record['kind'] == 'update':
                 inputs['parent'] = {k: v for k, v in parent_key(state_dir, spec['parentLabel']).items() if k in ('uri', 'key', 'iv', 'sha256', 'size')}
                 inputs['named'] = {'value': load(private_dir(state_dir) / 'named.json')[spec['update']]['path']}
+                if spec.get('targetLabel'):
+                    # The fresh full build of the target, read after the update for row equality.
+                    inputs['target'] = {k: v for k, v in parent_key(state_dir, spec['targetLabel']).items() if k in ('uri', 'key', 'iv', 'sha256', 'size')}
             staged = {}
             with tempfile.TemporaryDirectory(dir=private_dir(state_dir)) as tmp:
                 cert = Path(tmp) / 'pod.pem'
@@ -515,12 +523,20 @@ def updates(args, state_dir, cluster):
                 print(update, 'skipped: parent base not pinned or no named file yet', flush=True)
                 continue
             parent = parent_set[repo][chain[index - 1]]
+            if target not in parent_set[repo]:
+                print(update, 'skipped: the fresh full build of the target (for row equality) is not pinned yet', flush=True)
+                continue
+            # The fresh full build of the same commit: the next update's parent, read here for row equality.
+            fresh = parent_set[repo][target]
             env = {'CR4_PARENT_GEN': parent['generation'], 'CR4_UPDATE_DEADLINE': str(UPDATE_DEADLINE),
-                   'CODEGRAPH_TRACE_PARSE': '1', 'CODEGRAPH_TRACE_RESOLVE': '1', 'CODEGRAPH_TRACE_SHARED_PHASES': '1'}
+                   'CODEGRAPH_TRACE_PARSE': '1', 'CODEGRAPH_TRACE_RESOLVE': '1', 'CODEGRAPH_TRACE_SHARED_PHASES': '1',
+                   'CR4_GENERATION': str(uuid.uuid4()), 'CR4_TARGET_GEN': fresh['generation'], 'CR4_CPU_PROFILE_US': str(CPU_PROFILE_US)}
             if repo == 'legion':
-                env.update({'CR4_PARENT_URI': parent['uri'], 'CR4_PARENT_SHA': parent['tarSha256'], 'CR4_NAMED': named[update]['path']})
+                env.update({'CR4_PARENT_URI': parent['uri'], 'CR4_PARENT_SHA': parent['tarSha256'], 'CR4_NAMED': named[update]['path'],
+                            'CR4_TARGET_URI': fresh['uri'], 'CR4_TARGET_SHA': fresh['tarSha256']})
             spec = job_spec('update', repo, target, cli, state_dir, sources, env=env, suffix=f'-{args.arm[:3]}',
-                            parentLabel=parent['label'], update=update, arm=args.arm)
+                            deadline=UPDATE_JOB_DEADLINE, scratchGiB=UPDATE_SCRATCH_GIB,
+                            parentLabel=parent['label'], targetLabel=fresh['label'], update=update, arm=args.arm)
             submit(spec, state_dir, cluster)
 
 
@@ -597,6 +613,47 @@ def scope(args, state_dir):
     dump(private_dir(state_dir) / 'scope' / 'summary.json', summary)
 
 
+def profile_times(path):
+    """Seconds of the update's main thread inside verifyBaseInvariants, and inside its PRAGMA quick_check (the adapter's
+    `pragma` frame under it), from the CPU profile the preload wrote at exit (T3L5Compose3, "Item 2 answer")."""
+    try:
+        data = json.loads(gzip.decompress(Path(path).read_bytes()))
+    except (OSError, ValueError) as error:
+        return {'status': 'UNKNOWN', 'reason': f'unreadable profile: {error}'}
+    profile = data['profile']
+    nodes = {node['id']: node for node in profile['nodes']}
+    parent = {child: node['id'] for node in profile['nodes'] for child in node.get('children', [])}
+    names = {}
+
+    def stack(node_id):
+        if node_id not in names:
+            out, cursor = [], node_id
+            while cursor in nodes:
+                out.append(nodes[cursor]['callFrame']['functionName'])
+                cursor = parent.get(cursor)
+            names[node_id] = out[::-1]
+        return names[node_id]
+
+    times, t = [], profile['startTime']
+    for delta in profile['timeDeltas']:
+        t += delta
+        times.append(t)
+    ends = times[1:] + [profile['endTime']]
+    invariants = quick_check = sampled = 0.0
+    for node_id, began, ended in zip(profile['samples'], times, ends):
+        seconds = (ended - began) / 1e6
+        sampled += seconds
+        frames = stack(node_id)
+        if 'verifyBaseInvariants' in frames:
+            invariants += seconds
+            if 'pragma' in frames[frames.index('verifyBaseInvariants') + 1:]:
+                quick_check += seconds
+    status = 'ok' if invariants > 0 else 'UNKNOWN'
+    return {'status': status, 'reason': None if invariants > 0 else 'no sample inside verifyBaseInvariants',
+            'intervalUs': data['started']['intervalUs'], 'samples': len(profile['samples']), 'sampledSeconds': round(sampled, 3),
+            'verifyBaseInvariantsSeconds': round(invariants, 3), 'quickCheckSeconds': round(quick_check, 3)}
+
+
 def score(args, state_dir, cluster):
     """Score each update Job of one arm: the qualifying violation record, the two-direction trace comparison,
     and the wall and resolve-and-link times from receipts. Writes private/score/<label>.json and prints counts."""
@@ -650,6 +707,11 @@ def score(args, state_dir, cluster):
 
         started = fetch('started.json')
         counts = fetch('counts.json')
+        sizes = fetch('sizes.json')
+        equality = fetch('equality.json')
+        scope_counts = fetch('scope.json')
+        incomplete = fetch('incomplete.json')
+        profile = fetch('cpu-main.cpuprofile.gz.key.p7m', True) if private else fetch('cpu-main.cpuprofile.gz')
         trace = fetch('resolved-files.key.p7m', True) if private else fetch('resolved-files')
         violation = fetch('violation.p7m', True) if private else fetch('violation.json')
         receipts = []
@@ -679,6 +741,8 @@ def score(args, state_dir, cluster):
         result = compare.compare(compare.read_trace(trace) if trace else {'status': 'UNKNOWN', 'reason': 'missing trace file'},
                                  expected, named[spec['update']]['path'], qual if qual else (False, ['no record']))
         completions = {r['phase']: r for r in receipts if r['event'] == 'complete'}
+        phase_seconds = [[r['phase'], r['wallSeconds']] for r in sorted(receipts, key=lambda r: r['sequence']) if r['event'] == 'complete']
+        quick_checks = [seconds for phase, seconds in phase_seconds if phase == 'quick_check']
         starts = [r for r in receipts if r['event'] == 'start']
         last_started = None
         for r in starts:
@@ -688,12 +752,27 @@ def score(args, state_dir, cluster):
                     'counts': load(counts) if counts else None, 'receipts': len(receipts),
                     'resolveAndLinkSeconds': completions.get('resolve-and-link', {}).get('wallSeconds'),
                     'completedPhases': sorted(completions), 'lastStartedPhase': last_started,
-                    'comparison': {k: (len(v) if isinstance(v, list) else v) for k, v in result.items()}})
+                    'comparison': {k: (len(v) if isinstance(v, list) else v) for k, v in result.items()},
+                    'phaseSeconds': phase_seconds, 'quickCheckSeconds': sum(quick_checks) if quick_checks else None,
+                    'baseInvariantsSeconds': completions.get('base-invariants', {}).get('wallSeconds'),
+                    'profile': profile_times(profile) if profile else {'status': 'UNKNOWN', 'reason': 'no CPU profile uploaded'},
+                    'scope': load(scope_counts) if scope_counts else None,
+                    'sizes': ({k: v for k, v in load(sizes).items() if k in ('generation', 'rawBytes', 'zstdBytes', 'zstdLevel', 'seconds')}
+                              if sizes else None),
+                    'equality': ({'verdict': e['verdict'], 'different': e['different'], 'freshGeneration': e.get('freshGeneration'),
+                                  'seconds': e.get('seconds'),
+                                  'tables': {t: {'equal': v.get('equal'), 'updateRows': v.get('update', {}).get('rows'),
+                                                 'freshRows': v.get('fresh', {}).get('rows'), 'onlyInUpdate': v.get('onlyInUpdate'),
+                                                 'onlyInFresh': v.get('onlyInFresh'), 'reason': v.get('reason')}
+                                             for t, v in e['tables'].items()}}
+                                 if (e := (load(equality) if equality else None)) else None),
+                    'incomplete': load(incomplete) if incomplete else None})
         if row['counts']:
             row['counts'] = {k: row['counts'].get(k) for k in ('wallSeconds', 'exit', 'stopReason', 'trace')}
         dump(out / 'score.json', {**row, 'missing': result.get('missing'), 'extra': result.get('extra')})
         rows[record['label']] = row
-        print(json.dumps({k: row[k] for k in ('label', 'state', 'comparison', 'resolveAndLinkSeconds', 'lastStartedPhase')}), flush=True)
+        print(json.dumps({k: row[k] for k in ('label', 'state', 'comparison', 'resolveAndLinkSeconds', 'lastStartedPhase', 'quickCheckSeconds')}
+                         | {'equality': (row['equality'] or {}).get('verdict'), 'zstdBytes': (row['sizes'] or {}).get('zstdBytes')}), flush=True)
     dump(private_dir(state_dir) / 'score' / f'summary-{args.arm}.json', rows)
 
 
