@@ -4207,7 +4207,7 @@ export function springEventTypeEdges(
 const MEDIATR_HANDLER_BASE_RE = /(?:IRequestHandler|INotificationHandler)\s*<\s*([A-Za-z_]\w*)/;
 const MEDIATR_DISPATCH_RE = /([A-Za-z_][\w.]*)\s*\.\s*(Send|Publish)\s*\(\s*(new\s+[A-Z]\w*|[A-Za-z_]\w*)/g;
 const MEDIATR_RECEIVER_RE = /(?:mediator|sender|publisher)/i;
-const MEDIATR_CS_EXT = /\.cs$/;
+export const MEDIATR_CS_EXT = /\.cs$/;
 export const MEDIATR_FANOUT_CAP = 80;
 const MEDIATR_HANDLER_DECL_LOOKAHEAD = 4; // lines from a class startLine to find a wrapped base list
 const MEDIATR_CLASS_HEAD_LINES = 16; // a primary constructor can push the base list down
