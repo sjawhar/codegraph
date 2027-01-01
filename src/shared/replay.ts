@@ -25,7 +25,7 @@ import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } f
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule } from './replay-dependency-schedule';
-import { isPredecessorRefusal, tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
+import { isBaseRefusal, isPredecessorRefusal, tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
@@ -108,7 +108,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   } catch (raised) {
     // The rebuild from the base that meets the refusal which dropped the prior overlay raises that
     // one exit again: it is recorded once (B1Lead decision D-a).
-    const error = repeatsExit(raised, options.rebuildRefusal) ? options.rebuildRefusal : raised;
+    const error = repeatsExit(raised, options.rebuildRefusal) || repeatsBaseRefusal(raised, options.rebuildRefusal)
+      ? options.rebuildRefusal : raised;
     // A refusal of one of the three kinds leaves the keyed route; any other error is a defect (M5).
     const exit = leaveKeyedRoute(error);
     // Ruling 136 §5: a sync that cannot read or hold its inputs publishes nothing.
@@ -116,7 +117,10 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     // Repair plan D2: a prior overlay that the predecessor proof refuses is damaged, older or
     // recorded as unsealed, and no edit causes damage. The sync drops it: publishOverlay rebuilds
     // from the base on the keyed route, which seals a keyed predecessor (ruling 136 section 5).
-    if (options.previousOverlayPath && (exit.kind === 'IncompatibleOrDamaged' || isPredecessorRefusal(raised))) {
+    // A check of the base is not the prior overlay's: a keyed rebuild from that base would meet it
+    // again, so the sync takes exact replay from the base once instead (review finding 3).
+    if (options.previousOverlayPath && !isBaseRefusal(raised) &&
+        (exit.kind === 'IncompatibleOrDamaged' || isPredecessorRefusal(raised))) {
       throw new PriorOverlayRefused(exit.reason, error);
     }
     refusal = {
@@ -124,13 +128,23 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       verifiedExtractionPath: raised instanceof UnprovedDependencyPatch ? raised.verifiedExtractionPath : undefined,
     };
   }
-  // The keyed route refused the edit itself: exact replay from the base, once, seals what it can.
+  // The keyed route refused the edit itself, or the base: exact replay from the base, once, seals what it can.
   // The sync reports the refusal that took it off the keyed edit: a dropped prior overlay's reason
   // when this is its rebuild, not the later refusal from the base.
   return buildReplayOverlay({ ...options, forceExactReplay: true }, {
     sparsePublicationFallback, dependencyFallback: options.rebuildReason ?? refusal.reason,
     verifiedExtractionPath: refusal.verifiedExtractionPath, keyedExit: refusal.error,
   });
+}
+
+/**
+ * True when a check of the base, in the rebuild from the base, raises the refusal that dropped the
+ * prior overlay: the same base, kind and reason is that one exit, though a check on the overlay's
+ * open (B1Lead decision D-b) raised it at another site. The rebuild records it once (D-a).
+ */
+function repeatsBaseRefusal(raised: unknown, earlier: unknown): boolean {
+  return isBaseRefusal(raised) && raised instanceof IncompatibleOrDamaged && earlier instanceof IncompatibleOrDamaged &&
+    raised.reason === earlier.reason;
 }
 
 /** A keyed rebuild from the base after the prior overlay was dropped reports the reason it was dropped. */

@@ -15,7 +15,7 @@ import { PriorOverlayRefused, replayOverlay, verifyReplayWitnesses } from './rep
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch-storage';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
-import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { readProvenPriorCoverage, requireProvenBase, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
 import { noteSyncReach, noteSyncRoute, startSyncRecord } from './sync-record';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
@@ -121,6 +121,8 @@ interface PriorOverlay {
   walPageSize?: number;
   /** The reason the overlay's receipts refused its open: it is no donor, and the sync rebuilds it from the base. */
   rebuild?: string;
+  /** The refusal the open raised: a rebuild from the base that meets it again records it once. */
+  rebuildRefusal?: unknown;
 }
 
 function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefined {
@@ -226,7 +228,7 @@ function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean
     // uses accepts it: sealed receipts, every seal guard, K1.
     // Keeping writes nothing, so a proven overlay is kept in any journal mode;
     // WAL is what in-place keyed publication needs, not a property of the rows.
-    readProvenBaseSchedule(db);
+    requireProvenBase(db);
     requireProvenPriorReceipts(db, 'main', { inPlace: false, sourcePaths: paths });
     return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
@@ -267,8 +269,9 @@ async function publishOverlay(
   // the keyed route refuses, and the rebuild reports the refusal (repair plan D2, ruling 136 §5).
   const refusedReceipt = prior?.rebuild ?? (exit?.kind === 'IncompatibleOrDamaged' ? exit.reason : undefined);
   if (refusedReceipt !== undefined && rebuildReason === undefined) {
-    return publishOverlay(checkout, overlay, base, prepared, prior && { ...prior, hasDelta: false, rebuild: undefined },
-      undefined, refusedReceipt);
+    return publishOverlay(checkout, overlay, base, prepared,
+      prior && { ...prior, hasDelta: false, rebuild: undefined, rebuildRefusal: undefined },
+      undefined, refusedReceipt, prior?.rebuild === undefined ? undefined : prior.rebuildRefusal);
   }
   // Exact replay from the base only after an edit-shape exit, or when the rebuild from the base meets a refusal.
   const fallback = sparsePublicationFallback ?? refusedReceipt ?? exit?.reason;
@@ -593,10 +596,11 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
       const rebuild = refused?.exit.reason;
+      const rebuildRefusal = refused?.error;
       if (prepared.replay || hasDelta || rebuild !== undefined) {
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
-        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize, rebuild });
+        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize, rebuild, rebuildRefusal });
         return generation;
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;

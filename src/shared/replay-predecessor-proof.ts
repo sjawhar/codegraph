@@ -30,6 +30,22 @@ export interface PriorProofOptions {
 export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
 export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
 
+/**
+ * Prove the attached base before a predecessor's rows are kept, and return its schedule. These
+ * checks read only the base, so every predecessor of that base meets them, the first predecessor
+ * a keyed rebuild stages from it too: a refusal here is the base's, never the prior overlay's
+ * (review finding 3). The base's dependency receipt is sealed, and the base has no post-extract
+ * reference delta: a sealed suffix can supply positions, but the staged feed must also expose and
+ * mask those occurrences before it can resolve their readers.
+ */
+export function requireProvenBase(db: SqliteDatabase) {
+  const schedule = readProvenBaseSchedule(db);
+  requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
+  requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
+    'unproved-post-extract-reference-delta');
+  return schedule;
+}
+
 /** Read the attached base's schedule. A version 1 schedule with deferred producers proves nothing. */
 export function readProvenBaseSchedule(db: SqliteDatabase) {
   const schedule = readBaseDependencySchedule(db);
@@ -44,12 +60,13 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 }
 
 /**
- * Prove a prior overlay before its rows are kept. Every publication route writes
- * dependency coverage (repair plan D2), so an overlay without it has an older
- * receipt format. The base's and the prior overlay's dependency receipts are
- * sealed; every trigger that `seal` creates on a keyed predecessor is on its table,
- * so no write since the seal went unrecorded; and the coverage row's source order
- * is the digest of the source paths it records (K1). Returns those source paths.
+ * Prove a prior overlay before its rows are kept; the caller proved the base first
+ * (requireProvenBase). Every publication route writes dependency coverage (repair
+ * plan D2), so an overlay without it has an older receipt format. The prior
+ * overlay's dependency receipt is sealed; every trigger that `seal` creates on a
+ * keyed predecessor is on its table, so no write since the seal went unrecorded;
+ * and the coverage row's source order is the digest of the source paths it
+ * records (K1). Returns those source paths.
  * An in-place caller patches the overlay through its WAL transport, so a proven
  * overlay that is not in WAL mode has an engine format it cannot patch. A staged
  * first predecessor is not patched in place.
@@ -63,7 +80,6 @@ export function requireProvenPriorReceipts(
   requirePatch(!unordered, UNSUPPORTED_RUBY_REFERENCE_ORDER);
   requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
     .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
-  requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
   requireIntact(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
   const triggers = new Set(db.prepare(`SELECT name, tbl_name FROM ${prior}.sqlite_schema WHERE type = 'trigger'`).all()
     .map(({ name, tbl_name: table }) => `${name}\0${table}`));
@@ -104,10 +120,6 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   if (!db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'raw_files'`).get()) {
     throw new Error('A proven predecessor has no raw_files table');
   }
-  // A sealed suffix can supply positions, but the staged feed must also
-  // expose and mask those occurrences before it can resolve their readers.
-  requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
-    'unproved-post-extract-reference-delta');
   const columns = new Set(db.prepare(`PRAGMA ${prior}.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
   // Every coverage writer of this engine creates both columns (sealInitialOverlayDependencySchedule).
   requireIntact(columns.has('edge_closure'), 'unrecorded-predecessor-derived-output');

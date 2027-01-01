@@ -38,7 +38,7 @@ import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openR
   openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
 import { createReplayWork } from './replay-facts';
 import { patchWork, requirePatch } from './replay-patch-storage';
-import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { readProvenPriorCoverage, requireProvenBase, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { requireIntact } from './replay-refusals';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import type { ReplayReferenceWrites } from './replay-references';
@@ -76,13 +76,27 @@ export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
 // Errors the predecessor proof raised. Such a refusal is the predecessor's, whatever the edit:
 // the prior overlay is damaged, older or recorded as unsealed (repair plan D2).
 const predecessorRefusals = new WeakSet<Error>();
+// Errors a check of the base alone raised. Every predecessor of that base meets such a check, the
+// first predecessor a keyed rebuild stages from it too, so the refusal is never the prior overlay's
+// (review finding 3).
+const baseRefusals = new WeakSet<Error>();
+
+/** Run one check, marking what it raises as a refusal of `source`. */
+function prove<T>(source: WeakSet<Error>, check: () => T): T {
+  try { return check(); } catch (error) {
+    if (error instanceof Error) source.add(error);
+    throw error;
+  }
+}
 
 /** Run one check of the predecessor proof, marking what it raises as the predecessor's refusal. */
 function provePredecessor<T>(check: () => T): T {
-  try { return check(); } catch (error) {
-    if (error instanceof Error) predecessorRefusals.add(error);
-    throw error;
-  }
+  return prove(predecessorRefusals, check);
+}
+
+/** Run one check of the base, marking what it raises as the base's refusal. */
+function proveBase<T>(check: () => T): T {
+  return prove(baseRefusals, check);
 }
 
 /**
@@ -91,8 +105,20 @@ function provePredecessor<T>(check: () => T): T {
  * and rebuilds from the base on the keyed route instead of taking exact replay.
  */
 export function isPredecessorRefusal(error: unknown): boolean {
+  return raisedBy(predecessorRefusals, error);
+}
+
+/**
+ * True when a check of the base raised `error` or the refusal it wraps: replayOverlay then keeps to
+ * exact replay from the base, once, since a keyed rebuild from the base would meet it again.
+ */
+export function isBaseRefusal(error: unknown): boolean {
+  return raisedBy(baseRefusals, error);
+}
+
+function raisedBy(source: WeakSet<Error>, error: unknown): boolean {
   for (let current = error, depth = 0; current instanceof Error && depth < 8; current = current.cause, depth++) {
-    if (predecessorRefusals.has(current)) return true;
+    if (source.has(current)) return true;
   }
   return false;
 }
@@ -155,12 +181,20 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   let verifiedExtractionPath: string | undefined;
   try {
     attachImmutableBase(db, baseDbPath);
-    const schedule = readProvenBaseSchedule(db);
+    // The base's own checks run first, before any predecessor is read or staged: they hold or fail for
+    // every predecessor of this base (review finding 3).
+    const schedule = proveBase(() => requireProvenBase(db));
+    // Bundle replacement is the only edit route (ruling 136 item 1, S-e): a base without the raw
+    // reference bundle index has an older receipt format.
+    proveBase(() => requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index'));
     if (fromBase) {
       // The base build seals both receipts; a base without them has an older format.
-      requireIntact(schedule, 'missing-base-dependency-schedule');
-      const baseSourcePaths = readBaseSourcePaths(db);
-      requireIntact(baseSourcePaths, 'missing-base-source-paths');
+      const baseSourcePaths = proveBase(() => {
+        requireIntact(schedule, 'missing-base-dependency-schedule');
+        const paths = readBaseSourcePaths(db);
+        requireIntact(paths, 'missing-base-source-paths');
+        return paths;
+      });
       if (!stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize)) return undefined;
     }
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
@@ -190,12 +224,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const changed = [...extractedFiles, ...[...candidates].filter(file =>
       !indexedReplacements.has(file) && alreadyIndexed.get({ path: file }))];
     const moved = movedSourcePaths(previousPaths, offsets, new Set(changed));
-    // Bundle replacement is the only edit route (ruling 136 item 1, S-e). A prior overlay
-    // without the bundle reference order, or a base without the raw reference bundle index,
-    // has an older receipt format. A staged first predecessor uses the base's order.
+    // A prior overlay without the bundle reference order has an older receipt format. A staged
+    // first predecessor uses the base's order.
     requireIntact(fromBase || db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
       .get(BUNDLE_REFERENCE_ORDER_TABLES[3]), 'missing-predecessor-bundle-order');
-    requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     if (!inputPaths.length && !changed.length && !moved.size) {
