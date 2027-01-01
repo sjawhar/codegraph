@@ -16,7 +16,8 @@
  * resolve window are kept as a separate field. The postings each background
  * reference holds in the base may not grow with the background (c1 review
  * M1: a memo that scans the whole project posts every scanned file for every
- * reader). Discovery, revalidation and the CLI's maxRSS (M6) are recorded
+ * reader). The CLI's peak RSS (M6) may grow by at most RSS_GROWTH on a row
+ * whose CLI runs with its passes. Discovery and revalidation are recorded
  * beside the keyed work, not asserted.
  *
  * Counters come from b1's sync record (CODEGRAPH_SYNC_RECORD) when the build
@@ -73,9 +74,14 @@ const KEYED_ROW_BOUND = 512;
 // reader grows them with the number of files (Jobs c67c1675-9f1e-4237-84e0-fc6ca076785b and
 // ca9c085e-721b-4981-a369-eb90619721ec: 12 readers x 30 more headers gave 360 more rows).
 const POSTINGS_PER_REFERENCE_GROWTH = 1.5;
-// M6 (plan 2.1): the CLI's maxRSS for the next edit is recorded at each size and printed, not
-// asserted. Red Job 2 (UID 810de657-77ea-47c3-a77d-9a4aeba23c64) read the batch boundary at 1.18x
-// and a later run with the same counters at 1.04x; C2Lead decides M6 from data at the integrated head.
+// M6 (plan 2.1, C2Lead2's decision on 2027-01-01): the CLI's peak RSS (VmHWM) for the next edit may
+// grow by at most this factor from the smallest background to the largest, on each row whose CLI
+// runs with the row's passes. Growth Job c2l2-detect2-growth1 at 469e5233 (UID
+// 236f854b-689f-41d6-8941-d144035bb4fb) read at most 1.064x outside the angular row, whose 1.22x
+// fan-out (finding F1) shows the bound can fire. Red Job 2 (UID 810de657-77ea-47c3-a77d-9a4aeba23c64)
+// once read the batch boundary at 1.18x and a later run with the same counters at 1.04x. A row
+// whose passes are disabled in this process has no comparable reading: it records why and asserts nothing.
+const RSS_GROWTH = 1.15;
 // The five QueryBuilder scans ruling 191a counts while resolution runs (plan 4.2).
 // When b1's record is present its own scan names are checked against these.
 const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'] as const;
@@ -937,7 +943,7 @@ const counterLine = (samples: Sample[]) => Object.fromEntries(COUNTERS
 function publish(title: string, samples: Sample[]): string {
   const evidence = JSON.stringify(samples);
   console.log(`R9_GROWTH ${title} ${evidence}`);
-  // M6: recorded and printed only.
+  // M6: printed here; rssProblems asserts the bound.
   console.log(`R9_GROWTH_RSS ${title} ${JSON.stringify(samples.map(sample => {
     const cli = sample.cli as { maxRSSKiB?: number | null; ruMaxRSSKiB?: number | null; skipped?: string } | null;
     return [sample.size, cli?.maxRSSKiB ?? cli?.skipped ?? null, cli?.ruMaxRSSKiB ?? null];
@@ -1050,17 +1056,40 @@ function fail(problems: string[], evidence: string): void {
   if (problems.length) throw new Error(`${problems.join('\n')}\nevidence ${evidence}`);
 }
 
+/**
+ * M6: the CLI's VmHWM at the largest background over the smallest, at most RSS_GROWTH. A row whose
+ * passes are disabled in this process records why and asserts nothing; a row whose CLI gave no
+ * reading at some size is UNKNOWN, not a pass.
+ */
+function rssProblems(title: string, samples: Sample[]): string[] {
+  const clis = samples.map(sample => sample.cli as { status?: number | null; maxRSSKiB?: number | null; skipped?: string } | null);
+  const skipped = clis.find(cli => cli?.skipped)?.skipped;
+  if (skipped) {
+    console.log(`R9_GROWTH_RSS_BOUND ${title} record-only: ${skipped}`);
+    return [];
+  }
+  const unread = samples.filter((_, i) => clis[i]?.status !== 0 || typeof clis[i]?.maxRSSKiB !== 'number');
+  if (unread.length) return unread.map(sample => `UNKNOWN: no VmHWM reading at ${sample.size}: ${JSON.stringify(sample.cli)}`);
+  const first = clis[0]!.maxRSSKiB!;
+  const last = clis[clis.length - 1]!.maxRSSKiB!;
+  const ratio = last / first;
+  console.log(`R9_GROWTH_RSS_BOUND ${title} ${ratio.toFixed(3)}x (bound ${RSS_GROWTH})`);
+  return ratio > RSS_GROWTH ? [`VmHWM grows with the background: ${first} KiB at ${samples[0]!.size}, ` +
+    `${last} KiB at ${samples[samples.length - 1]!.size}, ${ratio.toFixed(3)}x above ${RSS_GROWTH}`] : [];
+}
+
 // ---------------------------------------------------------------------------
 // Rows.
 
 test.runIf(process.platform === 'linux').each(ROWS.map(row => [row.title, row] as const))('%s', async (title, row) => {
   const samples = await measureRow(row);
-  fail(keyedProblems(row, samples), publish(title, samples));
+  fail([...keyedProblems(row, samples), ...rssProblems(title, samples)], publish(title, samples));
 }, 900_000);
 
 test.runIf(process.platform === 'linux')('batch boundary', async () => {
   const samples = await measureRow(batchBoundaryRow);
-  fail(keyedProblems(batchBoundaryRow, samples), publish(batchBoundaryRow.title, samples));
+  fail([...keyedProblems(batchBoundaryRow, samples), ...rssProblems(batchBoundaryRow.title, samples)],
+    publish(batchBoundaryRow.title, samples));
 }, 1_200_000);
 
 // ---------------------------------------------------------------------------
