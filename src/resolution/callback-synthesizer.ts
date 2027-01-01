@@ -1484,19 +1484,46 @@ function kmpKindsCompatible(a: string, b: string): boolean {
 }
 
 async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
+  let scanned255 = 0;
+  for (const qualifiedName of kotlinExpectActualDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of kotlinExpectActualNameEdges(qualifiedName, queries)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The qualified names of the Kotlin `actual` declarations, in the pass's order
+ * (each name where its first `actual` comes): kotlinExpectActual's domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per name.
+ */
+export function kotlinExpectActualDomain(queries: QueryBuilder): string[] {
+  const names = new Set<string>();
   // SQL-side language+decorator pre-filter, streamed. The old
   // `getAllNodes().filter(...)` hydrated the ENTIRE node table into one array
   // just to find kotlin `actual` declarations — on a 2M-node graph that alone
   // exceeded Node's default heap and killed the index (#1212). The LIKE
   // pre-filter can over-match (substring), so the exact decorator check stays.
   for (const act of queries.iterateNodesByLanguageWithDecorator('kotlin', 'actual')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    if (!act.decorators?.includes('actual')) continue;
+    if (act.decorators?.includes('actual')) names.add(act.qualifiedName);
+  }
+  return [...names];
+}
+
+/**
+ * kotlinExpectActual for one qualified name: each declaration of that name → each
+ * `actual` of it. One exact qualified-name lookup finds both sides, in the
+ * domain's node order, so the actuals come in the pass's order.
+ */
+export function kotlinExpectActualNameEdges(qualifiedName: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const named = queries.getNodesByQualifiedNameExact(qualifiedName);
+  for (const act of named) {
+    if (act.language !== 'kotlin' || !act.decorators?.includes('actual')) continue;
     let added = 0;
-    for (const cand of queries.getNodesByQualifiedNameExact(act.qualifiedName)) {
+    for (const cand of named) {
       if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
       // The declaration side: same FQN + compatible kind, a different file, NOT
       // itself an `actual` (that would be a sibling platform impl, not the decl).
