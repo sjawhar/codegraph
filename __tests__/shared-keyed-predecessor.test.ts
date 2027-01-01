@@ -11,7 +11,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import * as sqliteAdapter from '../src/db/sqlite-adapter';
@@ -441,6 +441,8 @@ interface ReceiptRebuild {
   edit?: readonly [string, string];
   /** The rebuild and the later syncs run as on a runtime without SQLite backup (after the damage). */
   noBackup?: boolean;
+  /** A reader holds the published overlay open across the rebuild and the later syncs. */
+  readerOpen?: boolean;
 }
 
 // Repair plan D2 and 4.3 (ruling 136 §5): a predecessor whose receipt is damaged or has another format is rebuilt
@@ -505,6 +507,15 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
       SET edge_order = edge_order + 1 WHERE version = 1`).run().changes).toBe(1)),
     reason: 'damaged-predecessor-edge-order', condition: 'verified-corruption', refusedByKeyedReplay: true, noBackup: true,
   },
+  // B2 review 3 L-1: the same rebuild while a reader holds the overlay open, as a CodeGraph that an MCP server or an
+  // editor keeps open does. SQLite takes a database out of WAL mode only while no other connection has it open, so the
+  // publication must replace the overlay in WAL mode: the sync publishes, and the reader keeps reading.
+  'WAL prior, no backup, reader open': {
+    damage: db => withoutGuards(db, COVERAGE, () => expect(db.prepare(`UPDATE ${COVERAGE}
+      SET edge_order = edge_order + 1 WHERE version = 1`).run().changes).toBe(1)),
+    reason: 'damaged-predecessor-edge-order', condition: 'verified-corruption', refusedByKeyedReplay: true, noBackup: true,
+    readerOpen: true,
+  },
   // HIGH-2 of the b2 review, the publication half (publishOverlay's catch): damage that refuses the keyed patch's
   // publication over the prior overlay. No real check at the publication's validate raises a typed refusal (the
   // dependency patch's own validate throws a plain Error), so the arm injects a damaged dependency receipt there, once.
@@ -532,8 +543,9 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
 };
 
 test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.3 receipt rebuild: %s', async arm => {
-  const { damage, inject, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)], noBackup } =
-    RECEIPT_REBUILDS[arm]!;
+  const {
+    damage, inject, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)], noBackup, readerOpen,
+  } = RECEIPT_REBUILDS[arm]!;
   const { checkout, generation, directory } = await fixture(4, listener);
   if (damage) changeOverlay(checkout, damage);
   if (noBackup) {
@@ -542,11 +554,23 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
     vi.spyOn(sqliteAdapter, 'backupDatabase').mockRejectedValue(
       new Error('This SQLite runtime cannot replace a WAL overlay. Use a bundled CodeGraph release.'));
   }
+  // The held reader reads once, so it has the overlay open in WAL mode before the rebuild starts.
+  const held = readerOpen ? openPublished(checkout, generation) : undefined;
+  if (held) {
+    onTestFinished(() => held.close());
+    expect(graphRows(held.getDb()).nodes?.length, `${arm}: the held reader reads the graph`).toBeGreaterThan(0);
+  }
   const fired = inject?.();
   write(checkout.root, ...edit);
   const rebuilt = await censusSync(checkout, directory);
   if (fired) expect(fired(), `${arm}: the injected refusal never fired`).toBe(1);
   ready(rebuilt.step);
+  if (held) {
+    const fresh = openPublished(checkout, generation);
+    let published: ReturnType<typeof graphRows>;
+    try { published = graphRows(fresh.getDb()); } finally { fresh.close(); }
+    expect(graphRows(held.getDb()), `${arm}: the reader held across the rebuild reads the published graph`).toEqual(published);
+  }
   await expectFreshParity(checkout, generation, directory, `${arm}: rebuild`);
   write(checkout.root, 'extra.py', unrelatedEdits[0]!);
   const next = await censusSync(checkout, directory);
