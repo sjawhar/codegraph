@@ -973,7 +973,7 @@ function preloadInventory(dir, program, args = []) {
   });
   assert.equal(result.status, 0, result.stderr);
   const records = readdirSync(inventory).filter((name) => /^faults\.\d+\.jsonl$/.test(name)).flatMap((name) => lines(join(inventory, name)));
-  return { pid: result.pid, records };
+  return { pid: result.pid, records, stdout: result.stdout };
 }
 function unrecordedOf(audit) {
   try {
@@ -1040,16 +1040,63 @@ test('each fs function the preload records is exactly one of a read or a write f
   const { READ_OPS, WRITE_OPS, baseOp } = await import('./audit-reads.mjs');
   assert(READ_OPS instanceof Map && WRITE_OPS instanceof Set && typeof baseOp === 'function',
     'audit-reads.mjs exports no READ_OPS, WRITE_OPS and baseOp');
-  const fs = (await import('node:fs')).default;
-  // faults.cjs wraps every lower-case function of fs and fs.promises, realpath's
-  // native twin, and stat, read and close of a FileHandle.
-  const names = [
-    ...Object.keys(fs).filter((name) => typeof fs[name] === 'function' && !/^[A-Z_]/.test(name)),
-    ...Object.keys(fs.promises).filter((name) => typeof fs.promises[name] === 'function').map((name) => `promises.${name}`),
-    'realpathSync.native', 'FileHandle.stat', 'FileHandle.read', 'FileHandle.close',
-  ];
-  assert(names.length > 80, `read only ${names.length} fs function names`);
-  assert.deepEqual(names.filter((name) => READ_OPS.has(baseOp(name)) === WRITE_OPS.has(baseOp(name))), []);
+  // The op names come from what the preload records, not from a list: a child
+  // under the preload calls, with no arguments, every function of fs and
+  // fs.promises, each function-valued member of those (realpath's native
+  // twin), and each method of a FileHandle and of a Dir on its own open.
+  const dir = cell();
+  writeFileSync(join(dir, 'file.txt'), 'file');
+  const { records, stdout } = preloadInventory(dir, `
+    const fs = require('node:fs');
+    const file = require('node:path').join(process.argv[1], 'file.txt');
+    const called = [];
+    const attempt = async (label, call) => {
+      called.push(label);
+      try { await call(); } catch {}
+    };
+    const methods = (object) => {
+      const names = new Set();
+      for (let proto = Object.getPrototypeOf(object); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+        for (const name of Object.getOwnPropertyNames(proto)) {
+          if (name !== 'constructor' && typeof object[name] === 'function') names.add(name);
+        }
+      }
+      return [...names];
+    };
+    (async () => {
+      for (const name of Object.keys(fs)) {
+        if (typeof fs[name] !== 'function' || /^[A-Z_]/.test(name)) continue;
+        await attempt(name, () => fs[name]());
+        for (const member of Object.keys(fs[name])) {
+          if (typeof fs[name][member] === 'function') await attempt(name + '.' + member, () => fs[name][member]());
+        }
+      }
+      for (const name of Object.keys(fs.promises)) {
+        if (typeof fs.promises[name] === 'function') await attempt('promises.' + name, () => fs.promises[name]());
+      }
+      for (const name of methods(await fs.promises.open(file))) {
+        const handle = await fs.promises.open(file);
+        await attempt('FileHandle.' + name, () => handle[name]());
+        try { await handle.close(); } catch {}
+      }
+      for (const name of methods(fs.opendirSync(process.argv[1]))) {
+        const opened = fs.opendirSync(process.argv[1]);
+        await attempt('Dir.' + name, () => opened[name]());
+        try { opened.closeSync(); } catch {}
+      }
+      process.stdout.write(JSON.stringify(called));
+    })();
+  `, [dir]);
+  const called = JSON.parse(stdout);
+  const ops = new Set(records.filter((record) => record.kind === 'call').map((record) => record.op));
+  // The child reached the preload: it records each function of fs and
+  // fs.promises, and the FileHandle hooks of an open.
+  assert.deepEqual(called.filter((label) => (!label.includes('.') || label.startsWith('promises.')) && !ops.has(label)), [],
+    'fs functions the child called that the preload did not record');
+  assert(ops.size > 80, `the preload recorded only ${ops.size} op names`);
+  assert([...ops].some((op) => op.startsWith('FileHandle.')), 'the preload recorded no FileHandle op');
+  assert.deepEqual([...ops].filter((op) => !op.startsWith('child_process.') && READ_OPS.has(baseOp(op)) === WRITE_OPS.has(baseOp(op))), [],
+    'recorded op names that are not exactly one of a read or a write');
 });
 
 test('an inventory whose only reads under the root are allowed or stamped absences is UNKNOWN, not a pass', () => {
