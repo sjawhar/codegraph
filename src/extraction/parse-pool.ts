@@ -95,11 +95,13 @@ const HARD_KILL_MULTIPLIER = 3;
  * starting worker is terminated only once it has reported ready or gone away,
  * or at this cap. destroy() waits this long on a worker still starting: a pool
  * torn down right after a short index often has a late-spawned worker in
- * exactly that state. During use, a worker that has not started by the cap is
- * stopped: it keeps its place in the pool until it exits, like a terminated
- * worker past WORKER_EXIT_SETTLE_MS, and it counts against the crash budget,
- * so a platform where no worker starts stops respawning. A start finishes in
- * well under a second normally and a few seconds under heavy load; the cap
+ * exactly that state. During use, a worker that has not started by the cap
+ * keeps its place in the pool until it exits, like a terminated worker past
+ * WORKER_EXIT_SETTLE_MS, and it counts against the crash budget, so a platform
+ * where no worker starts stops respawning. Off Windows the pool terminates it
+ * at the cap. On Windows it is terminated only once it reports ready (it has
+ * started by then) or at destroy(): until then it runs on. A start finishes
+ * in well under a second normally and a few seconds under heavy load; the cap
  * only bounds a start that is wedged.
  */
 const GRAMMAR_LOAD_SETTLE_MS = 15_000;
@@ -217,6 +219,8 @@ export interface ParseWorkerPoolOptions {
   loadSettleMs?: number;
   /** How long the pool waits for a terminated worker to exit before it treats it as overdue (see WORKER_EXIT_SETTLE_MS; tests shorten it). Default 15s. */
   exitSettleMs?: number;
+  /** Platform whose rule for a worker still starting at the cap applies (see GRAMMAR_LOAD_SETTLE_MS; tests set it). Default `process.platform`. */
+  platform?: NodeJS.Platform;
   /** Optional verbose logger (the orchestrator's `[worker] …` logger). */
   log?: (msg: string) => void;
   /**
@@ -247,18 +251,21 @@ export class ParseWorkerPool {
   private pending = new Set<ParsePoolWorker>();
   // Each worker's grammar load, settled when it reports 'grammars-loaded' or
   // goes away — what destroy() waits on before terminating it — and `cap`,
-  // which stops a worker still loading after loadSettleMs (see
+  // which takes a worker still loading after loadSettleMs out of service (see
   // GRAMMAR_LOAD_SETTLE_MS).
   private loads = new Map<ParsePoolWorker, { settled: Promise<void>; settle: () => void; cap: ReturnType<typeof setTimeout> }>();
-  // Workers the pool has terminated (timed out, recycled or crashed) whose
-  // 'exit' hasn't fired yet. Each still holds its isolate, so it keeps its
-  // place in maxSize until it exits, and its replacement starts only then.
-  // `settled` resolves when it leaves this map or WORKER_EXIT_SETTLE_MS passes.
-  private retiring = new Map<ParsePoolWorker, { settled: Promise<void>; leave: () => void }>();
-  // Retiring workers past their deadline: stopped because they did not start
-  // within loadSettleMs ('start'), or not exited WORKER_EXIT_SETTLE_MS after
-  // their termination ('exit'). They keep their places; when they hold all of
-  // them the pool fails parses at once (see `stuck`).
+  // Workers the pool has taken out of service (timed out, recycled, crashed or
+  // not started in time) whose 'exit' hasn't fired yet. Each still holds its
+  // isolate, so it keeps its place in maxSize until it exits, and its
+  // replacement starts only then. `stop` terminates it, if that has not been
+  // done yet. `settled` resolves when it leaves this map or
+  // WORKER_EXIT_SETTLE_MS passes after its termination.
+  private retiring = new Map<ParsePoolWorker, { settled: Promise<void>; leave: () => void; stop: () => void }>();
+  // Retiring workers past their deadline: taken out of service because they
+  // did not start within loadSettleMs ('start'), or not exited
+  // WORKER_EXIT_SETTLE_MS after their termination ('exit'). They keep their
+  // places; when they hold all of them the pool fails parses at once (see
+  // `stuck`).
   private overdue = new Map<ParsePoolWorker, 'start' | 'exit'>();
   // Workers whose 'exit' has fired.
   private exited = new WeakSet<ParsePoolWorker>();
@@ -278,6 +285,8 @@ export class ParseWorkerPool {
   private readonly createWorker: () => ParsePoolWorker;
   private readonly loadSettleMs: number;
   private readonly exitSettleMs: number;
+  // Off Windows a worker still starting at the cap is terminated then (see GRAMMAR_LOAD_SETTLE_MS).
+  private readonly terminatesStarting: boolean;
   private readonly log: (msg: string) => void;
   private readonly grammarBuffers?: Record<string, Uint8Array>;
 
@@ -290,6 +299,7 @@ export class ParseWorkerPool {
     this.parseTimeoutMs = opts.parseTimeoutMs ?? DEFAULT_PARSE_TIMEOUT_MS;
     this.loadSettleMs = opts.loadSettleMs ?? GRAMMAR_LOAD_SETTLE_MS;
     this.exitSettleMs = opts.exitSettleMs ?? WORKER_EXIT_SETTLE_MS;
+    this.terminatesStarting = (opts.platform ?? process.platform) !== 'win32';
     this.log = opts.log ?? (() => {});
     if (opts.createWorker) {
       this.createWorker = opts.createWorker;
@@ -350,7 +360,7 @@ export class ParseWorkerPool {
       ...(late.has('start') ? [`did not start within ${this.loadSettleMs}ms`] : []),
       ...(late.has('exit') ? [`did not exit within ${this.exitSettleMs}ms of being terminated`] : []),
     ].join(' or ');
-    return `Parse pool has no worker to run on: all ${this.maxSize} of its places are held by stopped workers that ${held}`;
+    return `Parse pool has no worker to run on: all ${this.maxSize} of its places are held by workers that ${held}`;
   }
 
   /** How many places workers past their deadline hold, for the log. */
@@ -414,7 +424,12 @@ export class ParseWorkerPool {
   private onMessage(w: ParsePoolWorker, m: ParseWorkerMessage): void {
     if (m.type === 'grammars-loaded') {
       this.loadSettled(w);
-      if (!this.workers.has(w)) return; // recycled/destroyed before ready
+      if (!this.workers.has(w)) {
+        // Out of service before it was ready. One left running because it was
+        // still starting at the cap (Windows) has started now: terminate it.
+        this.retiring.get(w)?.stop();
+        return;
+      }
       this.pending.delete(w);
       this.idle.push(w);
       this.drain();
@@ -484,7 +499,8 @@ export class ParseWorkerPool {
    * it keeps its place in the pool's size. Never awaited inline: terminate()
    * can take long or, if WASM is wedged, never complete; past `exitSettleMs`
    * the worker is overdue (see WORKER_EXIT_SETTLE_MS) but still keeps its place.
-   * A worker that did not start is overdue at once (`late` 'start').
+   * A worker that did not start is overdue at once (`late` 'start'); on
+   * Windows it is not terminated yet (see GRAMMAR_LOAD_SETTLE_MS).
    */
   private retire(w: ParsePoolWorker, late?: 'start'): void {
     if (this.retiring.has(w)) return; // already retiring (e.g. destroy() called from the logger mid-recycle)
@@ -495,6 +511,7 @@ export class ParseWorkerPool {
     }
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
+    let cap: ReturnType<typeof setTimeout> | undefined;
     const leave = (): void => {
       if (!this.retiring.delete(w)) return;
       this.overdue.delete(w);
@@ -503,27 +520,31 @@ export class ParseWorkerPool {
       if (this.healthy && !this.destroyed) this.spawnOne();
       this.drain();
     };
-    const cap = setTimeout(() => {
-      if (!this.retiring.has(w)) return;
-      // Not charged to the crash budget: no replacement starts while it holds
-      // its place, so a worker that never exits cannot cause a respawn loop.
-      if (!this.overdue.has(w)) this.overdue.set(w, 'exit');
-      settle(); // destroy() stops waiting on it
-      this.log(this.destroyed
-        ? `Worker did not exit within ${this.exitSettleMs}ms of being terminated at teardown — not waiting for it`
-        : `Worker did not exit within ${this.exitSettleMs}ms of being terminated — it keeps its place in the pool until it exits ${this.overdueNote()}`);
-      this.drain();
-    }, this.exitSettleMs);
-    cap.unref?.();
-    this.retiring.set(w, { settled, leave });
+    const stop = (): void => {
+      if (cap !== undefined || !this.retiring.has(w)) return; // terminated already, or gone
+      cap = setTimeout(() => {
+        if (!this.retiring.has(w)) return;
+        // Not charged to the crash budget: no replacement starts while it holds
+        // its place, so a worker that never exits cannot cause a respawn loop.
+        if (!this.overdue.has(w)) this.overdue.set(w, 'exit');
+        settle(); // destroy() stops waiting on it
+        this.log(this.destroyed
+          ? `Worker did not exit within ${this.exitSettleMs}ms of being terminated at teardown — not waiting for it`
+          : `Worker did not exit within ${this.exitSettleMs}ms of being terminated — it keeps its place in the pool until it exits ${this.overdueNote()}`);
+        this.drain();
+      }, this.exitSettleMs);
+      cap.unref?.();
+      // Its place is freed by its 'exit' or by terminate() fulfilling (a real
+      // Worker's promise fulfils on its 'exit'; a test fake's may be all there
+      // is). A termination that throws or rejects frees nothing: the worker may
+      // still be alive, so it keeps its place until it exits.
+      let stopping: Promise<number> | void;
+      try { stopping = w.terminate(); } catch { return; }
+      if (stopping) stopping.then(leave, () => {});
+    };
+    this.retiring.set(w, { settled, leave, stop });
     if (late) this.overdue.set(w, late);
-    // Its place is freed by its 'exit' or by terminate() fulfilling (a real
-    // Worker's promise fulfils on its 'exit'; a test fake's may be all there
-    // is). A termination that throws or rejects frees nothing: the worker may
-    // still be alive, so it keeps its place until it exits.
-    let stopping: Promise<number> | void;
-    try { stopping = w.terminate(); } catch { return; }
-    if (stopping) stopping.then(leave, () => {});
+    if (late !== 'start' || this.terminatesStarting) stop();
   }
 
   /** The worker's grammar load is over: it reported ready, errored or exited, or it did not start in time. */
@@ -536,10 +557,10 @@ export class ParseWorkerPool {
   }
 
   /**
-   * The worker has not started within `loadSettleMs`, so it may be terminated
-   * now (GRAMMAR_LOAD_SETTLE_MS). Stop it: it keeps its place until it exits,
-   * and while workers past their deadline hold every place, parses fail at
-   * once instead of waiting for a worker that may never come.
+   * The worker has not started within `loadSettleMs` (GRAMMAR_LOAD_SETTLE_MS).
+   * Take it out of service, and off Windows terminate it: it keeps its place
+   * until it exits, and while workers past their deadline hold every place,
+   * parses fail at once instead of waiting for a worker that may never come.
    */
   private onStartTimeout(w: ParsePoolWorker): void {
     if (!this.loads.has(w)) return; // it reported ready, errored or exited after all
@@ -548,7 +569,11 @@ export class ParseWorkerPool {
     this.removeWorker(w);
     this.totalCrashes++; // counts toward the circuit breaker
     this.retire(w, 'start');
-    if (this.retiring.has(w)) this.log(`Worker did not start within ${this.loadSettleMs}ms — stopped; it keeps its place in the pool until it exits ${this.overdueNote()}`);
+    if (this.retiring.has(w)) {
+      this.log(this.terminatesStarting
+        ? `Worker did not start within ${this.loadSettleMs}ms — stopped; it keeps its place in the pool until it exits ${this.overdueNote()}`
+        : `Worker did not start within ${this.loadSettleMs}ms — left running, as terminating a worker still starting is unsafe on Windows; it keeps its place in the pool until it starts and is terminated, or exits ${this.overdueNote()}`);
+    }
     this.drain();
   }
 
@@ -691,7 +716,9 @@ export class ParseWorkerPool {
     if (this.destroyed) return;
     this.destroyed = true;
     const ws = [...this.workers];
-    const exiting = [...this.retiring.values()].map((r) => r.settled);
+    // A worker left running because it had not started by the cap is
+    // terminated now: teardown waits at most loadSettleMs for a start.
+    const exiting = [...this.retiring.values()].map((r) => { r.stop(); return r.settled; });
     this.workers.clear();
     this.pending.clear();
     this.parseCounts.clear();
