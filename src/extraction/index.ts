@@ -2748,6 +2748,15 @@ export class ExtractionOrchestrator {
   }
 
   /**
+   * The detected frameworks whose extractors run only inside their own apps (a package.json
+   * names them), sorted; null before any detection. Each file's app is decided by
+   * {@link frameworksForFile}.
+   */
+  getAppGatedFrameworkNames(): string[] | null {
+    return this.detectedFrameworkNames === null ? null : [...this.gatedFrameworks.keys()].sort();
+  }
+
+  /**
    * The frameworks extraction detected, detecting them now over `files` (a
    * scan of the project when not given) when nothing has detected yet: a
    * shared replay of a config-only edit extracts no file, and must still

@@ -33,13 +33,13 @@ import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependenc
   writeDependencySnapshot } from './replay-dependency-stage';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import type { ReplayEdgeOwner } from './replay-edge-arbitration';
-import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from './replay-extraction';
+import { attachPriorOverlay, EXTRACTION_RECEIPT, replayExtractionSelection, seedReplayExtraction } from './replay-extraction';
 import { openReplayFlowOutputOrder } from './replay-flow-output-order';
 import { openReplayFlowWrites, type ReplayFlowWrites } from './replay-flow-writes';
 import { planHierarchyVisibility, type HierarchyVisibilityPlan } from './replay-hierarchy-visibility';
 import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openReplayDerivedReferenceOrder,
   openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
-import { createReplayWork } from './replay-facts';
+import { createReplayWork, EXTRACTION_CONTEXT } from './replay-facts';
 import { patchWork, requirePatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { requireIntact } from './replay-refusals';
@@ -174,6 +174,73 @@ function frameworkChangeFiles(db: SqliteDatabase, detected: readonly string[], p
   });
 }
 
+/** The directory whose files a `package.json` decides app gating for ('' for the root), or undefined for any other path. */
+function manifestDirectory(file: string): string | undefined {
+  if (path.isAbsolute(file) || file === '..' || file.startsWith('../')) return undefined;
+  if (file === 'package.json') return '';
+  return file.endsWith('/package.json') ? file.slice(0, -'/package.json'.length) : undefined;
+}
+
+/**
+ * The unchanged files whose extraction a manifest edit changes with no framework entering or leaving
+ * the set (ExtractionOrchestrator.frameworksForFile): a framework with `appDependencies` runs its
+ * `extract` only in files whose nearest manifest naming a gated framework declares it. Two causes:
+ * - an edited or probed `<dir>/package.json` (a changed input path or detection input) can change
+ *   the answer for the files under `<dir>`;
+ * - a framework entering or leaving the gate (the predecessor records `app_gated_frameworks_at_index`)
+ *   changes it for the files of its languages anywhere.
+ * Each such file is re-extracted only when its extraction signature differs from the predecessor's
+ * (a prior overlay's receipt, else the base's extraction context); one with no stored signature is.
+ */
+function appGatingChangeFiles(db: SqliteDatabase, orchestrator: ExtractionOrchestrator, detected: readonly string[],
+  manifestInputs: readonly string[], paths: readonly string[], candidates: ReadonlySet<string>): string[] {
+  const metadata = db.prepare(`SELECT value FROM prior_overlay.project_metadata WHERE key = @key
+    UNION ALL SELECT value FROM base.project_metadata WHERE key = @key LIMIT 1`);
+  const recorded = nameList(metadata.get({ key: 'app_gated_frameworks_at_index' })?.value);
+  const atIndex = nameList(metadata.get({ key: 'frameworks_at_index' })?.value) ?? [];
+  const gatedExtractors = getAllFrameworkResolvers().filter(framework => framework.extract && framework.appDependencies &&
+    (detected.includes(framework.name) || atIndex.includes(framework.name)));
+  if (!gatedExtractors.length) return [];
+  // Every publication stamps the gate with the frameworks (CodeGraph.stampFullExtraction).
+  requireIntact(recorded, 'missing-predecessor-extraction-frameworks');
+  const current = orchestrator.getAppGatedFrameworkNames() ?? [];
+  const flipped = gatedExtractors.filter(framework => recorded.includes(framework.name) !== current.includes(framework.name));
+  const directories = [...new Set(manifestInputs.flatMap(file => {
+    const directory = manifestDirectory(file);
+    return directory === undefined ? [] : [directory];
+  }))];
+  if (!flipped.length && !directories.length) return [];
+  const language = db.prepare(`SELECT language FROM prior_overlay.files WHERE path = @path
+    UNION ALL SELECT language FROM base.files WHERE path = @path
+      AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
+  const hasTable = (schema: string, table: string) =>
+    db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`).get(table) !== undefined;
+  const priorSignature = hasTable('prior_overlay', EXTRACTION_RECEIPT)
+    ? db.prepare(`SELECT signature FROM prior_overlay.${EXTRACTION_RECEIPT} WHERE path = ?`) : undefined;
+  const baseSignature = hasTable('base', EXTRACTION_CONTEXT) ? db.prepare(`SELECT signature FROM base.${EXTRACTION_CONTEXT}
+    WHERE path = @path AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path)`) : undefined;
+  const stored = (file: string): string | undefined => {
+    const receipt = priorSignature?.get(file)?.signature;
+    if (typeof receipt === 'string') {
+      // A receipt holds [language, signature, kernel routes, kernel path] (replayExtractionSelection).
+      try {
+        const parsed: unknown = JSON.parse(receipt);
+        return Array.isArray(parsed) && typeof parsed[1] === 'string' ? parsed[1] : undefined;
+      } catch { return undefined; }
+    }
+    const context = baseSignature?.get({ path: file })?.signature;
+    return typeof context === 'string' ? context : undefined;
+  };
+  return paths.filter(file => {
+    if (candidates.has(file)) return false;
+    const fileLanguage = language.get({ path: file })?.language;
+    if (typeof fileLanguage !== 'string') return false;
+    const reached = directories.some(directory => directory === '' || file.startsWith(`${directory}/`)) ||
+      getApplicableFrameworks(flipped, fileLanguage as Language).length > 0;
+    return reached && stored(file) !== orchestrator.extractionSignature(file, fileLanguage as Language);
+  });
+}
+
 /** Settle the affected occurrences against a private stage with no donor copy. */
 
 export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay | undefined> {
@@ -286,7 +353,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       // edit that adds or removes one changes the extraction of files it did not change (review H1).
       // Detect first, over the same scan extraction reads, and replace the bundle of every file an
       // added or removed framework's `extract` applies to; the extraction below keeps this detection.
-      const reextracted = frameworkChangeFiles(db, orchestrator.redetectFrameworkNames([...scan.paths]), scan.paths, candidates);
+      const detected = orchestrator.redetectFrameworkNames([...scan.paths]);
+      // A manifest edit can also move a file into or out of a gated framework's app (same framework set).
+      const manifestInputs = [...inputPaths, ...options.inheritedInputChanges?.currentOperations
+        .filter(({ op }) => op.profile === 'detection').map(({ op }) => op.path) ?? []];
+      const reextracted = [...new Set([...frameworkChangeFiles(db, detected, scan.paths, candidates),
+        ...appGatingChangeFiles(db, orchestrator, detected, manifestInputs, scan.paths, candidates)])];
       if (reextracted.length) {
         for (const file of reextracted) candidates.add(file);
         ({ extractedFiles, indexedReplacements, changed, moved } = selectChanged());

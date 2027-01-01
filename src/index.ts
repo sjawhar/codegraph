@@ -176,6 +176,12 @@ const FRAMEWORKS_SINCE_INDEX_KEY = 'frameworks_since_index';
  * its set is compared against this one as it is now.
  */
 const RESOLVER_FRAMEWORKS_AT_INDEX_KEY = 'resolver_frameworks_at_index';
+/**
+ * Metadata key: the frameworks (sorted JSON names) whose extractors the last full index ran only
+ * inside their own apps (ExtractionOrchestrator.getAppGatedFrameworkNames). A shared sync compares
+ * it with its own detection to find the files whose frameworks a manifest edit changed.
+ */
+const APP_GATED_FRAMEWORKS_AT_INDEX_KEY = 'app_gated_frameworks_at_index';
 
 /** A JSON list of names from metadata, or null when absent or unreadable. */
 function parseNameList(value: string | null): string[] | null {
@@ -1080,6 +1086,7 @@ export class CodeGraph {
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
     this.stampModuleConfigSnapshot();
     this.stampIndexedFrameworks(frameworkNames);
+    this.stampAppGatedFrameworks(extraction.getAppGatedFrameworkNames());
     if (hasFiles) {
       try {
         this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
@@ -1158,6 +1165,14 @@ export class CodeGraph {
       this.queries.setMetadata(FRAMEWORKS_AT_INDEX_KEY, JSON.stringify([...names].sort()));
       this.queries.setMetadata(FRAMEWORKS_SINCE_INDEX_KEY, '');
       this.queries.setMetadata(RESOLVER_FRAMEWORKS_AT_INDEX_KEY, JSON.stringify([...this.resolver.getDetectedFrameworks()].sort()));
+    } catch { /* metadata is advisory */ }
+  }
+
+  /** Record the frameworks a full index ran only inside their own apps (APP_GATED_FRAMEWORKS_AT_INDEX_KEY). */
+  private stampAppGatedFrameworks(names: string[] | null): void {
+    if (names === null) return;
+    try {
+      this.queries.setMetadata(APP_GATED_FRAMEWORKS_AT_INDEX_KEY, JSON.stringify(names));
     } catch { /* metadata is advisory */ }
   }
 
