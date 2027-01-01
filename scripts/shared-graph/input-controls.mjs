@@ -716,6 +716,29 @@ function auditBuild(scratch, cli, name, writeSnapshot, seeded = false) {
   };
 }
 
+// The Git calls a base build of the fixture makes in its checkout (seen with
+// the 1deeeba5 release bundle), by their arguments after `git` and `-C <dir>`,
+// with what each reads. The audit fails any other Git call in the checkout.
+const GIT_READS = [
+  ['--no-optional-locks rev-parse --path-format=absolute --git-common-dir', 'Locate the common Git directory that names the shared store'],
+  ['--no-optional-locks config --null --get-all remote.origin.url', 'Read the origin URL that names the repository'],
+  ['--no-optional-locks rev-parse --show-toplevel', 'Find the top directory of the checkout'],
+  ['--no-optional-locks rev-parse HEAD', 'Read the commit the base is built at'],
+  ['--no-optional-locks rev-parse HEAD^{tree}', 'Read the tree the base is built from'],
+  ['--no-optional-locks ls-files -t -z', 'List the tracked files, the population of the snapshot'],
+  ['--no-optional-locks status --porcelain=v1 --untracked-files=normal -z', 'List changed and untracked paths of the checkout'],
+  ['--no-optional-locks -c core.fsmonitor= ls-files --stage -t --others --exclude-standard -z',
+    'List tracked and untracked file names; the audit sees each file the build then reads'],
+  ['--no-optional-locks config --null --get-regexp ^core\\.(fsmonitor|excludesfile)$', 'Read the fsmonitor and excludes settings'],
+  ['rev-parse --show-toplevel', 'Find the top directory of the checkout'],
+  ['rev-parse HEAD', 'Read the commit the index is built at'],
+  ['ls-files -z -s -t --recurse-submodules', 'List the tracked files with their blob IDs'],
+  ['ls-files -z -o --exclude-standard', 'List untracked file names that are not ignored; the audit sees each file the build then reads'],
+  ['ls-files -z -o -i --exclude-standard --directory', 'List ignored paths, which indexing skips'],
+  ['status --porcelain --no-renames -z -uall', 'List changed and untracked paths of the checkout'],
+  ['config --get core.excludesFile', 'Read the excludes file setting'],
+];
+
 async function readAudit(scratch, cli) {
   const { auditReads, writeSnapshot } = await import('./audit-reads.mjs');
   if (typeof auditReads !== 'function' || typeof writeSnapshot !== 'function') {
@@ -766,6 +789,10 @@ async function readAudit(scratch, cli) {
       path: '.git', op, reason: 'Inspect Git worktree metadata outside the indexed graph',
     })),
     { path: '.gitmodules', op: 'exists', reason: 'Check Git submodule metadata for the fixture’s tracked-source snapshot' },
+    // Git reads the tree where the preload cannot see it, so each Git call the
+    // base build makes in the checkout is named here with what it reads. A new
+    // call, or new arguments, fails the audit until someone names it.
+    ...GIT_READS.map(([args, reason]) => ({ git: args.split(' '), reason })),
   ];
   fixture.evidence.audit.allow = allow;
   fixture.evidence.audit.exclude = clean.exclude;
@@ -796,6 +823,9 @@ const cases = new Map([
   ['next-app-manifest', nextAppManifest],
   ['read-audit', readAudit],
 ]);
+// check-repair.mjs runs these as class A's default, so a new case runs there
+// without being named twice.
+export const INPUT_CONTROL_CASES = Object.freeze([...cases.keys()]);
 
 export async function runInputControls({ cli, baseline, source, scratch, caseName }) {
   const executed = [];

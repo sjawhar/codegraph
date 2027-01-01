@@ -175,22 +175,25 @@ process.stdout.write(JSON.stringify({ exports: Object.keys(m), harnessPrefix: ty
 // Base Job modes (graph, performance, measure-first) and per-check modes (ruling 166; ruling 184 item 5).
 const perCheckModes = ['c-r2', 'allocation', 'read-timing', 'seal', 'c-r3'];
 const allModes = ['graph', 'performance', 'measure-first', ...perCheckModes];
+// Every mode the generator emits a Legion Job for: the modes above and the harness's cases Job.
+const legionModes = [...allModes, 'cases'];
 
-// sha256 of the Job that the harness head fd78c91d090ed0e0ecc012f8be3b92afca0aebca (the harness merged into the
+// sha256 of the Job that the harness head c165922bd4eef0fedd72aabdab8362fc05339d93 (the harness merged into the
 // private route) emits for Legion with `generate('legion', mode, [], null)` on `template`: the Legion path must not change.
 const legionJobDigestsAtBase = {
-  graph: '5ebe6c08e5c9b40104a8e153a72594be353ac28a06a1636c474e4e6639a94452',
-  performance: '3643cee058dac3137c04ab11ad87d0a8229055399b49df3e9f5457d523a38977',
-  'measure-first': '4643e694254528d73746c3303594b4a895361a07557ad03155709e07410e9399',
-  'c-r2': '9fd6fcc9b3db09c1d1edddefb1d10bdef058f269b9df53fcc1dd3187ea66349d',
-  allocation: 'e7bc194aceb9574c419dcf9200c56b3eb44b2cb07664204adb7fcb33b118a91c',
-  'read-timing': 'b56a232169c4bef827b2615a00dbbfac74b7b16f588f088b1ccd3eabb59c1201',
-  seal: '7666a20382016f4846460b2b1d3ac888800ae80ced110694788701664c6ae491',
-  'c-r3': 'c60d306621e68e82da7f47009e03a7b897c1c9ea788ecad18214548ca5e4fda2',
+  graph: 'e6931adb8c409d99078fcb85e1f8910fdde208089508dd8c81cf1dcf7a3d115f',
+  performance: '9661fbf09b379d60081f7c954265c0cab92898573120f10c5bdbf59fd871b4dc',
+  'measure-first': '454a713c30829c182b6ca3fb255f4209ac6aea34ac02d928d99d9a479e468255',
+  'c-r2': '8913504b51fc3660855983dc6285dab7271ea353570caf54e486906e834770aa',
+  allocation: '46046a854532c788666066f8b0513070c9afdd2855b4a06eb54135aebfaf47f0',
+  'read-timing': '1b52663f16f4ff1bb0ef84a48d7e138e02ce11426ea15a71a104eb28c63e8304',
+  seal: 'e8e71535e40423e601ce4b2f454a5972185a943074b19d16cbebda9efd255e91',
+  'c-r3': '1c9345431044842021299a275a75ea8d86557899437d07f8f248c64ee649e830',
+  cases: 'd8f799b473042362ba8efe84c9f03d0ceec0aefcd0123382b8299b8003e40c2b',
 };
 
 test('every Legion Job is byte-identical to the one the base generator emits', () => {
-  const digests = Object.fromEntries(allModes.map(mode => {
+  const digests = Object.fromEntries(legionModes.map(mode => {
     const result = generate('legion', mode, [], null);
     assert.equal(result.status, 0, result.stderr);
     return [mode, sha256(result.stdout)];
@@ -1402,4 +1405,102 @@ test('the agent-infra observation archive keeps observations and no private scra
   assert.deepEqual(leaked, [], `private scratch in the observation archive: ${leaked.join(', ')}`);
   const lost = observations.filter(file => file !== 'run.log' && !members.includes(file));
   assert.deepEqual(lost, [], `observation files missing from the archive: ${lost.join(', ')}`);
+});
+
+// The cases Job (ruling 136 (a) and (e)): run.mjs --part cases on the case list
+// staged as `${target}.cases.json`, with paired stock, on public Legion only until
+// the private route carries the case list.
+const casesOutput = 'gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-cases';
+
+test('cases runs the staged case list in one Legion Job with paired stock and a deadline on the Job and its pod', () => {
+  const result = generate('legion', 'cases', [], null);
+  assert.equal(result.status, 0, result.stderr);
+  const job = JSON.parse(result.stdout);
+  const pod = job.spec.template.spec;
+  assert.equal(job.metadata.generateName, 'infra-6812-t2b-legion-cases-');
+  assert.equal(pod.serviceAccountName, template.spec.template.spec.serviceAccountName);
+  // Longest Legion runs measured at 1deeeba5 (jobs-report.md sections 2 and 4): a
+  // base build 8,232.4 s; a shared init from a fresh base 29.4 s; shared syncs up
+  // to 2,123.0 s and stock syncs up to 239.6 s; a fresh init 351.2 s. One case runs
+  // a base build, a shared init, a stock init (taken as a base build), 5 timed
+  // pairs, 2 companion syncs and a fresh init: 8,232.4 * 2 + 29.4 + 5 * (2,123.0
+  // + 239.6) + 2 * 2,123.0 + 351.2 = 32,904.4 s before copies and comparisons.
+  assert(job.spec.activeDeadlineSeconds > 32_904.4, String(job.spec.activeDeadlineSeconds));
+  assert.equal(pod.activeDeadlineSeconds, job.spec.activeDeadlineSeconds);
+  const script = pod.containers[0].args[0];
+  const commands = harnessCommands(script);
+  assert.equal(commands.length, 1, script);
+  const [command] = commands;
+  assert.match(command, /--part cases(?:\s|$)/);
+  assert.match(command, /--repo 'legion\.git'(?:\s|$)/);
+  assert.match(command, /--cases \.\/cases\.json(?:\s|$)/);
+  assert.match(command, /--stock-cli \.\/stock-1\.6\.7\/bin\/codegraph(?:\s|$)/);
+  for (const option of ['--fixture', '--from', '--to', '--scenario', '--performance', '--edit-sample']) {
+    assert(!command.includes(option), `${option} does not apply to cases: ${command}`);
+  }
+  const archives = /archives=\(([^)]*)\)/.exec(script)[1];
+  assert(archives.includes('stock-1.6.7.tgz'), archives);
+  assert(!archives.includes('stock-1.6.4.tgz'), archives);
+  // The case list is the one input beside the archives, copied before the harness runs.
+  const copy = `gcloud storage cp '${publicInput}legion.cases.json' ./cases.json`;
+  assert(script.includes(copy), script);
+  assert(script.indexOf(copy) < script.indexOf('\nstatus=0\n'), 'the case list must be in place before the harness runs');
+  assert.deepEqual(artifactUrls(pod), [
+    publicInput, `${publicInput}legion.cases.json`, `${casesOutput}/run.log`, `${casesOutput}/observations.tgz`,
+  ]);
+});
+
+test('cases refuses Agent Infrastructure until the private route carries its case list', () => {
+  const result = generate('agent-infra', 'cases', route, repository);
+  assert.equal(result.status, 1, 'a private cases Job was emitted');
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /public Legion target only/);
+});
+
+// What a collector of the cases Job reads: `cases.json` at the top of the part's
+// scratch and each case record that summary names in `cases[].file`. The part
+// keeps each case's checkout, store, seeds, phase snapshots, traces and command
+// streams in `case-<n>/`, which must stay out of the archive.
+test('the cases observation archive keeps the summary and every case record it names, and no case folder', t => {
+  const work = mkdtempSync(join(tmpdir(), 'codegraph-cases-observations-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  mkdirSync(join(work, 'results'));
+  mkdirSync(join(work, 'codegraph-linux-x64'));
+  writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
+case "$*" in *'--part cases'*) ;; *) exit 64 ;; esac
+dir=./results/codegraph-shared-x
+/bin/mkdir -p "$dir/case-1/checkout/src" "$dir/case-1/cli" "$dir/case-1/shared-phases" "$dir/case-1/store/a/bases/0" "$dir/case-2"
+printf '%s\\n' '{"state":"FAIL","cases":[{"index":1,"file":"case-1.json"},{"index":2,"file":"case-2.json"}]}' > "$dir/cases.json"
+for n in 1 2; do printf '{"index":%s}\\n' "$n" > "$dir/case-$n.json"; done
+for file in checkout/src/private.ts checkout/package.json cli/0-fresh.stdout cli/0-shared.stderr shared-phases/0-raw.db \\
+  store/a/bases/0/manifest.json replay-work.jsonl phases.jsonl traced-sync.stderr base-build.stderr; do
+  printf 'private\\n' > "$dir/case-1/$file"
+done
+printf 'private\\n' > "$dir/case-2/traced-sync.stderr"
+printf '%s\\n' 'Cases verdict: FAIL'
+exit 1
+`, { mode: 0o700 });
+  const build = manifest('legion', 'cases', [], null).containers[0];
+  const script = build.args[0];
+  const harness = script.indexOf('\nstatus=0\n');
+  assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
+  const command = script.slice(0, script.indexOf('\n') + 1)
+    + script.slice(harness + 1).replaceAll('/scratch/results', './results');
+  const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
+    cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), 'Cases verdict: FAIL\n');
+  assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${casesOutput}/run.log\n`);
+  assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'), `${casesOutput}/observations.tgz\n`);
+  const members = readFileSync(join(work, 'archive-members'), 'utf8').split('\n').filter(Boolean)
+    .map(member => member.replace(/^\.\/results\/codegraph-shared-x\//, ''));
+  const summary = JSON.parse(readFileSync(join(work, 'results', 'codegraph-shared-x', 'cases.json'), 'utf8'));
+  const read = ['cases.json', ...summary.cases.map(({ file }) => file)];
+  assert.equal(read.length, 3);
+  const lost = read.filter(file => !members.includes(file));
+  assert.deepEqual(lost, [], `files a collector reads are missing from the archive: ${lost.join(', ')}`);
+  const leaked = members.filter(member => /^case-\d+\//.test(member));
+  assert.deepEqual(leaked, [], `case folders in the observation archive: ${leaked.join(', ')}`);
 });

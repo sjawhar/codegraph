@@ -629,6 +629,9 @@ they were. `CODEGRAPH_FAULT_PLAN` adds:
   `{kind:'call', pid, thread, window, route, publish, op, path|fd|argv, ordinal,
   threw, sha256?}`, plus `{kind:'window'}` lines at window edges. Calls are
   every `fs` method (sync, callback and promises) and every Git child process.
+  A Git call also records `cwd`, the directory it starts in; a `statSync` or
+  `lstatSync` that finds nothing records `found: false`; an `fstatSync` or
+  FileHandle `stat` of a file that is not regular records `stat: {regular: false}`.
   Ordinals count the main thread's top-level calls in each window. Worker calls
   carry the window but no ordinal. A call that Node makes inside another
   wrapped call is not recorded.
@@ -706,17 +709,34 @@ failure. `input-controls.test.mjs` checks these outcomes with a scripted CLI
 ```sh
 node scripts/shared-graph/audit-reads.mjs --write-snapshot "$checkout" "$cell/snapshot.json"
 node scripts/shared-graph/audit-reads.mjs --root "$checkout" --snapshot "$cell/snapshot.json" \
-  --inventory "$cell" --trace "$trace" --manifest "$manifest" [--allow allow.json] [--subject-without-trace]
+  --inventory "$cell" --trace "$trace" --manifest "$manifest" [--allow allow.json] \
+  [--exclude .codegraph-build-<generation>]... [--subject-without-trace]
 ```
 
 Each filesystem read, stat or listing under the root, on any thread, needs
-snapshot evidence, a matching manifest witness, or an explicit allowance.
-Tracked content reads must match the bytes in the snapshot. Traced reads
-match the process, thread and operation and require a witness with the same
-descriptor and digest. Nested reads use the witnessed derived ancestor.
-The audit only accepts a bounded file read's hash after the preload observes
-all bytes through end of file. A missing read fails `UNRECORDED_READ`; an
-empty inventory or trace is UNKNOWN.
+snapshot evidence, a matching manifest witness, or an explicit allowance
+(`{path, op?, reason}`). An fs operation that the audit does not know as a
+read or a write counts as a read; `copyFile`, `cp` and `link` read their
+source. Git reads the tree where the preload cannot see it, so each Git
+child process that starts under the root needs an allowance
+`{git: [arguments], reason}` for its exact arguments after `git` and
+`-C <dir>`. Tracked content reads must match the bytes in the snapshot.
+Traced reads match the process, thread and operation (`readText`, `kind`,
+`list`, or a `realpath` that is a detection operation's containment probe)
+and require a witness with the same descriptor and digest. Nested reads use
+the witnessed derived ancestor. The audit only accepts a bounded file read's
+hash after the preload observes all bytes through end of file. A witnessed
+bounded `readText` that answers no bytes may open and stat a file that the
+same open's fstat shows is not a regular file or is larger than `maxBytes`.
+A stat that the product tags `standalone-config-stamp` is allowed only if it
+found nothing or if a witness covers that path's bytes. `.codegraph` and each
+`--exclude` subtree are outside the audit.
+
+A missing read fails `UNRECORDED_READ` (exit 1), and the failure lists every
+unrecorded read. These are UNKNOWN (exit 2): an empty inventory or trace, an
+inventory record with no operation, a read through a descriptor with no
+recorded path, an inventory whose reads under the root are all allowances,
+and an input or option that the CLI cannot read.
 
 ### Standalone parity: `standalone-parity.mjs` and `project-query-json.mjs`
 

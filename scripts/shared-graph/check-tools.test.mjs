@@ -35,11 +35,16 @@ const lines = (file) => existsSync(file)
   ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
 
 test('CheckFailure accepts only the planned codes and detail keys', () => {
-  assert.deepEqual([...CHECK_CODES].sort(), [
-    'ALLOCATION_BUDGET', 'BYTE_MISMATCH', 'CONFIG_ACCESS', 'FALSE_REFUSAL', 'FORK_PATCH_MISSING', 'MISSING_DEFINITION',
-    'MISSING_REFUSAL', 'NOT_INDEXED', 'PARSED_FILES', 'PHYSICAL_ID_MISMATCH', 'READ_BUDGET', 'ROW_MISMATCH', 'STALE_READ',
-    'STANDALONE_DIFF', 'SYNC_ABORTED', 'SYNC_BUDGET', 'UNRECORDED_READ', 'WRITE_BUDGET', 'WRONG_DATABASE',
-  ]);
+  // Each planned code is raised by a harness source, and each code a source
+  // raises by name is planned: read from the sources, not copied from the list.
+  const sources = [...readdirSync(here).filter((name) => /\.(?:mjs|cjs)$/.test(name) && !/\.test\./.test(name) &&
+    name !== 'check-failure.mjs').map((name) => join(here, name)), join(here, '..', 'test-shared-graph.mjs')]
+    .map((file) => readFileSync(file, 'utf8')).join('\n');
+  assert.deepEqual(CHECK_CODES.filter((code) => !sources.includes(`'${code}'`)), [], 'planned codes that no harness source raises');
+  const raised = [...sources.matchAll(/(?:new CheckFailure|failWith|\.fail)\(\s*'([A-Z][A-Z_]+)'|defineCheck\(\s*'[^']+',\s*'([A-Z][A-Z_]+)'/g)]
+    .map(([, first, second]) => first ?? second);
+  assert(raised.length > 10, `read only ${raised.length} raised codes`);
+  assert.deepEqual([...new Set(raised)].filter((code) => !CHECK_CODES.includes(code)), [], 'raised codes that are not planned');
   const failure = new CheckFailure('ROW_MISMATCH', { table: 'nodes' }, 'rows differ');
   assert(failure instanceof Error && failure instanceof CheckFailure);
   assert.equal(failure.code, 'ROW_MISMATCH');
@@ -646,8 +651,11 @@ test('the read audit rejects a real same-path prefix of a changed tracked file',
   const prefix = incomplete.find(({ op }) => op === 'readSync');
   assert.equal(prefix?.chunkSha256, sha256);
   assert(!incomplete.some(({ kind }) => kind === 'content'));
+  // The prefix read itself must be unrecorded, not only the open before it.
+  const prefixRead = ({ op, path }) => op === 'readSync' && path === 'seed.txt';
   assert.throws(() => check(incomplete), (error) =>
-    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'seed.txt');
+    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'seed.txt' && error.unrecorded?.some(prefixRead) === true,
+  'the readSync prefix of the changed file is not among the unrecorded reads');
 
   writeFileSync(file, 'seed');
   const complete = audit();
@@ -664,7 +672,8 @@ test('the read audit rejects a real same-path prefix of a changed tracked file',
   assert.notEqual(before.mtimeMs, after.mtimeMs);
   assert(!changed.some(({ kind }) => kind === 'content'));
   assert.throws(() => check(changed), (error) =>
-    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'seed.txt');
+    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'seed.txt' && error.unrecorded?.some(prefixRead) === true,
+  'the readSync prefix read across a time change is not among the unrecorded reads');
 });
 
 function auditFixture() {
@@ -711,6 +720,15 @@ test('the read audit fails a seeded unwitnessed read and a deleted derived witne
   const changed = auditFixture();
   changed.inventory[0].sha256 = 'zz';
   assert.throws(() => auditReads(changed), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
+  // A witnessed trace of the same edited bytes does not excuse a tracked file
+  // whose bytes differ from the snapshot.
+  const witnessedEdit = auditFixture();
+  witnessedEdit.inventory[0].sha256 = 'zz';
+  const edit = { op: 'readText', path: 'src/a.ts', profile: 'resolver' };
+  witnessedEdit.trace.push({ ...edit, pid: 1, thread: 0, seq: 7, digest: 'edited', bytesDigest: 'zz', parent: null, recorded: true });
+  witnessedEdit.manifest.push({ op: edit, digest: 'edited' });
+  assert.throws(() => auditReads(witnessedEdit), (error) => isCheckFailure(error, 'UNRECORDED_READ') &&
+    error.detail.path === 'src/a.ts', 'a witnessed read of bytes that differ from the snapshot passed');
 });
 
 test('the read audit keeps paths beginning with two dots inside the checkout', () => {
@@ -731,9 +749,12 @@ test('the read audit requires an independent observation for a child kind or rea
     fixture.inventory.push({ ...fixture.inventory[3], op, path: '/checkout/members/x' });
     assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'members/x');
   }
+  // The product covers a realpath only as the containment probe of a detection
+  // operation; a nested one is covered through its witnessed derived parent.
   const fixture = auditFixture();
-  fixture.inventory.push({ ...fixture.inventory[3], op: 'realpathSync', path: '/checkout/members/x' });
-  fixture.trace.push({ ...fixture.trace[3], seq: 5, op: 'realpath', path: 'members/x', digest: 'loc', bytesDigest: undefined });
+  fixture.inventory.push({ ...fixture.inventory[3], op: 'realpathSync', path: '/checkout/members/x', inputSeq: 5 });
+  fixture.trace.push({ ...fixture.trace[3], seq: 5, op: 'kind', path: 'members/x', profile: 'detection', digest: 'loc',
+    bytesDigest: undefined });
   assert.equal(auditReads(fixture).categories.nested, 3);
 });
 
@@ -749,30 +770,23 @@ test('a same-digest witness for another derivation or package cannot cover a nes
   assert.equal(auditReads(fixture).result, 'pass');
 });
 
-test('the read audit can witness a prefix only in its exact bounded scope', () => {
+test('the read audit never takes a first-chunk prefix for the bytes of a bounded read, even in its exact scope', () => {
   const fixture = auditFixture();
   const operation = { op: 'readText', path: 'src/a.ts', profile: 'resolver', maxBytes: 4 };
   const trace = { ...operation, pid: 1, thread: 0, seq: 9, digest: 'bounded', bytesDigest: 'aa', recorded: true };
   fixture.trace.push(trace);
   fixture.manifest.push({ op: operation, digest: trace.digest });
   const open = { ...fixture.inventory[0], op: 'openSync', fileId: 1, fd: 12, sha256: undefined, inputSeq: 9 };
-  const stat = { ...open, op: 'fstatSync' };
+  const stat = { ...open, op: 'fstatSync', stat: { dev: 1, ino: 2, size: 4, mtimeMs: 3, ctimeMs: 3 } };
   const read = { ...open, op: 'readSync', readIndex: 1, position: 0, bytesRead: 4, chunkSha256: 'aa' };
   fixture.inventory.splice(0, 1, open, stat, read);
-  assert.deepEqual(auditReads(fixture).categories, { tracked: 1, traced: 4, nested: 2, allowed: 0 });
-  const reject = () => assert.throws(() => auditReads(fixture), (error) =>
-    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
-
-  for (const wrongScope of [undefined, 8]) {
-    read.inputSeq = wrongScope;
-    reject();
-  }
-  read.inputSeq = 9;
-  for (const maxBytes of [undefined, 3]) {
-    trace.maxBytes = maxBytes;
-    operation.maxBytes = maxBytes;
-    reject();
-  }
+  // No end-of-file receipt: the preload never saw the bytes after the prefix (README).
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts',
+    'a witnessed first-chunk prefix without an end-of-file receipt passed');
+  // The same open read through end of file is tracked.
+  const eof = { ...read, readIndex: 2, position: 4, bytesRead: 0, chunkSha256: undefined };
+  fixture.inventory.push(eof, { ...eof, kind: 'content', throughReadIndex: 2, sha256: 'aa' });
+  assert.deepEqual(auditReads(fixture).categories, { tracked: 5, traced: 1, nested: 2, allowed: 0 });
 });
 
 test('the read audit ties bounded bytes to the same open and through the recorded EOF', () => {
@@ -830,15 +844,26 @@ test('a replay trace must still match the sealed answer', () => {
   assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'package.json');
 });
 
-test('only the stamped metadata probe is outside the resolver witness population', () => {
+test('a stamped metadata probe is outside the resolver witness population only for an absence or witnessed bytes', () => {
   const fixture = auditFixture();
-  const probe = { kind: 'call', pid: 1, thread: 0, path: '/checkout/tsconfig.json', op: 'statSync', inputSeq: 'standalone-config-stamp' };
+  // The preload records `found: false` for a stat that finds no entry.
+  const probe = { kind: 'call', pid: 1, thread: 0, path: '/checkout/tsconfig.json', op: 'statSync', inputSeq: 'standalone-config-stamp',
+    found: false };
   fixture.inventory.push(probe);
   assert.equal(auditReads(fixture).categories.allowed, 1);
-  for (const misplaced of [{ ...probe, inputSeq: undefined }, { ...probe, op: 'realpathSync' }]) {
+  for (const misplaced of [{ ...probe, inputSeq: undefined }, { ...probe, op: 'realpathSync' }, { ...probe, found: undefined },
+    { ...probe, threw: true }, { ...probe, path: '/checkout/secrets/.env', found: undefined }]) {
     fixture.inventory[fixture.inventory.length - 1] = misplaced;
-    assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'tsconfig.json');
+    const path = misplaced.path.slice('/checkout/'.length);
+    assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === path,
+      `a stamped probe passed: ${JSON.stringify(misplaced)}`);
   }
+  // A stamp on a path whose bytes a witness covers (package.json's traced
+  // read) is allowed, whether it comes before or after that read.
+  fixture.inventory[fixture.inventory.length - 1] = { ...probe, path: '/checkout/package.json', found: undefined };
+  assert.equal(auditReads(fixture).categories.allowed, 1);
+  fixture.inventory.unshift(fixture.inventory.pop());
+  assert.equal(auditReads(fixture).categories.allowed, 1);
 });
 
 test('a tracked path still requires its observed canonical target', () => {
@@ -893,4 +918,290 @@ test('the read audit keeps reads under the canonical path of a root named throug
         isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === '.env.seed', `root ${root}, read ${seeded}`);
     }
   }
+});
+
+// R5 audit-reads review findings (INFRA-6812). Each case plants the fault the
+// finding names and requires the audit to report it.
+const auditCli = join(here, 'audit-reads.mjs');
+const sha256Of = (text) => createHash('sha256').update(text).digest('hex');
+// A checkout with one tracked file, so a pass has tracked evidence in its population.
+function auditRoot(dir) {
+  const root = join(dir, 'root');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'tracked.txt'), 'tracked');
+  return { root, snapshot: { files: { 'tracked.txt': sha256Of('tracked') } } };
+}
+// Runs a program under the preload in inventory mode and returns its records.
+function preloadInventory(dir, program, args = []) {
+  const inventory = join(dir, 'inventory');
+  mkdirSync(inventory, { recursive: true });
+  const result = spawnSync(process.execPath, ['--require', faults, '-e', program, ...args], {
+    env: { ...process.env, CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'inventory', dir: inventory }) }, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const records = readdirSync(inventory).filter((name) => /^faults\.\d+\.jsonl$/.test(name)).flatMap((name) => lines(join(inventory, name)));
+  return { pid: result.pid, records };
+}
+function unrecordedOf(audit) {
+  try {
+    audit();
+  } catch (error) {
+    if (isCheckFailure(error, 'UNRECORDED_READ')) return error;
+    throw error;
+  }
+  assert.fail('the audit passed');
+}
+const listed = (error) => (error.unrecorded ?? []).map(({ op, path }) => `${op} ${path}`);
+
+test('the preload records an absent stat, a non-regular descriptor and the directory a Git call starts in', () => {
+  const dir = cell();
+  const { root } = auditRoot(dir);
+  mkdirSync(join(root, 'folder'));
+  const { records } = preloadInventory(dir, `
+    const fs = require('node:fs');
+    const [root] = process.argv.slice(1);
+    fs.statSync(root + '/absent.json', { throwIfNoEntry: false });
+    fs.statSync(root + '/tracked.txt');
+    const fd = fs.openSync(root + '/folder', 'r');
+    fs.fstatSync(fd);
+    fs.closeSync(fd);
+    require('node:child_process').execFileSync('git', ['--version'], { cwd: root });
+  `, [root]);
+  const at = (op, name) => records.find((record) => record.op === op && record.path === join(root, name));
+  assert.equal(at('statSync', 'absent.json')?.found, false);
+  assert(at('statSync', 'tracked.txt') && at('statSync', 'tracked.txt').found === undefined);
+  assert.deepEqual(at('fstatSync', 'folder')?.stat, { regular: false });
+  assert.equal(records.find((record) => record.op === 'child_process.execFileSync')?.cwd, root);
+});
+
+test('an fs operation the audit does not classify is an unrecorded read, not a write', () => {
+  const fixture = auditFixture();
+  fixture.inventory.push({ kind: 'call', pid: 1, thread: 0, op: 'readEverythingSync', path: '/checkout/.env.seed', threw: false });
+  assert.equal(unrecordedOf(() => auditReads(fixture)).detail.path, '.env.seed');
+});
+
+test('copyFile, cp and openAsBlob of a path under the root are content reads', () => {
+  const dir = cell();
+  const { root, snapshot } = auditRoot(dir);
+  const out = join(dir, 'out');
+  mkdirSync(join(root, 'dir'));
+  mkdirSync(out);
+  for (const [name, text] of [['secret.txt', 'secret'], ['dir/inner.txt', 'inner'], ['blob.txt', 'blob']]) {
+    writeFileSync(join(root, name), text);
+  }
+  const { records } = preloadInventory(dir, `
+    const fs = require('node:fs');
+    const [root, out] = process.argv.slice(1);
+    fs.readFileSync(root + '/tracked.txt');
+    fs.copyFileSync(root + '/secret.txt', out + '/copy.txt');
+    fs.readFileSync(out + '/copy.txt');
+    fs.cpSync(root + '/dir', out + '/dir', { recursive: true });
+    fs.readFileSync(out + '/dir/inner.txt');
+    fs.openAsBlob(root + '/blob.txt').then((blob) => blob.text());
+  `, [root, out]);
+  const error = unrecordedOf(() => auditReads({ root, snapshot, inventory: records, trace: [], manifest: [], subjectWithoutTrace: true }));
+  assert.deepEqual(listed(error).sort(), ['copyFileSync secret.txt', 'cpSync dir', 'openAsBlob blob.txt']);
+});
+
+test('each fs function the preload records is exactly one of a read or a write for the audit', async () => {
+  const { READ_OPS, WRITE_OPS, baseOp } = await import('./audit-reads.mjs');
+  assert(READ_OPS instanceof Map && WRITE_OPS instanceof Set && typeof baseOp === 'function',
+    'audit-reads.mjs exports no READ_OPS, WRITE_OPS and baseOp');
+  const fs = (await import('node:fs')).default;
+  // faults.cjs wraps every lower-case function of fs and fs.promises, realpath's
+  // native twin, and stat, read and close of a FileHandle.
+  const names = [
+    ...Object.keys(fs).filter((name) => typeof fs[name] === 'function' && !/^[A-Z_]/.test(name)),
+    ...Object.keys(fs.promises).filter((name) => typeof fs.promises[name] === 'function').map((name) => `promises.${name}`),
+    'realpathSync.native', 'FileHandle.stat', 'FileHandle.read', 'FileHandle.close',
+  ];
+  assert(names.length > 80, `read only ${names.length} fs function names`);
+  assert.deepEqual(names.filter((name) => READ_OPS.has(baseOp(name)) === WRITE_OPS.has(baseOp(name))), []);
+});
+
+test('an inventory whose only reads under the root are allowed or stamped absences is UNKNOWN, not a pass', () => {
+  const allowedOnly = auditFixture();
+  allowedOnly.inventory = [
+    { kind: 'call', pid: 1, thread: 0, op: 'realpathSync', path: '/checkout', threw: false },
+    { kind: 'call', pid: 1, thread: 0, op: 'readFileSync', path: '/outside/lib.js', threw: false },
+  ];
+  allowedOnly.allow = [{ path: '.', op: 'realpath', reason: 'Validate the canonical checkout root' }];
+  const report = auditReads(allowedOnly);
+  assert.equal(report.result, 'unknown', JSON.stringify(report));
+  assert.equal(report.categories.allowed, 1);
+  const stampOnly = auditFixture();
+  stampOnly.inventory = [{ kind: 'call', pid: 1, thread: 0, op: 'statSync', path: '/checkout/tsconfig.json',
+    inputSeq: 'standalone-config-stamp', found: false, threw: false }];
+  assert.equal(auditReads(stampOnly).result, 'unknown');
+});
+
+test('a Git child process that starts under the root needs an allow entry for its exact arguments', () => {
+  const dir = cell();
+  const { root, snapshot } = auditRoot(dir);
+  assert.equal(spawnSync('git', ['init', '-q', root]).status, 0);
+  writeFileSync(join(root, 'untracked.txt'), 'untracked');
+  const { records } = preloadInventory(dir, `
+    const { execFileSync } = require('node:child_process');
+    const [root, outside] = process.argv.slice(1);
+    require('node:fs').readFileSync(root + '/tracked.txt');
+    execFileSync('git', ['-C', root, 'ls-files', '--others']);
+    execFileSync('git', ['ls-files', '-z'], { cwd: root });
+    execFileSync('git', ['-C', outside, '--version']);
+  `, [root, dir]);
+  const audit = (allow) => auditReads({ root, snapshot, inventory: records, trace: [], manifest: [], subjectWithoutTrace: true, allow });
+  const error = unrecordedOf(() => audit([]));
+  assert.equal(error.detail.subject, 'child_process.execFileSync');
+  assert.deepEqual(listed(error), ['child_process.execFileSync .', 'child_process.execFileSync .']);
+  const allow = [{ git: ['ls-files', '--others'], reason: 'planted: list untracked names' },
+    { git: ['ls-files', '-z'], reason: 'planted: list tracked names' }];
+  const report = audit(allow);
+  assert.equal(report.result, 'pass', JSON.stringify(report));
+  assert.equal(report.categories.allowed, 2);
+  assert(report.ignored.outside >= 1, JSON.stringify(report.ignored));
+  assert.deepEqual(listed(unrecordedOf(() => audit([allow[0], { git: ['ls-files'], reason: 'planted: other arguments' }]))),
+    ['child_process.execFileSync .']);
+});
+
+test('a witnessed bounded read that stops at the size or at a non-regular file may open and stat without reading', () => {
+  const dir = cell();
+  const { root, snapshot } = auditRoot(dir);
+  writeFileSync(join(root, 'big.txt'), '0123456789');
+  mkdirSync(join(root, 'folder'));
+  const reads = [[9, 'big.txt'], [10, 'folder']];
+  const { pid, records } = preloadInventory(dir, `
+    const fs = require('node:fs');
+    const scope = globalThis[Symbol.for('codegraph.harness.input-operation')];
+    const [root, reads] = [process.argv[1], JSON.parse(process.argv[2])];
+    fs.readFileSync(root + '/tracked.txt');
+    for (const [seq, name] of reads) scope(seq, () => {
+      const fd = fs.openSync(root + '/' + name, 'r');
+      try { fs.fstatSync(fd); } finally { fs.closeSync(fd); }
+    });
+  `, [root, JSON.stringify(reads)]);
+  const input = (maxBytes, bytesDigest) => {
+    const operations = reads.map(([seq, path]) => ({ seq, operation: { op: 'readText', path, profile: 'resolver', maxBytes } }));
+    return { root, snapshot, inventory: records,
+      trace: operations.map(({ seq, operation }) => ({ ...operation, pid, thread: 0, seq, digest: `none-${seq}`, bytesDigest,
+        parent: null, recorded: true })),
+      manifest: operations.map(({ seq, operation }) => ({ op: operation, digest: `none-${seq}` })) };
+  };
+  const report = auditReads(input(4));
+  assert.equal(report.result, 'pass', JSON.stringify(report));
+  assert.equal(report.categories.traced, 4);
+  // A file within the bound is read in full, so an open with no bytes is
+  // unrecorded; so is an answer that claims bytes the preload never saw.
+  assert.deepEqual(listed(unrecordedOf(() => auditReads(input(16)))), ['openSync big.txt', 'fstatSync big.txt']);
+  assert.equal(unrecordedOf(() => auditReads(input(4, 'claimed'))).detail.path, 'big.txt');
+});
+
+test('a tracked kind probe that threw is not tracked evidence', () => {
+  for (const probe of [{ op: 'statSync', path: '/checkout/src/a.ts' }, { op: 'accessSync', path: '/checkout/src' }]) {
+    const fixture = auditFixture();
+    fixture.inventory.push({ kind: 'call', pid: 1, thread: 0, ...probe, threw: true, errorCode: 'EACCES' });
+    assert.equal(unrecordedOf(() => auditReads(fixture)).detail.path, probe.path.slice('/checkout/'.length));
+    // A witnessed kind answer covers the same failed probe.
+    const operation = { op: 'kind', path: probe.path.slice('/checkout/'.length), profile: 'resolver' };
+    fixture.trace.push({ ...operation, pid: 1, thread: 0, seq: 8, digest: 'k', parent: null, recorded: true });
+    fixture.manifest.push({ op: operation, digest: 'k' });
+    assert.equal(auditReads(fixture).result, 'pass');
+  }
+});
+
+test('only operations the product traces (readText, kind, list, derived) witness a read', () => {
+  const audit = (op, read) => {
+    const fixture = auditFixture();
+    const content = read === 'readFileSync';
+    const operation = { op, path: 'untracked.txt', profile: 'resolver' };
+    fixture.manifest.push({ op: operation, digest: 'w' });
+    fixture.trace.push({ ...operation, pid: 1, thread: 0, seq: 20, digest: 'w', parent: null, recorded: true,
+      bytesDigest: content ? 'u' : undefined });
+    fixture.inventory.push({ kind: 'call', pid: 1, thread: 0, op: read, path: '/checkout/untracked.txt', threw: false,
+      ...(content ? { sha256: 'u' } : {}) });
+    return () => auditReads(fixture);
+  };
+  for (const [op, read] of [['readText', 'readFileSync'], ['kind', 'statSync'], ['list', 'readdirSync']]) {
+    assert.equal(audit(op, read)().result, 'pass', `${op} did not witness ${read}`);
+  }
+  for (const [op, read] of [['readBytes', 'readFileSync'], ['read', 'readFileSync'], ['stat', 'statSync'], ['exists', 'existsSync'],
+    ['readdir', 'readdirSync'], ['realpath', 'realpathSync']]) {
+    assert.equal(unrecordedOf(audit(op, read)).detail.path, 'untracked.txt', `${op} witnessed ${read}`);
+  }
+});
+
+test('an inventory record with no operation makes the audit UNKNOWN, not a crash', () => {
+  for (const kind of ['call', 'content']) {
+    const fixture = auditFixture();
+    fixture.inventory.push({ kind, pid: 1, thread: 0, path: '/checkout/src/a.ts', fileId: 3, threw: false });
+    const report = auditReads(fixture);
+    assert.equal(report.result, 'unknown', JSON.stringify(report));
+    assert.equal(report.malformed, 1);
+  }
+});
+
+// The CLI, on files in a cell.
+function auditCliFiles(dir, records) {
+  const { root, snapshot } = auditRoot(dir);
+  const files = { snapshot: join(dir, 'snapshot.json'), manifest: join(dir, 'manifest.json'), inventory: join(dir, 'inventory.jsonl') };
+  writeFileSync(files.snapshot, JSON.stringify(snapshot));
+  writeFileSync(files.manifest, '[]');
+  const tracked = { kind: 'call', pid: 1, thread: 0, op: 'readFileSync', path: join(root, 'tracked.txt'), threw: false,
+    sha256: snapshot.files['tracked.txt'] };
+  writeFileSync(files.inventory, [tracked, ...records(root)].map((record) => JSON.stringify(record)).join('\n') + '\n');
+  const run = (...args) => spawnSync(process.execPath, [auditCli, '--root', root, '--snapshot', files.snapshot,
+    '--inventory', files.inventory, '--manifest', files.manifest, '--subject-without-trace', ...args], { encoding: 'utf8' });
+  return { root, files, run };
+}
+
+test('the audit CLI reports an input it cannot read as UNKNOWN (exit 2), not as UNRECORDED_READ (exit 1)', () => {
+  const dir = cell();
+  const { files, run } = auditCliFiles(dir, () => []);
+  const good = run();
+  assert.equal(good.status, 0, good.stdout + good.stderr);
+  const truncate = () => writeFileSync(files.inventory, `${readFileSync(files.inventory, 'utf8')}{"kind":"call","pid":1,"op":"readF`);
+  // A missing inventory file, then a last line cut short as by a killed writer.
+  for (const [label, result] of [['missing', () => run('--inventory', join(dir, 'missing.jsonl'))],
+    ['truncated', () => { truncate(); return run(); }]]) {
+    const ran = result();
+    assert.equal(ran.status, 2, `${label}: ${ran.stdout}${ran.stderr}`);
+    assert.equal(JSON.parse(ran.stdout).result, 'unknown', label);
+  }
+});
+
+test('the audit CLI excludes the paths --exclude names, as input-controls.mjs does', () => {
+  const { run } = auditCliFiles(cell(), (root) => [
+    { kind: 'call', pid: 1, thread: 0, op: 'readFileSync', path: join(root, '.codegraph-build-1', 'codegraph.db'), threw: false },
+  ]);
+  const unexcluded = run();
+  assert.equal(unexcluded.status, 1, unexcluded.stdout + unexcluded.stderr);
+  const excluded = run('--exclude', '.codegraph-build-1');
+  assert.equal(excluded.status, 0, excluded.stdout + excluded.stderr);
+  assert.equal(JSON.parse(excluded.stdout).ignored.excluded, 1);
+});
+
+test('the audit CLI takes --write-snapshot=<checkout> and refuses a flag it does not know', () => {
+  const dir = cell();
+  const { root, files, run } = auditCliFiles(dir, () => []);
+  assert.equal(spawnSync('git', ['init', '-q', root]).status, 0);
+  assert.equal(spawnSync('git', ['-C', root, 'add', 'tracked.txt']).status, 0);
+  const out = join(dir, 'written.json');
+  const written = spawnSync(process.execPath, [auditCli, `--write-snapshot=${root}`, out], { encoding: 'utf8' });
+  assert.equal(written.status, 0, written.stdout + written.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(out, 'utf8')).files, JSON.parse(readFileSync(files.snapshot, 'utf8')).files);
+  const allow = join(dir, 'allow.json');
+  writeFileSync(allow, '[]');
+  const misspelt = run('--alow', allow);
+  assert.equal(misspelt.status, 2, misspelt.stdout + misspelt.stderr);
+  assert.equal(JSON.parse(misspelt.stdout).result, 'unknown');
+  assert((misspelt.stdout + misspelt.stderr).includes('--alow'), misspelt.stdout + misspelt.stderr);
+});
+
+test('a read through a descriptor with no recorded path makes the audit UNKNOWN, not a pass', () => {
+  const fixture = auditFixture();
+  fixture.inventory.push({ kind: 'call', pid: 1, thread: 0, op: 'fstatSync', fd: 7, threw: false });
+  const report = auditReads(fixture);
+  assert.equal(report.result, 'unknown', JSON.stringify(report));
+  assert.equal(report.ignored.fd, 1);
+  // A write through a descriptor observes nothing and stays out of the population.
+  fixture.inventory[fixture.inventory.length - 1] = { kind: 'call', pid: 1, thread: 0, op: 'closeSync', fd: 7, threw: false };
+  assert.equal(auditReads(fixture).result, 'pass');
 });

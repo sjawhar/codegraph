@@ -288,6 +288,8 @@ function installPlan(plan) {
 
   function statDigest(file, call, stats, readOp, bracketed = true) {
     if (!stats?.isFile()) {
+      // The read audit accepts a bounded read that stops at a non-regular file.
+      if (typeof stats?.isFile === 'function') call.stat = { regular: false };
       forgetReadPosition(file);
       return undefined;
     }
@@ -345,6 +347,9 @@ function installPlan(plan) {
       if (typeof value === 'string') call.resolvedPath = value;
       else if (Buffer.isBuffer(value) && isUtf8(value)) call.resolvedPath = value.toString('utf8');
     }
+    // A stat with `throwIfNoEntry: false` that finds nothing returns undefined;
+    // the read audit reads `found: false` as that absence.
+    if (!threw && value === undefined && /^l?statSync$/.test(call.op)) call.found = false;
     // A decoded UTF-8 string can stand for the input bytes only if decoding
     // did not replace anything. Buffer results already hold the input bytes.
     const sha256 = !threw && readFileOp.test(entry.call.op) &&
@@ -532,13 +537,20 @@ function installPlan(plan) {
     if (!isGit(args[0])) return null;
     return [args[0], ...(Array.isArray(args[1]) ? args[1] : [])];
   };
+  // The directory Git starts in, before its own `-C`: the read audit places
+  // the call inside or outside the checkout root from it.
+  const gitCwd = (name, args) => {
+    const options = name === 'execSync' || name === 'exec' || !Array.isArray(args[1]) ? args[1] : args[2];
+    const cwd = options && typeof options === 'object' ? options.cwd : undefined;
+    return cwd === undefined || cwd === null ? process.cwd() : asPath(cwd);
+  };
   for (const name of ['execFileSync', 'spawnSync', 'execSync', 'execFile', 'spawn', 'exec']) {
     const fn = childProcess[name];
     const op = `child_process.${name}`;
     childProcess[name] = Object.assign(function (...args) {
       const argv = gitArgv(name, args);
       if (!argv) return fn.apply(this, args);
-      const entry = enter(op, { argv });
+      const entry = enter(op, { argv, cwd: gitCwd(name, args) });
       if (entry?.inject) {
         finish(entry, true);
         const error = Object.assign(faultError(`spawnSync ${argv[0]}`, argv[0]), { spawnargs: argv.slice(1) });

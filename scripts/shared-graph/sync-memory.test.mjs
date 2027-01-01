@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { isCheckFailure } from './check-failure.mjs';
+import { isCheckFailure, readHarnessStops } from './check-failure.mjs';
 import { run } from './command.mjs';
 import { runPerformance } from './performance.mjs';
 import { processIoMeter } from './write-meter.mjs';
@@ -93,8 +93,8 @@ function runPart(t, part, fake, dist) {
   const [runScratch] = readdirSync(scratch).filter(name => name.startsWith('codegraph-shared-'));
   assert(runScratch, `the harness made no scratch directory:\n${result.stderr}`);
   const ledger = JSON.parse(readFileSync(join(scratch, runScratch, `${part}-stages.json`), 'utf8'));
-  const failure = /^Harness check failure: (.*)$/m.exec(result.stderr)?.[1];
-  return { ...result, stages: ledger.stages, failure: failure && JSON.parse(failure) };
+  const [failure] = readHarnessStops(result.stderr).slice(-1);
+  return { ...result, stages: ledger.stages, failure };
 }
 
 const stageNamed = (stages, name) => stages.find(stage => stage.name === name);

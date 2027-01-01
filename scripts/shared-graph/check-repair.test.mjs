@@ -6,7 +6,7 @@
 //   node --test scripts/shared-graph/check-repair.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -124,10 +124,11 @@ process.exit(64);
 }
 
 // The driver prints one pretty JSON object per case.
-function driverRun(cls, cli, { caseName, env } = {}) {
+function driverRun(cls, cli, { caseName, env, source } = {}) {
   const scratch = join(cell(), 'scratch');
   const run = spawnSync(process.execPath, [driver, '--class', cls, '--cli', cli, '--scratch', scratch,
-    ...(caseName ? ['--case', caseName] : [])], { encoding: 'utf8', timeout: 300_000, env: { ...process.env, ...env } });
+    ...(caseName ? ['--case', caseName] : []), ...(source ? ['--source', source] : [])],
+  { encoding: 'utf8', timeout: 300_000, env: { ...process.env, ...env } });
   assert.equal(run.error, undefined);
   const results = run.stdout.split(/\n(?=\{)/).filter((chunk) => chunk.trim()).map((chunk) => JSON.parse(chunk));
   return { status: run.status, results, stderr: run.stderr, byCase: Object.fromEntries(results.map((entry) => [entry.case, entry])) };
@@ -153,6 +154,14 @@ test('each class default runs every case runCase handles, except a census', asyn
   assert(groups.length > 0, 'read no case label from runCase');
   for (const { labels } of groups) for (const label of labels) assert(label[0] in DEFAULT_CASES, `${label} names no class`);
   assert.deepEqual(uncoveredDefaults(), []);
+});
+
+test('the class A default runs every case of the input-controls table', async () => {
+  const { DEFAULT_CASES } = await import('./check-repair.mjs');
+  const inputControls = await import('./input-controls.mjs');
+  const names = inputControls.INPUT_CONTROL_CASES;
+  assert(Array.isArray(names) && names.length > 0, 'input-controls.mjs exports no case table (INPUT_CONTROL_CASES)');
+  assert.deepEqual(names.filter((name) => !DEFAULT_CASES.A.includes(name)), []);
 });
 
 test('the default self-check names a planted case, follows an alias and excepts a census', async () => {
@@ -231,4 +240,38 @@ test('a shared sync that dies with V8 heap exhaustion is FAIL SYNC_ABORTED, not 
   assert.equal(result.code, 'SYNC_ABORTED');
   assert.deepEqual(result.detail, { subject: 'sync in arm shared at shared-sync' });
   assert.equal(run.status, 1);
+});
+
+// test-shared-graph.mjs ends a failed run with reportHarnessStop, which names
+// the failed check on stderr. A stand-in harness stops through the same
+// writer; D and E must report the check it named, and a stop that names no
+// check stays UNKNOWN.
+const checkFailureModule = new URL('./check-failure.mjs', import.meta.url).href;
+function stoppingHarness(stop) {
+  const source = cell();
+  mkdirSync(join(source, 'scripts'));
+  writeFileSync(join(source, 'scripts', 'test-shared-graph.mjs'), [
+    `import { CheckFailure, reportHarnessStop } from ${JSON.stringify(checkFailureModule)};`,
+    `const stop = ${JSON.stringify(stop)};`,
+    "process.exitCode = reportHarnessStop(stop ? new CheckFailure(stop.code, stop.detail, 'planted stop', { check: stop.check })",
+    "  : new Error('planted crash'));",
+    '',
+  ].join('\n'));
+  return source;
+}
+
+test('D and E report the check a harness names on stderr, and an unnamed stop stays UNKNOWN', () => {
+  const stop = { code: 'ROW_MISMATCH', check: 'rows.payload', detail: { subject: 'planted' } };
+  for (const [cls, caseName] of [['D', 'harness-codes'], ['E', 'physical-ids']]) {
+    const named = driverRun(cls, stubCli(), { source: stoppingHarness(stop) });
+    const result = named.byCase[caseName];
+    assert.equal(result?.result, 'fail', `${cls}: ${JSON.stringify(result)}`);
+    assert.equal(result.code, stop.code);
+    assert.deepEqual(result.detail, { subject: stop.check });
+    assert.deepEqual(result.evidence.named, stop);
+    assert.equal(named.status, 1);
+    const unnamed = driverRun(cls, stubCli(), { source: stoppingHarness(null) });
+    assert.equal(unnamed.byCase[caseName]?.result, 'unknown', `${cls}: ${JSON.stringify(unnamed.byCase[caseName])}`);
+    assert.equal(unnamed.status, 2);
+  }
 });

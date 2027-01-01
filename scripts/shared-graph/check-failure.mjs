@@ -84,6 +84,31 @@ export function isCheckFailure(error, code) {
   return branded && (code === undefined || error.code === code);
 }
 
+// How test-shared-graph.mjs ends a run that threw: the stack, then for a
+// CheckFailure one stderr line `Harness check failure: {code, check, detail}`.
+// Returns the exit code (1 a named failure, 2 anything else). A reader of the
+// harness's output (check-repair.mjs, sync-memory.test.mjs) reads that line
+// back with readHarnessStops from the child's stderr, the stream written here.
+const harnessStop = 'Harness check failure: ';
+export function reportHarnessStop(error) {
+  console.error(error?.stack ?? error);
+  if (!isCheckFailure(error)) return 2;
+  console.error(`${harnessStop}${JSON.stringify({ code: error.code, check: error.check, detail: error.detail })}`);
+  return 1;
+}
+
+/**
+ * The named stops in a harness child's stderr, in order; a line whose JSON or
+ * code is not a CheckFailure's is left out.
+ * @param {string} stderr
+ * @returns {{ code: CheckCode, check: string | null, detail: CheckDetail }[]}
+ */
+export function readHarnessStops(stderr) {
+  return stderr.split('\n').filter((line) => line.startsWith(harnessStop)).map((line) => {
+    try { return JSON.parse(line.slice(harnessStop.length)); } catch { return undefined; }
+  }).filter((entry) => codes.has(entry?.code));
+}
+
 const registry = new Map();
 
 /**

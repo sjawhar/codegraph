@@ -15,7 +15,8 @@ import {
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { CHECK_CODES, CheckFailure, isCheckFailure } from './check-failure.mjs';
+import { CHECK_CODES, CheckFailure, isCheckFailure, readHarnessStops } from './check-failure.mjs';
+import { INPUT_CONTROL_CASES } from './input-controls.mjs';
 import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
 import { finishedFixture } from './sync-memory.mjs';
 
@@ -298,6 +299,7 @@ function harnessRun(options, name, args, { scramble, accept }) {
   writeFileSync(join(cell, 'harness.stdout'), run.stdout ?? Buffer.alloc(0));
   writeFileSync(join(cell, 'harness.stderr'), run.stderr ?? Buffer.alloc(0));
   const stdout = (run.stdout ?? Buffer.alloc(0)).toString('utf8');
+  const stderr = (run.stderr ?? Buffer.alloc(0)).toString('utf8');
   const scrambled = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
   const evidence = { harness, cell, status: run.status, signal: run.signal, stdout: join(cell, 'harness.stdout'),
     stderr: join(cell, 'harness.stderr'), ...(scramble ? { scrambleLog: log, scrambled: scrambled.length,
@@ -305,12 +307,11 @@ function harnessRun(options, name, args, { scramble, accept }) {
   const fixture = { root: cell, streams: [{ label: 'harness', status: run.status, stdout: evidence.stdout, stderr: evidence.stderr }],
     evidence };
   if (run.status === 1) {
-    // A named stop prints `Harness check failure: {code, check, detail}`. An
-    // old harness has no such line; under the scrambler its stop is a legacy
-    // assert matcher that read the scrambled message (the log names it).
-    const named = [...stdout.matchAll(/^Harness check failure: (.*)$/gm)].map(([, json]) => {
-      try { return JSON.parse(json); } catch { return undefined; }
-    }).filter((entry) => CHECK_CODES.includes(entry?.code)).at(-1);
+    // A named stop is the stderr line reportHarnessStop writes,
+    // `Harness check failure: {code, check, detail}`. An old harness has no
+    // such line; under the scrambler its stop is a legacy assert matcher that
+    // read the scrambled message (the log names it).
+    const named = readHarnessStops(stderr).at(-1);
     const legacy = scrambled.filter(({ via }) => via === 'assert.throws' || via === 'assert.rejects');
     evidence.messagePinned = legacy.map(({ site, code, original }) => ({ site, code, original }));
     if (named) {
@@ -414,9 +415,9 @@ async function runCase(cls, name, options) {
   }
 }
 
+// Class A runs its own case and every case of input-controls.mjs's table.
 export const DEFAULT_CASES = {
-  A: ['cargo-target-empty', 'cargo-member-added', 'cargo-alias-order', 'csharp-list-order', 'vbproj-ignored',
-    'next-app-manifest', 'workspace-exports-order', 'supported-untracked', 'package-location', 'read-audit'],
+  A: ['cargo-target-empty', ...INPUT_CONTROL_CASES],
   B: ['symlink-loop', 'mode-000', 'sync-controls'], C: ['order', 'optin'], D: ['harness-codes'], E: ['physical-ids'],
 };
 
