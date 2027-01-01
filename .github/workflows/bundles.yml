@@ -19,7 +19,7 @@ jobs:
   bundle:
     name: Bundle ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -50,8 +50,10 @@ jobs:
           path: ~/.npm
           key: npm-node24.22.1-${{ hashFiles('package-lock.json') }}
       - run: npm ci
+      # linux-x64 always carries the kernel: the harness self-tests compare the
+      # native parser of this bundle with stock 1.6.7's.
       - name: Build extraction kernel
-        if: inputs.release
+        if: inputs.release || matrix.target == 'linux-x64'
         env:
           RUSTUP_TOOLCHAIN: 1.98.0
           TARGET: ${{ matrix.rust-target }}
@@ -66,7 +68,7 @@ jobs:
           bash scripts/build-bundle.sh "$TARGET"
           tar -xzf "release/codegraph-$TARGET.tar.gz" -C "$RUNNER_TEMP"
           bundle="$RUNNER_TEMP/codegraph-$TARGET"
-          if [[ "$RELEASE" == 'true' ]]; then
+          if [[ "$RELEASE" == 'true' || "$TARGET" == 'linux-x64' ]]; then
             test -s "$bundle/lib/kernel/codegraph-kernel.node"
           fi
           "$bundle/bin/codegraph" --version
@@ -80,6 +82,30 @@ jobs:
           bundle="$RUNNER_TEMP/codegraph-$TARGET"
           npm run test:shared-graph -- --cli "$bundle/bin/codegraph" --scratch "$RUNNER_TEMP"
           CODEGRAPH_SHARED_SEARCH_DIST="$bundle/lib/dist" "$bundle/node" node_modules/vitest/vitest.mjs run --config scripts/shared-graph/vitest.config.mts
+      - name: Install unmodified stock 1.6.7 for the harness self-tests
+        if: matrix.target == 'linux-x64'
+        env:
+          STOCK_URL: https://github.com/colbymchenry/codegraph/releases/download/v1.6.7/codegraph-linux-x64.tar.gz
+          STOCK_SHA256: 55910bef8053997c5ffd0224e87d6543a498f0ad7ac320458fb33df662217a16
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/stock-1.6.7.tar.gz" "$STOCK_URL"
+          printf '%s  %s\n' "$STOCK_SHA256" "$RUNNER_TEMP/stock-1.6.7.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/stock-1.6.7"
+          tar -xzf "$RUNNER_TEMP/stock-1.6.7.tar.gz" -C "$RUNNER_TEMP/stock-1.6.7" --strip-components=1
+          test "$("$RUNNER_TEMP/stock-1.6.7/bin/codegraph" --version)" = 1.6.7
+      # Every scripts/shared-graph/*.test.{mjs,cjs} file, found by name. The step
+      # fails on a failed, skipped or todo test, a file that ran no test, or no file.
+      - name: Run the shared-graph harness self-tests
+        if: matrix.target == 'linux-x64'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          command -v strace || { sudo apt-get update -q && sudo apt-get install -y -q strace; }
+          mkdir "$RUNNER_TEMP/self-test-tmp"
+          TMPDIR="$RUNNER_TEMP/self-test-tmp" npm run test:shared-graph:self -- \
+            --cli "$RUNNER_TEMP/codegraph-$TARGET/bin/codegraph" --stock-cli "$RUNNER_TEMP/stock-1.6.7/bin/codegraph"
       - name: Check extraction kernel parity
         if: inputs.release && matrix.target == 'linux-x64'
         env:

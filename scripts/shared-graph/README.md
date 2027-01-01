@@ -371,9 +371,46 @@ path. Run their self-checks with Node.js 22.12 or newer:
 node --test scripts/shared-graph/check-tools.test.mjs
 ```
 
-Each self-check breaks the subject of its instrument and requires the
-instrument to report it. A tool that has nothing to read reports UNKNOWN, not
-a pass.
+### All self-test files: `self-test.mjs`
+
+`self-test.mjs` runs every `*.test.mjs` and `*.test.cjs` file in this
+directory. It finds them by name, so a new file runs without being listed. It
+gives the files the CLIs they need: `--cli` (the candidate bundle's
+`bin/codegraph`) and `--stock-cli` (unmodified 1.6.7). `write-meter.test.mjs`
+needs strace on `PATH`.
+
+```sh
+npm run test:shared-graph:self -- --cli "$bundle/bin/codegraph" \
+  --stock-cli "$stock/bin/codegraph" [--tracer-archive <c-r3 strace archive>] \
+  [--repair-scratch "$cell" [--source "$code"] [--repair-baseline B="$older/bin/codegraph"]] [--concurrency N]
+```
+
+`node --test` counts a skipped test as a pass and exits 0 when no test ran.
+This runner does not. A failed test, or a file that does not load, is a
+failure (exit 1). A skipped or todo test, a file that runs no test, or no file
+at all is UNKNOWN (exit 2). Exit 0 is a pass. The last line is a JSON summary
+with the counts per file and each reason. Each diagnostic that a test prints is
+repeated before the summary. `self-test.test.mjs` plants each of these faults
+and requires the runner not to pass.
+
+With `--repair-scratch`, the runner then runs `check-repair.mjs` on `--cli`
+for each class in its `DEFAULT_CASES`, with `--source` (default: this
+repository) as the code tree. The baseline is `--stock-cli`, unless
+`--repair-baseline <class>=<CLI>` gives another CLI for that class. Class B's
+`older-reader` control needs an older CLI that has the shared `base build`;
+with stock 1.6.7 it is UNKNOWN (`base build exited 1`). A class that exits 1
+fails the run. A class that exits 2, or that prints no case, makes it UNKNOWN.
+
+In CI, the linux-x64 job of `.github/workflows/bundles.yml` runs the runner
+after the bundle is built, without `--repair-scratch`. That job builds the
+native kernel into its bundle, and gets stock 1.6.7 from the upstream release
+(`v1.6.7`, `codegraph-linux-x64.tar.gz`, SHA-256
+`55910bef8053997c5ffd0224e87d6543a498f0ad7ac320458fb33df662217a16`). The
+class runs are for the final-head check, with `--repair-scratch` and
+`--tracer-archive`: until s1's CLI 1 is in the engine, C `optin` is UNKNOWN,
+so a CI step with them could not pass. In CI, `C_R3_TRACER_ARCHIVE` is not
+set, so `cluster-job.test.cjs` does not install the pinned c-r3 strace archive
+and prints a diagnostic. That part is UNKNOWN in CI.
 
 ### Failure codes: `check-failure.mjs`
 
@@ -439,7 +476,10 @@ The preload stops at load if it has neither a `kind` nor a plan.
 ```
 
 Exit 0 is a pass. Exit 1 is a named-class failure, and the JSON names the
-case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
+case, the fixture and the stream files. Exit 2 is UNKNOWN. `--baseline` is
+stock 1.6.7 for C `order`. For B `sync-controls`, its `older-reader` control
+uses `--baseline` as the older CLI that builds the shared graph, so it needs a
+CLI with `base build`. Cases:
 
 - Class A checks Cargo, project files, workspace export order, supported
   untracked additions and package location, and audits recorded inputs.
@@ -569,4 +609,5 @@ STANDALONE_PARITY_BEFORE="$a/bin/codegraph" STANDALONE_PARITY_AFTER="$b/bin/code
 
 `STANDALONE_PARITY_UPDATED_AT` defaults to `fork`. Without both CLIs, every
 case is skipped and the guard test fails, so the run exits 1. A skip is not
-a pass.
+a pass. `self-test.mjs` sets both variables from `--stock-cli` (before) and
+`--cli` (after).
