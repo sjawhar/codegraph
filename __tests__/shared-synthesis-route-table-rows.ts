@@ -3,7 +3,8 @@
  * PR c4): svelteKitLinkEdges' route table, testRequestEdges' HTTP route list and
  * vueEdges' Nuxt component map. Each pass reads a table built in `#domain` from
  * every row of a kind, and a table row can change an unchanged file's edges. A
- * row builds a base, syncs one edit in a second checkout, and compares the
+ * row builds a base, syncs one edit in a second checkout (after a first edit in
+ * its own sync, when the row names one), and compares the
  * published overlay with a fresh index of the edited tree:
  * - growth: an edit that no unrelated file can be changed by selects none of them;
  * - parity: an edit that changes an unchanged file's edges selects that file, and
@@ -35,6 +36,8 @@ export interface RowScenarioOptions<T> {
   readonly name: string;
   readonly base: Files;
   readonly edit: Files;
+  /** An edit synced before `edit`, in its own sync, so the row's sync runs on a prior overlay; the fresh indexes hold it. */
+  readonly before?: Files;
   /** Read kinds dropped from every read `pass` records, at base build and at sync (the control); none when absent. */
   readonly dropKinds?: readonly string[];
   /** Read from a fresh index of the base and of the edited tree, by database path. */
@@ -42,6 +45,8 @@ export interface RowScenarioOptions<T> {
 }
 
 export interface RowScenario<T> {
+  /** The sync of `before`, when the options name one. */
+  readonly first?: MeasuredSync;
   readonly sync: MeasuredSync;
   /** `equal`, `differs: <first difference>`, or `not compared` (the sync refused). */
   readonly parity: string;
@@ -66,11 +71,17 @@ export async function rowScenario<T>(options: RowScenarioOptions<T>): Promise<Ro
   if (options.dropKinds) dropPassReads(pass, options.dropKinds);
   try {
     const shared = sharedFixture(directory, `github.com/example/${name}`, base);
-    const targetPath = await freshIndex(shared, 'target', edit);
-    const parentPath = await freshIndex(shared, 'parent', {});
+    const before = options.before ?? {};
+    const targetPath = await freshIndex(shared, 'target', { ...before, ...edit });
+    const parentPath = await freshIndex(shared, 'parent', before);
     const guard = { base: options.guard(parentPath), edited: options.guard(targetPath) };
     const { generation } = await baseAndInit(shared);
     const checkout = await secondCheckout(shared, name, generation);
+    let first: MeasuredSync | undefined;
+    if (options.before) {
+      writeFiles(checkout.root, options.before);
+      first = await measuredSync(checkout, generation);
+    }
     writeFiles(checkout.root, edit);
     const sync = await measuredSync(checkout, generation);
     let parity = 'not compared';
@@ -88,7 +99,7 @@ export async function rowScenario<T>(options: RowScenarioOptions<T>): Promise<Ro
         target.close();
       }
     }
-    return { sync, parity, guard };
+    return { first, sync, parity, guard };
   } finally {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
