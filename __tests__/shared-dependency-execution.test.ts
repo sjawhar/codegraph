@@ -16,7 +16,14 @@ import * as initialReferenceOrder from '../src/shared/replay-initial-reference-o
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-const EXPECTED_RED: ExpectedRedTable = {};
+const EXPECTED_RED: ExpectedRedTable = {
+  // A Swift edit leaves the keyed route at the Swift closure-collection synthesis pass, which posts
+  // no scoped reads yet (repair plan D6, c3), before the selection this row checks runs.
+  'detinput: a resolver-only framework that enters the set with no manifest change stays keyed': {
+    pr: 'c3',
+    reason: /^the sync refused: \{"outcome":"EditShapeFallback: EditShapeFallback: unproved-synthesis-passes: closureCollEdges at /,
+  },
+};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -1568,7 +1575,7 @@ test.runIf(process.platform === 'linux').each([
 });
 
 
-// ---- B3RevRI2 review probes (scratch; never merged) ----
+// ---- Resolver inputs: detection, readers gone, first init (review of the resolver-inputs port, B3RevRI2) ----
 const rev2Alias = {
   '.gitignore': '/tsconfig.json\n',
   'entry.ts': 'import { pick } from "@/pick";\nexport function entry() { return pick(); }\n',
@@ -1669,9 +1676,122 @@ test.runIf(process.platform === 'linux')('rev2 init: a first init whose ignored 
   } finally { latest.close(); }
 }, 60_000);
 
-test.runIf(process.platform === 'linux')('rev2 detect control: adding main.py with a FastAPI app is caught by the framework check', async () => {
-  const { checkout, generation } = await fixture(0, false, { 'quiet.py': 'def quiet():\n    return 0\n' }, 'clean');
+// A real framework change (FastAPI arrives with main.py): the sync detects again and must equal a
+// fresh index, on the keyed route or a typed one; under strict mode an edit-shape exit throws.
+// routes.py is unchanged, and FastAPI's extraction gives it a route only once FastAPI is detected.
+test.runIf(process.platform === 'linux')('rev2 detect control: adding main.py with a FastAPI app equals a fresh index', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'quiet.py': 'def quiet():\n    return 0\n',
+    'routes.py': 'from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.get("/items")\ndef items():\n    return []\n',
+  }, 'clean');
   write(checkout.root, 'main.py', 'from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.get("/health")\ndef health():\n    return 1\n');
   const { summary, error } = await rev2Sync('add-fastapi', checkout, generation);
-  expect(error?.message ?? 'ready', summary).toMatch(/changed-post-extract-scope/);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  const latest = openPublished(checkout, generation);
+  try {
+    expect(latest.getDb().prepare("SELECT 1 FROM nodes WHERE file_path = 'routes.py' AND kind = 'route'").all(), summary).not.toEqual([]);
+    await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+  } finally { latest.close(); }
 }, 60_000);
+
+// M2, the outside-path half: a resolver input outside the checkout changes with no source edit.
+// tsconfig.json extends ../outside.json, which neither the base's clone nor the checkout has until
+// it is written after the first init; its `input-operation` key selects its reader, as a change
+// inside the checkout does, so the sync stays keyed.
+test.runIf(process.platform === 'linux')('detinput: an outside resolver input that changes with no source edit stays keyed', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'entry.ts': rev2Alias['entry.ts'], 'alt/pick.ts': rev2Alias['alt/pick.ts'], 'src/pick.ts': rev2Alias['src/pick.ts'],
+    'tsconfig.json': JSON.stringify({ extends: '../outside.json', compilerOptions: { baseUrl: '.' } }),
+  }, 'clean');
+  write(checkout.root, '../outside.json', JSON.stringify({ compilerOptions: { paths: { '@/*': ['alt/*'] } } }));
+  expect(git(checkout.root, ['status', '--porcelain']).trim()).toBe('');
+  const { measured, summary, error } = await rev2Sync('outside-input', checkout, generation);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  expect(measured.runs.length, summary).toBe(1);
+  expect(dependencyExecution(measured.runs[0]!.result), summary).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try {
+    expect(rev2Calls(latest.getDb())).toEqual([{ path: 'alt/pick.ts' }]);
+    await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+  } finally { latest.close(); }
+}, 60_000);
+
+// App gating (ExtractionOrchestrator.frameworksForFile): Next's extraction runs on a file only when
+// the nearest package.json that names a gated framework declares next. A manifest edit can change
+// that answer for files it does not touch, with no framework entering or leaving the set.
+const detRoutes = (db: SqliteDatabase) => db.prepare(`SELECT file_path AS path, name FROM nodes
+  WHERE kind = 'route' ORDER BY file_path, name`).all();
+
+async function detSyncKeyed(label: string, checkout: SharedCheckout, generation: string, directory: string) {
+  const { measured, summary, error } = await rev2Sync(label, checkout, generation);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  expect(measured.runs.length, summary).toBe(1);
+  expect(dependencyExecution(measured.runs[0]!.result), summary).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try {
+    const routes = detRoutes(latest.getDb());
+    await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+    return routes;
+  } finally { latest.close(); }
+}
+
+// Both apps are in Elysia's gate before and after (apps/api declares elysia); only apps/other's
+// answer changes, with no framework entering or leaving the set.
+const detElysia = (path: string) => `import { Elysia } from 'elysia';\n\nexport const app = new Elysia().get('${path}', () => 1);\n`;
+test.runIf(process.platform === 'linux')('detinput: a package.json that starts declaring elysia re-extracts its app and stays keyed', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'apps/api/package.json': JSON.stringify({ name: 'api', dependencies: { elysia: '1.0.0' } }),
+    'apps/api/server.ts': detElysia('/a'),
+    'apps/other/package.json': JSON.stringify({ name: 'other' }),
+    'apps/other/server.ts': detElysia('/b'),
+  }, 'clean');
+  const before = openPublished(checkout, generation);
+  try { expect(detRoutes(before.getDb()).map(({ path }) => path), 'the base gates Elysia to apps/api').toEqual(['apps/api/server.ts']); }
+  finally { before.close(); }
+  write(checkout.root, 'apps/other/package.json', JSON.stringify({ name: 'other', dependencies: { elysia: '1.0.0' } }));
+  const routes = await detSyncKeyed('gate-app', checkout, generation, directory);
+  expect(routes.map(({ path }) => path)).toEqual(['apps/api/server.ts', 'apps/other/server.ts']);
+}, 60_000);
+
+// The gate itself: with no manifest naming nuxt, nuxt.config.ts detects Nuxt and every page is its
+// app's. A new apps/site/package.json that declares nuxt gates Nuxt, so the root page, outside that
+// directory, loses its route although nothing under its directory changed.
+const detVuePage = '<template>\n  <div />\n</template>\n';
+test.runIf(process.platform === 'linux')('detinput: a manifest that gates nuxt re-extracts pages outside its directory and stays keyed', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'nuxt.config.ts': 'export default {};\n',
+    'pages/index.vue': detVuePage,
+    'apps/site/pages/about.vue': detVuePage,
+  }, 'clean');
+  const before = openPublished(checkout, generation);
+  let routesBefore: string[];
+  try { routesBefore = detRoutes(before.getDb()).map(({ path }) => path); } finally { before.close(); }
+  expect(routesBefore, 'the base runs Nuxt on every page').toEqual(['apps/site/pages/about.vue', 'pages/index.vue']);
+  write(checkout.root, 'apps/site/package.json', JSON.stringify({ name: 'site', dependencies: { nuxt: '3.0.0' } }));
+  const routes = await detSyncKeyed('gate-set', checkout, generation, directory);
+  expect(routes.map(({ path }) => path)).toEqual(['apps/site/pages/about.vue']);
+}, 60_000);
+
+// A framework with no `extract` enters the set with no manifest change: swift-objc-bridge is detected
+// once the project has Swift and Objective-C sources. Caller.m is unchanged; only its posting of
+// ('framework-set', 'objc') selects its call, which the bridge then resolves to Thing.swift's @objc method.
+test.runIf(process.platform === 'linux')('detinput: a resolver-only framework that enters the set with no manifest change stays keyed', async () => {
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'Caller.m': '#import <Foundation/Foundation.h>\n\n@interface Caller : NSObject\n@end\n\n@implementation Caller\n' +
+      '- (void)run:(id)thing {\n    [thing fooWithBar:42];\n}\n@end\n',
+  }, 'clean');
+  const calls = (db: SqliteDatabase) => db.prepare(`SELECT target.file_path AS path, target.name AS name FROM edges e
+    JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+    WHERE source.file_path = 'Caller.m' AND e.kind = 'calls' ORDER BY path, name`).all();
+  write(checkout.root, 'Thing.swift', 'import Foundation\n\nclass Thing: NSObject {\n    @objc func foo(bar: Int) {}\n}\n');
+  const { measured, summary, error } = await rev2Sync('bridge-enters', checkout, generation);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  expect(measured.runs.length, summary).toBe(1);
+  expect(dependencyExecution(measured.runs[0]!.result), summary).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try {
+    expect(calls(latest.getDb())).toContainEqual({ path: 'Thing.swift', name: 'foo' });
+    await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+  } finally { latest.close(); }
+}, 60_000);
+
