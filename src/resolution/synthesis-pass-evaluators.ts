@@ -39,25 +39,15 @@ import { OBJECT_REGISTRY_PASS, objectRegistryEdges } from './object-registry-syn
 import { REACT_RENDER_PASS, reactRenderEdges } from './react-render-synthesizer';
 import { REACT_ROUTER_LINK_PASS, reactRouterLinkEdges } from './react-router-synthesizer';
 import { captureQueries } from './synthesis-queries';
+import { DEFAULT_SYNTH_PASS_VERSION, RECEIPT_PARTITION, SYNTH_PASS_BOUNDARY } from './synthesis-pass-constants';
 import { SynthesisReads } from './synthesis-reads';
 import { TAIL_EVALUATORS } from './tail-synthesis/evaluators';
 import { TIER_PASS } from './tier-synthesizer';
 import type { ResolutionContext } from './types';
 import { VUEX_DISPATCH_PASS, vuexDispatchEdges } from './vuex-dispatch-synthesizer';
 
-/**
- * The partition that holds a pass's receipt (its `version`) and its gate reads. It
- * holds no proposal, and a scoped sync never selects it for a re-run.
- */
-export const RECEIPT_PARTITION = '';
-
-/**
- * The partition that holds a partitioned pass's domain enumeration reads (which
- * files, nodes or keys the pass looks at). It holds no proposal, and a scoped sync
- * never selects it for a re-run: a met domain read is answered by the
- * partitioner's `candidates`.
- */
-export const DOMAIN_PARTITION = '#domain';
+// The leaf module's constants, for the modules that read them through the registry.
+export { DEFAULT_SYNTH_PASS_VERSION, DOMAIN_PARTITION, RECEIPT_PARTITION, SYNTH_PASS_BOUNDARY } from './synthesis-pass-constants';
 
 /** One edge a pass proposes, with the partition whose reads produced it. */
 export interface SynthesisProposalEmit {
@@ -212,8 +202,6 @@ export interface SynthPassEvaluator {
   readonly settler?: SynthPassSettler;
 }
 
-/** The boundary of every pass's receipt and gate reads, and of the default evaluator's reads. */
-export const SYNTH_PASS_BOUNDARY = 'synthesis-pass-v1';
 /** The lookup kind of a pass's receipt row in `RECEIPT_PARTITION`; its key is the evaluator's version. */
 export const SYNTH_PASS_RECEIPT = 'synthesis-pass-receipt';
 /** The lookup kind of a receipt row that names a boundary the pass's stored reads use. */
@@ -222,8 +210,6 @@ export const SYNTH_PASS_READ_BOUNDARY = 'synthesis-pass-boundary';
 export const SYNTH_PASS_GATE_KIND = 'language-kind';
 /** The default evaluator's one partition: the whole run of `pass.run`. */
 export const WHOLE_RUN_PARTITION = '*';
-/** The receipt version of the default evaluator. */
-export const DEFAULT_SYNTH_PASS_VERSION = 1;
 /** The receipt version of the evaluators of the passes that captured before c3. */
 const OWN_CAPTURE_VERSION = 1;
 

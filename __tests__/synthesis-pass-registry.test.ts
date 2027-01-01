@@ -11,6 +11,8 @@
  *   stores it (`partitionerCapture`): each proposal ordered by its partition, and
  *   one pair read per partition and pair.
  */
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { expect, test } from 'vitest';
 import { SYNTH_PASSES, type SynthPassDef } from '../src/resolution/callback-synthesizer';
 // A namespace import, so this file loads at a head without the registry and its tests fail for that reason.
@@ -148,4 +150,16 @@ test('an evaluator with a partitioner stores each proposal ordered by its partit
   const { partitioner: _partitioner, ...plain } = partitioned;
   const unpartitioned = await evaluators.runSynthPassEvaluator(plain, { ...environment, capture: true }, true);
   expect(unpartitioned.capture?.proposals).toEqual(byOrdinal.map(e => ({ edge: e.edge })));
+});
+
+test('the pass boundary, default version and receipt and domain partitions live in a module that imports nothing, re-exported by the registry', async () => {
+  // c4's tail evaluators load inside the TAIL_EVALUATORS import cycle, where a constant of a module still loading reads undefined.
+  const file = path.join(__dirname, '..', 'src', 'resolution', 'synthesis-pass-constants.ts');
+  expect(fs.existsSync(file), 'src/resolution/synthesis-pass-constants.ts exists').toBe(true);
+  expect(fs.readFileSync(file, 'utf8')).not.toMatch(/^\s*(?:import\b|export\s+(?:\*|\{[^}]*\})\s+from\b)|\brequire\(/m);
+  // A path the transform cannot resolve ahead, so a head without the module fails the assertion above, not the file's load.
+  const constants = await import(file) as Record<string, unknown>;
+  const names = ['SYNTH_PASS_BOUNDARY', 'DEFAULT_SYNTH_PASS_VERSION', 'RECEIPT_PARTITION', 'DOMAIN_PARTITION'] as const;
+  expect(names.map(name => constants[name])).toEqual(['synthesis-pass-v1', 1, '', '#domain']);
+  expect(names.map(name => (evaluators as Record<string, unknown>)[name])).toEqual(names.map(name => constants[name]));
 });
