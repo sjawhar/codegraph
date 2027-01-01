@@ -31,6 +31,7 @@ import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-refusals';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
+import { captureInitialSynthesis } from './replay-initial-synthesis';
 import { countSyncWork } from './sync-record';
 import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-exit';
 
@@ -269,18 +270,19 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       outcomes = new ReplayDependencyOutcomes(logicalDb, producer, () => false, initialOrderEligible, exact);
       resolver.referenceDependencies = { capture: dependencyCapture, producer, exact, outcomes };
     }
+    // The seed captures synthesis through the base build's own path (family 1 of the D2 seal).
+    const synthesisCapture = dependencyCapture ? captureInitialSynthesis(logicalDb) : undefined;
     const finishReferences = startSharedPhase('reference-replay');
     let referenceBatchPopulation: number | undefined;
-    let initialSynthesisEmpty = false;
     await resolver.resolveFullIndex(
       undefined,
       async (resolve, link, feed, pendingPopulation) => {
         referenceBatchPopulation = pendingPopulation;
+        resolver.goFuncFieldSynthesis = captureInitialOrder ? synthesisCapture?.synthesis : undefined;
         const result = await resolver.resolveAndPersistBatched(resolve, undefined, link, undefined, true, feed, references.writes);
         referenceWitnesses.stats.resolved = result.stats.total;
         if (work.dependencyExecution?.route === 'fallback') work.dependencyExecution.exactAttempts = referenceWitnesses.stats.resolved;
         if (captureInitialOrder) {
-          initialSynthesisEmpty = result.stats.byMethod['callback-synthesis'] === 0;
           const stats = work.dependencyExecution ??= { route: 'fallback', reason: 'initial-exact-replay',
             producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
           stats.producerVisits = stats.exactAttempts = result.stats.total;
@@ -331,13 +333,13 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     let initialOrder: InitialReferenceOrder | undefined;
     if (captureInitialOrder && dependencyCapture) {
       dependencyCapture.flush();
-      // Full synthesis can write a payload equal to a retired ordinary edge.
-      // Its output still needs a producer receipt before it can seed keyed replay.
-      if (!initialSynthesisEmpty) unsealed = 'unsealed-exact-synthesis-outputs';
+      // Synthesis outputs seed keyed replay through the receipts the capture wrote (family 1).
+      const synthesis = synthesisCapture?.prepare();
+      if (synthesis && 'unsealed' in synthesis) unsealed = synthesis.unsealed;
       else if (referenceBatchPopulation === undefined) unsealed = 'missing-initial-batch-population';
       else if (outcomes?.deferredIncomplete) unsealed = 'unproved-initial-deferred-producers';
       else {
-        const prepared = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation);
+        const prepared = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation, synthesis);
         if (prepared && 'unsealed' in prepared) unsealed = prepared.unsealed;
         else initialOrder = prepared;
       }
@@ -347,7 +349,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     sealReplay(logicalDb, work);
     if (dependencyCapture) {
       const initialTables = initialOrder?.publish();
-      if (captureInitialOrder && !initialTables) db.exec(`DELETE FROM main.${DEPENDENCY_POSTINGS}`);
+      if (captureInitialOrder && !initialTables) {
+        db.exec(`DELETE FROM main.${DEPENDENCY_POSTINGS}`);
+        synthesisCapture?.discard();
+      }
       const tables: string[] = [...DEPENDENCY_OVERLAY_EXTRACTION];
       if (initialTables) {
         tables.push(...DEPENDENCY_OVERLAY_OUTCOMES, DEFERRED_PRODUCERS, ...initialTables, ...DEPENDENCY_OVERLAY_GRAPH);

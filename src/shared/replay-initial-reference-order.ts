@@ -10,6 +10,7 @@ import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
   type RawReference, type ReferenceBundleReplacement } from './replay-reference-bundles';
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
 import { IncompatibleOrDamaged } from './replay-refusals';
+import type { InitialSynthesisSeed } from './replay-initial-synthesis';
 import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND } from './resolution-dependencies';
@@ -64,6 +65,7 @@ export interface UnsealedInitialOrder { unsealed: string }
  */
 export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
+  synthesis?: InitialSynthesisSeed,
 ): InitialReferenceOrder | UnsealedInitialOrder | undefined {
   const base = readBaseDependencySchedule(db);
   // The caller seeds only from a sealed version 1 or 2 schedule on a base with the bundle index.
@@ -209,12 +211,13 @@ export function prepareInitialReferenceOrder(
             INSERT INTO main.unresolved_refs (id, ${csv}) SELECT id, ${csv} FROM ${FAILURES} f
               WHERE NOT EXISTS (SELECT 1 FROM base.unresolved_refs b WHERE b.id = f.id AND ${inherits} AND ${unmasked});`);
           seedHierarchyContributions(db);
-          sealInitialOverlayDependencySchedule(db, sourcePaths);
+          const seeded = synthesis?.publish();
+          sealInitialOverlayDependencySchedule(db, sourcePaths, seeded?.explainedBaseEdges);
           requirePatch(db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1 AND edge_closure = 1`).get(),
             'unproved-initial-derived-outputs');
           writeReferenceHighWaterMark(db, highWaterMark);
           publishBundleOrder(db, order);
-          return BUNDLE_REFERENCE_ORDER_TABLES;
+          return [...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? []];
         })();
       } catch (error) {
         // The seed runs only in exact replay from a sealed version 1 base. Each check compares a
