@@ -26,6 +26,13 @@ function hasClassExpression(nodes: readonly Record<string, unknown>[]): boolean 
 export type LookupAddress = readonly [kind: string, key: string];
 
 export const INPUT_OPERATION_POSTING_KIND = 'input-operation';
+/**
+ * The manifests getWorkspacePackages answers from: every package.json and
+ * oh-package.json5, and the pnpm-workspace.yaml beside each (workspace-packages.ts:
+ * readWorkspaceGlobs, collectPathDeps). An edit of any of them touches
+ * ('workspace-set', ''), the read its callers record.
+ */
+const WORKSPACE_MANIFEST = /(?:^|\/)(?:package\.json|oh-package\.json5|pnpm-workspace\.yaml)$/;
 export type UnprovedInputOperation = 'missing-input-operation-reader' | 'unowned-input-operation-reader';
 
 export interface InheritedInputChanges {
@@ -205,10 +212,8 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       add('python-root-set', '');
     }
     if (isManualMockPath(file)) add('manual-mocks', '');
-    if (/(?:^|\/)package\.json$/.test(file)) {
-      add('workspace-set', '');
-      add('declared-package', '');
-    }
+    if (WORKSPACE_MANIFEST.test(file)) add('workspace-set', '');
+    if (/(?:^|\/)package\.json$/.test(file)) add('declared-package', '');
     if (/\.jsonc?$/i.test(file)) add('alias-config', '');
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
   }
