@@ -541,11 +541,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     // and computing it reads every Python file. With the set staged from a
     // row that digests to the predecessor's stamp, the digest is that stamp,
     // or '' when no Python file is left. Otherwise it is computed once, as a
-    // fresh index does. The overlay keeps the set for the next sync.
+    // fresh index does. The overlay keeps the set for the next sync. The scan
+    // keeps a tracked source deleted from the working tree but not staged, so
+    // a candidate counts only when the index holds it, as getPythonRootFingerprint
+    // filters its candidates: the first one held ends the search.
     const pythonFiles = scan.paths.filter(file => file.endsWith('.py'));
     let publishedRoots = pythonRoots;
     const pythonFingerprint = publishedRoots
-      ? (pythonFiles.length ? pythonRootsDigest(publishedRoots) : '')
+      ? (pythonFiles.some(file => queries.getFileByPath(file) !== null) ? pythonRootsDigest(publishedRoots) : '')
       : resolver.getPythonRootFingerprint(pythonFiles, roots => { publishedRoots = roots; });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
       pythonFiles, scan.paths, pythonFingerprint);
