@@ -3660,7 +3660,7 @@ async function svelteKitLoadEdges(ctx: ResolutionContext, onYield: MaybeYield): 
 }
 
 /** A route directory's `+page.svelte` / `+layout.svelte`: the directory and the prefix. */
-const SVELTEKIT_LOAD_PAGE_RE = /(.*\/)(\+(?:page|layout))\.svelte$/;
+export const SVELTEKIT_LOAD_PAGE_RE = /(.*\/)(\+(?:page|layout))\.svelte$/;
 
 /**
  * The `+page.svelte` / `+layout.svelte` files svelteKitEdges links, in the
