@@ -28,6 +28,7 @@ import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
+import { contentClassReader } from '../src/shared/content-class-stage';
 import * as selection from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
@@ -564,8 +565,11 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
           const producers = posted.all(operation).map(row => Number(row.producer));
           return producers.length > 0 && producers.every(producer => Number.isSafeInteger(producer) && producer > 0);
         });
-      const source = selection.parentBaseSelectionSource(db,
-        { changedPaths, inputPaths: written, targetFrameworks, changedInputOperations });
+      // T3 reads the content classes of T's changed files from T's checkout, as the keyed sync does.
+      const source = selection.parentBaseSelectionSource(db, {
+        changedPaths, inputPaths: written, targetFrameworks, changedInputOperations,
+        contentClassesOf: contentClassReader(targetRoot, () => true),
+      });
       const selectors = new Map<number, string[]>();
       return {
         result: selection.selectChangedReaders(source.views,
