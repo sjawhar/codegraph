@@ -189,7 +189,8 @@ function manifestDirectory(file: string): string | undefined {
  * - an edited or probed `<dir>/package.json` (a changed input path or detection input) can change
  *   the answer for the files under `<dir>`;
  * - a framework entering or leaving the gate (the predecessor records `app_gated_frameworks_at_index`)
- *   changes it for the files of its languages anywhere.
+ *   changes it anywhere for the files of every gated framework's languages: a manifest that names it
+ *   now stops, or no longer stops, another gated framework's walk.
  * Each such file is re-extracted only when its extraction signature differs from the predecessor's
  * (a prior overlay's receipt, else the base's extraction context); one with no stored signature is.
  */
@@ -205,12 +206,16 @@ function appGatingChangeFiles(db: SqliteDatabase, orchestrator: ExtractionOrches
   // Every publication stamps the gate with the frameworks (CodeGraph.stampFullExtraction).
   requireIntact(recorded, 'missing-predecessor-extraction-frameworks');
   const current = orchestrator.getAppGatedFrameworkNames() ?? [];
-  const flipped = gatedExtractors.filter(framework => recorded.includes(framework.name) !== current.includes(framework.name));
+  // A framework that enters or leaves the gate moves where every gated framework's walk stops (the
+  // nearest manifest naming any gated framework decides, frameworkAppliesIn), so a changed gate reaches
+  // the files of every gated extractor's languages, not only the flipped framework's (review L-e).
+  const gateChanged = recorded.length !== current.length || recorded.some(name => !current.includes(name));
+  const reachedByGate = gateChanged ? gatedExtractors : [];
   const directories = [...new Set(manifestInputs.flatMap(file => {
     const directory = manifestDirectory(file);
     return directory === undefined ? [] : [directory];
   }))];
-  if (!flipped.length && !directories.length) return [];
+  if (!reachedByGate.length && !directories.length) return [];
   const language = db.prepare(`SELECT language FROM prior_overlay.files WHERE path = @path
     UNION ALL SELECT language FROM base.files WHERE path = @path
       AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
@@ -237,7 +242,7 @@ function appGatingChangeFiles(db: SqliteDatabase, orchestrator: ExtractionOrches
     const fileLanguage = language.get({ path: file })?.language;
     if (typeof fileLanguage !== 'string') return false;
     const reached = directories.some(directory => directory === '' || file.startsWith(`${directory}/`)) ||
-      getApplicableFrameworks(flipped, fileLanguage as Language).length > 0;
+      getApplicableFrameworks(reachedByGate, fileLanguage as Language).length > 0;
     return reached && stored(file) !== orchestrator.extractionSignature(file, fileLanguage as Language);
   });
 }
