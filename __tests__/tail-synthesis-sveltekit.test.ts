@@ -14,3 +14,7 @@ describeTailPassCapture('svelteKitEdges', {
 });
 
 describeTailPassCapture('svelteKitPageEdges');
+
+describeTailPassCapture('svelteKitLinkEdges', {
+  creatingEdit: { 'src/routes/about/+page.svelte': '<h1>About</h1>\n<a href="/login">Sign in</a>\n' },
+});
