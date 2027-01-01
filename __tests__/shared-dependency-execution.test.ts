@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, vi } from 'vitest';
+import { afterEach, beforeEach, expect, onTestFinished, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import type { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
@@ -1722,6 +1722,27 @@ test.runIf(process.platform === 'linux')('detinput: an outside resolver input th
 const detRoutes = (db: SqliteDatabase) => db.prepare(`SELECT file_path AS path, name FROM nodes
   WHERE kind = 'route' ORDER BY file_path, name`).all();
 
+// What a publication records about its frameworks (CodeGraph.stampFullExtraction): a fresh index of
+// the same tree writes every one of these keys, so the published overlay must carry each with the
+// fresh index's value (a key only the overlay carries, or a stale gate, fails).
+const detRecordKeys = ['app_gated_frameworks_at_index', 'frameworks_at_index', 'resolver_frameworks_at_index'] as const;
+const detRecorded = (db: SqliteDatabase) => Object.fromEntries(detRecordKeys.map(key =>
+  [key, db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(key)?.value ?? null]));
+
+// Parity with a fresh index of the checkout as it is now, built in a copy so that a test can ask it
+// after each of several syncs; the recorded framework keys are compared too.
+async function detExpectFresh(label: string, checkout: SharedCheckout, directory: string, published: SqliteDatabase) {
+  const fresh = path.join(directory, `fresh-${label}`);
+  fs.cpSync(checkout.root, fresh, { recursive: true, filter: source => path.basename(source) !== '.codegraph' });
+  await expectFresh(fresh, directory, published, undefined, []);
+  const oracle = createDatabase(getDatabasePath(fresh), { readOnly: true }).db;
+  try {
+    const expected = detRecorded(oracle);
+    expect(expected.app_gated_frameworks_at_index, `${label}: a fresh index records the app gate`).not.toBeNull();
+    expect(detRecorded(published), `${label}: recorded frameworks against a fresh index`).toEqual(expected);
+  } finally { oracle.close(); }
+}
+
 async function detSyncKeyed(label: string, checkout: SharedCheckout, generation: string, directory: string) {
   const { measured, summary, error } = await rev2Sync(label, checkout, generation);
   if (error) throw new Error(`the sync refused: ${summary}`);
@@ -1730,9 +1751,23 @@ async function detSyncKeyed(label: string, checkout: SharedCheckout, generation:
   const latest = openPublished(checkout, generation);
   try {
     const routes = detRoutes(latest.getDb());
-    await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+    await detExpectFresh(label, checkout, directory, latest.getDb());
     return routes;
   } finally { latest.close(); }
+}
+
+// Synthesis passes that post no scoped reads yet leave the keyed route before the selection runs
+// (repair plan D6, c3). A row that checks the selection turns them off for its own run, as
+// shared-framework-replay.test.ts does; the fresh index it is compared with runs without them too.
+function detPassesOff(names: readonly string[]): () => void {
+  const restores = names.map(name => {
+    const pass = callbackSynthesis.SYNTH_PASSES.find(candidate => candidate.name === name);
+    if (!pass) throw new Error(`No synthesis pass named ${name}`);
+    const gate = pass.gate;
+    pass.gate = () => false;
+    return () => { pass.gate = gate; };
+  });
+  return () => { for (const restore of restores) restore(); };
 }
 
 // Both apps are in Elysia's gate before and after (apps/api declares elysia); only apps/other's
@@ -1757,7 +1792,12 @@ test.runIf(process.platform === 'linux')('detinput: a package.json that starts d
 // app's. A new apps/site/package.json that declares nuxt gates Nuxt, so the root page, outside that
 // directory, loses its route although nothing under its directory changed.
 const detVuePage = '<template>\n  <div />\n</template>\n';
-test.runIf(process.platform === 'linux')('detinput: a manifest that gates nuxt re-extracts pages outside its directory and stays keyed', async () => {
+// Removing that manifest again takes Nuxt out of the gate: the next sync reads the gate the prior
+// overlay recorded (app_gated_frameworks_at_index), and the root page gets its route back. The Vue
+// synthesis passes are off (c3's exits, before the selection at b3).
+test.runIf(process.platform === 'linux')('detinput: a manifest that gates nuxt, then stops, re-extracts pages outside its directory and stays keyed', async () => {
+  const restore = detPassesOff(['vueEdges', 'vueRouterLinkEdges']);
+  onTestFinished(restore);
   const { checkout, generation, directory } = await fixture(0, false, {
     'nuxt.config.ts': 'export default {};\n',
     'pages/index.vue': detVuePage,
@@ -1767,22 +1807,28 @@ test.runIf(process.platform === 'linux')('detinput: a manifest that gates nuxt r
   let routesBefore: string[];
   try { routesBefore = detRoutes(before.getDb()).map(({ path }) => path); } finally { before.close(); }
   expect(routesBefore, 'the base runs Nuxt on every page').toEqual(['apps/site/pages/about.vue', 'pages/index.vue']);
+  // kept.py stays changed in both syncs, so the second one does not return the checkout to the base.
+  write(checkout.root, 'kept.py', 'def kept():\n    return 1\n');
   write(checkout.root, 'apps/site/package.json', JSON.stringify({ name: 'site', dependencies: { nuxt: '3.0.0' } }));
   const routes = await detSyncKeyed('gate-set', checkout, generation, directory);
   expect(routes.map(({ path }) => path)).toEqual(['apps/site/pages/about.vue']);
-}, 60_000);
+  fs.unlinkSync(path.join(checkout.root, 'apps/site/package.json'));
+  const after = await detSyncKeyed('gate-unset', checkout, generation, directory);
+  expect(after.map(({ path }) => path)).toEqual(['apps/site/pages/about.vue', 'pages/index.vue']);
+}, 120_000);
 
 // A framework with no `extract` enters the set with no manifest change: swift-objc-bridge is detected
 // once the project has Swift and Objective-C sources. Caller.m is unchanged; only its posting of
 // ('framework-set', 'objc') selects its call, which the bridge then resolves to Thing.swift's @objc method.
-test.runIf(process.platform === 'linux')('detinput: a resolver-only framework that enters the set with no manifest change stays keyed', async () => {
+const detCallTargets = (db: SqliteDatabase, file: string) => db.prepare(`SELECT target.file_path AS path, target.name AS name
+  FROM edges e JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+  WHERE source.file_path = ? AND e.kind = 'calls' ORDER BY path, name`).all(file);
+
+async function detBridgeEnters(): Promise<void> {
   const { checkout, generation, directory } = await fixture(0, false, {
     'Caller.m': '#import <Foundation/Foundation.h>\n\n@interface Caller : NSObject\n@end\n\n@implementation Caller\n' +
       '- (void)run:(id)thing {\n    [thing fooWithBar:42];\n}\n@end\n',
   }, 'clean');
-  const calls = (db: SqliteDatabase) => db.prepare(`SELECT target.file_path AS path, target.name AS name FROM edges e
-    JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
-    WHERE source.file_path = 'Caller.m' AND e.kind = 'calls' ORDER BY path, name`).all();
   write(checkout.root, 'Thing.swift', 'import Foundation\n\nclass Thing: NSObject {\n    @objc func foo(bar: Int) {}\n}\n');
   const { measured, summary, error } = await rev2Sync('bridge-enters', checkout, generation);
   if (error) throw new Error(`the sync refused: ${summary}`);
@@ -1790,8 +1836,89 @@ test.runIf(process.platform === 'linux')('detinput: a resolver-only framework th
   expect(dependencyExecution(measured.runs[0]!.result), summary).toMatchObject({ route: 'keyed' });
   const latest = openPublished(checkout, generation);
   try {
-    expect(calls(latest.getDb())).toContainEqual({ path: 'Thing.swift', name: 'foo' });
-    await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+    expect(detCallTargets(latest.getDb(), 'Caller.m')).toContainEqual({ path: 'Thing.swift', name: 'foo' });
+    await detExpectFresh('bridge-enters', checkout, directory, latest.getDb());
   } finally { latest.close(); }
+}
+
+test.runIf(process.platform === 'linux')('detinput: a resolver-only framework that enters the set with no manifest change stays keyed', async () => {
+  await detBridgeEnters();
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('detinput: a resolver-only framework that enters the set with no manifest change stays keyed (closure synthesis off)', async () => {
+  const restore = detPassesOff(['closureCollEdges']);
+  try { await detBridgeEnters(); } finally { restore(); }
+}, 60_000);
+
+// A resolver-only framework enters and then leaves the set while the reader and its target never
+// change. The second sync's set equals the base's, so only the selection's ('framework-set',
+// language) key computed against the prior overlay's recorded set (replay-dependency-selection.ts,
+// `recordedResolverFrameworks`) re-resolves the reader; against the base's set it would keep the
+// first sync's answer.
+async function detResolverOnlyEntersLeaves(label: string, options: {
+  files: Record<string, string>; toggle: string; toggleSource: string; reader: string; target: { path: string; name: string };
+  targetWith: boolean; passesOff: readonly string[];
+}): Promise<void> {
+  const restore = detPassesOff(options.passesOff);
+  try {
+    const { checkout, generation, directory } = await fixture(0, false, options.files, 'clean');
+    const answer = () => {
+      const latest = openPublished(checkout, generation);
+      try { return detCallTargets(latest.getDb(), options.reader).some(({ path, name }) => path === options.target.path && name === options.target.name); }
+      finally { latest.close(); }
+    };
+    expect(answer(), `${label}: the base's answer, without the framework`).toBe(!options.targetWith);
+    const step = async (name: string, expectWith: boolean) => {
+      const { measured, summary, error } = await rev2Sync(`${label}-${name}`, checkout, generation);
+      if (error) throw new Error(`the ${name} sync refused: ${summary}`);
+      expect(measured.runs.length, summary).toBe(1);
+      expect(dependencyExecution(measured.runs[0]!.result), summary).toMatchObject({ route: 'keyed' });
+      const latest = openPublished(checkout, generation);
+      try { await detExpectFresh(`${label}-${name}`, checkout, directory, latest.getDb()); } finally { latest.close(); }
+      expect(answer(), `${label}: the ${name} sync's answer`).toBe(expectWith === options.targetWith);
+    };
+    // kept.py stays changed in both syncs, so the second one does not return the checkout to the base.
+    write(checkout.root, 'kept.py', 'def kept():\n    return 1\n');
+    write(checkout.root, options.toggle, options.toggleSource);
+    await step('enters', true);
+    fs.unlinkSync(path.join(checkout.root, options.toggle));
+    await step('leaves', false);
+  } finally { restore(); }
+}
+
+// Vue is detected from a .vue file in the file list and has no `extract` for TypeScript. With it,
+// `defineProps()` in the unchanged comp.ts is a compiler macro; without it the call resolves by name to
+// the decoy in lib/macros.ts.
+test.runIf(process.platform === 'linux')('detinput: a resolver-only framework enters and leaves the set, its reader follows (Vue macro)', async () => {
+  await detResolverOnlyEntersLeaves('vue', {
+    files: {
+      'src/comp.ts': 'export function setup() {\n  return defineProps();\n}\n',
+      'src/lib/macros.ts': 'export function defineProps(): number { return 1; }\n',
+    },
+    toggle: 'src/App.vue', toggleSource: '<template>\n  <div></div>\n</template>\n',
+    reader: 'src/comp.ts', target: { path: 'src/lib/macros.ts', name: 'defineProps' }, targetWith: false,
+    passesOff: ['vueEdges'],
+  });
+}, 120_000);
+
+// Next.js app gating per directory, with c3's Next synthesis passes off (they leave the keyed route
+// before the selection at b3).
+const detPage = (name: string) => `export default function ${name}() {\n  return null;\n}\n`;
+test.runIf(process.platform === 'linux')('detinput: a package.json that starts declaring next re-extracts its app and stays keyed (Next synthesis off)', async () => {
+  const restore = detPassesOff(['nextLinkEdges', 'nextProxyEdges']);
+  try {
+    const { checkout, generation, directory } = await fixture(0, false, {
+      'apps/web/package.json': JSON.stringify({ name: 'web', dependencies: { next: '14.0.0' } }),
+      'apps/web/pages/index.tsx': detPage('Home'),
+      'apps/other/package.json': JSON.stringify({ name: 'other' }),
+      'apps/other/pages/about.tsx': detPage('About'),
+    }, 'clean');
+    const before = openPublished(checkout, generation);
+    try { expect(detRoutes(before.getDb()).map(({ path }) => path), 'the base gates Next to apps/web').toEqual(['apps/web/pages/index.tsx']); }
+    finally { before.close(); }
+    write(checkout.root, 'apps/other/package.json', JSON.stringify({ name: 'other', dependencies: { next: '14.0.0' } }));
+    const routes = await detSyncKeyed('gate-next', checkout, generation, directory);
+    expect(routes.map(({ path }) => path)).toEqual(['apps/other/pages/about.tsx', 'apps/web/pages/index.tsx']);
+  } finally { restore(); }
 }, 60_000);
 
