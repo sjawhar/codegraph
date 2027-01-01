@@ -203,11 +203,14 @@ const cases: Record<string, D3Case> = {
   // its `__enter__` returns only self (pythonPatternTypeHolds, pythonReturnsOnlySelf reads
   // res.py's member lines). `return self` becomes `return None` at the same length, so no
   // node row of res.py changes; `get` and `update` are builtin-named calls on the shared view.
+  // Other has the same methods, so an untyped `r.update()` has no single answer (probe Job
+  // b2l5-rd-d3-probe-2: without Other the change left a fresh index unchanged).
   'PYTHON_MEMBER_LINES: an __enter__ that stops returning self reaches the later with-block': {
     memo: 'a1 PYTHON_MEMBER_LINES',
     before: {
       'res.py': 'class Res:\n    def __enter__(self):\n        return self\n\n    def __exit__(self, *args):\n        pass\n\n' +
         '    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+      'other.py': 'class Other:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
       'b_first.py': 'from res import Res\n\n\ndef first():\n    with Res() as r:\n        r.get()\n',
       'c_second.py': 'from res import Res\n\n\ndef second():\n    with Res() as r:\n        r.update()\n',
     },
@@ -236,28 +239,33 @@ const cases: Record<string, D3Case> = {
     },
   },
   // LUA_MEMBERS (luaModuleMember, rows-a1 3200): api.lua's table re-exports impl.run; the
-  // change re-exports impl.ran at the same length. Each caller's `require` import edge enters
-  // api.lua, which is why the census found no keyed case.
+  // change re-exports impl.ran at the same length. Each caller binds the member as a local
+  // alias (`local run = require("api").run`, the form of resolution-order-independence's Lua
+  // re-export cases; probe Job b2l5-rd-d3-probe-2: `api.run()` left a fresh index unchanged).
+  // Each caller's `require` import edge enters api.lua, which is why the census found no keyed
+  // case.
   'LUA_MEMBERS: a re-exported member retargeted reaches the later caller': {
     memo: 'a1 LUA_MEMBERS',
     before: {
       'impl.lua': 'local M = {}\nfunction M.run() end\nfunction M.ran() end\nreturn M\n',
       'api.lua': 'local impl = require("impl")\nreturn { run = impl.run }\n',
-      'x_first.lua': 'local api = require("api")\nfunction first() api.run() end\n',
-      'y_second.lua': 'local api = require("api")\nfunction second() api.run() end\n',
+      'x_first.lua': 'local run = require("api").run\nlocal function first() return run() end\nreturn { first = first }\n',
+      'y_second.lua': 'local run = require("api").run\nlocal function second() return run() end\nreturn { second = second }\n',
     },
     change: { 'api.lua': 'local impl = require("impl")\nreturn { run = impl.ran }\n' },
   },
   // GO_SCOPE_INDEXES (goScopeIndex, rows-a1 3963): goSignatureResultType reads Get's type
   // parameters from lib.go's scope index. `[T any]` becomes `[U any]`, so the result T is the
   // package's type T and `v.Run()` reaches T.Run; the indexed signature `() T` is unchanged.
-  // The manual mock puts Go calls on one shared view (census: without it each call has a
-  // view of its own).
+  // S.Run makes an untyped `v.Run()` ambiguous (probe Job b2l5-rd-d3-probe-2: with T.Run alone
+  // no caller's answer changed). The manual mock puts Go calls on one shared view (census:
+  // without it each call has a view of its own).
   'GO_SCOPE_INDEXES: a renamed type parameter reaches the later method call': {
     memo: 'a1 GO_SCOPE_INDEXES',
     before: {
       '__mocks__/mocked.ts': 'export function mockedOnly() {}\n',
       'go.mod': 'module example.com/d3\n\ngo 1.22\n',
+      's.go': 'package main\n\ntype S struct{}\n\nfunc (S) Run() {}\n',
       'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[T any]() T {\n\tvar zero T\n\treturn zero\n}\n',
       'a_first.go': 'package main\n\nfunc first() {\n\tv := Get()\n\tv.Run()\n}\n',
       'b_second.go': 'package main\n\nfunc second() {\n\tv := Get()\n\tv.Run()\n}\n',
@@ -271,6 +279,9 @@ const cases: Record<string, D3Case> = {
   // the class Base#client hands back. The change makes it Bravo at the same length.
   'ACCESSOR_CLASSES: an accessor that hands back another class reaches the later caller': {
     memo: 'c ACCESSOR_CLASSES',
+    // Probe Job b2l5-rd-d3-probe-2: the keyed route refused `unproved-synthesis-passes: sidekiqEdges`,
+    // a Ruby-gated pass with no planner, not the memo defect.
+    disabledPasses: ['sidekiqEdges'],
     before: {
       'alpha.rb': 'class Alpha\n  def run\n  end\n\n  def stop\n  end\nend\n',
       'bravo.rb': 'class Bravo\n  def run\n  end\n\n  def stop\n  end\nend\n',
