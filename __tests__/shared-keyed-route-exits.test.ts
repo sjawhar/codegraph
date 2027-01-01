@@ -350,7 +350,7 @@ const pendingFixtures = '__tests__/fixtures/edit-shape-pending';
 let pendingRuns = 0;
 
 /** One nested vitest run of one fixture file under the real edit-shape setup, with `entries` as the pending list. */
-function runPendingFixture(directory: string, fixture: string, entries: unknown[]) {
+function runPendingFixture(directory: string, fixture: string, entries: unknown[], extra: string[] = []) {
   const vitest = path.join(repositoryRoot, 'node_modules', 'vitest', 'vitest.mjs');
   const config = path.join(repositoryRoot, pendingFixtures, 'vitest.config.mts');
   const list = path.join(directory, `pending-${++pendingRuns}.json`);
@@ -360,7 +360,7 @@ function runPendingFixture(directory: string, fixture: string, entries: unknown[
     if (name.startsWith('CODEGRAPH_EDIT_SHAPE_') && name !== 'CODEGRAPH_EDIT_SHAPE_PENDING_LIST') delete env[name];
     if (name.startsWith('VITEST')) delete env[name];
   }
-  return spawnSync(process.execPath, [vitest, 'run', '--config', config, `${pendingFixtures}/${fixture}`],
+  return spawnSync(process.execPath, [vitest, 'run', '--config', config, `${pendingFixtures}/${fixture}`, ...extra],
     { cwd: repositoryRoot, env, encoding: 'utf8', timeout: 120_000 });
 }
 
@@ -391,4 +391,44 @@ test('a pending (hooks) entry covers an edit-shape exit in a beforeAll, and fail
   const stale = runPendingFixture(directory, 'unreached.fixture.ts', [hooks('unreached.fixture.ts')]);
   expect(stale.status, stale.stdout + stale.stderr).not.toBe(0);
   expect(stale.stdout + stale.stderr).toContain('lists unselected-incident-edge for the hooks of this file, and they did not reach it');
+}, 300_000);
+
+// A pending entry that names a test or a file that no longer exists is stale
+// too, though no test reaches it (b3's verifier, concern 3; plan section 5:
+// the list holds no stale rows). Skipped, todo and `-t`-filtered tests are
+// collected, so their entries are not stale, and a file that does not run is
+// not checked.
+const collectedEntry = (testName: string, testFile = `${pendingFixtures}/collected.fixture.ts`) =>
+  ({ reason: 'unselected-incident-edge', testFile, testName, closedBy: 'R9 PR b1 control' });
+
+test('a pending entry that names a test its file does not collect is reported', () => {
+  const directory = scratch('codegraph-pending-stale-name-');
+  const stale = runPendingFixture(directory, 'collected.fixture.ts', [collectedEntry('collected renamed away')]);
+  expect(stale.status, stale.stdout + stale.stderr).not.toBe(0);
+  expect(stale.stdout + stale.stderr).toContain('lists unselected-incident-edge for "collected renamed away", and this file has no test of that name');
+}, 300_000);
+
+test('a pending entry whose test file does not exist is reported', () => {
+  const directory = scratch('codegraph-pending-stale-file-');
+  const gone = `${pendingFixtures}/gone.fixture.ts`;
+  expect(fs.existsSync(path.join(repositoryRoot, gone))).toBe(false);
+  const stale = runPendingFixture(directory, 'unreached.fixture.ts', [collectedEntry('reaches no keyed-route exit', gone)]);
+  expect(stale.status, stale.stdout + stale.stderr).not.toBe(0);
+  expect(stale.stdout + stale.stderr).toContain(`the test file of each entry must exist; missing: ${gone}`);
+}, 300_000);
+
+test('entries for skipped, todo and filtered-out tests, and for a file that does not run, are not stale', () => {
+  const directory = scratch('codegraph-pending-collected-');
+  const entries = [
+    collectedEntry('collected second passes'),
+    collectedEntry('collected skipped'),
+    collectedEntry('collected todo'),
+    collectedEntry('reaches no keyed-route exit', `${pendingFixtures}/unreached.fixture.ts`),
+  ];
+  expect(entries).toHaveLength(4);
+  const filtered = runPendingFixture(directory, 'collected.fixture.ts', entries, ['-t', 'first passes']);
+  expect(filtered.status, filtered.stdout + filtered.stderr).toBe(0);
+  // The filter ran exactly one test, so the other three were collected and not run.
+  expect(filtered.stdout + filtered.stderr).toMatch(/\b1 passed\b/);
+  expect(filtered.stdout + filtered.stderr).not.toContain('has no test of that name');
 }, 300_000);
