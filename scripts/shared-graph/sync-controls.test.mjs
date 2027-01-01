@@ -5,7 +5,7 @@
 //
 // Without CODEGRAPH_TEST_CLI every test fails: a missing CLI is not a pass.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { Fixture, PUBLIC_FIXTURE, Unknown, sweepFile } from './repair-fixture.mjs';
-import { assertPublishedRows, locatePair } from './sync-controls.mjs';
+import { assertPublishedRows, locatePair, runOrdinalSweep } from './sync-controls.mjs';
 
 const require = createRequire(import.meta.url);
 const initArgs = ['init', '--yes', '--local-only'];
@@ -97,4 +97,81 @@ test('row parity passes a harness error through unchanged', (t) => {
   const { fixture, check } = publishedPair(t);
   assert.throws(() => check('missing evidence directory', { ...fixture, root: join(fixture.root, 'absent') }),
     (error) => !isCheckFailure(error) && !(error instanceof Unknown) && error.code === 'ENOENT');
+});
+
+// A release CLI whose shared `sync` runs `sql` on the overlay it just
+// published, after the product wrote it: a product defect the census parity
+// must see. The launcher execs the real one, so the writer's PID, and with it
+// its fault receipts, is unchanged. `lib` replaces the packaged modules the
+// harness loads beside the launcher (default: the real ones).
+function defectiveProduct(t, { sql, lib } = {}) {
+  const real = releaseCli();
+  const root = join(scratchDir(t, 'product'), 'product');
+  mkdirSync(join(root, 'bin'), { recursive: true });
+  const plant = join(root, 'plant.cjs');
+  writeFileSync(plant, `'use strict';
+const { isMainThread } = require('node:worker_threads');
+if (isMainThread && process.argv[2] === 'sync' && process.env.CODEGRAPH_SHARED_CONFIG && ${JSON.stringify(Boolean(sql))}) {
+  process.on('exit', (code) => {
+    if (code !== 0) return;
+    const { readdirSync } = require('node:fs');
+    const { join } = require('node:path');
+    const { DatabaseSync } = require('node:sqlite');
+    const local = join(process.cwd(), '.codegraph');
+    const db = new DatabaseSync(join(local, readdirSync(local).find((entry) => /^overlay-.+\\.db$/.test(entry))));
+    try { db.exec(${JSON.stringify(sql ?? '')}); } finally { db.close(); }
+  });
+}
+`);
+  const launcher = join(root, 'bin', 'codegraph');
+  writeFileSync(launcher, `#!/bin/sh\nNODE_OPTIONS="\${NODE_OPTIONS:+$NODE_OPTIONS }--require ${JSON.stringify(plant)}"\n` +
+    `export NODE_OPTIONS\nexec ${JSON.stringify(real)} "$@"\n`);
+  chmodSync(launcher, 0o755);
+  if (lib) {
+    for (const [file, body] of Object.entries(lib)) {
+      mkdirSync(dirname(join(root, 'lib', 'dist', file)), { recursive: true });
+      writeFileSync(join(root, 'lib', 'dist', file), body);
+    }
+  } else symlinkSync(join(dirname(dirname(real)), 'lib'), join(root, 'lib'), 'dir');
+  return launcher;
+}
+
+const census = (t, cli) => runOrdinalSweep({ cli, source: null, scratch: scratchDir(t, 'sweep'), caseName: 'fault-sweep-initial-census' });
+
+// Requires `sweep` to reject with an error `accept` takes; a result or another
+// error fails with what the sweep returned or threw.
+async function rejects(sweep, accept) {
+  let result;
+  try {
+    result = await sweep;
+  } catch (error) {
+    assert(accept(error), `the sweep threw another error: ${error?.stack ?? error}`);
+    return error;
+  }
+  assert.fail(`the sweep returned ${JSON.stringify(result)}`);
+}
+
+test('census twin: the wrapped release CLI establishes the initial route', async (t) => {
+  const result = await census(t, defectiveProduct(t));
+  assert.deepEqual(result, { executed: ['fault-sweep-initial-census'], unknown: [] });
+});
+
+// R5 a-F20: a row difference after the unfaulted shared sync is a defect of
+// that sync, not a graph the control could not see.
+test('census reports a row difference of the unfaulted sync as ROW_MISMATCH, not UNKNOWN', async (t) => {
+  const cli = defectiveProduct(t, { sql: `UPDATE nodes SET signature = '(planted)' WHERE name = '${addedSymbol}'` });
+  await rejects(census(t, cli), (error) => isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.payload');
+});
+
+test('census reports a stale vocabulary row the unfaulted sync published', async (t) => {
+  const cli = defectiveProduct(t, { sql: `INSERT INTO name_segment_vocab VALUES ('stale', '${addedSymbol}')` });
+  await rejects(census(t, cli),
+    (error) => isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.search-index' && error.detail.table === 'name_segment_vocab');
+});
+
+// A harness error is neither a pass nor UNKNOWN: runSyncControls rethrows it,
+// and so must the sweep.
+test('census rethrows a harness error instead of recording UNKNOWN', async (t) => {
+  const cli = defectiveProduct(t, { lib: { 'db/index.js': 'module.exports = {};\n' } });
+  await rejects(census(t, cli), (error) => error instanceof TypeError);
 });

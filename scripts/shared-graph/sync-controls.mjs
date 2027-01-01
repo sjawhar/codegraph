@@ -98,6 +98,10 @@ function captures(file) {
   }
 }
 const outcome = ({ status, signal }) => signal ?? status;
+// What a control reports as UNKNOWN: the instrument could not see. Every other
+// error that is not a CheckFailure is the harness's own and is rethrown.
+const couldNotSee = (error) => error instanceof Unknown ||
+  ['ETIMEDOUT', 'ENOENT', 'ENOTDIR', 'EACCES', 'MODULE_NOT_FOUND'].includes(error?.code);
 
 export function locatePair(fixture) {
   const local = join(fixture.checkout, '.codegraph');
@@ -485,7 +489,7 @@ export async function runSyncControls({ cli, baseline, source, scratch, caseName
         verdict = { result: 'fail', code: error.code, check: error.check, detail: error.detail, message: error.message };
         throw error;
       }
-      if (error instanceof Unknown || ['ETIMEDOUT', 'ENOENT', 'ENOTDIR', 'EACCES', 'MODULE_NOT_FOUND'].includes(error.code)) {
+      if (couldNotSee(error)) {
         unknown.push(`${name}: ${error.message} (${fixture?.root ?? cell})`);
         verdict = { result: 'unknown', message: error.message };
         continue;
@@ -599,14 +603,9 @@ function censusSweep(fixture, spec, subject, setup, DatabaseConnection) {
   }
   const { pair, detail, read, sibling, siblingCli } = setup;
   if (spec.fallback) assertFallback(fixture, pair, writer.records.filter((record) => record.thread === 0));
-  let queries;
-  try {
-    queries = readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, 'census');
-    assertSibling(read, sibling, siblingCli, 'census', detail);
-  } catch (error) {
-    if (isCheckFailure(error)) throw new Unknown(`unfaulted control could not establish the expected graph: ${error.message}`, fixture);
-    throw error;
-  }
+  // A failure here is a defect of the unfaulted shared sync on this route.
+  const queries = readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, 'census');
+  assertSibling(read, sibling, siblingCli, 'census', detail);
   const ordinals = calls.map((call) => sweepOperation(call, fixture, pair));
   writeFileSync(join(fixture.root, 'census.json'), JSON.stringify({
     writer: writer.sync.pid, window: spec.window, route: spec.route ?? null, publish: spec.publish ?? null,
@@ -674,11 +673,13 @@ function recordSweepCase({ cli, source, scratch }, spec, name, run) {
       verdict = { result: 'fail', code: error.code, check: error.check, detail: error.detail, message: error.message };
       throw error;
     }
+    if (!couldNotSee(error)) throw error;
     verdict = { result: 'unknown', message: error.message };
     return { unknown: `${name}: ${error.message} (${cell})`, path: cell };
   } finally {
     writeFileSync(join(cell, 'case-result.json'), JSON.stringify({
-      case: name, source, cli, ...verdict, evidence: fixture?.evidence, streams: fixture?.streams ?? [],
+      case: name, source, cli, ...(verdict ?? { result: 'unknown', message: 'control did not finish' }),
+      evidence: fixture?.evidence, streams: fixture?.streams ?? [],
     }, null, 2));
   }
 }
