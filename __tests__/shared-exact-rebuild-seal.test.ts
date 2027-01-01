@@ -173,13 +173,49 @@ async function expectFreshParity(checkout: SharedCheckout, generation: string, d
   try { expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); }
   finally { fresh.close(); }
   const oracle = createDatabase(getDatabasePath(freshRoot), { readOnly: true }).db;
-  try { expect(actual, `${label}: published graph against a fresh index`).toEqual(graphRows(oracle)); }
-  finally { oracle.close(); }
+  let wanted: ReturnType<typeof logicalRows>;
+  try {
+    expect(actual, `${label}: published graph against a fresh index`).toEqual(graphRows(oracle));
+    wanted = logicalRows(oracle, `${label} (fresh)`);
+  } finally { oracle.close(); }
+  const reread = openPublished(checkout, generation);
+  try {
+    expect(logicalRows(reread.getDb(), label), `${label}: published edges and references in logical order against a fresh index`)
+      .toEqual(wanted);
+  } finally { reread.close(); }
+}
+
+/**
+ * Edges and references in the logical order a reader sees (ruling 136 item 6; the rows check of
+ * shared-scoped-sync-matrix.test.ts, L7GapsB 961c9398): a published overlay's order view when it
+ * has one, otherwise native ID order (a fresh index, or an overlay published without that order
+ * receipt), ties by ID descending. Every ordinal must be an integer above the one before it.
+ */
+function logicalRows(db: SqliteDatabase, label: string) {
+  return Object.fromEntries((['edges', 'unresolved_refs'] as const).map(table => {
+    const view = table === 'edges' ? 'logical_edge_order' : 'logical_reference_order';
+    const ordered = db.prepare('SELECT 1 FROM temp.sqlite_schema WHERE name = ?').get(view);
+    const fields = db.prepare(`PRAGMA main.table_info(${table})`).all().map(({ name }) => name as string)
+      .filter(name => name !== 'id').map(name => `r.${name}`).join(', ');
+    let previous = 0;
+    return [table, db.prepare(`SELECT ${ordered ? 'o.ordinal' : 'abs(r.id)'} AS ordinal, ${fields} FROM ${table} r
+      ${ordered ? `LEFT JOIN temp.${view} o ON o.id = r.id` : ''} ORDER BY ordinal, r.id DESC`).all().map(({ ordinal, ...row }) => {
+      if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal <= previous) {
+        throw new Error(`${label}: invalid or repeated ${table} ordinal ${String(ordinal)} after ${previous} (${ordered ? view : 'ID order'}): ${JSON.stringify(row)}`);
+      }
+      previous = ordinal;
+      return row;
+    })];
+  }));
 }
 
 /** A file's new source, or `null` to delete it. */
 type Edit = readonly [file: string, source: string | null];
-interface Row { files: Record<string, string>; keyed: Edit; rebuilt: Edit; next: Edit }
+interface Row {
+  files: Record<string, string>; keyed: Edit; rebuilt: Edit; next: Edit;
+  /** The row's live input: the rebuilt graph holds an edge of this synthesis pass, and the base holds one iff `inBase`. */
+  synthesized?: { by: string; inBase: boolean };
+}
 
 function apply(root: string, [file, source]: Edit): void {
   if (source === null) fs.rmSync(path.join(root, file));
@@ -230,6 +266,23 @@ const listener = "import { Base } from './parent';\nfunction register(cb: () => 
 const ownBase: Edit = ['parent.ts', 'export class Base {}\n'];
 const moreTs = 'export function more(): number { return 1; }\n';
 const extraPy: Edit = ['extra.py', 'def extra():\n    return 1\n'];
+
+// review-fix1.md section 4 (P-S): the 4.3 probe fixture of B3RevFix1 (branch infra-6812/r9-b3-rev-fix1-probe,
+// f19d9bf1), a Next.js site. Its `other.ts` sorts before `web/index.ts`, so an edge the next edit replaces in
+// other.ts comes first in a fresh index.
+const nextjsSite = {
+  'web/package.json': '{"name":"web","dependencies":{"next":"14.0.0"}}', 'web/index.ts': 'export const web = 1;\n',
+  'docs/package.json': '{"name":"docs"}', 'docs/app/api/ping/route.ts': 'export async function GET() { return 1; }\n',
+  'other.ts': 'export function other(): number { return 1; }\n',
+};
+const otherTs = (value: number): Edit => ['other.ts', `export function other(): number { return ${value}; }\n`];
+const webPage: Edit = ['web/index.ts', 'export const web = 1;\nexport function page(): number { return 1; }\n'];
+// The fixture of shared-const-alias-synthesis.test.ts: `bridge` aliases `handler`, so const-alias synthesis adds
+// bridge -> handler when target.ts exports handler.
+const constAlias = (target: string) => ({ 'target.ts': target,
+  'bridge.ts': "import { handler } from './target';\nexport const bridge = handler;\n" });
+const handlerTs = 'export function handler(): number { return 1; }\n';
+const spareTs = 'export function spare(): number { return 1; }\n';
 
 const ROWS: Record<string, Row> = {
   'python and go': { files: pyGo, keyed: ['provider.py', 'def action():\n    return 2\n'],
@@ -334,31 +387,62 @@ const ROWS: Record<string, Row> = {
     files: { ...memberFiles, 'listener.ts': listener },
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['listener.ts', `${listener}${moreTs}`], next: ownBase },
+  // Edge order after an exact rebuild (B3Lead's D2 finding): no synthesis, no framework change. The next
+  // edit replaces other.ts's edge, which a fresh index orders before web/index.ts's: the keyed successor
+  // keeps the logical edge order only through an edge order receipt that the exact rebuild sealed.
+  'an edit that replaces an earlier edge': {
+    files: nextjsSite, keyed: otherTs(2), rebuilt: webPage, next: otherTs(3) },
+  // P-S (review-fix1.md section 4, High): the same edits in a checkout whose base has a const-alias
+  // synthesized edge. The rebuild and the next edit touch no file of that edge.
+  'a const-alias edge in the base': {
+    files: { ...nextjsSite, ...constAlias(handlerTs) }, keyed: otherTs(2), rebuilt: webPage, next: otherTs(3),
+    synthesized: { by: 'const-alias', inBase: true } },
+  // P-S: the rebuilt edit gives target.ts its handler, so the exact rebuild adds the synthesized edge.
+  'a rebuild that adds a const-alias edge': {
+    files: { ...nextjsSite, ...constAlias(spareTs) }, keyed: otherTs(2), rebuilt: ['target.ts', `${spareTs}${handlerTs}`],
+    next: otherTs(3), synthesized: { by: 'const-alias', inBase: false } },
 };
+
+/** How many published edges the synthesis pass `by` wrote. */
+function synthesizedEdges(checkout: SharedCheckout, generation: string, by: string): number {
+  const published = openPublished(checkout, generation);
+  try {
+    return published.getDb().prepare(`SELECT count(*) AS n FROM edges
+      WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.synthesizedBy') END = ?`).get(by).n as number;
+  } finally { published.close(); }
+}
 
 // Repair plan 4.3 through exact replay: the exact rebuild seals the keyed receipts, the next edit is
 // keyed and the next unchanged sync keeps the overlay (zero replay runs, zero resolveOne calls).
 test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('4.3 exact rebuild seals keyed receipts: %s', async name => {
   const row = ROWS[name]!;
   const { checkout, generation, directory } = await fixture(row.files);
+  const synthesizedBy = row.synthesized?.by;
+  const synthesized = synthesizedBy ? { base: synthesizedEdges(checkout, generation, synthesizedBy), rebuilt: 0 } : undefined;
   apply(checkout.root, row.keyed);
   const keyed = await observeSync(checkout);
   apply(checkout.root, row.rebuilt);
   const rebuilt = await observeSync(checkout, true);
   const published = publishedReceipts(checkout, generation);
+  if (synthesized) synthesized.rebuilt = synthesizedEdges(checkout, generation, synthesizedBy!);
   await expectFreshParity(checkout, generation, directory, `${name}: exact rebuild`);
   apply(checkout.root, row.next);
   const next = await observeSync(checkout);
   const unchanged = await observeSync(checkout);
-  const record = { keyed, rebuilt, published, next, unchanged };
+  const record = { keyed, rebuilt, published, synthesized, next, unchanged };
   const evidence = JSON.stringify(record);
   console.log(`R9_B2_EXACT_SEAL ${JSON.stringify({ name, ...record })}`);
   // Live-route control: the rebuild ran exact replay with the established overlay as its prior.
   expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
   expect(rebuilt.attempts, evidence).toBeGreaterThan(0);
+  // Live-input control: the rebuilt graph holds the row's synthesized edge (and the base does iff it says so).
+  if (synthesized) {
+    expect({ base: synthesized.base > 0, rebuilt: synthesized.rebuilt > 0 }, `the row's synthesized edge: ${evidence}`)
+      .toEqual({ base: row.synthesized!.inBase, rebuilt: true });
+  }
   expect(published, `the exact rebuild published no keyed receipts: ${evidence}`).toEqual({ receipts: KEYED_RECEIPTS, recordedReason: null });
   expect(next.runs.map(run => run.route), `the next edit after the exact rebuild is not keyed: ${evidence}`)
-    .toMatchObject([{ route: 'keyed' }]);
+    .toMatchObject([{ route: 'keyed', donorBytes: 0 }]);
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts },
     `the unchanged sync after the exact rebuild did not keep the overlay: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
   await expectFreshParity(checkout, generation, directory, `${name}: next edit`);
