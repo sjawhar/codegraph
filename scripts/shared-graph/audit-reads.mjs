@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Read audit: every fs read, stat, listing or watch under the checkout root,
 // in the main thread and in workers, and every Git child process that starts
-// there, must map to one witness category:
+// there or names a repository or work tree there, must map to one witness
+// category:
 //   tracked  a tracked file (or the kind of a directory above one) whose read
 //            bytes match the checkout snapshot;
 //   traced   a top-level input-trace operation with a manifest witness of the
@@ -84,13 +85,20 @@ function witnessKey(descriptor, digest) {
   return `${canonical(descriptor)}|${digest}`;
 }
 
-// A Git call's start directory and its arguments without the binary and the
-// global `-C <dir>` options. `-C` counts only before the subcommand, and each
-// one is relative to the directory before it. The start directory is unknown
-// (undefined) when the record has no `cwd` and no absolute `-C`.
+// The global Git options that name where Git acts, and the variable each sets.
+const GIT_LOCATION_FLAGS = new Map([['--git-dir', 'GIT_DIR'], ['--work-tree', 'GIT_WORK_TREE']]);
+// A Git call's arguments without the binary and the global `-C <dir>` options,
+// and the locations it acts on: the directory it starts in, then each
+// repository or work-tree location its flags or recorded variables (`env`)
+// name. `-C` counts only before the subcommand, and each one is relative to
+// the directory before it; a relative location is relative to the start
+// directory after every `-C`, and a flag overrides the variable it sets. A
+// location is unknown (undefined) when it depends on a start directory the
+// record does not give (no `cwd` and no absolute `-C`).
 function gitCall(record) {
   const argv = Array.isArray(record.argv) ? record.argv : [];
   let dir = typeof record.cwd === 'string' ? record.cwd : undefined;
+  const named = new Map(Object.entries(record.env && typeof record.env === 'object' ? record.env : {}));
   const args = [];
   let command = false;
   for (let i = 1; i < argv.length; i++) {
@@ -101,10 +109,20 @@ function gitCall(record) {
       else dir = dir === undefined ? (isAbsolute(value) ? value : undefined) : resolve(dir, value);
       continue;
     }
+    const equals = arg.indexOf('=');
+    const flag = equals === -1 ? arg : arg.slice(0, equals);
+    if (!command && GIT_LOCATION_FLAGS.has(flag) && (equals !== -1 || i + 1 < argv.length)) {
+      const value = equals === -1 ? String(argv[++i]) : arg.slice(equals + 1);
+      named.set(GIT_LOCATION_FLAGS.get(flag), value);
+      args.push(...(equals === -1 ? [arg, value] : [arg]));
+      continue;
+    }
     if (!command && !arg.startsWith('-')) command = true;
     args.push(arg);
   }
-  return { dir, args };
+  const place = (value) => (isAbsolute(value) ? value : dir === undefined ? undefined : resolve(dir, value));
+  const locations = [['start', dir], ...[...named].map(([variable, value]) => [variable, place(String(value))])];
+  return { args, locations };
 }
 const sameArgs = (a, b) => Array.isArray(a) && a.length === b.length && a.every((value, i) => value === b[i]);
 
@@ -230,20 +248,26 @@ export function auditReads({
     if (record.kind !== 'call' || !named(record)) continue;
     if (record.op.startsWith('child_process.')) {
       // Git reads the tree where the preload cannot see, so a call that starts
-      // inside the root needs an allow entry for its exact arguments. One with
-      // no known start directory counts as inside.
-      const { dir, args } = gitCall(record);
-      const rel = dir === undefined ? '' : inRoot(dir);
-      if (rel === undefined) { ignored.outside++; continue; }
-      const path = rel === '' ? '.' : rel.split(sep).join('/');
-      if (excluded(path)) { ignored.excluded++; continue; }
+      // inside the root, or names a repository or work tree inside it, needs
+      // an allow entry for its exact arguments. An unknown location counts as
+      // inside. The call's path is its first location inside the root.
+      const { args, locations } = gitCall(record);
+      const under = locations.map(([name, location]) => {
+        const rel = location === undefined ? '' : inRoot(location);
+        return rel === undefined ? undefined : { name, path: rel === '' ? '.' : rel.split(sep).join('/') };
+      }).filter(Boolean);
+      if (under.length === 0) { ignored.outside++; continue; }
+      const acts = under.find(({ path }) => !excluded(path));
+      if (!acts) { ignored.excluded++; continue; }
+      const { path } = acts;
       population++;
       if (gitAllow.some((entry) => sameArgs(entry.git, args) && (entry.path === undefined || entry.path === path))) {
         categories.allowed++;
         continue;
       }
+      const where = acts.name === 'start' ? 'starts in' : `${acts.name} names`;
       unrecorded.push({ path, op: record.op, thread: record.thread ?? 0, argv: args,
-        reason: `git ${args.join(' ')}: a Git child process under the root, and no allow entry names these arguments` });
+        reason: `git ${args.join(' ')}: a Git child process that ${where} ${path} under the root, and no allow entry names these arguments` });
       continue;
     }
     const op = baseOp(record.op);

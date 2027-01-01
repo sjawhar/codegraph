@@ -537,12 +537,25 @@ function installPlan(plan) {
     if (!isGit(args[0])) return null;
     return [args[0], ...(Array.isArray(args[1]) ? args[1] : [])];
   };
+  const gitOptions = (name, args) => {
+    const options = name === 'execSync' || name === 'exec' || !Array.isArray(args[1]) ? args[1] : args[2];
+    return options && typeof options === 'object' ? options : {};
+  };
   // The directory Git starts in, before its own `-C`: the read audit places
   // the call inside or outside the checkout root from it.
-  const gitCwd = (name, args) => {
-    const options = name === 'execSync' || name === 'exec' || !Array.isArray(args[1]) ? args[1] : args[2];
-    const cwd = options && typeof options === 'object' ? options.cwd : undefined;
-    return cwd === undefined || cwd === null ? process.cwd() : asPath(cwd);
+  const gitCwd = (options) => (options.cwd === undefined || options.cwd === null ? process.cwd() : asPath(options.cwd));
+  // The variables that name a repository or work tree for Git, as the call
+  // runs with them (its own env, else this process's): Git then acts there
+  // wherever it starts, so the read audit places the call by these too.
+  const GIT_LOCATION_VARIABLES = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'];
+  const gitEnv = (options) => {
+    const env = options.env && typeof options.env === 'object' ? options.env : process.env;
+    const locations = {};
+    for (const variable of GIT_LOCATION_VARIABLES) {
+      const value = env[variable];
+      if (typeof value === 'string' && value !== '') locations[variable] = value;
+    }
+    return Object.keys(locations).length ? locations : undefined;
   };
   for (const name of ['execFileSync', 'spawnSync', 'execSync', 'execFile', 'spawn', 'exec']) {
     const fn = childProcess[name];
@@ -550,7 +563,9 @@ function installPlan(plan) {
     childProcess[name] = Object.assign(function (...args) {
       const argv = gitArgv(name, args);
       if (!argv) return fn.apply(this, args);
-      const entry = enter(op, { argv, cwd: gitCwd(name, args) });
+      const options = gitOptions(name, args);
+      const env = gitEnv(options);
+      const entry = enter(op, { argv, cwd: gitCwd(options), ...(env ? { env } : {}) });
       if (entry?.inject) {
         finish(entry, true);
         const error = Object.assign(faultError(`spawnSync ${argv[0]}`, argv[0]), { spawnargs: argv.slice(1) });

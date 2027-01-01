@@ -1166,6 +1166,63 @@ test('a Git child process that starts under the root needs an allow entry for it
     ['child_process.execFileSync .']);
 });
 
+// A Git call acts on the repository and work tree that its location flags
+// (`--git-dir`, `--work-tree`) and variables name, wherever it starts: one
+// that starts outside the root and names a location under it reads the root.
+test('a Git call from outside the root that names a location under it with a flag or variable needs an allow entry', () => {
+  const dir = cell();
+  const { root, snapshot } = auditRoot(dir);
+  const outside = join(dir, 'outside');
+  for (const repository of [root, outside]) assert.equal(spawnSync('git', ['init', '-q', repository]).status, 0);
+  const gitDir = join(root, '.git');
+  const otherGitDir = join(outside, '.git');
+  // Each call starts in `outside`; `under` is the location under the root it
+  // acts on, or null for a call that stays outside.
+  const planted = [
+    { args: [`--git-dir=${gitDir}`, 'rev-parse', 'HEAD'], under: '.git' },
+    { args: ['--git-dir', gitDir, 'rev-parse', 'HEAD'], under: '.git' },
+    { args: [`--git-dir=${otherGitDir}`, `--work-tree=${root}`, 'status'], under: '.' },
+    { args: [`--git-dir=${otherGitDir}`, '--work-tree', root, 'status'], under: '.' },
+    { args: ['-C', dir, `--git-dir=${otherGitDir}`, '--work-tree=root', 'status'], under: '.' },
+    { args: ['rev-parse', 'HEAD'], env: { GIT_DIR: gitDir }, under: '.git' },
+    { args: ['rev-parse', 'HEAD'], env: { GIT_DIR: join('..', 'root', '.git') }, under: '.git' },
+    { args: ['status'], env: { GIT_DIR: otherGitDir, GIT_WORK_TREE: root }, under: '.' },
+    // With no env of its own, the call runs with the caller's variables.
+    { args: ['status'], inherit: { GIT_WORK_TREE: root }, under: '.' },
+    { args: ['rev-parse', 'HEAD'], env: { GIT_COMMON_DIR: gitDir }, under: '.git' },
+    { args: ['ls-files'], env: { GIT_INDEX_FILE: join(gitDir, 'index') }, under: '.git/index' },
+    { args: ['cat-file', '-t', 'HEAD'], env: { GIT_OBJECT_DIRECTORY: join(gitDir, 'objects') }, under: '.git/objects' },
+    // A flag overrides the variable it sets.
+    { args: [`--git-dir=${otherGitDir}`, 'rev-parse', 'HEAD'], env: { GIT_DIR: gitDir }, under: null },
+    { args: ['rev-parse', 'HEAD'], env: { GIT_DIR: otherGitDir, GIT_WORK_TREE: outside }, under: null },
+    { args: ['rev-parse', 'HEAD'], under: null },
+  ];
+  const { records } = preloadInventory(dir, `
+    const { execFileSync } = require('node:child_process');
+    const [root, outside, planted] = process.argv.slice(1);
+    require('node:fs').readFileSync(root + '/tracked.txt');
+    for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
+    for (const { args, env, inherit } of JSON.parse(planted)) {
+      Object.assign(process.env, inherit);
+      const options = inherit ? {} : { env: { ...process.env, ...env } };
+      try { execFileSync('git', args, { cwd: outside, stdio: 'ignore', ...options }); } catch {}
+      for (const name of Object.keys(inherit ?? {})) delete process.env[name];
+    }
+  `, [root, outside, JSON.stringify(planted)]);
+  const calls = records.filter((record) => record.op === 'child_process.execFileSync');
+  assert.deepEqual(calls.map((record) => record.argv.slice(1)), planted.map(({ args }) => args));
+  // The preload records the location variables each call runs with.
+  assert.deepEqual(calls.map((record) => record.env ?? {}), planted.map(({ env, inherit }) => env ?? inherit ?? {}));
+  const reads = records.filter((record) => record.op === 'readFileSync');
+  const audit = (inventory) => auditReads({ root, snapshot, inventory, trace: [], manifest: [], subjectWithoutTrace: true });
+  assert.deepEqual(listed(unrecordedOf(() => audit([...reads, ...calls]))).sort(),
+    planted.filter(({ under }) => under !== null).map(({ under }) => `child_process.execFileSync ${under}`).sort());
+  const stayOutside = calls.filter((record, i) => planted[i].under === null);
+  const report = audit([...reads, ...stayOutside]);
+  assert.equal(report.result, 'pass', JSON.stringify(report));
+  assert.equal(report.ignored.outside, stayOutside.length);
+});
+
 test('a witnessed bounded read that stops at the size or at a non-regular file may open and stat without reading', () => {
   const dir = cell();
   const { root, snapshot } = auditRoot(dir);
