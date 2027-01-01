@@ -2341,3 +2341,29 @@ test.runIf(process.platform === 'linux')('detinput: a package.json that starts d
   } finally { restore(); }
 }, 60_000);
 
+// The gate itself, with no framework entering or leaving the set: next.config.js detects Next with no
+// manifest naming it, so every page is its app's. A new apps/web/package.json that declares next gates
+// Next, so the root page, outside that directory, loses its route although nothing under its directory
+// changed; removing the manifest again gives it back. Only the gate the prior overlay or the base
+// recorded (app_gated_frameworks_at_index) shows the flip. The Next synthesis passes are off (c3).
+test.runIf(process.platform === 'linux')('detinput: a manifest that gates next, then stops, re-extracts pages outside its directory and stays keyed (Next synthesis off)', async () => {
+  const restore = detPassesOff(['nextLinkEdges', 'nextProxyEdges']);
+  onTestFinished(restore);
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'next.config.js': 'module.exports = {};\n',
+    'pages/index.tsx': detPage('Home'),
+    'apps/web/pages/about.tsx': detPage('About'),
+  }, 'clean');
+  const before = openPublished(checkout, generation);
+  try { expect(detRoutes(before.getDb()).map(({ path }) => path), 'the base runs Next on every page').toEqual(['apps/web/pages/about.tsx', 'pages/index.tsx']); }
+  finally { before.close(); }
+  // kept.py stays changed in both syncs, so the second one does not return the checkout to the base.
+  write(checkout.root, 'kept.py', 'def kept():\n    return 1\n');
+  write(checkout.root, 'apps/web/package.json', JSON.stringify({ name: 'web', dependencies: { next: '14.0.0' } }));
+  const gated = await detSyncKeyed('next-gate-set', checkout, generation, directory);
+  expect(gated.map(({ path }) => path)).toEqual(['apps/web/pages/about.tsx']);
+  fs.unlinkSync(path.join(checkout.root, 'apps/web/package.json'));
+  const ungated = await detSyncKeyed('next-gate-unset', checkout, generation, directory);
+  expect(ungated.map(({ path }) => path)).toEqual(['apps/web/pages/about.tsx', 'pages/index.tsx']);
+}, 120_000);
+
