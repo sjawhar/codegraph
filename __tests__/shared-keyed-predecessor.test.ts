@@ -28,6 +28,8 @@ import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
 import { BUNDLE_REFERENCE_ORDER_TABLES } from '../src/shared/replay-bundle-coordinates';
 import { IncompatibleOrDamaged, type IntactCondition, type IntactReason } from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
+import { syncRecordState } from '../src/shared/sync-record';
+import { UnprovedOverlayPatch } from '../src/shared/replay-patch-proof';
 
 const repo = 'github.com/example/dependency-execution';
 const readerPath = 'reader.py';
@@ -71,10 +73,13 @@ async function observe<T>(action: () => Promise<T>) {
   const runs: { result: replay.OverlayReplay; discoveredChanges: readonly string[] | undefined }[] = [];
   // Every replay call, including one that throws: its predecessor, whether it forced exact replay, and the refusal it rebuilds after.
   const calls: { from: 'prior' | 'base' | 'none'; forced: boolean; rebuildReason?: string }[] = [];
+  // The route the sync record held when each replay call started (null: no exit and no route yet).
+  const callRoutes: (string | null)[] = [];
   const replayOverlay = replay.replayOverlay;
   const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
     calls.push({ from: options.previousOverlayPath ? 'prior' : options.basePredecessor ? 'base' : 'none',
       forced: options.forceExactReplay === true, rebuildReason: options.rebuildReason });
+    callRoutes.push(syncRecordState()?.route ?? null);
     const result = await replayOverlay({ ...options, measureReplayWork: true });
     runs.push({ result, discoveredChanges: options.discovery?.paths });
     return result;
@@ -86,7 +91,7 @@ async function observe<T>(action: () => Promise<T>) {
       (error: unknown) => ({ kind: 'refused' as const, error }),
     );
     const attempts = resolve.mock.calls.map(([ref]) => ({ path: ref.filePath, name: ref.referenceName, kind: ref.referenceKind }));
-    return { outcome, runs, attempts, calls };
+    return { outcome, runs, attempts, calls, callRoutes };
   } finally { resolve.mockRestore(); observed.mockRestore(); }
 }
 
@@ -593,6 +598,162 @@ test.runIf(process.platform === 'linux')('D2: an edit-shape exit takes exact rep
   expect(next.lines, `the next edit left the keyed route: ${evidence}`).toEqual([]);
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
     `the unchanged sync after the exact replay replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
+}, 300_000);
+
+type CensusSync = Awaited<ReturnType<typeof censusSync>>;
+
+const EXIT_ROUTE = /^(edit-shape-fallback|rebuild:.+)$/;
+
+function exactReplaySummary(sync: CensusSync) {
+  return { calls: sync.step.calls, callRoutes: sync.step.callRoutes, lines: sync.lines, route: sync.record.route,
+    reason: sync.record.reason, exactReplays: sync.record.counters.exactReplays };
+}
+
+/**
+ * Repair plan 1.3, R2 row `:102`: after D2 `forceExactReplay` is only the oracle or the sealed section 5 rebuild, never
+ * an edit route. In a sync that means: no replay takes the oracle (a sync always names its predecessor); a forced call
+ * starts only after the sync record holds an exit route; a sync runs at most one exact replay; and a sync that ran one
+ * recorded exactly one exit from the keyed route, the one its record reports (an edit-shape exit, or a refusal that
+ * rebuilds from the base). The sync record counts every exact replay, forced or not (ruling 191a).
+ */
+function expectExactReplayOnlyAfterExit(label: string, sync: CensusSync): void {
+  const exact = sync.record.counters.exactReplays as number;
+  const evidence = JSON.stringify(exactReplaySummary(sync));
+  expect(sync.step.calls.filter(call => call.from === 'none'),
+    `${label}: a replay named no predecessor (the oracle) in a sync: ${evidence}`).toEqual([]);
+  sync.step.calls.forEach((call, i) => {
+    if (call.forced) {
+      expect(sync.step.callRoutes[i] ?? 'no route', `${label}: forced exact replay with no recorded exit: ${evidence}`)
+        .toMatch(EXIT_ROUTE);
+    }
+  });
+  expect(exact, `${label}: more than one exact replay: ${evidence}`).toBeLessThanOrEqual(1);
+  if (exact === 0) return;
+  expect(sync.lines.length, `${label}: exact replay with ${sync.lines.length} recorded exits, not one: ${evidence}`).toBe(1);
+  expect(sync.record.route, `${label}: exact replay on a route that is not an exit: ${evidence}`).toMatch(EXIT_ROUTE);
+  expect(sync.record.reason, `${label}: exact replay for another exit than the recorded one: ${evidence}`)
+    .toBe(sync.lines[0]!.reason);
+}
+
+interface Injection { fired: () => number; restore: () => void }
+
+/** The first keyed publication's validate throws `refusal`, once, after its own checks pass. */
+function refuseFirstPublication(refusal: () => Error): Injection {
+  let wrapped = false;
+  let fired = 0;
+  const original = dependencyPatch.tryDependencyPatch;
+  const spy = vi.spyOn(dependencyPatch, 'tryDependencyPatch').mockImplementation(async options => {
+    const keyed = await original(options);
+    const publication = keyed?.publication;
+    if (publication && !wrapped) {
+      wrapped = true;
+      const validate = publication.validate.bind(publication);
+      publication.validate = candidate => {
+        validate(candidate);
+        fired++;
+        throw refusal();
+      };
+    }
+    return keyed;
+  });
+  return { fired: () => fired, restore: () => spy.mockRestore() };
+}
+
+interface ExactReplayArm {
+  predecessor: 'established' | 'clean';
+  background?: number;
+  additional?: Record<string, string>;
+  defaults?: boolean;
+  /** Damage to the predecessor, or an injection at a real site, before the arm's sync. */
+  prepare?: (checkout: SharedCheckout) => Injection | void;
+  /** The arm's edit ([file, source]); none for an unchanged sync. */
+  edit: readonly (readonly [string, string])[];
+  /** The route the arm is built to reach (power) and the exact replays the plan allows on it. */
+  route: RegExp;
+  exactReplays: 0 | 1;
+  /** The next edit is keyed (ruling 191 item 1), except where the arm's changed input stays. */
+  nextKeyed?: false;
+}
+
+// One arm per way a sync reaches replay at b2: the keyed route from the base and from a prior overlay (edit, addition),
+// the unchanged shortcut, a refused predecessor (keyed rebuild from the base), an edit-shape exit after the proof
+// (replay.ts), an unproved publication over a prior overlay and a damaged publication from the base (init.ts
+// publication re-entry), and the inherited resolver input exit (keyedReplayFallback, before any replay).
+const EXACT_REPLAY_ARMS: Record<string, ExactReplayArm> = {
+  'edit from the base': { predecessor: 'clean', edit: [[providerPath, addAction(2)]], route: /^keyed$/, exactReplays: 0 },
+  'edit from a prior overlay': {
+    predecessor: 'established', additional: listener, edit: [[providerPath, addAction(2)]], route: /^keyed$/, exactReplays: 0,
+  },
+  'file addition': {
+    predecessor: 'established', additional: listener, edit: [['added.py', unrelatedEdits[1]!]], route: /^keyed$/, exactReplays: 0,
+  },
+  'unchanged sync': { predecessor: 'established', edit: [], route: /^unchanged$/, exactReplays: 0 },
+  'refused predecessor': {
+    predecessor: 'established', additional: listener,
+    prepare: checkout => changeOverlay(checkout, RECEIPT_REBUILDS['coverage without edge_closure']!.damage!),
+    edit: [[providerPath, addAction(2)]], route: /^rebuild:unrecorded-predecessor-derived-output$/, exactReplays: 0,
+  },
+  'edit-shape exit': {
+    predecessor: 'established',
+    prepare: () => {
+      let calls = 0;
+      const spy = vi.spyOn(dependencySelection, 'seekChangedReferenceDependencies').mockImplementation(() => {
+        calls++;
+        return undefined;
+      });
+      return { fired: () => calls, restore: () => spy.mockRestore() };
+    },
+    edit: [[providerPath, addAction(2)]], route: /^edit-shape-fallback$/, exactReplays: 1,
+  },
+  'unproved publication': {
+    predecessor: 'established', additional: listener,
+    prepare: () => refuseFirstPublication(() => new UnprovedOverlayPatch('missing-wal-transport')),
+    edit: [[providerPath, addAction(2)]], route: /^edit-shape-fallback$/, exactReplays: 1,
+  },
+  'damaged publication': {
+    predecessor: 'clean',
+    prepare: () => refuseFirstPublication(() => new IncompatibleOrDamaged('damaged-dependency-receipt')),
+    edit: [[providerPath, addAction(2)]], route: /^rebuild:damaged-dependency-receipt$/, exactReplays: 1,
+  },
+  // B6 (review-controls-3): an ignored tsconfig.json the resolver reads changes. b3 closes this exit
+  // (edit-shape-pending.json); until then the changed input stays, and the next edit meets the same exit.
+  'inherited resolver input': {
+    predecessor: 'clean', background: 0, defaults: false,
+    additional: {
+      '.gitignore': '/tsconfig.json\n', 'entry.ts': 'import "@/pick";\n', 'alt/pick.ts': 'export function pick() { return 1; }\n',
+      'src/pick.ts': 'export function pick() { return 2; }\n', 'quiet.py': 'def quiet():\n    return 0\n',
+    },
+    edit: [
+      ['tsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['alt/*'] } } })],
+      ['quiet.py', 'def quiet():\n    return 1\n'],
+    ],
+    route: /^edit-shape-fallback$/, exactReplays: 1, nextKeyed: false,
+  },
+};
+
+test.runIf(process.platform === 'linux').each(Object.keys(EXACT_REPLAY_ARMS))('R2 102 forceExactReplay: %s', async arm => {
+  const { predecessor, background = 4, additional = {}, defaults = true, prepare, edit, route, exactReplays, nextKeyed } =
+    EXACT_REPLAY_ARMS[arm]!;
+  const { checkout, generation, directory } = await fixture(background, additional, predecessor, undefined, defaults);
+  const injection = prepare?.(checkout);
+  for (const [file, source] of edit) write(checkout.root, file, source);
+  let sync: CensusSync;
+  try { sync = await censusSync(checkout, directory); } finally { injection?.restore(); }
+  ready(sync.step);
+  await expectFreshParity(checkout, generation, directory, arm);
+  write(checkout.root, 'extra.py', unrelatedEdits[0]!);
+  const next = await censusSync(checkout, directory);
+  ready(next.step);
+  const evidence = JSON.stringify({ arm, fired: injection?.fired() ?? null, sync: exactReplaySummary(sync),
+    next: exactReplaySummary(next) });
+  console.log(`R9_B2_R2_102 ${evidence}`);
+  expectExactReplayOnlyAfterExit(arm, sync);
+  expectExactReplayOnlyAfterExit(`${arm}, next edit`, next);
+  // Power: the arm reached the route it is built for, with its injection fired once.
+  if (injection) expect(injection.fired(), `${arm}: the injection fired other than once: ${evidence}`).toBe(1);
+  expect(sync.record.route, `${arm}: the sync did not reach the arm's route: ${evidence}`).toMatch(route);
+  expect(sync.record.counters.exactReplays, `${arm}: exact replays: ${evidence}`).toBe(exactReplays);
+  if (nextKeyed !== false) expect(next.record.route, `${arm}: the next edit is not keyed: ${evidence}`).toBe('keyed');
 }, 300_000);
 
 // Repair plan D2 (B2Lead4's routing input): an exact rebuild that could not seal the keyed receipts records its cause
