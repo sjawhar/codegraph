@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { applyMergeEdit, loadEditSample, mergeEdit, prepareEditSample, readSampleBytes } from './edit-sample.mjs';
 
-test('c-r9 verifies sample bytes before reading edits', () => {
-  const file = join(mkdtempSync(join(tmpdir(), 'sample-digest-')), 'sample.json');
+// A private directory for one test, removed when the test ends.
+const tempDir = (t, prefix) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+test('c-r9 verifies sample bytes before reading edits', t => {
+  const file = join(tempDir(t, 'sample-digest-'), 'sample.json');
   const sample = { edits: [] };
   const bytes = JSON.stringify(sample);
   const digest = createHash('sha256').update(bytes).digest('hex');
@@ -19,8 +26,8 @@ test('c-r9 verifies sample bytes before reading edits', () => {
   assert.deepEqual(readSampleBytes(file, digest), sample);
 });
 
-test('c-r9 checks each age against only its pinned sample digest', async () => {
-  const temp = mkdtempSync(join(tmpdir(), 'sample-digest-ages-'));
+test('c-r9 checks each age against only its pinned sample digest', async t => {
+  const temp = tempDir(t, 'sample-digest-ages-');
   for (const file of ['edit-sample.mjs', 'fixtures.mjs']) {
     copyFileSync(new URL(`./${file}`, import.meta.url), join(temp, file));
   }
@@ -45,8 +52,8 @@ test('c-r9 checks each age against only its pinned sample digest', async () => {
   }
 });
 
-test('reversing a merge computes size on the pinned tree and restores exact blobs', () => {
-  const checkout = mkdtempSync(join(tmpdir(), 'sample-git-'));
+test('reversing a merge computes size on the pinned tree and restores exact blobs', t => {
+  const checkout = tempDir(t, 'sample-git-');
   const gitBytes = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]);
   const git = (...args) => gitBytes(...args).toString().replace(/\n$/, '');
   const put = (path, text) => writeFileSync(join(checkout, path), text);
@@ -84,8 +91,8 @@ test('reversing a merge computes size on the pinned tree and restores exact blob
   assert.equal(git('status', '--porcelain'), '');
 });
 
-test('reversing a merge restores both paths of a rename reported only as its destination', () => {
-  const checkout = mkdtempSync(join(tmpdir(), 'sample-rename-'));
+test('reversing a merge restores both paths of a rename reported only as its destination', t => {
+  const checkout = tempDir(t, 'sample-rename-');
   const gitBytes = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]);
   const git = (...args) => gitBytes(...args).toString().replace(/\n$/, '');
   const commit = label => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', label);
@@ -104,7 +111,7 @@ test('reversing a merge restores both paths of a rename reported only as its des
 });
 
 test('sample preparation uses the sealed base for ancestry and sizes while keeping the newest history pin', (t) => {
-  const checkout = mkdtempSync(join(tmpdir(), 'sample-ages-'));
+  const checkout = tempDir(t, 'sample-ages-');
   const gitBytes = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]);
   const git = (...args) => gitBytes(...args).toString().replace(/\n$/, '');
   const put = (path, value) => writeFileSync(join(checkout, path), value);
