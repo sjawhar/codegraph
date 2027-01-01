@@ -9,6 +9,8 @@ import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import * as dependencyStage from '../src/shared/replay-dependency-stage';
+import * as referenceBundles from '../src/shared/replay-reference-bundles';
+
 
 import { git, sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
@@ -639,4 +641,36 @@ export default router;
   fs.writeFileSync(path.join(root, 'server.ts'), `${server}app.use('/api', router);\n`);
   await expect(syncShared(checkout)).rejects.toThrow(/Post-extract rename of node .* changed more than its name/);
   expect(renamed).toBeGreaterThan(0);
+}, 60_000);
+
+// Review M3: the checks the port added on the framework reference delta read this sync's own pass
+// output, so a wrong delta is a defect (invariant), not an edit shape. The seam gives the React
+// route table pass's first appended reference another kind on the B1 "adds a React route table"
+// shape (the reconcile runs in post-extract, before the c3 link-pass exit) and expects the defect.
+test.runIf(process.platform === 'linux')('M3: a framework reference delta of another kind is a defect, not an edit shape', async () => {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const { root, checkout } = await sharedFixture({
+    'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
+    'Home.tsx': 'export default function Home() { return <main>Home</main>; }\n',
+    'App.tsx': 'export default function App() { return null; }\n',
+  });
+  const install = referenceBundles.installFrameworkReferenceStage;
+  let reconciled = 0;
+  vi.spyOn(referenceBundles, 'installFrameworkReferenceStage').mockImplementation((...args) => {
+    const stage = install(...args);
+    return { ...stage, reconcile(changes, batchSize) {
+      if (changes.appended.length) {
+        reconciled++;
+        changes.appended[0] = { ...changes.appended[0], referenceKind: 'calls' };
+      }
+      stage.reconcile(changes, batchSize);
+    } };
+  });
+  fs.writeFileSync(path.join(root, 'routes.tsx'),
+    "import Home from './Home';\n\nconst routes = [{ path: '/home', element: <Home /> }];\n\nexport default routes;\n");
+  fs.writeFileSync(path.join(root, 'App.tsx'), "import { useRoutes } from 'react-router-dom';\nimport routes from './routes';\n\n" +
+    'export default function App() {\n  return useRoutes(routes);\n}\n');
+  await expect(syncShared(checkout)).rejects.toThrow(/Invalid inserted framework reference at /)
+;
+  expect(reconciled).toBe(1);
 }, 60_000);

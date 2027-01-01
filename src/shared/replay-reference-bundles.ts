@@ -3,6 +3,7 @@ import type { UnresolvedReference } from '../types';
 import { BUNDLE_REFERENCE_ORDER_TABLES, FRAMEWORK_REFERENCE_ORDER_PREFIX, type FrameworkReferenceRankDelta } from './replay-bundle-coordinates';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { requirePatch } from './replay-patch-storage';
+import { requireIntact } from './replay-refusals';
 import { FRAMEWORK_REFERENCE_ORDER_POSTING, isFrameworkReferenceCoordinate, openBaseReferenceOrder } from './replay-reference-order';
 import { REFERENCE_FIELDS } from './replay-references';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
@@ -164,20 +165,29 @@ export function installFrameworkReferenceStage(db: SqliteDatabase, bundles: Refe
     reconcile(changes: PostExtractReferenceChanges, batchSize: number) {
       if (!changes.appended.length && !changes.removed.length) return;
       const order = changes.referenceOrder;
-      requirePatch(!bundles.framework && order && order.appended.length === changes.appended.length &&
-        order.removed.length === changes.removed.length, 'unproved-post-extract-reference-delta');
+      // D1 classes (review M3). The patch calls this only for the React route table pass, which runs
+      // once per sync and gives each reference it appends or removes a coordinate, of kind
+      // `references`: a delta outside that is a defect of the pass (invariant). The references it
+      // removes are the ones the predecessor's partition records say it wrote; a predecessor whose
+      // framework reference table does not hold them is damaged.
+      if (bundles.framework || !order || order.appended.length !== changes.appended.length ||
+        order.removed.length !== changes.removed.length) {
+        throw new Error('Framework reference reconcile has no one-to-one coordinate order for its delta');
+      }
       const base = hasBase && openBaseReferenceOrder(db, batchSize);
       const withdrawn = new Set(bundles.withdrawn);
       const inserted = [...bundles.inserted];
       const retired = changes.removed.map((ref, index) => {
         const coordinate = order.removed[index];
-        requirePatch(isFrameworkReferenceCoordinate(coordinate), 'invalid-retired-framework-reference-coordinate');
+        if (!isFrameworkReferenceCoordinate(coordinate)) throw new Error(`Invalid retired framework reference coordinate ${coordinate}`);
         const local = priorByCoordinate?.get(coordinate);
         const fromBase = !local && base ? base.frameworkAt(ref.fromNodeId, coordinate) : undefined;
         const before = local ?? (fromBase && priorBaseById.get(fromBase.id));
         const payload = payloadFor(ref);
-        requirePatch(before && !withdrawn.has(before.id) && fields.every(field => before[field] === payload[field as keyof typeof payload]),
-          'missing-predecessor-framework-reference');
+        requireIntact(before && fields.every(field => before[field] === payload[field as keyof typeof payload]),
+          'damaged-predecessor-framework-reference');
+        // Two removals of one reference, or an extraction withdrawal of a suffix id, is a defect.
+        if (withdrawn.has(before.id)) throw new Error(`Framework reference ${before.id} is withdrawn twice`);
         retire.run(before.id);
         withdrawn.add(before.id);
         return { id: before.id as number, coordinate };
@@ -185,8 +195,11 @@ export function installFrameworkReferenceStage(db: SqliteDatabase, bundles: Refe
       let highWaterMark = bundles.highWaterMark;
       const added = changes.appended.map((ref, index) => {
         const coordinate = order.appended[index];
-        requirePatch(isFrameworkReferenceCoordinate(coordinate) && ref.referenceKind === 'references' &&
-          Number.isSafeInteger(++highWaterMark), 'invalid-inserted-framework-reference');
+        if (!isFrameworkReferenceCoordinate(coordinate) || ref.referenceKind !== 'references' ||
+          !Number.isSafeInteger(++highWaterMark)) {
+          throw new Error(`Invalid inserted framework reference at ${coordinate}`);
+        }
+
         const payload = payloadFor(ref);
         const row: RawReference = { id: highWaterMark, ...payload };
         insert.run(row.id, ...Object.values(payload), 'pending', '', coordinate);

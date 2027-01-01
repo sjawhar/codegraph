@@ -187,8 +187,11 @@ export function dependencyPublication(
       initializeFrameworkReferences(db);
       for (const { id } of framework.withdrawn) {
         if (id <= replacements.orderPatch.after.baseRaw) continue;
-        requirePatch(rows.run(FRAMEWORK_REFERENCES, `DELETE FROM main.${FRAMEWORK_REFERENCES} WHERE id = ?`, id) === 1,
-          'missing-published-framework-reference');
+        // The reconcile read this row from the predecessor this candidate copies (invariant, review M3).
+        if (rows.run(FRAMEWORK_REFERENCES, `DELETE FROM main.${FRAMEWORK_REFERENCES} WHERE id = ?`, id) !== 1) {
+          throw new Error(`Published framework reference ${id} is missing from the candidate`);
+        }
+
       }
       for (const row of frameworkRefs) rows.insert(FRAMEWORK_REFERENCES, row);
       // Readers unaware of the optional suffix table require edge_closure = 1.

@@ -74,6 +74,12 @@ const INTACT_REASONS = {
   'missing-predecessor-bundle-order': 'receipt-format',
   /** The prior overlay's framework reference table lacks one of its three seal triggers (review M2). */
   'damaged-prior-framework-reference-guard': 'verified-corruption',
+  /**
+   * The predecessor's framework reference table lacks a reference, or holds another payload, at a
+   * coordinate its React route table partition records say it wrote (review M3).
+   */
+  'damaged-predecessor-framework-reference': 'verified-corruption',
+
   /** The predecessor records no frameworks its extraction ran with
  (`frameworks_at_index`), which every publication stamps. */
   'missing-predecessor-extraction-frameworks': 'receipt-format',
