@@ -55,3 +55,14 @@ describeTailPassCapture('vueEdges', {
     ),
   },
 });
+
+describeTailPassCapture('testRequestEdges', {
+  creatingEdit: {
+    'tests/Feature/ProfileTest.php': lines(
+      '<?php',
+      'class ProfileTest extends TestCase {',
+      "    public function testProfile() { $this->postJson('api/me', ['name' => 'x']); }",
+      '}',
+    ),
+  },
+});
