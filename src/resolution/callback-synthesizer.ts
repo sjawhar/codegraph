@@ -638,8 +638,11 @@ export function arkuiEmitterSites(file: string, ctx: ResolutionContext, moduleDi
 
 /**
  * arkuiEmitter for one bucket: each emit site's method → each on/once site's
- * method, from the bucket's sites in `files` (in path order). Ordered by the
- * bucket's first emit site.
+ * method, from the bucket's sites in `files` (in path order). Each edge is
+ * ordered by its own emit site. Two buckets can give the same pair (one method
+ * emits both, one method subscribes to both); both emit sites are then in the
+ * source method's file, so the earlier of them keeps the pair, and a scoped
+ * re-run of one bucket orders it by the site's offset alone.
  */
 export function arkuiEmitterBucketEdges(
   key: string,
@@ -670,8 +673,8 @@ export function arkuiEmitterBucketEdges(
         provenance: 'heuristic',
         metadata: { synthesizedBy: 'arkui-emitter', event: eventLabel, registeredAt: `${h.file}:${h.line}` },
       },
-      file: first.file,
-      offset: first.offset,
+      file: e.file,
+      offset: e.offset,
     });
   }
   return edges;
