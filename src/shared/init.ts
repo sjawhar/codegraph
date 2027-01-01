@@ -9,7 +9,7 @@ import { attachBase, attachImmutableBase, initializeMasks, readOverlayPublicatio
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { reportVerificationWindow, startSharedPhase } from './phases';
-import { replayOverlay, verifyReplayWitnesses, type ReplayOverlayOptions } from './replay';
+import { replayOverlay, verifyReplayWitnesses, type OverlayReplay, type ReplayOverlayOptions } from './replay';
 import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
@@ -217,11 +217,18 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
         : undefined;
       const preparedDb = await stageOverlay(checkout, locked, staged, base, prepared, owner, predecessor, prior, live);
       prior?.close();
-      if (preparedDb) {
+      // Returns the reason when final verification does not prove a sparse candidate.
+      // Nothing is published then, and the caller stages the inputs again.
+      const publishStage = (candidate: PreparedStage): string | undefined =>
         withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
           if (readOverlayBinding(checkout, locked, owner.record)?.id !== owner.id) refuseOverlayOwnership(locked);
           owner.verify?.();
-          verifyStagedInputs(checkout.root, prepared, base, preparedDb);
+          try {
+            verifyStagedInputs(checkout.root, prepared, base, candidate);
+          } catch (error) {
+            if (!candidate.replayExactly || !(error instanceof UnprovedOverlayPatch)) throw error;
+            return error.message;
+          }
           if (prior) {
             if (previousRefusalMarker === undefined) clearRefusalMarker(overlay);
             else {
@@ -232,9 +239,16 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
               atomicWrite(refusalMarkerPath(overlay), bound ?? previousRefusalMarker);
             }
           }
-          publishOverlay(checkout, locked, generation, staged, preparedDb.filename, owner, preparedDb.revision, previousOwner,
+          publishOverlay(checkout, locked, generation, staged, candidate.filename, owner, candidate.revision, previousOwner,
             previousOwnerRecord, previousRefusalMarker, previousRevision, legacyOwner);
+          return undefined;
         });
+      const failedPatch = preparedDb && publishStage(preparedDb);
+      if (preparedDb?.replayExactly && failedPatch !== undefined) {
+        discardStage(staged, preparedDb);
+        // A re-entry after an unproved patch verifies again before it publishes.
+        reportVerificationWindow('initial-verification', null, 'start');
+        publishStage(await preparedDb.replayExactly(failedPatch));
       }
       committed = true;
     } finally {
@@ -759,6 +773,12 @@ interface StagedOverlay {
   retirementGitIgnore?: ProducerGitIgnore;
 }
 
+type PreparedStage = StagedOverlay & {
+  revision: number;
+  /** Stages the same inputs again by exact replay. Only a sparse candidate has it. */
+  replayExactly?: (reason: string) => Promise<PreparedStage>;
+};
+
 interface LiveOverlay {
   overlayIdentity: string;
   directoryToken: string;
@@ -842,7 +862,7 @@ function publishWalOverlay(
 async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, staged: string, base: string,
   prepared: PreparedOverlay, owner: OverlayOwner, predecessor: { current: boolean; revisionFloor: number },
   prior?: DatabaseConnection,
-  live?: LiveOverlay): Promise<(StagedOverlay & { revision: number }) | undefined> {
+  live?: LiveOverlay): Promise<PreparedStage | undefined> {
   const { manifest, delta } = prepared;
   const previous = prior?.getDb();
   const walPageSize: number | undefined = previous?.pragma('main.journal_mode', { simple: true }) === 'wal'
@@ -852,6 +872,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
   const receipt = prepared.replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, donor);
   const stagedOverlay: StagedOverlay = { filename: path.join(staged, 'overlay.db') };
   let differences = prepared.differences;
+  let exactReplay: ((reason: string) => Promise<OverlayReplay>) | undefined;
   if (receipt) {
     const added = new Set(delta.added);
     const priorWitnesses = donor ? readReplayInputWitnesses(donor) : [];
@@ -866,6 +887,14 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
       publicationPageSize: walPageSize,
       discovery: receipt.discovery, onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
       ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
+    };
+    exactReplay = async reason => {
+      const exact = await replayOverlay({ ...replayOptions, forceExactReplay: true, sparsePublicationFallback: reason });
+      if (exact.publication?.apply) {
+        exact.publication.discardSnapshots();
+        throw new Error('Exact replay did not produce a complete overlay database');
+      }
+      return exact;
     };
     let result = await replayOverlay(replayOptions);
     const patch = result.publication;
@@ -892,11 +921,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
         }
       }
       fallback = rejection;
-      result = await replayOverlay({ ...replayOptions, forceExactReplay: true, sparsePublicationFallback: fallback });
-      if (result.publication?.apply) {
-        result.publication.discardSnapshots();
-        throw new Error('Exact replay did not produce a complete overlay database');
-      }
+      result = await exactReplay(fallback);
     }
     stagedOverlay.filename = result.stageDbPath;
     stagedOverlay.paths = result.sourcePaths;
@@ -905,39 +930,63 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
     stagedOverlay.publication = result.publication;
     differences = result.effectiveDifferences ?? differences;
   }
-  if (differences === 0) stagedOverlay.retirementGitIgnore = observeProducerGitIgnore(checkout.root);
   const revision = advancePublicationRevision(Math.max(predecessor.revisionFloor,
     predecessorPublicationRevision(locked, owner.id, predecessor.current)));
-  const initialized = prepared.replay ? null : DatabaseConnection.initialize(stagedOverlay.filename, { pageSize: walPageSize });
-  const db = initialized?.getDb() ?? createDatabase(stagedOverlay.filename, { mustExist: true }).db;
-  try {
-    if (!prepared.replay) initializeMasks(db);
-    attachImmutableBase(db, base);
-    // Only a sparse patch of the previous overlay stages a copy of the donor, which
-    // already holds the donor's input receipt. Every other stage is a fresh database.
-    const fromPrior = stagedOverlay.publication !== undefined && donor !== undefined;
-    db.transaction(() => writePublication(db, manifest, differences, receipt, stagedOverlay.witnesses,
-      owner.id, revision, stagedOverlay.publication, fromPrior, undefined, stagedOverlay.retirementGitIgnore?.digest))();
-    db.exec('DETACH DATABASE base');
-    const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-    if (checkpoint?.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode !== 'delete') {
-      throw new Error('Could not seal the private overlay in rollback-journal mode');
+  const seal = (stage: StagedOverlay, changes: number): PreparedStage => {
+    if (changes === 0) stage.retirementGitIgnore = observeProducerGitIgnore(checkout.root);
+    const initialized = prepared.replay ? null : DatabaseConnection.initialize(stage.filename, { pageSize: walPageSize });
+    const db = initialized?.getDb() ?? createDatabase(stage.filename, { mustExist: true }).db;
+    try {
+      if (!prepared.replay) initializeMasks(db);
+      attachImmutableBase(db, base);
+      // Only a sparse patch of the previous overlay stages a copy of the donor, which
+      // already holds the donor's input receipt. Every other stage is a fresh database.
+      const fromPrior = stage.publication !== undefined && donor !== undefined;
+      db.transaction(() => writePublication(db, manifest, changes, receipt, stage.witnesses,
+        owner.id, revision, stage.publication, fromPrior, undefined, stage.retirementGitIgnore?.digest))();
+      db.exec('DETACH DATABASE base');
+      const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+      if (checkpoint?.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode !== 'delete') {
+        throw new Error('Could not seal the private overlay in rollback-journal mode');
+      }
+      if (walPageSize !== undefined && db.pragma('main.page_size', { simple: true }) !== walPageSize) {
+        throw new Error('The private overlay page size differs from the previous WAL database');
+      }
+      if ((walPageSize !== undefined ||
+           db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(DEPENDENCY_COVERAGE)) &&
+          db.prepare('PRAGMA main.journal_mode = WAL').get()?.journal_mode !== 'wal') {
+        throw new Error('Could not enable WAL on the sealed private overlay');
+      }
+    } finally {
+      if (initialized) initialized.close();
+      else db.close();
     }
-    if (walPageSize !== undefined && db.pragma('main.page_size', { simple: true }) !== walPageSize) {
-      throw new Error('The private overlay page size differs from the previous WAL database');
-    }
-    if ((walPageSize !== undefined ||
-         db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(DEPENDENCY_COVERAGE)) &&
-        db.prepare('PRAGMA main.journal_mode = WAL').get()?.journal_mode !== 'wal') {
-      throw new Error('Could not enable WAL on the sealed private overlay');
-    }
-  } finally {
-    if (initialized) initialized.close();
-    else db.close();
+    if (overlaySidecars(stage.filename).length) throw new Error('Private overlay still has SQLite sidecars');
+    fsyncPath(stage.filename);
+    return { ...stage, revision };
+  };
+  const sealed = seal(stagedOverlay, differences);
+  if (!sealed.publication || !exactReplay) return sealed;
+  const replay = exactReplay;
+  // Final verification runs under the registration lock, after the previous overlay
+  // is closed. An unproved candidate is staged again from the same inputs, as the
+  // exact replay above does when the live route rejects a patch.
+  return { ...sealed, replayExactly: async reason => {
+    const result = await replay(reason);
+    return seal({ filename: result.stageDbPath, paths: result.sourcePaths, witnesses: result.witnesses,
+      publication: result.publication }, result.effectiveDifferences ?? prepared.differences);
+  } };
+}
+
+/** Discards a sparse candidate that final verification did not prove, before it is staged again. */
+function discardStage(staged: string, stage: PreparedStage): void {
+  try { stage.publication?.discardSnapshots(); }
+  catch (error) { console.warn(`Could not discard private replay snapshots: ${String(error)}`); }
+  // The buildOverlay cleanup removes any other stage with its staging directory.
+  const directory = path.dirname(stage.filename);
+  if (path.dirname(directory) === staged && replayStageDirectory.test(path.basename(directory))) {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
-  if (overlaySidecars(stagedOverlay.filename).length) throw new Error('Private overlay still has SQLite sidecars');
-  fsyncPath(stagedOverlay.filename);
-  return { ...stagedOverlay, revision };
 }
 
 function verifyStagedInputs(root: string, prepared: PreparedOverlay, base: string, staged: StagedOverlay): void {
