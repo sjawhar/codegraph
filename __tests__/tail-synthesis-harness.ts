@@ -26,7 +26,7 @@
  * The evaluator must be a `PartitionedEvaluator` (tail-synthesis/partitioned.ts):
  * the tests read its keys through its `domain(view)`.
  */
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test as vitestTest } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -54,6 +54,7 @@ import {
 import type { ResolutionContext } from '../src/resolution/types';
 import type { DerivedRead } from '../src/shared/resolution-dependencies';
 import type { Edge, Node } from '../src/types';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 import { TAIL_PASS_FIXTURES } from './shared-synthesis-pass-fixtures-tail';
 
 /** A project tree: path to text, or null to delete the file. */
@@ -251,6 +252,17 @@ export interface TailPassCaptureOptions {
    * their scope. Default none.
    */
   readonly keyPartitionGlobals?: readonly string[];
+  /**
+   * A fixture other than the pass's `TAIL_PASS_FIXTURES` entry (a shape that
+   * fixture lacks), named in the describe title. Default the pass's entry.
+   */
+  readonly fixture?: { readonly label: string; readonly files: Files; readonly meetingEdit: Files };
+  /**
+   * The tests of this describe that are expected reds (expected-red.ts), by
+   * title; the describe then also registers the file's table test, so a file
+   * that passes it holds no other expected-red table. Default none.
+   */
+  readonly expectedRed?: ExpectedRedTable;
 }
 
 const HOOK_MS = 120_000;
@@ -258,8 +270,10 @@ const TEST_MS = 60_000;
 
 /** Tests 1a-1d (and the entry's version) for one pass's `TAIL_EVALUATORS` entry. */
 export function describeTailPassCapture(pass: string, options: TailPassCaptureOptions = {}): void {
-  describe(`${pass} evaluator capture`, () => {
-    const fixture = TAIL_PASS_FIXTURES[pass];
+  const test = options.expectedRed ? expectedRedTest(options.expectedRed) : vitestTest;
+  if (options.expectedRed) expectedRedTableTest(options.expectedRed);
+  describe(options.fixture ? `${pass} evaluator capture (${options.fixture.label})` : `${pass} evaluator capture`, () => {
+    const fixture = options.fixture ?? TAIL_PASS_FIXTURES[pass];
     type IndexName = 'base' | 'meeting' | 'creating';
     const indexes: Partial<Record<IndexName, FixtureIndex>> = {};
     const index = (name: IndexName): FixtureIndex => {
