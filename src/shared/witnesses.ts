@@ -6,6 +6,8 @@ import type { DerivedInput, InputOperation, InputRecorder, InputWitness } from '
 import type { InputFile, admitSourceReads } from './snapshot';
 
 export type { InputWitness } from '../resolution/input-reader';
+/** A snapshot verifier of a source read: its bytes, or null with the size of a file over the read's limit. */
+export type SourceReadVerifier = ReturnType<typeof admitSourceReads>;
 export const RECORD_SHARED_INPUTS = 'CODEGRAPH_RECORD_SHARED_INPUTS';
 const SNAPSHOT_INPUTS = 'sealed-inputs.json';
 const OBSERVATIONS = 'resolution-inputs.jsonl';
@@ -58,10 +60,24 @@ export function openInputRecording(root: string, admit: typeof admitSourceReads)
     seen.set(key, witness.digest);
     append(witness);
   };
-  const verifyText = (file: string, bytes: Buffer | null): boolean => {
-    if (bytes === null) return false;
-    try { return verify(file, bytes); }
-    catch (error) {
+  // A file over the read's limit answers null with its size (readTextBytes). Its snapshot digest covers
+  // every byte, so the read is covered as a byte read is: a change to the file is a changed source
+  // input, which reaches its readers, and the read is no unowned operation (B3RevFix2 F2-M1).
+  // Each such file is hashed once per recording.
+  const oversize = new Map<string, number>();
+  const verifyText = (file: string, bytes: Buffer | null, size?: number): boolean => {
+    if (bytes === null && size === undefined) return false;
+    try {
+      if (bytes !== null) return verify(file, bytes);
+      const verified = oversize.get(file);
+      if (verified !== undefined) {
+        if (verified !== size) throw new Error(`File changed during shared snapshot: ${file}`);
+        return true;
+      }
+      if (!verify(file, null, undefined, size)) return false;
+      oversize.set(file, size!);
+      return true;
+    } catch (error) {
       // Some resolver consumers intentionally ignore errors. Keep the verification failure.
       append({ changed: file });
       throw error;
@@ -125,12 +141,14 @@ interface ReadBarrier {
 export class ReplayInputChecks {
   private readonly observations = new Map<string, InputWitness>();
   private readonly verifiedSizes = new Map<string, number>();
+  /** Files read as null over a read's limit whose snapshot digest matched, with the size read. */
+  private readonly verifiedOversize = new Map<string, number>();
   private changed: string | undefined;
   private barrier: ReadBarrier | undefined;
 
   constructor(
     private readonly root: string,
-    private readonly verifyBytes: (file: string, bytes: Buffer) => boolean,
+    private readonly verifyBytes: SourceReadVerifier,
   ) {
     const config = process.env.CODEGRAPH_SHARED_READ_BARRIER;
     if (config) {
@@ -176,8 +194,25 @@ export class ReplayInputChecks {
   verifyText = (file: string, bytes: Buffer | null, size?: number): boolean => {
     if (bytes !== null) return this.check(file, bytes);
     const verifiedSize = this.verifiedSizes.get(file);
-    if (verifiedSize === undefined) return false;
-    if (size !== verifiedSize) this.changed ??= file;
+    if (verifiedSize !== undefined) {
+      if (size !== verifiedSize) this.changed ??= file;
+      return true;
+    }
+    // Over the read's limit: covered by the file's snapshot digest, as in the base recording (F2-M1).
+    if (size === undefined) return false;
+    const oversize = this.verifiedOversize.get(file);
+    if (oversize !== undefined) {
+      if (size !== oversize) this.changed ??= file;
+      return true;
+    }
+    try {
+      if (!this.verifyBytes(file, null, undefined, size)) return false;
+    } catch {
+      // As check(): the caller may treat the read as optional. Verification may not.
+      this.changed ??= file;
+      return false;
+    }
+    this.verifiedOversize.set(file, size);
     return true;
   };
 

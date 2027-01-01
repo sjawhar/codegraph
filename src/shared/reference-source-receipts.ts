@@ -2,7 +2,7 @@ import { QueryBuilder } from '../db/queries';
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import { ReferenceResolver } from '../resolution';
 import { createYielder } from '../resolution/cooperative-yield';
-import { ReplayInputChecks } from './witnesses';
+import { ReplayInputChecks, type SourceReadVerifier } from './witnesses';
 
 const RECEIPTS = 'reference_group_source_receipts';
 const CHECKS = 'reference_group_check';
@@ -10,7 +10,7 @@ const CHECKS = 'reference_group_check';
 /** Certify direct text probes against the same verified bytes as the manifest. */
 export async function sealReferenceSourceReceipts(
   db: SqliteDatabase, root: string, inputs: ReadonlyMap<string, string>,
-  verifyBytes: (file: string, bytes: Buffer) => boolean,
+  verifyBytes: SourceReadVerifier,
 ): Promise<void> {
   if (!db.prepare('SELECT 1 FROM main.sqlite_schema WHERE name = ? AND type = ?').get(CHECKS, 'table')) return;
   const checks = new ReplayInputChecks(root, verifyBytes);
