@@ -1055,6 +1055,24 @@ const collectManagerUid = '22222222-3333-4444-8555-666666666666';
 const collectWorkerUid = '33333333-4444-4555-8666-777777777777';
 const collectPodName = `${collectName}-q9z8w`;
 
+// `gcloud logging read` as the real CLI answers it: `--format json` prints a JSON
+// array of LogEntry objects (one per container line, textPayload without the newline);
+// `--format value(textPayload)` prints the bare lines. Any other format is refused.
+function cloudLogging(args, logs) {
+  const pod = /resource\.labels\.pod_name="([^"]+)"/.exec(args[2] ?? '')?.[1];
+  const lines = (logs[pod] ?? '').split('\n').filter(Boolean);
+  const format = args[args.indexOf('--format') + 1];
+  if (args[0] !== 'logging' || args[1] !== 'read' || args.indexOf('--format') < 0) return { status: 2, stdout: '', stderr: 'unsupported' };
+  if (format === 'value(textPayload)') return { status: 0, stdout: lines.map((line) => `${line}\n`).join(''), stderr: '' };
+  if (format !== 'json') return { status: 2, stdout: '', stderr: 'unsupported format' };
+  const entries = lines.map((textPayload, index) => ({
+    insertId: `entry-${index}`, logName: 'projects/theorem-agent-infra/logs/stdout', receiveTimestamp: '2027-01-01T00:00:01Z',
+    resource: { type: 'k8s_container', labels: { namespace_name: 'builds', pod_name: pod, container_name: 'build', cluster_name: 'theorem-us-central1' } },
+    severity: 'INFO', textPayload, timestamp: '2027-01-01T00:00:00Z',
+  }));
+  return { status: 0, stdout: `${JSON.stringify(entries, null, 2)}\n`, stderr: '' };
+}
+
 // A fake cluster for `run`, every call recorded: MultiKueue (server dry-run, create),
 // the harness pod (its INPUT_CERT line, then the pod's end of the route with real
 // openssl and tar on what stage uploaded), and the real collect Job script running
@@ -1115,7 +1133,7 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
     }
     if (command === 'gcloud') {
       call.kind = 'logging';
-      return ok('');
+      return cloudLogging(args, { [podName]: west.logs[podName], [collectPodName]: world.server?.run.stdout ?? '' });
     }
     if (command !== 'kubectl') return { status: 127, stdout: '', stderr: 'not faked' };
     if (args[2] === 'delete') {
@@ -1211,6 +1229,17 @@ test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect
   assert.deepEqual([sources['object-names-input'].allowEmpty, sources['object-names-output'].allowEmpty], [true, true]);
   assert.deepEqual(world.calls.filter((c) => c.kind === 'logging').map((c) => c.args[2]), [podName, collectPodName].map((pod) =>
     `resource.type="k8s_container" AND resource.labels.namespace_name="builds" AND resource.labels.pod_name="${pod}"`));
+}));
+
+// route-canary's cloud-logging source is a JSON array of entries (its canary-check
+// usage), so the saved Cloud Logging reads must parse and show each pod's marker.
+test('run reads Cloud Logging as JSON entries that route-canary reads with each pod\'s marker', () => withStorage(async (storage) => {
+  const { world, data } = await runCase(storage);
+  const canary = require(path.join(path.dirname(modulePath), 'route-canary.cjs'));
+  const manifest = path.join(world.privateDir, 'canary', 'sources.json');
+  const verdict = canary.canaryCheck({ canary: data.canaryValue, sources: canary.readManifest(manifest) });
+  const read = Object.fromEntries(verdict.sources.map((s) => [s.id, [s.status, s.reason]]));
+  assert.deepEqual([read['harness-cloud-logging'], read['collect-cloud-logging']], [['READ', null], ['READ', null]]);
 }));
 
 test('run creates no Job when the server dry-run does not answer kueue.x-k8s.io/multikueue', () => withStorage(async (storage) => {

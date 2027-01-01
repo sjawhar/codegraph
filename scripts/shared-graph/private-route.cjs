@@ -1048,9 +1048,10 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage })
     save(`${role}-pod-log`, 'pod-log', read(['logs', pod.pod, '--all-containers=true']), { marker: pod.markers });
     const restarted = (parsedJson({ status: 0, stdout: object })?.status?.containerStatuses ?? []).some((c) => c.restartCount > 0);
     if (restarted) save(`${role}-pod-log-previous`, 'pod-log', read(['logs', pod.pod, '--all-containers=true', '--previous']), { marker: pod.markers });
+    // JSON entries: route-canary's cloud-logging source is a JSON array of LogEntry objects.
     const logging = exec('gcloud', ['logging', 'read',
       `resource.type="k8s_container" AND resource.labels.namespace_name="builds" AND resource.labels.pod_name="${pod.pod}"`,
-      '--project', LOGGING_PROJECT, '--freshness', '2d', '--order', 'asc', '--format', 'value(textPayload)']);
+      '--project', LOGGING_PROJECT, '--freshness', '2d', '--order', 'asc', '--format', 'json']);
     save(`${role}-cloud-logging`, 'cloud-logging', logging.status === 0 ? logging.stdout : '', { marker: pod.markers });
   }
   for (const name of fs.readdirSync(session).sort()) {
