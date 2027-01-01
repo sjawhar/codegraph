@@ -137,6 +137,14 @@ async function fakeStorage({ token = 'fake-token' } = {}) {
       // commit-503 commits, then answers 503; drop closes the socket before any commit; plant commits other bytes of
       // the same size, then closes it; twice commits the bytes as two generations, then closes it.
       const lost = faults.upload?.get(key);
+      // Medium 7 (review 12): a 2xx reply whose body is unusable. commit-null, commit-empty, commit-text and commit-other
+      // commit the bytes, then answer 200 with null, {}, a JSON string or the metadata of another name; plant-null
+      // commits other bytes of the same size, then answers 200 null.
+      const unusable = { 'commit-null': null, 'commit-empty': {}, 'commit-text': 'ok', 'plant-null': null };
+      if (Object.hasOwn(unusable, lost) || lost === 'commit-other') {
+        objects.set(key, { generation: String(next++), data: lost === 'plant-null' ? randomBytes(body.length) : body });
+        return json(200, lost === 'commit-other' ? meta(bucket, `${name}.other`, objects.get(key)) : unusable[lost]);
+      }
       if (lost === 'commit-503') {
         objects.set(key, { generation: String(next++), data: body });
         return error(503, 'backendError');
@@ -400,6 +408,45 @@ test('stage refuses, with no input record, when a lost reply left no generation,
     });
   }
 });
+
+// Medium 7 (review 12): a 2xx reply is no proof of which generation holds the bytes unless its body names this exact
+// object with a generation and the size sent. Any other 2xx body is ambiguous, and stage takes the one generation at
+// the exact name whose size and sha256 are the intent's.
+test('stage recovers the committed generation when a 2xx upload reply is null, {}, a string or another object\'s metadata (medium 7)', async () => {
+  const modes = ['commit-null', 'commit-empty', 'commit-text', 'commit-other'];
+  const outcomes = {};
+  for (const mode of modes) {
+    await withStorage(async (storage) => {
+      storage.faults.upload = new Map([[stagedKey, mode]]);
+      const dir = privateDir();
+      try {
+        const record = await lib().stage(stageArgs(storage, dir, inputs()));
+        const committed = storage.objects.get(stagedKey);
+        // The generation storage holds, and its bytes' size and digest computed here from what storage holds.
+        assert.deepEqual([record.generation, record.size, record.sha256], [committed.generation, committed.data.length, sha256(committed.data)]);
+        assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'input-record.json'), 'utf8')), record);
+        // The recovery listed the versions of the exact name and read that generation's bytes.
+        assert.ok(storage.requests.some((r) => r.method === 'GET' && r.query.prefix === `in/infra/run-1/${podUid}/inputs.p7m` && r.query.versions === 'true'), 'versions read');
+        assert.ok(storage.requests.some((r) => r.method === 'GET' && r.query.generation === committed.generation && r.query.alt === 'media'), 'bytes read');
+        outcomes[mode] = 'recovered';
+      } catch (error) {
+        outcomes[mode] = `${error.name}: ${error.message.split('\n')[0]}`;
+      }
+    });
+  }
+  assert.deepEqual(outcomes, Object.fromEntries(modes.map((mode) => [mode, 'recovered'])));
+});
+
+test('stage refuses, with no input record, a null 2xx upload reply when the generation at the name holds other bytes (medium 7)', () => withStorage(async (storage) => {
+  storage.faults.upload = new Map([[stagedKey, 'plant-null']]);
+  const dir = privateDir();
+  await assert.rejects(lib().stage(stageArgs(storage, dir, inputs())), (error) => error instanceof lib().RouteError && error.step === 'upload');
+  assert.equal(fs.existsSync(path.join(dir, 'input-record.json')), false);
+  const intent = JSON.parse(fs.readFileSync(path.join(dir, 'input-intent.json'), 'utf8'));
+  // Control: the generation there has the intent's size and other bytes, and nothing was deleted.
+  assert.deepEqual([storage.objects.get(stagedKey).data.length === intent.size, sha256(storage.objects.get(stagedKey).data) === intent.sha256], [true, false]);
+  assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false);
+}));
 
 test('stage refuses a pod certificate whose CN is not the pod UID, before any upload', () => withStorage(async (storage) => {
   const data = inputs();

@@ -275,9 +275,10 @@ function createStorage({ baseUrl = STORAGE_URL, token = async () => gcloudToken(
     }
   }
   return {
-    // Create-only upload; returns the new generation. A lost reply (the request threw), a 5xx or an unreadable 2xx
-    // body leaves it unknown whether the create was committed: that error is `ambiguous` (review 12), and stage
-    // reconciles it from the versions of the exact name.
+    // Create-only upload; returns the new generation. A lost reply (the request threw), a 5xx, or a 2xx whose body
+    // is unreadable or does not name this exact object with a generation and the size sent (null, {}, another
+    // object's metadata) leaves it unknown which generation, if any, holds the bytes: that error is `ambiguous`
+    // (review 12, review finding 7), and stage reconciles it from the versions of the exact name.
     async upload(target, file) {
       const { size } = fs.statSync(file);
       const ambiguous = (detail) => Object.assign(new RouteError('upload', `${detail} for ${gsUrl(target)}`), { ambiguous: true });
@@ -305,8 +306,9 @@ function createStorage({ baseUrl = STORAGE_URL, token = async () => gcloudToken(
       } catch {
         throw ambiguous('the upload reply was unreadable');
       }
-      need(object.bucket === target.bucket && object.name === target.object && GENERATION.test(object.generation)
-        && Number(object.size) === size, 'upload', `storage answered for another object than ${gsUrl(target)}`);
+      const usable = object !== null && typeof object === 'object' && object.bucket === target.bucket && object.name === target.object
+        && typeof object.generation === 'string' && GENERATION.test(object.generation) && Number(object.size) === size;
+      if (!usable) throw ambiguous('the upload reply does not describe the created object');
       return { generation: object.generation, size };
     },
     // Review 12: every generation that one exact name holds (all versions), with its size.
@@ -378,15 +380,16 @@ function createStorage({ baseUrl = STORAGE_URL, token = async () => gcloudToken(
 
 // stage --------------------------------------------------------------------------
 
-// Review 12: after an ambiguous upload reply, the staged generation is the one at the exact name whose bytes are the
-// intent's (size, then sha256). Exactly one is accepted. None (nothing was committed, or other bytes are there) or more
-// than one is a refusal; input-intent.json stays in the private dir.
+// Review 12: after an ambiguous upload reply (lost, a 5xx, or a 2xx that names no usable generation), the staged
+// generation is the one at the exact name whose bytes are the intent's (size, then sha256). Exactly one is accepted.
+// None (nothing was committed, or other bytes are there) or more than one is a refusal; input-intent.json stays in the
+// private dir.
 async function reconcileUpload(storage, target, intent) {
   const matches = [];
   for (const version of await storage.versions(target)) {
     if (version.size === intent.size && await storage.digest(target, version.generation, intent.size) === intent.sha256) matches.push(version.generation);
   }
-  need(matches.length === 1, 'upload', `the upload reply was lost and ${matches.length} generations of ${gsUrl(target)} hold the staged ciphertext`);
+  need(matches.length === 1, 'upload', `the upload reply was ambiguous and ${matches.length} generations of ${gsUrl(target)} hold the staged ciphertext`);
   return matches[0];
 }
 
