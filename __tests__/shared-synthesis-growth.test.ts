@@ -26,18 +26,21 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { vi } from 'vitest';
+import { compareRows } from '../scripts/shared-graph/rows.mjs';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase } from '../src/db/sqlite-adapter';
-import { detectLanguage } from '../src/extraction/grammars';
+import { extractFromSource } from '../src/extraction';
+import { detectLanguage, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
+import { C_FN_PTR_PASS } from '../src/resolution/c-fnptr-synthesizer';
 import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
 import { SynthesisReads } from '../src/resolution/synthesis-reads';
 import { SYNTHESIS_ADMISSION_BOUNDARY } from '../src/shared/scoped-synthesis-admission';
 import { SYNTHESIS_MEMBERSHIP } from '../src/shared/scoped-synthesis-membership';
-import { generationDirectory } from '../src/shared/store';
+import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRed, type ExpectedRedTable } from './expected-red';
 import { C3_PASS_FIXTURES, LEGION_LANGUAGES, synthPassSplit } from './shared-synthesis-pass-fixtures';
 import {
-  allDerivedReads, baseAndInit, keyedOnly, measuredSync, routesText, secondCheckout, sharedFixture, writeFiles,
+  allDerivedReads, baseAndInit, freshIndex, keyedOnly, measuredSync, message, routesText, secondCheckout, sharedFixture, writeFiles,
   type MeasuredSync,
 } from './shared-synthesis-pass-harness';
 
@@ -53,6 +56,11 @@ const keyedRow = (family: Family) =>
   `synthesis growth (c): a file addition in the ${familyName(family)} background keeps each pass's evaluations flat, no whole-graph synthesis, bounded activity seeks`;
 const forcedRow = (family: Family) => `synthesis growth control: a forced exact replay grows the ${familyName(family)} evaluations`;
 const plantedRow = (family: Family) => `synthesis growth control: a planted in-partition getAllFiles read grows the ${familyName(family)} evaluations`;
+const JOIN_ROW = `synthesis growth (c) join: an added C file that shares a struct.field key with the background re-evaluates exactly the partitions it joins, keyed, with parity with a fresh index`;
+/** The suffix every name the added file declares takes, so it shares no name with a background file. */
+const ADDED_NAME_SUFFIX = 'Added';
+/** Node kinds whose names are not names the file declares in its language. */
+const NOT_DECLARED: ReadonlySet<string> = new Set(['file', 'import', 'export', 'route']);
 
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): every pattern is the
 // failure seen in Job c3-tab3-red3, and the family names are the ones `families()`
@@ -62,7 +70,10 @@ const plantedRow = (family: Family) => `synthesis growth control: a planted in-p
 // - the family row: the c3 fixtures give every Legion language a family;
 // - the forced control for c, go, javascript/jsx and tsx/typescript: a forced
 //   exact replay runs whole-graph synthesis over base partitions that grow with
-//   the background, so the instrument sees the growth.
+//   the background, so the instrument sees the growth;
+// - the c keyed row: the added file's names take ADDED_NAME_SUFFIX, so it joins
+//   no background partition and cFnPtrEdges stays flat (C3Lead4's decision,
+//   10:1xZ); JOIN_ROW measures an added file that joins the background.
 // The planted control cannot fail for growth until the planted read lands in a
 // pass's own partition on a keyed sync that reports ReplayWork.synthesis.passes.
 // Since every pass captures through its evaluator (C3Driver4, Job c3-drv4-i7-m2h)
@@ -79,10 +90,6 @@ function growthEntries(): ExpectedRedTable {
   const refusedEverySize = c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; refused no; whole-graph synthesis at 2: 1; not keyed at 4: /);
   const plantedRefused = c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; refused no; not keyed at 4: /);
   return {
-    // cFnPtrEdges is settled by its scoped writer (keyed); its partitions are not opened through SynthesisReads.
-    // With the counters (C3Activity, Job c3-act-table-1): the cFnPtr settler re-evaluates a partition per
-    // background file; its partitioner on the shared selection (item 6) keeps it flat.
-    [keyedRow(family('c'))]: c3(/^cFnPtrEdges evaluations grow: \[\d+,\d+,\d+\]$/),
     [plantedRow(family('c'))]: c3(/^UNKNOWN: the planted read is in no base partition: \[0,0,0\]$/),
     // No partitioner for goGrpcEdges and ginEdges: every size refuses them.
     [keyedRow(family('go'))]: refusedEverySize,
@@ -142,14 +149,34 @@ function background(passes: readonly string[], copies: number): Record<string, s
   return files;
 }
 
-/** The added file: the first family pass's first file of a family language, in a new directory. */
-function addedFile(passes: readonly string[], family: readonly string[]): [string, string] {
+/** The first family pass's first file of a family language, in a new directory, as the fixture holds it. */
+function joiningFile(passes: readonly string[], family: readonly string[]): [string, string] {
   for (const pass of passes) {
     for (const [file, text] of Object.entries(C3_PASS_FIXTURES[pass]!.files).sort()) {
       if (family.includes(detectLanguage(file, text))) return [`bgnew/${pass}/${file}`, text];
     }
   }
   throw new Error(`UNKNOWN: no file of ${family.join('/')} in the family's fixtures`);
+}
+
+/**
+ * The added file: `joiningFile` with every name the extractor gives a node in it
+ * (not its file, imports, exports or routes) suffixed with ADDED_NAME_SUFFIX
+ * wherever it occurs as a whole word, the same rule for every family. So the added
+ * file shares no name, and no key made of names (a cFnPtr `struct.field`), with a
+ * background file; JOIN_ROW measures an added file that does.
+ */
+async function addedFile(passes: readonly string[], family: readonly string[]): Promise<[string, string]> {
+  const [file, text] = joiningFile(passes, family);
+  const language = detectLanguage(file, text);
+  await initGrammars();
+  await loadGrammarsForLanguages([language]);
+  const names = new Set(extractFromSource(file, text, language).nodes
+    .filter(node => !NOT_DECLARED.has(node.kind) && /^[A-Za-z_$][\w$]*$/.test(node.name)).map(node => node.name));
+  if (names.size === 0) throw new Error(`UNKNOWN: the extractor names nothing in ${file}`);
+  const alternatives = [...names].sort((a, b) => b.length - a.length).map(name => name.replace(/\$/g, '\\$'));
+  const pattern = new RegExp(`(?<![\\w$])(?:${alternatives.join('|')})(?![\\w$])`, 'g');
+  return [file, text.replace(pattern, name => `${name}${ADDED_NAME_SUFFIX}`)];
 }
 
 interface Sample {
@@ -218,7 +245,7 @@ async function measure(family: readonly string[], passes: readonly string[], siz
       }
     } finally { baseDb.close(); }
     const checkout = mode === 'forced' ? await secondCheckout(shared, 'forced', generation) : shared.checkout;
-    const [file, text] = addedFile(passes, family);
+    const [file, text] = await addedFile(passes, family);
     writeFiles(checkout.root, { [file]: text });
     const sync = await measuredSync(checkout, generation, mode === 'forced');
     return {
@@ -308,3 +335,57 @@ for (const family of FAMILIES) {
     if (problems.length) throw new Error(problems.join('; '));
   }, 900_000);
 }
+
+// The cFnPtr key is global (`struct.field`, c-fnptr-synthesizer.ts): an added C
+// file that registers under a key the background dispatches through changes those
+// background partitions, so they must re-run (Job c3-act3-cfn-probe3, UID
+// de97929b-3262-44b3-a215-a9b9e015163a). The partitions it joins are read from a
+// fresh index of the grown tree: the files at the other end of a cFnPtr edge that
+// has an end in the added file, and the added file.
+test.runIf(process.platform === 'linux')(JOIN_ROW, async () => {
+  const family = FAMILIES.find(candidate => candidate.passes.includes(C_FN_PTR_PASS));
+  if (!family) throw new Error(`UNKNOWN: no family holds ${C_FN_PTR_PASS}`);
+  const synthesizedBy = C3_PASS_FIXTURES[C_FN_PTR_PASS]!.edge.synthesizedBy;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c3-synth-join-'));
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  try {
+    const shared = sharedFixture(directory, 'github.com/example/c3-synth-growth-join', background(family.passes, SIZES[0]));
+    const { generation } = await baseAndInit(shared);
+    const [file, text] = joiningFile(family.passes, family.languages);
+    const targetPath = await freshIndex(shared, 'joined', { [file]: text });
+    writeFiles(shared.checkout.root, { [file]: text });
+    const sync = await measuredSync(shared.checkout, generation);
+    const problems: string[] = [];
+    if (!keyedOnly(sync)) problems.push(`not keyed: ${routesText(sync)}; refused ${sync.refused ?? 'no'}`);
+    if (sync.wholeGraphCalls !== 0) problems.push(`whole-graph synthesis: ${sync.wholeGraphCalls}`);
+    const target = createDatabase(targetPath, { readOnly: true }).db;
+    let joined: string[] = [];
+    try {
+      const ends = target.prepare(`SELECT s.file_path AS source, t.file_path AS target FROM main.edges e
+          JOIN main.nodes s ON s.id = e.source JOIN main.nodes t ON t.id = e.target
+        WHERE e.metadata IS NOT NULL AND json_valid(e.metadata) AND json_extract(e.metadata, '$.synthesizedBy') = ?`)
+        .all(synthesizedBy ?? null) as unknown as { source: string; target: string }[];
+      joined = [...new Set([file, ...ends.flatMap(end => end.source === file ? [end.target] : end.target === file ? [end.source] : [])])].sort();
+      if (sync.refused === undefined) {
+        const { connection, status } = openSharedIndex(shared.checkout);
+        try {
+          if (!connection) throw new Error(`the published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+          compareRows(target, connection.getDb(), 'temp', 'join overlay', { published: true, zero: ['unresolved_refs'] });
+        } catch (error) {
+          problems.push(`no parity: ${message(error)}`);
+        } finally { connection?.close(); }
+      }
+    } finally { target.close(); }
+    if (joined.length < 2) throw new Error(`UNKNOWN: the added file joins no background partition in a fresh index: ${JSON.stringify(joined)}`);
+    const evaluated = [...(sync.runs[0]?.synthesis?.passes?.[C_FN_PTR_PASS]?.partitionsEvaluated ?? [])].sort();
+    if (JSON.stringify(evaluated) !== JSON.stringify(joined)) {
+      problems.push(`${C_FN_PTR_PASS} evaluated ${JSON.stringify(evaluated)}; joined ${JSON.stringify(joined)}`);
+    }
+    console.log(`C3_SYNTH_GROWTH ${JOIN_ROW} ${JSON.stringify({ joined, evaluated, route: routesText(sync) })}`);
+    if (problems.length) throw new Error(problems.join('; '));
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 900_000);
