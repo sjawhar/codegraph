@@ -1,13 +1,17 @@
 /**
  * The evaluators of c4's server-framework channel passes (INFRA-6812 R9, D6, PR
- * c4; design section 2, family C): springEdges and mediatrEdges. Each pass's
- * domain, file scan and per-channel function come from its wave A split in
- * callback-synthesizer.ts, run by the shared channel loop (./partitioned.ts
- * `channelEvaluator`). A channel is an event or request type named by the sites;
- * its partition reads the files that hold its sites, and `candidates` gives the
- * channels a changed file's new text names.
+ * c4; design section 2, family C): springEdges, mediatrEdges and laravelEdges.
+ * Each pass's domain, file scan and per-channel function come from its wave A
+ * split in callback-synthesizer.ts, run by the shared channel loop
+ * (./partitioned.ts `channelEvaluator`). A channel is an event or request type
+ * named by the sites; its partition reads the files that hold its sites, and
+ * `candidates` gives the channels a changed file's new text names.
  */
+import { LARAVEL_PHP_EXT } from '../../shared/scoped-synthesis-admission';
 import {
+  laravelEventDomain,
+  laravelEventSites,
+  laravelEventTypeEdges,
   MEDIATR_CS_EXT,
   mediatrDomain,
   mediatrSites,
@@ -16,6 +20,7 @@ import {
   springEventDomain,
   springEventSites,
   springEventTypeEdges,
+  type LaravelEventSite,
   type MediatrSite,
   type SpringEventSite,
 } from '../callback-synthesizer';
@@ -56,7 +61,28 @@ const mediatrEdges = channelEvaluator<MediatrSite>({
   channel: (type, files, view, _prepared, sitesOf) => mediatrTypeEdges(type, files, view.ctx, sitesOf),
 });
 
+/**
+ * laravelEdges: one partition per event (`e:<short class name>`; a `$listen`
+ * string key can be '' or '#domain', which the prefix keeps off the reserved
+ * partitions). Proposals are ordered: a union `handle(A|B $e)` is a listener of
+ * both events, so a method that dispatches both gets one pair from each, and the
+ * legacy merge keeps the earlier dispatch site's edge. Both sites are in the
+ * dispatching method's file, so the site's offset is the ordinal, as for
+ * mediatrEdges.
+ */
+const laravelEdges = channelEvaluator<LaravelEventSite>({
+  pass: 'laravelEdges',
+  prefix: 'e:',
+  fileRe: LARAVEL_PHP_EXT,
+  order: 'merged',
+  ordinal: (edge) => edge.offset,
+  files: (view) => laravelEventDomain(view.ctx),
+  scan: (file, view) => laravelEventSites(file, view.ctx),
+  channel: (event, files, view, _prepared, sitesOf) => laravelEventTypeEdges(event, files, view.ctx, sitesOf),
+});
+
 export const CHANNEL_JVM_EVALUATORS: Record<string, PartitionedEvaluator> = {
   springEdges,
   mediatrEdges,
+  laravelEdges,
 };
