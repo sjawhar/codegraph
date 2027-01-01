@@ -17,7 +17,6 @@ import type { InitialSynthesisSeed } from './replay-initial-synthesis';
 import { REFERENCE_FIELDS } from './replay-references';
 import { initializeReplayEdgeOrder, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS,
   sealReplayEdgeOrder } from './replay-logical-order';
-import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND, listDerivedPartitions, seekDerivedReadsByPartition,
   type DerivedRead } from './resolution-dependencies';
@@ -100,10 +99,11 @@ const FLOW_EDGE = `e.kind = 'calls' AND CASE WHEN json_valid(e.metadata) THEN js
  * A raw edge is owned by its extracted row and a reference edge by its first attempt in phase,
  * batch and attempt order; a flow edge (`flow`: the seed published flow partitions) is placed by
  * the flow output partitions. An edge with no such owner leaves the receipt unsealed, and the
- * successor keeps its physical edge order.
+ * successor keeps its physical edge order. A base edge needs no winner, also where exact replay gave
+ * it another ordinal (overlay_base_edge_order): with the receipt, readers show it at its base ID
+ * and place it by its base owner (attachment.ts, openReplayEdgePositions).
  */
 function sealInitialEdgeOrder(db: SqliteDatabase, flow: boolean): readonly string[] {
-  if (db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER)) return [];
   const identity = (alias: string) => `${alias}.source = e.source AND ${alias}.target = e.target AND ${alias}.kind = e.kind
     AND ifnull(${alias}.line, -1) = ifnull(e.line, -1) AND ifnull(${alias}.col, -1) = ifnull(e.col, -1)`;
   const payload = (alias: string) => `${alias}.metadata IS e.metadata AND ${alias}.provenance IS e.provenance`;
