@@ -80,7 +80,7 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
   flutterEdges: partitionedEvaluator({
     pass: 'flutterEdges',
     domain: (view) => flutterBuildDomain(view.queries),
-    item: (key, view) => flutterBuildClassEdges(key, view.queries, view.ctx),
+    item: (key, view) => { view.queries.getAllFiles(); return flutterBuildClassEdges(key, view.queries, view.ctx); },
     candidates: (change, view) => changedOwners(change, view,
       (node) => node.kind === 'class' && node.language === 'dart',
       (node) => node.kind === 'method' && node.language === 'dart'),
@@ -89,7 +89,7 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
   arkuiStateEdges: partitionedEvaluator({
     pass: 'arkuiStateEdges',
     domain: (view) => arkuiStateBuildDomain(view.queries),
-    item: (key, view) => arkuiStateBuildStructEdges(key, view.queries, view.ctx),
+    item: (key, view) => { view.queries.getAllFiles(); return arkuiStateBuildStructEdges(key, view.queries, view.ctx); },
     candidates: (change, view) => changedOwners(change, view,
       (node) => node.kind === 'struct' && node.language === 'arkts',
       (node) => (node.kind === 'method' || node.kind === 'property') && node.language === 'arkts'),
@@ -101,7 +101,7 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
   cppEdges: partitionedEvaluator({
     pass: 'cppEdges',
     domain: (view) => cppOverrideDomain(view.queries),
-    item: (key, view) => cppOverrideClassEdges(key, view.queries, view.ctx),
+    item: (key, view) => { view.queries.getAllFiles(); return cppOverrideClassEdges(key, view.queries, view.ctx); },
     candidates: (change, view) => changedOwners(change, view,
       (node) => node.kind === 'class' && node.language === 'cpp',
       (node) => node.kind === 'method' && node.language === 'cpp'),
@@ -113,7 +113,7 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
   kotlinExpectActual: partitionedEvaluator({
     pass: 'kotlinExpectActual',
     domain: (view) => kotlinExpectActualDomain(view.queries).map((name) => KOTLIN_QUALIFIED.key(name)),
-    item: (key, view) => kotlinExpectActualNameEdges(rawKey('kotlinExpectActual', KOTLIN_QUALIFIED, key), view.queries),
+    item: (key, view) => { view.queries.getAllFiles(); return kotlinExpectActualNameEdges(rawKey('kotlinExpectActual', KOTLIN_QUALIFIED, key), view.queries); },
     candidates: (change) => changedKeys(change, (node) =>
       node.language === 'kotlin' && node.decorators?.includes('actual') ? KOTLIN_QUALIFIED.key(node.qualifiedName) : undefined),
   }),
@@ -124,7 +124,7 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
   expoXPlatEdges: partitionedEvaluator({
     pass: 'expoXPlatEdges',
     domain: (view) => expoCrossPlatformDomain(view.queries).map((key) => EXPO_METHOD.key(key)),
-    item: (key, view) => expoCrossPlatformMethodEdges(rawKey('expoXPlatEdges', EXPO_METHOD, key), view.queries),
+    item: (key, view) => { view.queries.getAllFiles(); return expoCrossPlatformMethodEdges(rawKey('expoXPlatEdges', EXPO_METHOD, key), view.queries); },
     candidates: (change) => changedKeys(change, (node) => {
       if (node.kind !== 'method' || (node.language !== 'swift' && node.language !== 'kotlin')) return undefined;
       if (!node.id.startsWith('expo-module:')) return undefined;
@@ -140,8 +140,11 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
   mybatisEdges: partitionedEvaluator({
     pass: 'mybatisEdges',
     domain: (view) => mybatisJavaXmlDomain(view.queries),
-    item: (key, view) => mybatisJavaXmlStatementEdges(key, view.queries),
+    item: (key, view) => { view.queries.getAllFiles(); return mybatisJavaXmlStatementEdges(key, view.queries); },
     candidates: (change) => changedKeys(change, (node) =>
       node.kind === 'method' && node.language === 'xml' ? mybatisStatementKey(node) : undefined),
   }),
 };
+
+// CONTROL (ii), scratch only: every owner candidates() returns nothing.
+for (const e of Object.values(OWNER_EVALUATORS)) Object.assign(e.partitioner, { candidates: () => [] });

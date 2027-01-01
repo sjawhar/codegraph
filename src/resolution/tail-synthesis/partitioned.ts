@@ -38,7 +38,7 @@ export const DEFAULT_SYNTH_PASS_VERSION_STAND_IN = 1;
  * pass, so a receipt at the default version must not open for a c4 evaluator: the
  * version differs, the receipt refuses, and the base is rebuilt.
  */
-export const TAIL_SYNTH_PASS_VERSION = DEFAULT_SYNTH_PASS_VERSION_STAND_IN + 1;
+export const TAIL_SYNTH_PASS_VERSION = DEFAULT_SYNTH_PASS_VERSION_STAND_IN; // CONTROL (iii), scratch only
 
 /** Keys between two yields, as the legacy loops yield every 64 rows. */
 const KEYS_PER_YIELD = 64;
