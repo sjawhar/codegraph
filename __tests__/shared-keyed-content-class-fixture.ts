@@ -63,6 +63,13 @@ export interface ClassCase {
   outside: string;
   /** Files of `fixed` that are members in every case besides `member`; the boundaries' members include them. */
   fixedMembers?: readonly string[];
+  /**
+   * Set, with the reason, when the readers name the member in an `#include` (a C rename reaches only the
+   * files that include the header): the member is then an input of their extraction, so the case drops the
+   * boundary whose `before` holds it ignored on disk (the checkout's input check refuses it: needs-rebase),
+   * and an added member replays them exactly (shared-keyed-resolver-file-lists.ts checks its parity).
+   */
+  memberIncluded?: string;
 }
 
 interface Scan {
@@ -476,7 +483,9 @@ export function describeContentClass(c: ClassCase): void {
       expect(siteScans(counted).length, 'whole scans from the memo sites during the forced exact sync').toBeGreaterThan(0);
     }, 300_000);
 
-    test.each(boundaries(c))(`${c.language}: %s`, async (_name, spec, members) => {
+    // A member the readers include cannot start ignored on disk (ClassCase.memberIncluded).
+    const startable = boundaries(c).filter(([name]) => !c.memberIncluded || name !== 'an ignore rule stops ignoring a file that matches');
+    test.each(startable)(`${c.language}: %s`, async (_name, spec, members) => {
       const staged = captureStagedClasses();
       const run = await runMemoCase(spec, options);
       console.log(JSON.stringify({ check: 'content-class-boundary', classId: c.classId, case: _name, routes: run.routes,
