@@ -310,8 +310,10 @@ function planBundleOrder(
   let handledWithdrawals = 0;
   const expectedInsertions = new Set(bundles.inserted.map(ref => ref.id));
   requirePatch(expectedInsertions.size === bundles.inserted.length, 'duplicate-bundle-reference-id');
+  // This sync's framework reconcile wrote every framework insertion into the bundle insertions
+  // (invariant, review M3).
   for (const { row } of bundles.framework?.inserted ?? []) {
-    requirePatch(expectedInsertions.delete(row.id), 'untracked-inserted-framework-reference');
+    if (!expectedInsertions.delete(row.id)) throw new Error(`Framework reference ${row.id} is not a bundle insertion`);
   }
   for (const { path, before, after } of bundles.changes) {
     requirePatch(!touched.has(path), 'duplicate-reference-bundle-change');
@@ -557,9 +559,13 @@ function applyFrameworkReferenceRanks(
     if (!ref) throw new Error('A sealed framework reference ID has no base posting');
     return ref;
   };
+  // The delta is this sync's framework reconcile (`bundles.framework`): an id or coordinate outside
+  // its own bookkeeping is a defect (invariant, review M3).
   for (const { id, coordinate } of delta.withdrawn) {
-    requirePatch(Number.isSafeInteger(id) && id > base.extractionRaw && isFrameworkReferenceCoordinate(coordinate) &&
-      !retired.has(id) && bundles.withdrawn.has(id) === Boolean(bundles.framework), 'invalid-withdrawn-framework-reference');
+    if (!(Number.isSafeInteger(id) && id > base.extractionRaw && isFrameworkReferenceCoordinate(coordinate) &&
+      !retired.has(id) && bundles.withdrawn.has(id) === Boolean(bundles.framework))) {
+      throw new Error(`Invalid withdrawn framework reference ${id}`);
+    }
     retired.add(id);
     const path = FRAMEWORK_PREFIX + coordinate;
     if (id <= base.totals.raw) {
@@ -577,10 +583,12 @@ function applyFrameworkReferenceRanks(
   for (const { row, coordinate } of delta.inserted) {
     const { id } = row;
     const path = FRAMEWORK_PREFIX + coordinate;
-    requirePatch(Number.isSafeInteger(id) && id > base.totals.raw && id <= bundles.highWaterMark &&
+    if (!(Number.isSafeInteger(id) && id > base.totals.raw && id <= bundles.highWaterMark &&
       row.reference_kind === 'references' && isFrameworkReferenceCoordinate(coordinate) &&
-      !occurrences.get(id) && !files.get(path) && !retired.has(id) && !bundles.withdrawn.has(id),
-    'invalid-inserted-framework-reference');
+      !occurrences.get(id) && !files.get(path) && !retired.has(id) && !bundles.withdrawn.has(id))) {
+      throw new Error(`Invalid inserted framework reference ${id}`);
+    }
+
     // The immutable suffix is already in binary coordinate order. It can be
     // searched even through withdrawn IDs, since a cut always uses base IDs.
     let lo = base.extractionRaw + 1;

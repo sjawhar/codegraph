@@ -291,7 +291,10 @@ export function installDependencyStage(
         'missing-post-extract-node');
     },
     reconcileFramework(result, changes, batchSize) {
-      requirePatch(result.nodes.every(result.owns), 'unproved-post-extract-reference-delta');
+      // The React route table pass owns every node it emits (`isTableRoute`); one it does not own
+      // could never be replaced again, so it is a defect of the pass (invariant, review M3).
+      if (!result.nodes.every(result.owns)) throw new Error('React route table pass emitted a node it does not own');
+
       framework.reconcile(changes, batchSize);
       if (changes.removedNodeIds.length) {
         const touchedNode = db.prepare('INSERT OR IGNORE INTO temp.dependency_touched_node VALUES (?)');
