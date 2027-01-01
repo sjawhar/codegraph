@@ -387,23 +387,32 @@ test('a git call fails the way execFileSync fails', () => {
   assert.deepEqual(injected.argv, ['git', '--version']);
 });
 
+// A failed assertion while a child is paused must not leave it blocked until
+// its pause times out: release it and stop it.
+function releaseOnExit(child, release) {
+  if (!existsSync(release)) writeFileSync(release, '');
+  if (child.exitCode === null && child.signalCode === null) child.kill();
+}
+
 async function paused(dir, plan) {
   const ready = join(dir, 'ready');
   const release = join(dir, 'release');
   const { root, script, env } = product(dir, { ...plan, ready, release });
   const child = spawn(process.execPath, [script, root], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
-  const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
-  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert(existsSync(ready), `pause never became ready: ${stderr}`);
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.equal(child.exitCode, null, 'the paused child did not wait for release');
-  const state = JSON.parse(readFileSync(ready, 'utf8'));
-  writeFileSync(release, '');
-  const { code } = await exited;
-  assert.equal(code, 0, stderr);
-  return { state, pid: child.pid };
+  try {
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert(existsSync(ready), `pause never became ready: ${stderr}`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(child.exitCode, null, 'the paused child did not wait for release');
+    const state = JSON.parse(readFileSync(ready, 'utf8'));
+    writeFileSync(release, '');
+    const { code } = await exited;
+    assert.equal(code, 0, stderr);
+    return { state, pid: child.pid };
+  } finally { releaseOnExit(child, release); }
 }
 
 test('pause blocks at a call ordinal and at a window edge until release exists', async () => {
@@ -436,16 +445,18 @@ test('pause at a backup progress step leaves pages remaining', async () => {
       CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'pause', window: 'publication', at: 'backup', ready, release }) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
-  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
-  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert(existsSync(ready), stderr);
-  const state = JSON.parse(readFileSync(ready, 'utf8'));
-  assert(state.remainingPages > 0 && state.totalPages > state.remainingPages, JSON.stringify(state));
-  assert.equal(state.publish, 'backup');
-  writeFileSync(release, '');
-  assert.equal(await exited, 0, stderr);
+  try {
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert(existsSync(ready), stderr);
+    const state = JSON.parse(readFileSync(ready, 'utf8'));
+    assert(state.remainingPages > 0 && state.totalPages > state.remainingPages, JSON.stringify(state));
+    assert.equal(state.publish, 'backup');
+    writeFileSync(release, '');
+    assert.equal(await exited, 0, stderr);
+  } finally { releaseOnExit(child, release); }
 });
 
 test('the existing publication hooks keep their shape', async () => {
@@ -463,20 +474,30 @@ test('the existing publication hooks keep their shape', async () => {
     env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
       CODEGRAPH_HARNESS_FAULT: JSON.stringify({ kind: 'overlay', ready, release }) },
   });
-  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
-  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(readFileSync(ready, 'utf8'), String(child.pid));
-  assert(!existsSync(join(dir, 'overlay-x.db')), 'rename ran before release');
-  writeFileSync(release, '');
-  assert.equal(await exited, 0);
-  assert(existsSync(join(dir, 'overlay-x.db')));
+  try {
+    const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readFileSync(ready, 'utf8'), String(child.pid));
+    assert(!existsSync(join(dir, 'overlay-x.db')), 'rename ran before release');
+    writeFileSync(release, '');
+    assert.equal(await exited, 0);
+    assert(existsSync(join(dir, 'overlay-x.db')));
+  } finally { releaseOnExit(child, release); }
 });
 
 test('the preload refuses to load with no plan, so a blind run cannot pass', () => {
-  const result = spawnSync(process.execPath, ['--require', faults, '-e', '0'], {
+  // The refusal is told from a preload that never loaded (MODULE_NOT_FOUND)
+  // or any other failure at load by the preload's own refusal text.
+  const refusal = /faults\.cjs needs a CODEGRAPH_HARNESS_FAULT kind or CODEGRAPH_FAULT_PLAN/;
+  const load = (preload) => spawnSync(process.execPath, ['--require', preload, '-e', '0'], {
     env: { ...process.env, CODEGRAPH_HARNESS_FAULT: '', CODEGRAPH_FAULT_PLAN: '' }, encoding: 'utf8',
   });
+  const result = load(faults);
   assert.notEqual(result.status, 0);
+  assert.match(result.stderr, refusal);
+  const missing = load(join(cell(), 'missing-faults.cjs'));
+  assert.notEqual(missing.status, 0);
+  assert.doesNotMatch(missing.stderr, refusal);
 });
 
 test('the forced fallback throws the product class once at the WAL late-revalidation start', () => {
