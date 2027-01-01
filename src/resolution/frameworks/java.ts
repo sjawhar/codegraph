@@ -10,6 +10,7 @@ import { stripCommentsForRegex } from '../strip-comments';
 import { pickByNameAndKind } from './name-heuristic';
 import { lineAt } from '../synth-utils';
 import { nodesAroundLine } from '../nodes-around';
+import { hasSpringMarker, SPRING_MARKED_JAVA } from '../content-classes';
 
 export const springResolver: FrameworkResolver = {
   name: 'spring',
@@ -41,20 +42,15 @@ export const springResolver: FrameworkResolver = {
       return true;
     }
 
-    // Check for Spring annotations in Java files
-    const allFiles = context.getAllFiles();
-    for (const file of allFiles) {
-      if (file.endsWith('.java')) {
-        const content = context.readFile(file);
-        if (content && (
-          content.includes('@SpringBootApplication') ||
-          content.includes('@RestController') ||
-          content.includes('@Service') ||
-          content.includes('@Repository')
-        )) {
-          return true;
-        }
-      }
+    // Check for Spring annotations in Java files: the members of the content
+    // class that makes this test (content-classes.ts), else every `.java` file.
+    // Reading the member keeps it in a shared detection record, so a member
+    // that loses its marker detects again; a file that gains one joins the class.
+    const javaFiles = context.filesInContentClass?.(SPRING_MARKED_JAVA)
+      ?? context.getAllFiles().filter(file => file.endsWith('.java'));
+    for (const file of javaFiles) {
+      const content = context.readFile(file);
+      if (content && hasSpringMarker(content)) return true;
     }
 
     return false;

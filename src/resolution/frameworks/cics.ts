@@ -28,8 +28,14 @@ const VALUE_LITERAL_RE = /\bVALUE\s+['"]([A-Za-z0-9$#@]{1,4})['"]/i;
  * transaction id → owning program module, built once per node list (whose
  * identity changes when the resolver's caches do). A WeakMap so a per-ref scan
  * of every data node can't go quadratic on copybook-heavy repos.
+ *
+ * Every reader that uses an index posts what building it read (ruling 190):
+ * the entry is the memo, filled through captureDependencyMemo and replayed on
+ * a hit, so a later TRANSID sees an edit of a nested TRAN item's VALUE (a
+ * `field` node), not only of the `variable` list the hit test reads.
  */
 const transidIndexes = new WeakMap<ResolutionContext, { source: readonly Node[]; index: Map<string, string> }>();
+const TRANSID_INDEX_MEMO = 'cics-transid-index';
 
 function buildIndex(context: ResolutionContext): Map<string, string> {
   const index = new Map<string, string>();
@@ -59,7 +65,11 @@ export const cicsResolver: FrameworkResolver = {
 
   detect(context: ResolutionContext): boolean {
     // Any indexed COBOL program qualifies — the resolver only ever acts on
-    // cics-transid: references, which only the COBOL extractor emits.
+    // cics-transid: references, which only the COBOL extractor emits. Asked
+    // of COBOL's rows alone, so the detection record keys the read as
+    // `cobol:module`: a Ruby, Scala or Terraform module does not detect again.
+    const names = context.getNodeNamesOfKinds?.('cobol', ['module']);
+    if (names) return names.length > 0;
     return context.getNodesByKind('module').some((n) => n.language === 'cobol');
   },
 
@@ -75,9 +85,13 @@ export const cicsResolver: FrameworkResolver = {
 
     const source = context.getNodesByKind('variable');
     let entry = transidIndexes.get(context);
-    if (!entry || entry.source !== source) {
-      entry = { source, index: buildIndex(context) };
-      transidIndexes.set(context, entry);
+    if (entry && entry.source === source) {
+      context.replayDependencyMemo?.(entry, TRANSID_INDEX_MEMO);
+    } else {
+      const fresh = { source, index: new Map<string, string>() };
+      const build = () => buildIndex(context);
+      fresh.index = context.captureDependencyMemo ? context.captureDependencyMemo(fresh, TRANSID_INDEX_MEMO, build) : build();
+      transidIndexes.set(context, (entry = fresh));
     }
 
     const targetNodeId = entry.index.get(tx);

@@ -196,18 +196,30 @@ function vbCode(line: string): string {
   return out;
 }
 
+/**
+ * A per-context memo (ruling 190): a hit posts, for the reader that hits it,
+ * the reads that filled the entry; a fill records its reads under (memo, key).
+ * Past `cap` entries the oldest is dropped before an entry is added.
+ */
+function vbMemo<T>(memos: WeakMap<ResolutionContext, Map<string, T>>, context: ResolutionContext, key: string, fill: () => T, cap = Infinity): T {
+  let memo = memos.get(context);
+  if (!memo) memos.set(context, (memo = new Map()));
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  if (memo.size >= cap) memo.delete(memo.keys().next().value!);
+  memo.set(key, value);
+  return value;
+}
+
 const VB_CODE_LINES = new WeakMap<ResolutionContext, Map<string, string[]>>();
 
 /** A file's lines as code (see vbCode), read once per file. */
 function codeLines(file: string, context: ResolutionContext): string[] {
-  let memo = VB_CODE_LINES.get(context);
-  if (!memo) VB_CODE_LINES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const lines = (context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? []).map(vbCode);
-  if (memo.size >= 1024) memo.delete(memo.keys().next().value!);
-  memo.set(file, lines);
-  return lines;
+  return vbMemo(VB_CODE_LINES, context, file,
+    () => (context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? []).map(vbCode), 1024);
 }
 
 interface VbPatterns {
@@ -356,25 +368,21 @@ const VB_WORD_LINES = new WeakMap<ResolutionContext, Map<string, Map<string, num
  * rescanned it).
  */
 function wordLines(file: string, context: ResolutionContext): Map<string, number[]> {
-  let memo = VB_WORD_LINES.get(context);
-  if (!memo) VB_WORD_LINES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const index = new Map<string, number[]>();
-  const words = /[A-Za-z_]\w*/g;
-  const lines = codeLines(file, context);
-  for (let i = 0; i < lines.length; i++) {
-    const code = lines[i]!.toLowerCase();
-    words.lastIndex = 0;
-    for (let m = words.exec(code); m; m = words.exec(code)) {
-      let at = index.get(m[0]);
-      if (!at) index.set(m[0], (at = []));
-      if (at[at.length - 1] !== i) at.push(i);
+  return vbMemo(VB_WORD_LINES, context, file, () => {
+    const index = new Map<string, number[]>();
+    const words = /[A-Za-z_]\w*/g;
+    const lines = codeLines(file, context);
+    for (let i = 0; i < lines.length; i++) {
+      const code = lines[i]!.toLowerCase();
+      words.lastIndex = 0;
+      for (let m = words.exec(code); m; m = words.exec(code)) {
+        let at = index.get(m[0]);
+        if (!at) index.set(m[0], (at = []));
+        if (at[at.length - 1] !== i) at.push(i);
+      }
     }
-  }
-  if (memo.size >= 256) memo.delete(memo.keys().next().value!);
-  memo.set(file, index);
-  return index;
+    return index;
+  }, 256);
 }
 
 const VB_BINDINGS = new WeakMap<ResolutionContext, Map<string, Array<{ line: number; binding: VbBinding }>>>();
@@ -385,20 +393,15 @@ const VB_BINDINGS = new WeakMap<ResolutionContext, Map<string, Array<{ line: num
  * of which would otherwise walk back over all the others to the `Dim sb`.
  */
 function bindingsOf(name: string, file: string, context: ResolutionContext): Array<{ line: number; binding: VbBinding }> {
-  let memo = VB_BINDINGS.get(context);
-  if (!memo) VB_BINDINGS.set(context, (memo = new Map()));
-  const key = `${file}|${name.toLowerCase()}`;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  const lines = codeLines(file, context);
-  const found: Array<{ line: number; binding: VbBinding }> = [];
-  for (const i of wordLines(file, context).get(name.toLowerCase()) ?? []) {
-    const binding = bindingOn(lines[i]!, name);
-    if (binding) found.push({ line: i, binding });
-  }
-  if (memo.size >= 65536) memo.delete(memo.keys().next().value!);
-  memo.set(key, found);
-  return found;
+  return vbMemo(VB_BINDINGS, context, `${file}|${name.toLowerCase()}`, () => {
+    const lines = codeLines(file, context);
+    const found: Array<{ line: number; binding: VbBinding }> = [];
+    for (const i of wordLines(file, context).get(name.toLowerCase()) ?? []) {
+      const binding = bindingOn(lines[i]!, name);
+      if (binding) found.push({ line: i, binding });
+    }
+    return found;
+  }, 65536);
 }
 
 /** The nearest statement above a call (in its member) that binds `name`, and its 1-based line. */
@@ -420,16 +423,9 @@ const VB_FILE_TYPES = new WeakMap<ResolutionContext, Map<string, Node[]>>();
 
 /** The VB.NET types a line is written inside, innermost first. */
 function typesAround(file: string, line: number, context: ResolutionContext): Node[] {
-  let memo = VB_FILE_TYPES.get(context);
-  if (!memo) VB_FILE_TYPES.set(context, (memo = new Map()));
-  let types = memo.get(file);
-  if (!types) {
-    types = context.getNodesInFile(file)
-      .filter((n) => n.language === 'vbnet' && VB_TYPE_KINDS.has(n.kind))
-      .sort((a, b) => b.startLine - a.startLine);
-    if (memo.size >= 1024) memo.delete(memo.keys().next().value!);
-    memo.set(file, types);
-  }
+  const types = vbMemo(VB_FILE_TYPES, context, file, () => context.getNodesInFile(file)
+    .filter((n) => n.language === 'vbnet' && VB_TYPE_KINDS.has(n.kind))
+    .sort((a, b) => b.startLine - a.startLine), 1024);
   return types.filter((n) => n.startLine <= line && n.endLine >= line);
 }
 
@@ -442,21 +438,17 @@ const VB_FILE_QNS = new WeakMap<ResolutionContext, Map<string, Map<string, Node[
 
 /** A file's VB.NET nodes by lowercased qualified name, indexed once. */
 function nodesByQualifiedName(file: string, context: ResolutionContext): Map<string, Node[]> {
-  let memo = VB_FILE_QNS.get(context);
-  if (!memo) VB_FILE_QNS.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const index = new Map<string, Node[]>();
-  for (const n of context.getNodesInFile(file)) {
-    if (n.language !== 'vbnet') continue;
-    const key = n.qualifiedName.toLowerCase();
-    const list = index.get(key);
-    if (list) list.push(n);
-    else index.set(key, [n]);
-  }
-  if (memo.size >= 1024) memo.delete(memo.keys().next().value!);
-  memo.set(file, index);
-  return index;
+  return vbMemo(VB_FILE_QNS, context, file, () => {
+    const index = new Map<string, Node[]>();
+    for (const n of context.getNodesInFile(file)) {
+      if (n.language !== 'vbnet') continue;
+      const key = n.qualifiedName.toLowerCase();
+      const list = index.get(key);
+      if (list) list.push(n);
+      else index.set(key, [n]);
+    }
+    return index;
+  }, 1024);
 }
 
 const VB_MEMBERS = new WeakMap<ResolutionContext, Map<string, Node[]>>();
@@ -469,41 +461,29 @@ const VB_MEMBERS = new WeakMap<ResolutionContext, Map<string, Node[]>>();
  * `UserData`, whose members are not one another's.
  */
 function membersNamed(type: Node, name: string, context: ResolutionContext): Node[] {
-  let memo = VB_MEMBERS.get(context);
-  if (!memo) VB_MEMBERS.set(context, (memo = new Map()));
   const project = projectOf(type.filePath, context);
   const qn = `${type.qualifiedName}::${name}`.toLowerCase();
-  const key = `${project}|${qn}`;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  const own = type.qualifiedName.toLowerCase();
-  const files = new Set([type.filePath]);
-  for (const part of context.getNodesByLowerName(type.name.toLowerCase())) {
-    if (part.language === 'vbnet' && part.qualifiedName.toLowerCase() === own && projectOf(part.filePath, context) === project) {
-      files.add(part.filePath);
+  return vbMemo(VB_MEMBERS, context, `${project}|${qn}`, () => {
+    const own = type.qualifiedName.toLowerCase();
+    const files = new Set([type.filePath]);
+    for (const part of context.getNodesByLowerName(type.name.toLowerCase())) {
+      if (part.language === 'vbnet' && part.qualifiedName.toLowerCase() === own && projectOf(part.filePath, context) === project) {
+        files.add(part.filePath);
+      }
     }
-  }
-  const members = [...files].flatMap((file) => nodesByQualifiedName(file, context).get(qn) ?? []);
-  if (memo.size >= 65536) memo.delete(memo.keys().next().value!);
-  memo.set(key, members);
-  return members;
+    return [...files].flatMap((file) => nodesByQualifiedName(file, context).get(qn) ?? []);
+  }, 65536);
 }
 
 const VB_MODULES = new WeakMap<ResolutionContext, Map<string, boolean>>();
 
 /** Whether a VB.NET owner (by qualified name) is a `Module`, whose members are reached without a qualifier. */
 function isModule(ownerQn: string, context: ResolutionContext): boolean {
-  let memo = VB_MODULES.get(context);
-  if (!memo) VB_MODULES.set(context, (memo = new Map()));
-  const hit = memo.get(ownerQn);
-  if (hit !== undefined) return hit;
   // Its own head line or the two after it (attributes may come first); the raw
   // lines, as the whole file need not be read as code for this.
-  const module = context.getNodesByQualifiedName(ownerQn).some((n) => n.language === 'vbnet' && n.kind === 'class' &&
+  return vbMemo(VB_MODULES, context, ownerQn, () => context.getNodesByQualifiedName(ownerQn).some((n) => n.language === 'vbnet' && n.kind === 'class' &&
     (context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? []).slice(n.startLine - 1, n.startLine + 2)
-      .some((l) => /^\s*(?:<[^>]*>\s*)*(?:(?:Public|Friend|Private|Partial)\s+)*Module\s/i.test(l)));
-  memo.set(ownerQn, module);
-  return module;
+      .some((l) => /^\s*(?:<[^>]*>\s*)*(?:(?:Public|Friend|Private|Partial)\s+)*Module\s/i.test(l))));
 }
 
 /** The members named `name` of the project's Modules, which code reaches without a qualifier — the caller's project's first. */
@@ -523,11 +503,10 @@ const VB_SUPERS = new WeakMap<ResolutionContext, Map<string, VbType[]>>();
  * including the `Class X : Inherits Y` form.
  */
 function supertypesOf(type: Node, context: ResolutionContext): VbType[] {
-  let memo = VB_SUPERS.get(context);
-  if (!memo) VB_SUPERS.set(context, (memo = new Map()));
-  const key = type.qualifiedName.toLowerCase();
-  const hit = memo.get(key);
-  if (hit) return hit;
+  return vbMemo(VB_SUPERS, context, type.qualifiedName.toLowerCase(), () => readSupertypes(type, context));
+}
+
+function readSupertypes(type: Node, context: ResolutionContext): VbType[] {
   const supers: VbType[] = [];
   const parts = context.getNodesByQualifiedName(type.qualifiedName).filter((n) => n.language === 'vbnet' && VB_TYPE_KINDS.has(n.kind));
   for (const part of parts.length > 0 ? parts : [type]) {
@@ -546,7 +525,6 @@ function supertypesOf(type: Node, context: ResolutionContext): VbType[] {
       }
     }
   }
-  memo.set(key, supers);
   return supers;
 }
 
@@ -572,10 +550,10 @@ function substitute(t: VbType, args: ReadonlyMap<string, VbType>): VbType {
  * IFoo.Bar` ones.
  */
 function ancestry(type: Node, context: ResolutionContext): VbAncestor[] {
-  let memo = VB_ANCESTRIES.get(context);
-  if (!memo) VB_ANCESTRIES.set(context, (memo = new Map()));
-  const hit = memo.get(type.id);
-  if (hit) return hit;
+  return vbMemo(VB_ANCESTRIES, context, type.id, () => readAncestry(type, context));
+}
+
+function readAncestry(type: Node, context: ResolutionContext): VbAncestor[] {
   const out: VbAncestor[] = [];
   const seen = new Set<string>();
   const queue: VbAncestor[] = [{ node: type, args: new Map() }];
@@ -596,7 +574,6 @@ function ancestry(type: Node, context: ResolutionContext): VbAncestor[] {
       }
     }
   }
-  memo.set(type.id, out);
   return out;
 }
 
@@ -675,32 +652,37 @@ const VB_FILE_IMPORTS = new WeakMap<ResolutionContext, Map<string, string[]>>();
 function importedNamespaces(file: string, context: ResolutionContext): string[] {
   let memo = VB_FILE_IMPORTS.get(context);
   if (!memo) VB_FILE_IMPORTS.set(context, (memo = new Map()));
-  return readInputMemo(context.input, memo, file, () => {
+  const read = (): string[] => {
     const imports = [...projectInfo(file, context).imports];
     for (const line of headerLines(file, context)) {
       const m = /^\s*Imports\s+([\w.]+)\s*$/i.exec(line);
       if (m) imports.push(m[1]!.toLowerCase().replace(/^global\./, ''));
     }
     return imports;
-  });
+  };
+  // The input memo replays only input-operation keys; the file's own lines are
+  // replayed by the dependency memo on the same Map (ruling 190).
+  if (memo.has(file)) {
+    context.replayDependencyMemo?.(memo, file);
+    return readInputMemo(context.input, memo, file, read);
+  }
+  const fill = (): string[] => readInputMemo(context.input, memo, file, read);
+  return context.captureDependencyMemo ? context.captureDependencyMemo(memo, file, fill) : fill();
 }
 
 const VB_ALIASES = new WeakMap<ResolutionContext, Map<string, Map<string, VbType>>>();
 
 /** A file's import aliases: `Imports TDJob = SCrawler.DownloadObjects.TDownloader.Job`, by lowercased alias. */
 function importAliases(file: string, context: ResolutionContext): Map<string, VbType> {
-  let memo = VB_ALIASES.get(context);
-  if (!memo) VB_ALIASES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const aliases = new Map<string, VbType>();
-  for (const line of headerLines(file, context)) {
-    const m = /^\s*Imports\s+([A-Za-z_]\w*)\s*=\s*(.+)$/i.exec(line);
-    const target = m ? readType(m[2]!, 0) : null;
-    if (target) aliases.set(m![1]!.toLowerCase(), target);
-  }
-  memo.set(file, aliases);
-  return aliases;
+  return vbMemo(VB_ALIASES, context, file, () => {
+    const aliases = new Map<string, VbType>();
+    for (const line of headerLines(file, context)) {
+      const m = /^\s*Imports\s+([A-Za-z_]\w*)\s*=\s*(.+)$/i.exec(line);
+      const target = m ? readType(m[2]!, 0) : null;
+      if (target) aliases.set(m![1]!.toLowerCase(), target);
+    }
+    return aliases;
+  });
 }
 
 /** `t` with an import alias it is written with — as itself or as its first qualifier — spelled out. */
@@ -744,24 +726,20 @@ const VB_BASE_NAMES = new WeakMap<ResolutionContext, Map<string, Set<string>>>()
  */
 function baseTypeNamesAround(file: string, line: number, context: ResolutionContext): Set<string> {
   const around = typesAround(file, line, context);
-  let memo = VB_BASE_NAMES.get(context);
-  if (!memo) VB_BASE_NAMES.set(context, (memo = new Map()));
-  const key = around.map((t) => t.id).join('|');
-  const hit = memo.get(key);
-  if (hit) return hit;
-  const names = new Set<string>();
-  let frontier = around;
-  for (let depth = 0; depth < 5 && frontier.length > 0; depth++) {
-    const next: Node[] = [];
-    for (const t of frontier) {
-      if (names.has(t.name.toLowerCase())) continue;
-      names.add(t.name.toLowerCase());
-      for (const sup of supertypesOf(t, context)) if (!sup.implemented) next.push(...projectTypesNamed(sup.name, context));
+  return vbMemo(VB_BASE_NAMES, context, around.map((t) => t.id).join('|'), () => {
+    const names = new Set<string>();
+    let frontier = around;
+    for (let depth = 0; depth < 5 && frontier.length > 0; depth++) {
+      const next: Node[] = [];
+      for (const t of frontier) {
+        if (names.has(t.name.toLowerCase())) continue;
+        names.add(t.name.toLowerCase());
+        for (const sup of supertypesOf(t, context)) if (!sup.implemented) next.push(...projectTypesNamed(sup.name, context));
+      }
+      frontier = next;
     }
-    frontier = next;
-  }
-  memo.set(key, names);
-  return names;
+    return names;
+  });
 }
 
 /**
@@ -835,7 +813,7 @@ function typesNamedAt(
   return { owners: [...tier.filter((c) => c.filePath === file), ...tier.filter((c) => c.filePath !== file)], ambiguous: distinct.size > 1 };
 }
 
-const VB_NAMESPACES = new WeakMap<ResolutionContext, Set<string>>();
+const VB_NAMESPACES = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
 /**
  * Every namespace the project's VB.NET code is declared in, by its full name
@@ -843,18 +821,16 @@ const VB_NAMESPACES = new WeakMap<ResolutionContext, Set<string>>();
  * one: `acme`, `acme.billing`, `scrawler.api.reddit`.
  */
 function knownNamespaces(context: ResolutionContext): Set<string> {
-  const hit = VB_NAMESPACES.get(context);
-  if (hit) return hit;
-  return unownedInputReads(context.input, () => {
+  // One value per context, under a fixed key; the project-file reads stay unowned.
+  return vbMemo(VB_NAMESPACES, context, 'known', () => unownedInputReads(context.input, () => {
     const known = new Set<string>();
     const add = (segments: string[]) => {
       for (let i = 1; i <= segments.length; i++) known.add(segments.slice(0, i).join('.'));
     };
     for (const n of context.getNodesByKind('namespace')) if (n.language === 'vbnet') add(fullSegments(n, context));
     for (const file of context.getAllFiles()) if (/\.vb$/i.test(file)) add(projectInfo(file, context).root);
-    VB_NAMESPACES.set(context, known);
     return known;
-  });
+  }));
 }
 
 /** The namespace a line of a file is in, as full segments: its project's root namespace, then the `Namespace` block around it. */
@@ -1055,13 +1031,7 @@ const VB_TYPE_PARAMS = new WeakMap<ResolutionContext, Map<string, Map<string, Vb
 
 /** The type parameters a declaration's head names (`Class Repo(Of T As Entity)`), each with its constraint or null. */
 function typeParametersOf(n: Node, context: ResolutionContext): Map<string, VbType | null> {
-  let memo = VB_TYPE_PARAMS.get(context);
-  if (!memo) VB_TYPE_PARAMS.set(context, (memo = new Map()));
-  const hit = memo.get(n.id);
-  if (hit) return hit;
-  const params = readTypeParameters(n, context);
-  memo.set(n.id, params);
-  return params;
+  return vbMemo(VB_TYPE_PARAMS, context, n.id, () => readTypeParameters(n, context));
 }
 
 function readTypeParameters(n: Node, context: ResolutionContext): Map<string, VbType | null> {
@@ -1193,13 +1163,7 @@ const VB_EXTENSIONS = new WeakMap<ResolutionContext, Map<string, VbExtension | n
 /** A method's extension-method declaration (`<Extension> Function F(s As String, …)`), or null when it isn't one. */
 function extensionOf(n: Node, context: ResolutionContext): VbExtension | null {
   if (n.kind !== 'method' || n.language !== 'vbnet') return null;
-  let memo = VB_EXTENSIONS.get(context);
-  if (!memo) VB_EXTENSIONS.set(context, (memo = new Map()));
-  const hit = memo.get(n.id);
-  if (hit !== undefined) return hit;
-  const extension = readExtension(n, context);
-  memo.set(n.id, extension);
-  return extension;
+  return vbMemo(VB_EXTENSIONS, context, n.id, () => readExtension(n, context));
 }
 
 function readExtension(n: Node, context: ResolutionContext): VbExtension | null {
@@ -1584,10 +1548,10 @@ const VB_NO_ARGUMENTS = new WeakMap<ResolutionContext, Map<string, boolean>>();
  * declaration; true when that can't be read.
  */
 function takesNoArguments(n: Node, context: ResolutionContext): boolean {
-  let memo = VB_NO_ARGUMENTS.get(context);
-  if (!memo) VB_NO_ARGUMENTS.set(context, (memo = new Map()));
-  const hit = memo.get(n.id);
-  if (hit !== undefined) return hit;
+  return vbMemo(VB_NO_ARGUMENTS, context, n.id, () => readTakesNoArguments(n, context));
+}
+
+function readTakesNoArguments(n: Node, context: ResolutionContext): boolean {
   const code = codeLines(n.filePath, context).slice(n.startLine - 1, n.startLine + 6).join(' ');
   const head = new RegExp(`\\b(?:Sub|Function)\\s+\\[?${escapeRegex(unescaped(n.name))}\\]?(?![\\w$%&!#@])`, 'i').exec(code);
   let none = true;
@@ -1602,7 +1566,6 @@ function takesNoArguments(n: Node, context: ResolutionContext): boolean {
       return param === '' || /^(?:(?:ByVal|ByRef)\s+)*(?:Optional|ParamArray)\b/i.test(param);
     });
   }
-  memo.set(n.id, none);
   return none;
 }
 
@@ -1671,18 +1634,18 @@ const VB_NAMESAKES = new WeakMap<ResolutionContext, Map<string, boolean>>();
  * through its name may be one through that type, which nothing here can tell.
  */
 function isOutsideNamesake(member: Node, args: ReadonlyMap<string, VbType>, context: ResolutionContext): boolean {
-  let memo = VB_NAMESAKES.get(context);
-  if (!memo) VB_NAMESAKES.set(context, (memo = new Map()));
-  // What a type parameter stands for depends on where the member is reached from.
-  const hit = args.size === 0 ? memo.get(member.id) : undefined;
-  if (hit !== undefined) return hit;
+  // What a type parameter stands for depends on where the member is reached from: only args.size === 0 is held.
+  if (args.size === 0) return vbMemo(VB_NAMESAKES, context, member.id, () => readOutsideNamesake(member, args, context));
+  return readOutsideNamesake(member, args, context);
+}
+
+function readOutsideNamesake(member: Node, args: ReadonlyMap<string, VbType>, context: ResolutionContext): boolean {
   const declared = valueMemberType(member, context, args);
   let namesake = false;
   if (declared && !declared.array && declared.name.toLowerCase() === unescaped(member.name).toLowerCase()) {
     const types = typesNamedAt(declared, context, VB_READ_TYPE_KINDS);
     namesake = types.ambiguous || types.owners.length === 0;
   }
-  if (args.size === 0) memo.set(member.id, namesake);
   return namesake;
 }
 
@@ -1809,17 +1772,14 @@ const VB_TYPE_IMPORTS = new WeakMap<ResolutionContext, Map<string, Set<string>>>
 
 /** The last names of a file's `Imports` (a type imported this way lends its shared members; an alias lends none). */
 function importedNames(file: string, context: ResolutionContext): Set<string> {
-  let memo = VB_TYPE_IMPORTS.get(context);
-  if (!memo) VB_TYPE_IMPORTS.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const names = new Set<string>();
-  for (const line of headerLines(file, context)) {
-    const m = /^\s*Imports\s+([\w.]+)\s*$/i.exec(line);
-    if (m) names.add(m[1]!.split('.').pop()!.toLowerCase());
-  }
-  memo.set(file, names);
-  return names;
+  return vbMemo(VB_TYPE_IMPORTS, context, file, () => {
+    const names = new Set<string>();
+    for (const line of headerLines(file, context)) {
+      const m = /^\s*Imports\s+([\w.]+)\s*$/i.exec(line);
+      if (m) names.add(m[1]!.split('.').pop()!.toLowerCase());
+    }
+    return names;
+  });
 }
 
 const VB_SCOPES = new WeakMap<ResolutionContext, WeakMap<UnresolvedRef, Set<string> | null>>();

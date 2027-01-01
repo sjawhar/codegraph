@@ -1,5 +1,6 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
+import { contentClassesNamed, mayBeInContentClass } from '../resolution/content-classes';
 import { getFrameworkResolver } from '../resolution/frameworks';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import type { InputOperation } from '../resolution/input-reader';
@@ -133,6 +134,11 @@ export interface ChangeSet {
   readonly nodeFields: readonly string[];
   /** Added: the framework sets that the resolver's `framework-set` reads answer from, before and after the edit. */
   readonly frameworks: FrameworkSets;
+  /**
+   * The content classes (resolution/content-classes.ts) an indexed changed
+   * file is a member of now. Without it, every class the path can be in.
+   */
+  readonly contentClassesOf?: (file: string) => readonly string[];
 }
 
 export type SelectionResult =
@@ -277,10 +283,23 @@ function deriveChangedReaders(
       membershipChanges.set(file, current.exists);
       add('graph-file', file);
       add('source-order', '');
+      // A directory listing holds the directory's direct children (QueryBuilder.getFilesInDirectory),
+      // so a path that entered or left the indexed set changes its parent's listing and no other (ruling 206).
+      const slash = file.lastIndexOf('/');
+      add('directory-files', slash < 0 ? '' : file.slice(0, slash));
       // An indexed directory can come or go, and with it the package.json files projectPackageNames reads.
       add('project-package-inventory', '');
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
+    // Ruling 199: a file that is indexed now (edited, new, renamed in, or newly
+    // indexed) and is in a content class may have joined it; one that left it
+    // was a member, whose readers read its source.
+    if (current.exists && mayBeInContentClass(file)) {
+      // Without the reader, every registry class the path can be in (a family's keys need the text).
+      for (const id of change.contentClassesOf ? change.contentClassesOf(file) : contentClassesNamed(file).map(({ id }) => id)) {
+        add('content-class', id);
+      }
+    }
     if (!inputs.has(file)) {
       add('source', file);
       if (isDeclarationFile(file)) add('ambient', 'declaration-files');
@@ -330,8 +349,6 @@ function deriveChangedReaders(
       }
     }
   }
-  // Prior receipts and resolvers with unkeyed reads still rely on this contact.
-  if (change.changedPaths.length || change.inputPaths.length) add('scope', 'project');
   const candidateRows = retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges);
   // Hierarchy reads (section 6 kind table, read through hierarchyFeed). A type's
   // supertype answer can change when it extends or implements a changed node, when a
