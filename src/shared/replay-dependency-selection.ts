@@ -221,6 +221,10 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       membershipChanges.set(file, current.exists);
       add('graph-file', file);
       add('source-order', '');
+      // A directory listing holds the directory's direct children (QueryBuilder.getFilesInDirectory),
+      // so a path that entered or left the indexed set changes its parent's listing and no other (ruling 206).
+      const slash = file.lastIndexOf('/');
+      add('directory-files', slash < 0 ? '' : file.slice(0, slash));
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
     // Ruling 199: a file that is indexed now (edited, new, renamed in, or newly
