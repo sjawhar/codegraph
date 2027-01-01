@@ -252,6 +252,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requireIntact(fromBase || db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
       .get(BUNDLE_REFERENCE_ORDER_TABLES[3]), 'missing-predecessor-bundle-order');
     requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
+    // A changed inherited input operation (D5) needs no guard of its own: the saved resolver-inputs patch refused one
+    // on a predecessor without bundles (`incompatible-overlay-input-operation-ownership`), and lines 252-254 above
+    // require the bundle order (a first predecessor's is the base's schedule, :213) and the base's bundle index.
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     if (!inputPaths.length && !changed.length && !moved.size && !changedInputOperations.length) {

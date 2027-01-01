@@ -103,6 +103,9 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   }
   let refusal: { reason: string; verifiedExtractionPath?: string; error?: unknown };
   try {
+    // No in-place patch runs first, so a changed inherited input needs no guard against one (the saved resolver-inputs
+    // patch's `changedInputs ? undefined : await tryPatchOverlay(options)`): this driver has no such route, and the
+    // keyed patch selects the changed input operations' readers itself (replay-dependency-patch.ts:193, :394).
     const keyed = await tryDependencyPatch(options);
     if (keyed) return options.rebuildReason === undefined ? keyed : reportRebuild(keyed, options.rebuildReason);
     // tryDependencyPatch noted the edit-shape exit at the condition that returned nothing.
