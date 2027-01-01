@@ -18,16 +18,7 @@ import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } f
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const EXPECTED_RED: ExpectedRedTable = {
-  // H2: the shared planner throws on a Ruby file the index stores over the source limit, and a plain Error on a vanished one.
-  'H2: the base build and a keyed edit keep parity with a Ruby file over the source limit':
-    { pr: 'b3', reason: /Cannot read Ruby parameter-flow input lib\/big\.rb/ },
-  'H2: a sync that grows a Ruby file over the source limit keeps parity':
-    { pr: 'b3', reason: /Cannot read Ruby parameter-flow input lib\/big\.rb/ },
-  'H2: a Ruby flow input that vanishes during a keyed sync refuses as unreadable (vanished)':
-    { pr: 'b3', reason: /Cannot read Ruby parameter-flow input lib\/mention\.rb/ },
   // H3: an exact replay swallows a shared planner error and publishes a graph with no flow.
-  'H3: a forced exact replay with a checkout-only Ruby file over the source limit keeps parity':
-    { pr: 'b3', reason: /Reference::add_to targets against a fresh index/ },
   'H3: a Ruby flow planner defect in a forced exact replay propagates (defect)':
     { pr: 'b3', reason: /the exact replay rejects with the planner defect/ },
 };
