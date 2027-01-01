@@ -1041,8 +1041,10 @@ function harnessOutcome(log) {
   };
 }
 
+const eventsArgs = (name) => ['get', 'events', '--field-selector', `involvedObject.name=${name}`, '-o', 'json'];
+
 // The canary check's sources (contract, Session side canary-check), all kept in <private>/canary.
-async function canarySources({ dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false } }) {
+async function canarySources({ dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false }, early = [] }) {
   const out = path.join(dir, 'canary');
   fs.mkdirSync(out, { mode: 0o700 });
   const sources = [];
@@ -1050,9 +1052,11 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
     fs.writeFileSync(path.join(out, `${id}.txt`), text ?? '', { mode: 0o600, flag: 'wx' });
     sources.push({ id, kind, file: `${id}.txt`, ...extra });
   };
+  // Event reads, [id, kubectl answer]: the early reads right after pod-cert, then one per route object now.
+  const eventReads = [...early];
   for (const [role, job] of Object.entries(jobs)) {
     save(`${role}-job`, 'k8s-object', kubectl(exec, MANAGER_CONTEXT, ['get', 'job', job.name, '-o', 'json']).stdout);
-    save(`${role}-job-events`, 'k8s-object', kubectl(exec, MANAGER_CONTEXT, ['get', 'events', '--field-selector', `involvedObject.name=${job.name}`, '-o', 'json']).stdout);
+    eventReads.push([`${role}-job-events`, kubectl(exec, MANAGER_CONTEXT, eventsArgs(job.name))]);
     const pod = pods[role];
     if (!pod) continue;
     const read = (args) => {
@@ -1061,7 +1065,7 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
     };
     const object = read(['get', 'pod', pod.pod, '-o', 'json']);
     save(`${role}-pod`, 'k8s-object', object);
-    save(`${role}-pod-events`, 'k8s-object', read(['get', 'events', '--field-selector', `involvedObject.name=${pod.pod}`, '-o', 'json']));
+    eventReads.push([`${role}-pod-events`, kubectl(exec, pod.context, eventsArgs(pod.pod))]);
     save(`${role}-pod-log`, 'pod-log', read(['logs', pod.pod, '--all-containers=true']), { marker: pod.markers });
     const restarted = (parsedJson({ status: 0, stdout: object })?.status?.containerStatuses ?? []).some((c) => c.restartCount > 0);
     if (restarted) save(`${role}-pod-log-previous`, 'pod-log', read(['logs', pod.pod, '--all-containers=true', '--previous']), { marker: pod.markers });
@@ -1070,6 +1074,14 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
       `resource.type="k8s_container" AND resource.labels.namespace_name="builds" AND resource.labels.pod_name="${pod.pod}"`,
       '--project', LOGGING_PROJECT, '--freshness', '2d', '--order', 'asc', '--format', 'json']);
     save(`${role}-cloud-logging`, 'cloud-logging', logging.status === 0 ? logging.stdout : '', { marker: pod.markers });
+  }
+  // D6: a list kubectl read with exit 0 may be empty (events expire after about an hour), but the events
+  // source as a whole must show the reader worked: with no event read at all, every empty list is UNKNOWN.
+  // A read that failed has no file: UNKNOWN (unreadable).
+  const eventCount = eventReads.reduce((count, [, answer]) => count + (parsedJson(answer)?.items?.length ?? 0), 0);
+  for (const [id, answer] of eventReads) {
+    if (answer.status !== 0) sources.push({ id, kind: 'k8s-object', file: `${id}.txt` });
+    else save(id, 'k8s-object', answer.stdout, eventCount > 0 ? { allowEmpty: true } : {});
   }
   for (const name of fs.readdirSync(session).sort()) {
     if (!fs.lstatSync(path.join(session, name)).isFile()) continue;
@@ -1159,6 +1171,9 @@ async function run({
   const pods = {};
   // Which ciphertext generations were proven deleted (404 notFound): input copy, output object.
   const absent = { input: false, output: false };
+  // D6: the harness Job's and pod's events read right after pod-cert, while fresh (events expire after about
+  // an hour); kept in memory only, then searched by the canary check beside the reads made at check time.
+  const early = [];
   const step = async (name, action) => {
     try {
       const value = await action();
@@ -1200,6 +1215,8 @@ async function run({
     });
     receipt('pod-cert.json', found);
     pods.harness = { context: found.context, pod: found.pod, markers: [`INPUT_CERT ${found.pod} ${found.podUid}`, 'Harness exit:'] };
+    early.push(['harness-job-events-early', kubectl(exec, MANAGER_CONTEXT, eventsArgs(jobs.harness.name))]);
+    early.push(['harness-pod-events-early', kubectl(exec, found.context, eventsArgs(found.pod))]);
     await step('stage', async () => {
       const staged = await stage({ privateDir: dir, profile, run: runId, repositoryId, podUid: found.podUid, podCert: certFile, files, canary, storage });
       receipt('stage.json', { object: gsUrl({ bucket: route.input.bucket, object: staged.object }), generation: staged.generation, size: staged.size, sha256: staged.sha256 });
@@ -1281,7 +1298,7 @@ async function run({
   }
   if (Object.keys(jobs).length > 0) {
     await step('canary-check', async () => {
-      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage, absent });
+      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage, absent, early });
       const answer = exec(process.execPath, [routeCanary, 'canary-check', '--canary-file', canary, '--sources', manifest, '--out', path.join(session, 'canary-verdict.json')]);
       record.canaryCheck = canaryLines(answer);
       need(record.canaryCheck.verdict === 'PASS', 'canary-check', `the canary check verdict is ${record.canaryCheck.verdict}`);

@@ -1093,7 +1093,13 @@ function cloudLogging(args, logs) {
 // openssl and tar on what stage uploaded), and the real collect Job script running
 // here once the collect Job is created. gcloud is faked; route-canary.cjs is the real CLI
 // and reads what the fake pods printed (their markers), Cloud Logging as JSON and their events.
-async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {} } = {}) {
+// events: 'present' (one event per route object), 'expire' (the harness Job's and pod's events expire once the
+// Job ends, as Kubernetes drops events after about an hour) or 'none'; eventLeak plants the canary in the harness
+// pod's event message; eventFail names an object whose event read exits 1.
+async function runWorld(storage, {
+  dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
+  events: eventsMode = 'present', eventLeak = false, eventFail = null,
+} = {}) {
   const port = await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
   const { manager, west } = state.clusters;
@@ -1143,7 +1149,7 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
     involvedObject: { apiVersion: kind === 'Pod' ? 'v1' : 'batch/v1', kind, name, namespace: 'builds' },
     reason, message: `${kind} ${reason}`, type: 'Normal', count: 1, source: { component: kind === 'Pod' ? 'kubelet' : 'job-controller' },
   });
-  world.events = {
+  world.events = eventsMode === 'none' ? {} : {
     [jobName]: [event('Job', jobName, 'SuccessfulCreate')], [podName]: [event('Pod', podName, 'Started')],
     [collectName]: [event('Job', collectName, 'SuccessfulCreate')], [collectPodName]: [event('Pod', collectPodName, 'Started')],
   };
@@ -1202,6 +1208,7 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
         runHarnessPod();
       } else {
         harnessJob.status = { conditions: [{ type: 'Complete', status: 'True' }] };
+        if (eventsMode === 'expire') Object.assign(world.events, { [jobName]: [], [podName]: [] });
       }
     }
     if (rest === `logs ${collectPodName} -c build` || rest === `logs ${collectPodName} --all-containers=true`) return ok(world.server?.run.stdout ?? '');
@@ -1209,7 +1216,11 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
     const events = /^get events --field-selector involvedObject\.name=(\S+) -o json$/.exec(rest);
     if (events) {
       call.kind = 'events';
-      return ok({ apiVersion: 'v1', kind: 'List', items: world.events[events[1]] ?? [], metadata: { resourceVersion: '' } });
+      call.object = events[1];
+      if (events[1] === eventFail) return { status: 1, stdout: '', stderr: 'Error from server (Forbidden)' };
+      const items = (world.events[events[1]] ?? []).map((item) => (eventLeak && events[1] === podName
+        ? { ...item, message: `Back-off restarting: ${world.canaryValue}` } : item));
+      return ok({ apiVersion: 'v1', kind: 'List', items, metadata: { resourceVersion: '' } });
     }
     return kube.handle(state, args);
   };
@@ -1340,6 +1351,40 @@ test('run writes no canary bytes in any form to the session dir, while the priva
   const planted = plainDir('planted');
   forms.forEach((f, index) => fs.writeFileSync(path.join(planted, `form-${index}`), Buffer.concat([Buffer.from('x '), f.bytes, Buffer.from(' y')])));
   assert.equal(new Set(scan(planted).map((hit) => hit.split(':')[0])).size, forms.length);
+}));
+
+// D6: Kubernetes events expire after about an hour, so run reads the harness Job's and pod's events right after
+// pod-cert (while fresh) and again at the check, and the check searches both reads.
+test('run reads the harness events after pod-cert and at the check, and the check searches both (D6)', () => withStorage(async (storage) => {
+  const reads = (world) => world.calls.filter((c) => c.kind === 'events').map((c) => c.object);
+  const clean = await runCase(storage, { world: { events: 'expire' } });
+  assert.equal(clean.record.status, 'PASS');
+  // The first two reads come right after pod-cert, before the harness Job ends.
+  assert.deepEqual(reads(clean.world).slice(0, 2), [jobName, podName]);
+  const kinds = clean.world.calls.map((c) => c.kind);
+  assert(kinds.indexOf('events') < kinds.indexOf('poll'), 'the first event reads come before the Job is polled');
+  assert.deepEqual([...reads(clean.world)].sort(), [jobName, jobName, podName, podName, collectName, collectPodName].sort());
+  const sources = Object.fromEntries(clean.world.manifest.sources.map((s) => [s.id, s]));
+  const text = (id) => JSON.parse(fs.readFileSync(path.join(clean.world.privateDir, 'canary', sources[id].file), 'utf8'));
+  // An expired list read with exit 0 is empty and allowed; the early read still holds the events.
+  assert.deepEqual([text('harness-pod-events').items.length, sources['harness-pod-events'].allowEmpty], [0, true]);
+  assert.equal(text('harness-pod-events-early').items.length, 1);
+  // A canary in an event that expired before the check is still found, in the early read.
+  const leaked = await runCase(storage, { world: { events: 'expire', eventLeak: true } });
+  assert.equal(leaked.record.status, 'FAIL');
+  assert.deepEqual(leaked.record.canaryCheck.found.map((f) => [f.source, f.needle]), [['harness-pod-events-early', 'canary']]);
+}));
+
+test('an empty event list read with exit 0 is allowed, but a run that read no event at all is UNKNOWN (D6)', () => withStorage(async (storage) => {
+  const none = await runCase(storage, { world: { events: 'none' } });
+  assert.equal(none.record.status, 'FAIL');
+  assert.equal(none.record.canaryCheck.verdict, 'UNKNOWN');
+  assert.deepEqual(none.record.canaryCheck.unknown.map((u) => u.source).sort(), ['collect-job-events', 'collect-pod-events',
+    'harness-job-events', 'harness-job-events-early', 'harness-pod-events', 'harness-pod-events-early']);
+  assert(none.record.canaryCheck.unknown.every((u) => u.reason === 'no-entries'));
+  // An event read that failed read nothing: UNKNOWN, even when other lists hold events.
+  const failed = await runCase(storage, { world: { eventFail: collectPodName } });
+  assert.deepEqual([failed.record.canaryCheck.verdict, failed.record.canaryCheck.unknown], ['UNKNOWN', [{ source: 'collect-pod-events', reason: 'unreadable' }]]);
 }));
 
 test('run keeps the Jobs after a FAIL verdict even when asked to delete them (D4)', () => withStorage(async (storage) => {
