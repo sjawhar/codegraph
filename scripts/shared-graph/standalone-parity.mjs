@@ -19,7 +19,8 @@
 // exemption. Graph rows are always strict and keep their multiplicity.
 // Prints the row accounting as JSON. Exit 0 all rows strict, explained or not
 // applicable, 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, a failed native
-// parser probe, subjects not distinct, or a dump with no nodes or files rows).
+// parser probe, subjects not distinct, or a dump with no nodes or files rows or
+// a section cut short).
 // Admission: a graph table the dump lists with 0 rows is compared like any
 // other. In native mode a project may hold languages the kernel does not parse
 // (fewer native bundles than bundles; the built-in fixture must be all native),
@@ -115,7 +116,7 @@ const FIXTURE_READS = [
 const dumpGraph = fileURLToPath(new URL('../dump-graph.mjs', import.meta.url));
 const TABLES = ['nodes', 'edges', 'refs', 'files'];
 
-class Unknown extends Error {}
+export class Unknown extends Error {}
 
 function sameFile(a, b) {
   return a.dev === b.dev && a.ino === b.ino;
@@ -140,10 +141,12 @@ function distinctSubjects(before, after) {
 
 function runner({ scratch, wasm }) {
   const home = join(scratch, 'home');
-  mkdirSync(join(home, '.config'), { recursive: true });
+  const tmp = join(scratch, 'tmp');
+  for (const dir of [join(home, '.config'), tmp]) mkdirSync(dir, { recursive: true });
   const env = {
     PATH: process.env.PATH,
     HOME: home,
+    TMPDIR: tmp,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     GIT_CONFIG_NOSYSTEM: '1',
@@ -165,14 +168,27 @@ function runner({ scratch, wasm }) {
   return { run, cli, env };
 }
 
-function graphRows(text) {
+// Reads a dump-graph.mjs dump: each section must hold the rows its header
+// declares, or the dump was cut short and cannot stand for the graph.
+export function graphRows(text) {
   const tables = {};
-  let table = null;
+  let table = null, declared = 0;
+  const close = () => {
+    if (table !== null && tables[table].length !== declared) {
+      throw new Unknown(`graph dump section ${table} declares ${declared} rows and holds ${tables[table].length}`);
+    }
+  };
   for (const line of text.split('\n')) {
     const header = /^== (\w+) \((\d+)\)$/.exec(line);
-    if (header) { table = header[1]; tables[table] = []; continue; }
+    if (header) {
+      close();
+      [table, declared] = [header[1], Number(header[2])];
+      tables[table] = [];
+      continue;
+    }
     if (line && table) tables[table].push(line);
   }
+  close();
   return tables;
 }
 

@@ -77,15 +77,17 @@ function project(name, files) {
 // `env` applies to `init` only, or to every command with `every`. With `only`
 // (a case name, '<n>-<project basename>'), the sql and an init's env apply only
 // in that case's checkout, so the tool's native parser probe of the built-in
-// fixture runs the real CLI. Every other command's stdout, stderr and status
-// pass through unchanged.
-function planted({ cli = AFTER, sql, env = {}, every = false, only }) {
+// fixture runs the real CLI. `record` names a file that gets each command's
+// arguments and TMPDIR. Every other command's stdout, stderr and status pass
+// through unchanged.
+function planted({ cli = AFTER, sql, env = {}, every = false, only, record }) {
   const file = join(cell(), 'planted-cli.js');
   writeFileSync(file, `'use strict';
 const { spawnSync } = require('node:child_process');
 const { basename, dirname, join } = require('node:path');
-const plan = ${JSON.stringify({ cli, sql, env, every, only })};
+const plan = ${JSON.stringify({ cli, sql, env, every, only, record })};
 const args = process.argv.slice(2);
+if (plan.record) require('node:fs').appendFileSync(plan.record, JSON.stringify({ args, tmpdir: process.env.TMPDIR ?? null }) + '\\n');
 const command = plan.cli.endsWith('.js') ? [process.execPath, [plan.cli, ...args]] : [plan.cli, args];
 const planting = args[0] === 'init' && (!plan.only || basename(dirname(process.cwd())) === plan.only);
 const run = spawnSync(...command, { env: { ...process.env, ...(planting || plan.every ? plan.env : {}) }, maxBuffer: 1 << 30 });
@@ -420,4 +422,18 @@ test('the native parser probe names the arm whose kernel file does not load', { 
   const run = parity(t, project('ts-calls', PROJECTS.tsCalls), { before: bundle(BEFORE, { intact: true }), after: bundle(AFTER) });
   probeFails(run, 'after');
   assert.deepEqual(run.report.nativeProbe.before, allNative(run, 'before'));
+});
+
+// R5 a-F16: the CLI children write their temporary files inside the run's
+// scratch directory, not the shared /tmp.
+test('every CLI child runs with a TMPDIR inside the scratch directory', { skip }, (t) => {
+  const record = join(cell(), 'tmpdir.jsonl');
+  const recording = (cli) => planted({ cli, record });
+  const run = parity(t, project('zero-refs', PROJECTS.zeroRefs), { before: recording(BEFORE), after: recording(AFTER) });
+  compared(run);
+  const seen = readFileSync(record, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  assert(seen.some(({ args }) => args[0] === 'init') && seen.some(({ args }) => args[0] !== 'init'), JSON.stringify(seen));
+  for (const { args, tmpdir } of seen) {
+    assert(typeof tmpdir === 'string' && tmpdir.startsWith(`${run.scratch}/`), `${args.join(' ')} ran with TMPDIR ${tmpdir}`);
+  }
 });

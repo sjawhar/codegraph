@@ -15,7 +15,7 @@ import {
 } from './check-failure.mjs';
 import { windowPopulation } from './check-repair.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
-import { compareReadStreams } from './standalone-parity.mjs';
+import { Unknown as StandaloneUnknown, compareReadStreams, graphRows } from './standalone-parity.mjs';
 import { sweepOperation } from './sync-controls.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -119,6 +119,17 @@ test('the projected comparison still fails on every other byte, stderr and statu
   assert.throws(() => project('status', run(base, '', 1)), byteMismatch);
   assert.throws(() => compareReadStreams(run(base), run(pretty([result(7), result(9, 0.5)])), { label: 'raw', updatedAt: 'raw' }),
     byteMismatch);
+});
+
+// R5 a-F16: a dump section holds as many rows as its header declares, or the
+// dump is not a graph both arms can be compared on.
+test('standalone parity reads a dump section only with the rows its header declares', () => {
+  const row = JSON.stringify({ id: 'a' });
+  assert.deepEqual(graphRows(`== nodes (1)\n${row}\n== edges (0)\n`), { nodes: [row], edges: [] });
+  for (const dump of [`== nodes (2)\n${row}\n== edges (0)\n`, `== nodes (1)\n${row}\n== edges (1)\n`,
+    `== nodes (0)\n${row}\n== edges (0)\n`]) {
+    assert.throws(() => graphRows(dump), StandaloneUnknown, dump);
+  }
 });
 
 test('compareForkPatchedQueryJson requires the fork to omit only node.updatedAt', () => {

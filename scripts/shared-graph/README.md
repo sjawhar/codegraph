@@ -495,8 +495,8 @@ node scripts/shared-graph/standalone-parity.mjs --before "$a/bin/codegraph" --af
   [--wasm] [--updated-at raw|project|fork] [--project <dir>]... [--fork-rows rows.json]
 ```
 
-The tool builds fresh standalone indexes with a private HOME and
-`CODEGRAPH_SHARED_CONFIG` unset. It attests the parser on both arms and
+The tool builds fresh standalone indexes with a private HOME and TMPDIR under
+its scratch directory and `CODEGRAPH_SHARED_CONFIG` unset. It attests the parser on both arms and
 compares the four graph tables row for row, keeping repeated rows. It also
 compares each read's stdout, stderr and exit status. It runs t7a's
 removed-call controls on the built-in fixture. `--updated-at project` removes
@@ -510,7 +510,8 @@ projection. It compares raw streams.
 What a project must hold to be compared:
 
 - The dump must list all four tables. Nodes and files must hold rows. An
-  edges or refs table with 0 rows is compared like any other.
+  edges or refs table with 0 rows is compared like any other. Each section
+  must hold the number of rows its header declares, or the run is UNKNOWN.
 - In native mode, the kernel leaves languages it does not parse to wasm, so a
   project may have fewer native bundles than bundles. The built-in fixture is
   TypeScript and must be all native. The two arms' bundle and native counts
