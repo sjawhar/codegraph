@@ -10,15 +10,17 @@
  * exits 1 when it lists circular imports). The per-invocation sync record is
  * cross-checked against the preload observer, and a missing record is
  * UNKNOWN, never a pass (C4). An empty result (`[]`, an empty list, a
- * not-found answer) is no answer (F10); reads the fresh index did not answer
- * are UNKNOWN, never equal (F11); the comparison is on bytes and includes the
- * signal (F12).
+ * not-found answer) is no answer (F10), and the not-found answers of `node` and
+ * `explore` are the built CLI's own, on indexes made here; reads the fresh index
+ * did not answer are UNKNOWN, never equal (F11); the comparison is on bytes and
+ * includes the signal (F12).
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import * as cliCompare from '../scripts/shared-graph/cli-compare.mjs';
+import { CodeGraph } from '../src';
 
 const directories: string[] = [];
 afterAll(() => { for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
@@ -204,7 +206,7 @@ describe('C2: a read is answered by its own exit contract', () => {
 });
 
 describe('F10: an empty result is not an answer', () => {
-  const read = (command: string, file = false) => TREE.findIndex(spec => spec.args[0] === command && spec.args.includes('--file') === file);
+  const read = (command: string) => TREE.findIndex(spec => spec.args[0] === command);
   /** readsUseful when one read gives `output` on both sides, as a read of a symbol or file the tree lacks does. */
   const usefulWith = (index: number, output: Output) => {
     const plant = (outputs: Output[]) => { outputs[index] = output; };
@@ -244,17 +246,110 @@ describe('F10: an empty result is not an answer', () => {
       expect(usefulWith(index, output), `F10: ${why}`).toBe(false);
     }
   });
+});
 
-  test('F10: node and explore answering not found are not useful', () => {
-    const node = read('node'), file = read('node', true), explore = read('explore');
-    expect(Math.min(node, file, explore), 'the codegraph-tree reads keep node, node --file and explore').toBeGreaterThanOrEqual(0);
-    expect(usefulWith(node, { out: 'Symbol "s" not found in the codebase\n' }), 'F10: node of an absent symbol').toBe(false);
-    expect(usefulWith(file, { out: 'No indexed file matches "src/gone.ts". Codegraph indexes source files.\n' }),
-      'F10: node --file of an absent file').toBe(false);
-    expect(usefulWith(explore, { out: 'No relevant code found for "s"\n' }), 'F10: explore that finds nothing').toBe(false);
-    expect(usefulWith(explore, { out: '**Exploration: s t**\n\nFound 3 symbols across 1 files.\n\n> **Not in the index:** `s`. '
-      + 'No indexed symbol, file, signature or comment uses this name\n' }), 'F10: explore naming a symbol the index has never seen').toBe(false);
-  });
+/**
+ * F10 (review Medium 1): the not-found answers of `node` and `explore` come from
+ * the product, not from copies of the strings the comparator matches. The built
+ * CLI runs each node and explore read of the codegraph-tree reads on three
+ * indexes made here: one that defines every symbol and file those reads name,
+ * one that defines none of them, and one with nothing indexed. A reworded or new
+ * not-found answer on these paths then counts as an answer, and a test here fails.
+ */
+describe('F10: the product\'s own not-found answers are not answers', () => {
+  const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+  const cliEnv = { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_WASM_RELAUNCHED: '1' };
+  /** The flow's reads that answer in text, not JSON. */
+  const TEXT_READS = TREE.filter(spec => spec.args[0] === 'node' || spec.args[0] === 'explore');
+  /** Every symbol and file the text reads name. */
+  const PRESENT: Record<string, string> = {
+    'src/shared/init.ts': [
+      'export function verifyPublicationInputs(inputs: string[]): boolean { return stageBasePredecessor(inputs.length) > 0; }',
+      'export function stageBasePredecessor(count: number): number { return count; }', ''].join('\n'),
+    'src/shared/replay-dependency-patch.ts': [
+      "import { verifyPublicationInputs } from './init';",
+      'export function tryDependencyPatch(paths: string[]): boolean { return verifyPublicationInputs(paths); }', ''].join('\n'),
+    'src/shared/receipt.ts': [
+      '/** The dependency receipt coverage of the predecessor proof. */',
+      'export function dependencyReceiptCoverage(): number { return predecessorProof(); }',
+      'export function predecessorProof(): number { return 1; }', ''].join('\n'),
+  };
+  /** A tree with an indexed file of its own and none of the names above. */
+  const ABSENT: Record<string, string> = { 'src/other.ts': 'export function unrelatedThing(): number { return 1; }\n' };
+  /** A tree with no source file: the index is empty. */
+  const EMPTY: Record<string, string> = { 'README.md': '# No source files\n' };
+  const roots: Record<string, string> = {};
+  const problems: string[] = [];
+
+  beforeAll(async () => {
+    for (const [tree, files] of Object.entries({ present: PRESENT, absent: ABSENT, empty: EMPTY })) {
+      const root = fs.realpathSync(scratch());
+      for (const [file, text] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), text);
+      }
+      const graph = CodeGraph.initSync(root);
+      try {
+        const index = await graph.indexAll();
+        const sources = Object.keys(files).filter(file => file.endsWith('.ts')).length;
+        if (!index.success || index.filesIndexed !== sources || index.filesErrored !== 0) {
+          problems.push(`fixture: the ${tree} tree indexed ${index.filesIndexed} of ${sources} files, ${index.filesErrored} errored`);
+        }
+      } finally { graph.close(); }
+      roots[tree] = root;
+    }
+  }, 300_000);
+
+  /** Each read run by the built CLI in a tree, and whether the comparator counts it as answered. */
+  function answers(tree: string, reads: Array<{ args: string[] }>) {
+    const run = cliCompare.runReads({ command: [process.execPath, BIN], cwd: roots[tree]!, env: cliEnv, reads });
+    const comparison = cliCompare.compareReads(run, run, reads);
+    const failing = new Set(comparison.failingFresh.map((row: { args: string[] }) => JSON.stringify(row.args)));
+    return run.rows.map((row: { args: string[]; status: number | null; stdout: Buffer; stderr: Buffer }) => ({
+      read: row.args.join(' '), status: row.status, out: row.stdout.toString('utf8'), err: row.stderr.toString('utf8'),
+      answered: !failing.has(JSON.stringify(row.args)) }));
+  }
+  const shown = (row: { out: string; err: string }) => JSON.stringify((row.out.trim() || row.err.trim()).split('\n')[0]!.slice(0, 200));
+
+  /** The CLI ran and printed, so a read that is not answered is so by the not-found check, not by a failed run. */
+  function expectNotAnswered(rows: ReturnType<typeof answers>, why: string) {
+    expect(rows.length, `the reads on ${why} ran`).toBeGreaterThan(0);
+    for (const row of rows) {
+      expect([row.status, row.out.trim().length > 0], `${row.read} on ${why}: the CLI exits 0 and prints (${shown(row)})`).toEqual([0, true]);
+      expect(row.answered, `F10: ${row.read} on ${why} printed ${shown(row)}, which must not count as an answer`).toBe(false);
+    }
+  }
+
+  test('F10 product: node and explore of names the tree has answer (control)', () => {
+    expect(problems, `UNKNOWN: ${problems.join(' | ')}`).toEqual([]);
+    const kinds = new Set(TEXT_READS.map(spec => (spec.args[0] === 'node' && spec.args.includes('--file') ? 'node --file' : spec.args[0])));
+    expect([...kinds].sort(), 'the codegraph-tree reads keep node, node --file and explore').toEqual(['explore', 'node', 'node --file']);
+    for (const row of answers('present', TEXT_READS)) {
+      expect(row.answered, `${row.read} on a tree that defines what it names must answer; it printed ${shown(row)}`).toBe(true);
+    }
+  }, 120_000);
+
+  test('F10 product: node and explore of names the tree lacks are not answers', () => {
+    expect(problems, `UNKNOWN: ${problems.join(' | ')}`).toEqual([]);
+    const [own] = answers('absent', [cliCompare.readSpec(['node', '--file', 'src/other.ts', '--symbols-only'])]);
+    expect(own!.answered, `fixture: the tree has an indexed file of its own; it printed ${shown(own!)}`).toBe(true);
+    expectNotAnswered(answers('absent', TEXT_READS), 'a tree without what it names');
+  }, 120_000);
+
+  test('F10 product: node and explore on an empty index are not answers', () => {
+    expect(problems, `UNKNOWN: ${problems.join(' | ')}`).toEqual([]);
+    expectNotAnswered(answers('empty', TEXT_READS), 'an index with nothing in it');
+  }, 120_000);
+
+  test('F10 product: explore naming one identifier the index lacks is not an answer', () => {
+    expect(problems, `UNKNOWN: ${problems.join(' | ')}`).toEqual([]);
+    const names = ['verifyPublicationInputs', 'tryDependencyPatch'];
+    const [found] = answers('present', [cliCompare.readSpec(['explore', ...names])]);
+    expect(found!.answered, `control: explore of names the tree defines answers; it printed ${shown(found!)}`).toBe(true);
+    const rows = answers('present', [cliCompare.readSpec(['explore', ...names, 'neverDefinedAnywhere'])]);
+    expect(rows[0]?.out, 'the answer shows the source of the names the tree defines').toContain('export function verifyPublicationInputs');
+    expectNotAnswered(rows, 'a tree that lacks one of its names');
+  }, 120_000);
 });
 
 describe('F11: reads the fresh index did not answer are UNKNOWN', () => {
