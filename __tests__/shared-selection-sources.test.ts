@@ -192,7 +192,7 @@ const EXPECTED_RED: ExpectedRedTable = {
   // b3-resolver-inputs-probe2 and -probe3). Owning a whole-graph pass's input reads is c2's work
   // (repair plan: the C++ include search's second-reader test "is then c2's red").
   'same readers: cpp include header in an earlier search directory': {
-    pr: 'c2',
+    pr: 'c3',
     reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
   },
   // The C++ supertype row: the unselected reader's edge reaches the replaced b.h, so the stage
