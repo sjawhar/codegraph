@@ -3,7 +3,8 @@
  * from the 02:47Z driver's `fixture-shapes.mjs` without change to sources,
  * edits or witnesses, and two shapes from the R9 review's findings B1 and B2
  * (`called-function-body-edit`, `post-fallback-return`; repair plan 1.1,
- * reviewer V2 condition 4). `shared-scoped-sync-matrix.test.ts` runs each
+ * reviewer V2 condition 4), and shapes for guards no other shape could turn
+ * red (`two-winner-reference`). `shared-scoped-sync-matrix.test.ts` runs each
  * shape from a clean base and from an existing overlay, through a first edit,
  * a second edit, and both reverts.
  *
@@ -257,6 +258,36 @@ const postFallbackReturn: MatrixShape = {
   damage: { table: 'resolution_dependency_schedule_coverage', column: 'edge_order', route: 'fallback', reason: /edge-order/ },
 };
 
+// One producer with two winning edges (the control C-E2 reverses the attempt
+// order of a producer's winners). A VB.NET read of a Shared field through its
+// type's name is one `references` reference that links the field, then the
+// type (`readThrough`, vbnet-receivers.ts; the resolver makes one edge per
+// target). The edited reader is re-resolved at every step, so the reopened
+// publication orders its two edges by their attempts.
+const sessionFields = ['SessionId', 'UserName', 'Token'];
+const sessionReader = (field: string) =>
+  `Public Class SessionReader\n    Public Function Read() As String\n        Return AppSession.${field}\n    End Function\nEnd Class\n`;
+const sessionReads = (db: WitnessDb) => db.prepare(`SELECT t.qualified_name AS target, json_extract(e.metadata,'$.refName') AS ref,
+  e.line AS line FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target
+  WHERE e.kind='references' AND s.file_path='SessionReader.vb' AND s.name='Read'
+    AND json_extract(e.metadata,'$.refName') LIKE 'AppSession.%' ORDER BY t.qualified_name`).all().map(r => ({ ...r }));
+const twoWinnerReference: MatrixShape = {
+  id: 'two-winner-reference',
+  initial: {
+    'AppSession.vb': `Public Class AppSession\n${sessionFields.map(field => `    Public Shared ${field} As String\n`).join('')}End Class\n`,
+    'SessionReader.vb': sessionReader(sessionFields[0]!),
+  },
+  edits: sessionFields.slice(1).map(field => ({ 'SessionReader.vb': sessionReader(field) })),
+  unchanged: ['AppSession.vb'],
+  // Two edges with one reference name and one line: one producer's two winners.
+  ...keyed(db => occurrences(db, 'SessionReader.vb', ['references'], sessionFields.map(field => `AppSession.${field}`)),
+    sessionFields.map(field => [`AppSession.${field}`]),
+    sessionReads, sessionFields.map(field => [
+      { target: 'AppSession', ref: `AppSession.${field}`, line: 3 },
+      { target: `AppSession::${field}`, ref: `AppSession.${field}`, line: 3 },
+    ])),
+};
+
 export const shapes: MatrixShape[] = [
   calls('reference-insertion', [[a], [a, b], [a, b, c]]),
   calls('reference-removal', [[a, b, c], [a, c], [c]]),
@@ -328,4 +359,5 @@ export const shapes: MatrixShape[] = [
   },
   calledFunctionBodyEdit,
   postFallbackReturn,
+  twoWinnerReference,
 ];
