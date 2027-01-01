@@ -180,12 +180,17 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
   previousOwner?: string;
   previousOwnerRecord?: string;
   previousRefusalMarker?: string;
+  /**
+   * The marker text a sync found before it stored its pending record. A failed
+   * pending-marker write on the WAL route puts it back (ruling 220).
+   */
+  markerBeforeSync?: string;
   /** The predecessor's publication revision as its verified open read it; undefined when unknown. */
   previousRevision?: number | null;
   legacyOwner?: string;
 }, prior?: DatabaseConnection): Promise<void> {
   const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord, previousRefusalMarker,
-    previousRevision, legacyOwner } = options;
+    markerBeforeSync, previousRevision, legacyOwner } = options;
   const overlay = locked.filename;
   const release = lockBase(checkout, generation);
   try {
@@ -213,7 +218,8 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
       const live = prior && previousGeneration === generation && previousOwner === owner.id && owner.record === undefined &&
         prior.getDb().pragma('main.journal_mode', { simple: true }) === 'wal'
         ? { overlayIdentity: overlayFileIdentity(overlay), directoryToken: binding.index.token,
-          baseIdentity: overlayFileIdentity(base), baseLease: release, revisionFloor: predecessor.revisionFloor }
+          baseIdentity: overlayFileIdentity(base), baseLease: release, revisionFloor: predecessor.revisionFloor,
+          markerBeforeSync }
         : undefined;
       const preparedDb = await stageOverlay(checkout, locked, staged, base, prepared, owner, predecessor, prior, live);
       prior?.close();
@@ -794,6 +800,8 @@ interface LiveOverlay {
   baseIdentity: string;
   baseLease: HeldFileLock;
   revisionFloor: number;
+  /** The marker text before this sync's pending record; undefined when there was none. */
+  markerBeforeSync: string | undefined;
 }
 
 function publishWalOverlay(
@@ -830,7 +838,12 @@ function publishWalOverlay(
       db.pragma('foreign_keys = OFF');
       attachImmutableBase(db, base);
       const previous = readOverlayRegistration(checkout, owner);
-      const marker = beginWalVerification(overlay, generation);
+      let marker: ReturnType<typeof beginWalVerification>;
+      try {
+        marker = beginWalVerification(overlay, generation);
+      } catch (error) {
+        throw failedPendingMarker(overlay, live.markerBeforeSync, error);
+      }
       try {
         registerOverlay(checkout, owner, generation, engineHash, locked.location.directory);
         const registration = readOverlayRegistration(checkout, owner);
@@ -1067,7 +1080,7 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
         const previousOwnerRecord = readOverlayOwnerRecord(overlay);
         await buildOverlay(checkout, locked, { generation, previousGeneration: generation, explicit, prepared,
           owner: { id: owner }, previousOwner: owner, previousOwnerRecord, previousRefusalMarker: refusal?.marker,
-          previousRevision: status.publicationRevision }, connection);
+          markerBeforeSync: previousMarker, previousRevision: status.publicationRevision }, connection);
         return generation;
       }
       connection.close();
@@ -1154,12 +1167,14 @@ function persistRefusal(checkout: SharedCheckout, locked: LockedOverlay, owner: 
 }
 
 /**
- * A pending marker that could not be stored fails the sync before it reads any
- * input (ruling 220). Nothing was verified or published, so the sync stores no
- * refusal: readers keep the published graph and the next sync retries. A write
- * that failed after its rename left its marker where readers see it, so put the
- * marker it replaced back, or remove it, while this sync still holds the lock.
- * The returned error names the failure, and any failure to undo the write.
+ * A pending marker that could not be stored fails the sync before COMMIT
+ * (ruling 220): the generic record before any input is read, or the WAL route's
+ * attempt record before its transaction. Nothing was published, so the sync
+ * stores no refusal: readers keep the published graph and the next sync
+ * retries. A marker left where readers see it (this sync's earlier record, or a
+ * write that failed after its rename) is replaced by the marker found before
+ * this sync, or removed, while this sync still holds the lock. The returned
+ * error names the failure, and any failure to undo the write.
  */
 function failedPendingMarker(overlay: string, previous: string | undefined, error: unknown): Error {
   let undo = '';
