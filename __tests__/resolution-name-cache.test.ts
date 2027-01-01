@@ -116,6 +116,46 @@ describe('a project-wide name with more rows than the name caches hold', () => {
     120_000,
   );
 
+  it.each(['getNodesByName', 'getNodesByLowerName'] as const)(
+    '%s hands a TS reference outside the class expressions one answer for the name, built once', lookup => {
+      // A named class expression's class is hidden from the code outside it (#2499): that code reads
+      // the names through a view that drops the class from each answer. The name matchers index an
+      // answer by its array (withoutImportNodes, callableNodes), so the view hands out the same array
+      // for each lookup of a kept answer, as the context does, and does not filter its rows again.
+      cg.queries.insertNodes([{
+        id: 'src/widgets.ts:pkg', kind: 'class', name: 'pkg', qualifiedName: 'pkg', filePath: 'src/widgets.ts',
+        language: 'typescript', startLine: 1, endLine: 1, startColumn: 20, endColumn: 40, signature: 'class pkg', updatedAt: 0,
+      }]);
+      const ref: UnresolvedRef = {
+        fromNodeId: 'file:src/app.ts', referenceName: 'pkg', referenceKind: 'calls',
+        line: 1, column: 0, filePath: 'src/app.ts', language: 'typescript',
+      };
+      const view = (resolver as unknown as {
+        classExpressionFreeContextFor(ref: UnresolvedRef, base: ResolutionContext): ResolutionContext | null;
+      }).classExpressionFreeContextFor(ref, context);
+      expect(view, 'the view outside the class expressions').not.toBeNull();
+      const whole = context[lookup]('pkg').map(node => node.id);
+      expect(whole).toContain('src/widgets.ts:pkg');
+      const first = view![lookup]('pkg');
+      expect(first.map(node => node.id)).toEqual(whole.filter(id => id !== 'src/widgets.ts:pkg'));
+      // Compared as a boolean: a failed toBe on two arrays of 131,072 nodes would diff them.
+      const same = Array.from({ length: 20 }, () => view![lookup]('pkg') === first);
+      expect(same, 'lookups 2 to 21 of pkg handed the first answer array').toEqual(Array(20).fill(true));
+      expect(queries(lookup, 'pkg'), 'queries of pkg over 22 lookups').toBe(1);
+      // Ruling 190: each reader of the view posts the read, however the view answers it.
+      const posts: string[] = [];
+      const observed = observeResolutionContext(view!, {
+        read: (read: string, readKey: string) => { posts.push(`${read} ${readKey}`); },
+        captureMemo: (_memo: object, _key: string, read: () => unknown) => read(),
+        replayMemo: () => undefined,
+        readHierarchy: () => undefined,
+      } as never);
+      expect(Array.from({ length: 3 }, () => observed[lookup]('pkg') === first)).toEqual([true, true, true]);
+      expect(posts).toEqual(Array(3).fill(`${lookup === 'getNodesByName' ? 'name' : 'lower-name'} pkg`));
+    },
+    120_000,
+  );
+
   it.each([['getNodesByName', 'name', 'pkg'], ['getNodesByLowerName', 'lower-name', 'pkg']] as const)(
     '%s posts the name over the budget for every reader, whether queried or kept', (lookup, kind, key) => {
       // Ruling 190: a read answered from a cache posts its dependency for each reader that asks.
