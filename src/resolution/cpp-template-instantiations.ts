@@ -1276,24 +1276,54 @@ function declaredTypes(text: string): ReadonlySet<string> | null {
 }
 
 /**
- * {@link TemplateFiles} over the given files only, read when first asked: a
- * scoped run's files for one template (its partition's stored `source` reads and
- * the changed files). They hold every file the template read in the full run, so
- * the lists are the domain's for every name the template asks.
+ * {@link TemplateFiles} over the given files only: a scoped run's files for one
+ * template (its partition's stored `source` reads and the changed files). They
+ * hold every file the template read in the full run, so the lists are the
+ * domain's for every name the template asks. Read when called: a scoped run calls
+ * it outside every partition, as a full run builds the domain's index in the
+ * domain's partition, so the template's partition records only the files its
+ * item reads from the lists, as in a full run.
  */
 export function templateFilesAmong(ctx: ResolutionContext, files: readonly string[]): TemplateFiles {
-  let index: { naming: Map<string, string[]>; typed: Map<string, string[]> } | null = null;
-  const built = () => {
-    if (!index) {
-      index = { naming: new Map(), typed: new Map() };
-      for (const file of [...new Set(files)].filter((f) => CPP_FILE.test(f)).sort()) {
-        const text = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
-        if (text) indexTemplateFile(file, text, index.naming, index.typed);
-      }
-    }
-    return index;
-  };
-  return { naming: (name) => built().naming.get(name) ?? [], typed: (name) => built().typed.get(name) ?? [] };
+  const naming = new Map<string, string[]>();
+  const typed = new Map<string, string[]>();
+  for (const file of [...new Set(files)].filter((f) => CPP_FILE.test(f)).sort()) {
+    const text = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
+    if (text) indexTemplateFile(file, text, naming, typed);
+  }
+  return { naming: (name) => naming.get(name) ?? [], typed: (name) => typed.get(name) ?? [] };
+}
+
+/** The names each of `files` that uses templates declares as a parameter or an alias (declaredTypes), in path order. */
+function declaredAmong(ctx: ResolutionContext, files: readonly string[]): Map<string, ReadonlySet<string>> {
+  const declared = new Map<string, ReadonlySet<string>>();
+  for (const file of [...new Set(files)].filter((f) => CPP_FILE.test(f)).sort()) {
+    const text = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
+    const types = text ? declaredTypes(text) : null;
+    if (types) declared.set(file, types);
+  }
+  return declared;
+}
+
+/**
+ * The files of each template's failed references among `files`: the domain's
+ * `refFiles`, routed as the domain routes them, over those files only. A scoped
+ * run calls it outside every partition, as a full run routes in the domain's
+ * partition, over its templates' stored reference files (`path-exists` rows) and
+ * the changed files, so each template's partition reads only the files that hold
+ * its references, as in a full run. A reference in a file no read names that an
+ * edit elsewhere routes to a template is not found (the routing gap,
+ * shared-synthesis-cpp-template-routing.test.ts).
+ */
+export function cppTemplateRefFilesAmong(queries: QueryBuilder, ctx: ResolutionContext, files: readonly string[]): (key: string) => readonly string[] {
+  const byKey = new Map<string, Set<string>>();
+  const reader = new TemplateInstantiations(queries, ctx);
+  for (const { slot, refs } of templateGroups(null, reader, queries, ctx, declaredAmong(ctx, files))) {
+    let held = byKey.get(slot.template.key);
+    if (!held) byKey.set(slot.template.key, (held = new Set()));
+    for (const { ref } of refs) held.add(ref.filePath);
+  }
+  return (key) => [...(byKey.get(key) ?? [])].sort();
 }
 
 /**
@@ -1395,14 +1425,7 @@ export function cppTemplateKeyEdges(
   refFiles: readonly string[],
 ): CppTemplateKeyEdge[] {
   const reader = new TemplateInstantiations(queries, ctx, files);
-  const declared = new Map<string, ReadonlySet<string>>();
-  for (const file of [...new Set(refFiles)].sort()) {
-    if (!CPP_FILE.test(file)) continue;
-    const text = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
-    const types = text ? declaredTypes(text) : null;
-    if (types) declared.set(file, types);
-  }
-  const groups = templateGroups(key, reader, queries, ctx, declared);
+  const groups = templateGroups(key, reader, queries, ctx, declaredAmong(ctx, refFiles));
   // The files that hold this template's references, named for a scoped run.
   for (const file of new Set(groups.flatMap((g) => g.refs.map(({ ref }) => ref.filePath)))) ctx.fileExists(file);
   const out: CppTemplateKeyEdge[] = [];
