@@ -9,7 +9,7 @@ import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
-import { readBaseDependencySchedule } from '../src/shared/replay-base-schedule';
+import { DEPENDENCY_COVERAGE, readBaseDependencySchedule } from '../src/shared/replay-base-schedule';
 import { BUNDLE_REFERENCE_ORDER_TABLES, openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import * as referenceGroups from '../src/shared/replay-reference-groups';
@@ -673,6 +673,70 @@ test.runIf(process.platform === 'linux')('rebuilds an older predecessor without 
   const next = await syncWithOverlayWork(checkout, generation);
   expect(next.dependencyExecution, JSON.stringify(next.dependencyExecution)).toMatchObject({ route: 'keyed', donorBytes: 0 });
   await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
+    expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    return graphRows(db);
+  }));
+});
+
+// Repair plan 1.3 R2 `:258`. Before 73968b070 the aligned route replayed a prior overlay that had
+// no bundle order. With a post-extract framework, its post-extract callback refused a predecessor
+// whose raw nodes do not close (`unproved-predecessor-post-extract-graph`); f57f4c0f deleted that
+// check as unreachable. This test drives the same inputs: an older predecessor, Express's
+// post-extract hook, raw node closure 0 and an aligned edit. Bundle replacement is now the only edit
+// route, so the sync refuses the receipt format before extraction and rebuilds keyed from the base;
+// the next edit then replays the same kind of predecessor keyed on the bundle route.
+test.runIf(process.platform === 'linux')('R2 258: an older Express predecessor with open raw nodes is rebuilt, then keyed', async () => {
+  const { checkout, generation, basePath } = await fixture(0, 'independent files', {
+    'package.json': JSON.stringify({ dependencies: { express: '^5.0.0' } }),
+    'routes.ts': "import { Router } from 'express';\nconst routes = Router();\n" +
+      "function item(req, res) { res.send('item'); }\nroutes.get('/item', item);\nexport default routes;\n",
+    'server.ts': "import express from 'express';\nimport routes from './routes';\nconst app = express();\napp.use('/old', routes);\n",
+    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
+    'steady-reader.go': 'package contacts\nfunc steadyReader() { steadyTarget() }\n',
+  });
+  const routeNode = (db: SqliteDatabase) => db.prepare(`SELECT name FROM nodes WHERE name = 'GET /old/item'`).all();
+  const rawNodeClosure = (db: SqliteDatabase) =>
+    db.prepare(`SELECT raw_node_closure FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
+  const base = createDatabase(basePath, { readOnly: true }).db;
+  try {
+    // Fixture power: the base build ran Express's post-extract hook (the route node) and recorded Express.
+    const frameworks = base.prepare(`SELECT value FROM project_metadata WHERE key = 'resolver_frameworks_at_index'`).get();
+    expect(JSON.parse(String(frameworks?.value))).toContain('express');
+    expect(routeNode(base)).toEqual([{ name: 'GET /old/item' }]);
+  } finally { base.close(); }
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  write(checkout.root, 'steady-provider.go', 'package contacts\nfunc steadyTarget() {}\n');
+  expect(await syncShared(checkout)).toBe(generation);
+  const donor = createDatabase(overlayPath(checkout)).db;
+  try {
+    // Fixture power: the predecessor's raw nodes do not close, the input the deleted check refused.
+    expect(rawNodeClosure(donor)).toEqual({ raw_node_closure: 0 });
+    const older = [...BUNDLE_REFERENCE_ORDER_TABLES, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS];
+    for (const table of older) donor.exec(`DROP TABLE IF EXISTS main.${table}`);
+    expect(donor.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name IN (${older.map(() => '?').join(', ')})`)
+      .all(...older)).toEqual([]);
+    expect(dependencyReceipt(donor, 'main')).toBe('sealed');
+  } finally { donor.close(); }
+
+  // An aligned edit: one indexed file changes in place, no file moves.
+  write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
+  const rebuilt = await syncWithOverlayWork(checkout, generation);
+  expect(rebuilt.dependencyExecution, JSON.stringify(rebuilt.dependencyExecution))
+    .toMatchObject({ route: 'fallback', reason: 'missing-predecessor-bundle-order' });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(routeNode(db)).toEqual([{ name: 'GET /old/item' }]);
+    expect(goCallTargets(db, 'client.go')).toEqual([]);
+    expect(rawNodeClosure(db)).toEqual({ raw_node_closure: 0 });
+    return graphRows(db);
+  }));
+
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  const next = await syncWithOverlayWork(checkout, generation);
+  expect(next.dependencyExecution, JSON.stringify(next.dependencyExecution)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(routeNode(db)).toEqual([{ name: 'GET /old/item' }]);
     expect(goCallTargets(db, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
     expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
     return graphRows(db);
