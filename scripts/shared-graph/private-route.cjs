@@ -1164,8 +1164,11 @@ async function run({
   const route = profileRoute(profile, runId, repositoryId);
   need(profile !== 'rehearsal' || /^[a-f0-9]{40}$/.test(rehearsalFrom ?? ''), 'run', 'the rehearsal needs --rehearsal-from');
   // O1 (ruling 212): agent-infra's fixture pins reach the pod only as the encrypted input agent-infra.pins.json.
-  need(target !== 'agent-infra' || (files ?? []).some((file) => path.basename(file) === 'agent-infra.pins.json'), 'run',
-    'agent-infra needs its pins file, agent-infra.pins.json, among the input files');
+  // Its cases Job takes no pins: its case list, the encrypted input agent-infra.cases.json, names each case's commits.
+  const [privateInput, missing] = mode === 'cases'
+    ? ['agent-infra.cases.json', 'agent-infra cases needs its case list, agent-infra.cases.json, among the input files']
+    : ['agent-infra.pins.json', 'agent-infra needs its pins file, agent-infra.pins.json, among the input files'];
+  need(target !== 'agent-infra' || (files ?? []).some((file) => path.basename(file) === privateInput), 'run', missing);
   const limits = { podCert: [10_000, 180], wait: [30_000, 960], collect: [5_000, 120], ...polls };
   const steps = [];
   const record = { route: ROUTE, run: runId, profile, target, mode, head, startedAt: now(), steps };

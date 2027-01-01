@@ -1289,6 +1289,41 @@ test('run refuses agent-infra without agent-infra.pins.json among its inputs, be
   assert.deepEqual(calls, [process.execPath]);
 }));
 
+// The agent-infra cases Job takes its case list, agent-infra.cases.json, in place of the pins file (cluster-job.cjs
+// stages no pins file for it), so a cases run without its case list is refused before keygen or any Job.
+test('run refuses agent-infra cases without agent-infra.cases.json among its inputs, before keygen or any Job', () => withStorage(async (storage) => {
+  const data = inputs();
+  const calls = [];
+  const exec = (command) => {
+    calls.push(command);
+    return { status: 1, stdout: '', stderr: 'no cluster in this test' };
+  };
+  const attempt = (files) => {
+    const dir = privateDir();
+    const promise = lib().run({
+      privateDir: dir, sessionDir: plainDir('session'), profile: 'private', run: RUN, repositoryId: 123456789, target: 'agent-infra',
+      mode: 'cases', head: HEAD, archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files, canary: data.canary,
+      exec, storage: storage.client(),
+    });
+    return { dir, promise };
+  };
+  const input = (name) => {
+    const file = path.join(plainDir(name), name);
+    fs.writeFileSync(file, '{}\n');
+    return file;
+  };
+  // A pins file does not stand in for the case list.
+  const refused = attempt([...Object.values(data.files), input('agent-infra.pins.json')]);
+  await assert.rejects(refused.promise, (error) => error instanceof lib().RouteError && error.step === 'run'
+    && error.message.includes('agent-infra.cases.json'));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(fs.readdirSync(refused.dir), []);
+  // Control: the same run with the case list among its inputs, and no pins file, starts: keygen, then the generator.
+  const record = await attempt([...Object.values(data.files), input('agent-infra.cases.json')]).promise;
+  assert.deepEqual(record.steps.slice(0, 2).map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'failed']]);
+  assert.deepEqual(calls, [process.execPath]);
+}));
+
 test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect-job, collect, delete, summary, canary-check, in that order', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage);
   assert.deepEqual(record.steps.map((s) => [s.step, s.status]), [

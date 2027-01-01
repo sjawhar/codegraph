@@ -384,7 +384,8 @@ Dispatch artifact `r9-agent-infra-pins-json` on INFRA-6812: read it with
 `dispatch doc-read --issue INFRA-6812 --artifact r9-agent-infra-pins-json`,
 keep its body only in the private directory as `agent-infra.pins.json`, and
 check its SHA-256 against the `Content: sha256:` line of a version read. `run`
-refuses agent-infra without that file before `keygen`. A pod without it stops
+refuses agent-infra without that file, and agent-infra `cases` without
+`agent-infra.cases.json`, before `keygen`. A pod without it stops
 at `input-manifest`, and a pod whose file lacks one 40-hex `from` or `to` stops
 at `harness` before the harness runs.
 
