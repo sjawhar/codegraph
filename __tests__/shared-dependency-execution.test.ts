@@ -14,6 +14,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as scopedParameterFlow from '../src/shared/scoped-parameter-flow';
+import * as dependencySelectionF2 from '../src/shared/replay-dependency-selection';
 import * as initialReferenceOrder from '../src/shared/replay-initial-reference-order';
 import { REPLAY_EDGE_ORDER_WINNERS } from '../src/shared/replay-logical-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
@@ -2046,3 +2047,48 @@ test.runIf(process.platform === 'linux').each(SOURCE_SIZES)(
     probeF2Targets(checkout, generation, 'Table::column');
     await probeF2Sync(checkout, generation, () => write(checkout.root, 'lib/big.rb', large), `F2 H2 grow ${label}`);
   }, 600_000);
+
+// B3RevFix2 probes, round 2: which changed input operation has no owned reader (the edit-shape exit
+// unowned-input-operation-reader) when an oversized file shrinks (Ruby vs Python) or codegraph.json changes.
+function probeF2CaptureOperations(): string[] {
+  const operations: string[] = [];
+  const seek = dependencySelectionF2.seekChangedReferenceDependencies;
+  vi.spyOn(dependencySelectionF2, 'seekChangedReferenceDependencies').mockImplementation((...args: any[]) => {
+    const options = args[3];
+    return (seek as any)(args[0], args[1], args[2], { ...options, onUnprovedInputOperation: (reason: string, operation: string) => {
+      operations.push(`${reason} ${operation}`);
+      options.onUnprovedInputOperation?.(reason, operation);
+    } });
+  });
+  return operations;
+}
+
+async function probeF2Outcome(checkout: SharedCheckout, generation: string, operations: string[], label: string) {
+  const outcome = await syncShared(checkout).then(value => ({ value }), (error: unknown) => ({ error }));
+  const error = 'error' in outcome ? String((outcome.error as Error)?.message ?? outcome.error).slice(0, 240) : null;
+  expect({ operations, error }, label).toEqual({ operations: [], error: null });
+  const latest = openPublished(checkout, generation);
+  try { await expectFreshRubyFlow(checkout.root, latest.getDb(), label); } finally { latest.close(); }
+}
+
+test.runIf(process.platform === 'linux').each(['rb', 'py'] as const)(
+  'PROBE-F2 H2 shrink op: a .%s file that starts over the source limit and shrinks', async extension => {
+    const file = `lib/big.${extension}`;
+    const large = `NOTE = 'add_to'\n${bigRuby(SOURCE_LIMIT + 8192)}`;
+    const { checkout, generation } = await fixture(4, false,
+      { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'unrelated'\n", [file]: large }, 'clean');
+    const operations = probeF2CaptureOperations();
+    write(checkout.root, file, "NOTE = 'add_to'\n");
+    await probeF2Outcome(checkout, generation, operations, `F2 shrink op ${extension}`);
+  }, 600_000);
+
+test.runIf(process.platform === 'linux').each(['added', 'removed'] as const)(
+  'PROBE-F2 H1 mapping op: a codegraph.json extension mapping %s in the sync', async arm => {
+    const files: Record<string, string> = { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.thor': "NOTE = 'add_to'\n" };
+    if (arm === 'removed') files['codegraph.json'] = THOR_AS_RUBY;
+    const { checkout, generation } = await fixture(4, false, files);
+    const operations = probeF2CaptureOperations();
+    if (arm === 'added') write(checkout.root, 'codegraph.json', THOR_AS_RUBY);
+    else fs.rmSync(path.join(checkout.root, 'codegraph.json'));
+    await probeF2Outcome(checkout, generation, operations, `F2 mapping op ${arm}`);
+  }, 300_000);
