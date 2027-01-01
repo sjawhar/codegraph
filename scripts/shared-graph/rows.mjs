@@ -370,7 +370,9 @@ export const SHARED_LAYER_METADATA = /^(?:shared|overlay)_/;
  * it answers on a fresh index of the same tree (`want`), both ways: every key
  * either side carries must read the same through both readers, except a key
  * UNREAD_SHARED_METADATA lists and an overlay-only key of the shared layer.
- * Returns the number of keys compared.
+ * Returns the number of keys compared. It is a CheckUnknown when the fresh
+ * index holds no key, or when every key either side holds is exempt, so that
+ * nothing is compared.
  */
 export function compareProjectMetadata(want, got, label) {
   if (Object.keys(want).length === 0) {
@@ -380,6 +382,10 @@ export function compareProjectMetadata(want, got, label) {
   const unread = new Set(UNREAD_SHARED_METADATA);
   const keys = sortedBytes(new Set([...Object.keys(want), ...Object.keys(got)]))
     .filter(key => !unread.has(key) && (Object.hasOwn(want, key) || !SHARED_LAYER_METADATA.test(key)));
+  if (keys.length === 0) {
+    throw new CheckUnknown(readerAnswers.check, 'only-exempt-metadata', { table: 'project_metadata' },
+      `${label}: every project_metadata key either side holds is exempt, so nothing is compared`);
+  }
   for (const key of keys) {
     readerAnswers.assert(Object.hasOwn(want, key) && Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key]),
       { table: 'project_metadata', subject: key },
