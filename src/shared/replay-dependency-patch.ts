@@ -782,7 +782,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       ? (pythonFiles.some(file => queries.getFileByPath(file) !== null) ? pythonRootsDigest(publishedRoots) : '')
       : resolver.getPythonRootFingerprint(pythonFiles, roots => { publishedRoots = roots; });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
-      pythonFiles, scan.paths, pythonFingerprint);
+      pythonFiles, scan.paths, pythonFingerprint, scan.manifestEvidence);
     if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
     stampParameterFlowRecords(db, queries, flowRecords);
     // The metadata stamp reads resolver inputs too: flush their postings after it.

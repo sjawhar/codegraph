@@ -44,6 +44,7 @@ import {
 import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } from './extraction';
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
 import type { ReferenceResolver, ResolutionResult } from './resolution';
+import type { ManifestEvidence } from './resolution/workspace-packages';
 import { engine } from './lazy-engine';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
@@ -1075,6 +1076,14 @@ export class CodeGraph {
     sourcePaths?: readonly string[],
     /** The Python root digest when the caller proved it unchanged; else computed from the candidates. */
     pythonRootFingerprint?: string,
+    /**
+     * What the replay's source scan read from git's listings about the package
+     * manifests (see ManifestEvidence). A keyed replay scans once, before it
+     * knows whether it extracts a file, and hands the scan to the extraction it
+     * runs: one that extracts none has the evidence only here, and without it
+     * the manifest stamp read '' where a fresh index of the tree stamps the walk.
+     */
+    manifestEvidence?: ManifestEvidence,
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
     // A replay that extracted no file (a config-only edit) detected no
@@ -1082,7 +1091,7 @@ export class CodeGraph {
     // index of the same tree does, rather than leave the keys unwritten or
     // keep what the base or a prior overlay detected.
     graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates,
-      extraction.detectFrameworkNames(sourcePaths), true, pythonRootFingerprint);
+      extraction.detectFrameworkNames(sourcePaths), true, pythonRootFingerprint, manifestEvidence);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
@@ -1100,11 +1109,13 @@ export class CodeGraph {
     extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
     frameworkNames = extraction.getDetectedFrameworkNames(),
     sharedStage = process.env[RECORD_SHARED_INPUTS] === '1', pythonRootFingerprint?: string,
+    manifestEvidence?: ManifestEvidence,
   ): void {
     this.stampPythonRootFingerprint(pythonRootFingerprint ?? this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
-    this.stampWorkspaceManifests(extraction.takeManifestEvidence());
+    const scanned = extraction.takeManifestEvidence();
+    this.stampWorkspaceManifests(manifestEvidence ?? scanned);
     this.stampModuleConfigSnapshot();
     this.stampIndexedFrameworks(frameworkNames);
     this.stampAppGatedFrameworks(extraction.getAppGatedFrameworkNames());
