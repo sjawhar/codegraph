@@ -409,7 +409,9 @@ function projectListingEntry(dir: string, csharp: boolean, previous: string | un
   const known = new Map<string, readonly [string, string]>();
   if (Array.isArray(was)) {
     for (const file of was.slice(1)) {
-      if (Array.isArray(file) && file.length === 3 && file.every((part) => typeof part === 'string')) known.set(file[0], [file[1], file[2]]);
+      if (!Array.isArray(file) || file.length !== 3) continue;
+      const [name, stamp, digest] = file as unknown[];
+      if (typeof name === 'string' && typeof stamp === 'string' && typeof digest === 'string') known.set(name, [stamp, digest]);
     }
   }
   const names = Array.isArray(was) && was[0] === folder && known.size === was.length - 1 ? [...known.keys()]
