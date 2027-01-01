@@ -679,6 +679,43 @@ describe.runIf(process.platform === 'linux')('both selection sources select the 
   }
 });
 
+// ---- Content-class contacts: each source touches only the classes a changed file is in now ----
+
+/**
+ * Ruling 199 (c2's D4; the D4 merge ports it to deriveChangedReaders): an indexed changed file
+ * touches ('content-class', id) for each class it is in now, read from its bytes. Arm S reads them
+ * through the keyed sync's contentClassReader. Arm U must read T's bytes as well: with no reader the
+ * derivation touches every class the path can be in (contentClassesNamed), for a `.ts` file
+ * react-native-bridge and both angular route classes, on every edit. Each row names the
+ * content-class keys its edit reaches; each arm, arm U in both forms, must touch exactly those, so
+ * a source that touches a class the file is not in fails, and so does one that touches none.
+ */
+const contentClassRows: Record<string, SelectionCase & { classes: readonly string[] }> = {
+  // provider.ts holds no class's marker before or after the edit.
+  'a .ts edit in no class': { ...cases['body edit']!, classes: [] },
+  // The edit writes `loadChildren` into provider.ts: it joins angular-route-mounts, and no other class.
+  'a .ts edit that joins one class': {
+    ...cases['body edit']!,
+    change: { 'provider.ts': 'export function target() {\n  return 2; // loadChildren\n}\n' },
+    classes: ['content-class|angular-route-mounts'],
+  },
+};
+
+describe.runIf(process.platform === 'linux')('each source touches only the content classes a changed file is in now', () => {
+  for (const [name, row] of Object.entries(contentClassRows)) {
+    test(`content classes: ${name}`, async () => {
+      const run = await runCase(row);
+      expect(run.schema.length, `arm S selections with bundles (sync routes ${JSON.stringify(run.routes)})`).toBe(1);
+      const arms = [['S', run.schema[0]!], ['U', run.parentBase], ['U pre-seal', run.preSeal]] as const;
+      for (const [arm, { result }] of arms) {
+        if (result.route !== 'keyed') throw new Error(`arm ${arm} refused: ${String(result.refusal)}`);
+        expect(keyText(result.touchedKeys).filter(key => key.startsWith('content-class|')), `arm ${arm}: touched content-class keys`)
+          .toEqual(row.classes);
+      }
+    }, 180_000);
+  }
+});
+
 // Ruling 190 item 6 and repair plan section 6: T3's base update selects through the parent base
 // source alone, so its liveness check must know a reader a framework appends after extraction
 // (base.resolution_post_extract_refs), as well as a raw extraction reference. Arm U alone: the keyed
