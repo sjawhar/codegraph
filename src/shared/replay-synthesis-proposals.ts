@@ -84,7 +84,7 @@ export function openPriorSynthesisProposals(db: SqliteDatabase, registry: readon
     }
 
     return {
-      scopedEmitter: true, scopedTier: base.scopedTier, work,
+      scopedEmitter: true, work,
       seek: (source, target) => seek(source, target, false),
       seekGoStructural: (source, target) => seek(source, target, true),
       hasReplacement: pass => readPassReplacement ? readPassReplacement.get(pass) !== undefined : false,

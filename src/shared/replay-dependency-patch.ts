@@ -62,7 +62,6 @@ import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
 import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
 import { planScopedSynthesisAdmission } from './scoped-synthesis-admission';
 import { planScopedSynthesisMembership } from './scoped-synthesis-membership';
-import { planScopedTierSynthesis } from './scoped-tier-synthesis';
 import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
@@ -363,10 +362,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               const hasJsFamily = (languages: ReadonlySet<string>) =>
                 ['typescript', 'javascript', 'tsx', 'jsx'].some(language => languages.has(language));
               const jsxActive = hasJsFamily(inputs.nextLanguages);
-              const tier = await planScopedTierSynthesis({
-                ...provider,
-                tierActive: jsxActive,
-              });
               const admission = await planScopedSynthesisAdmission({
                 ...provider,
                 changedFiles: new Set([
@@ -392,7 +387,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 changedSourcePaths: changed,
               });
               work.cFnPtr = cFnPtr.work;
-              const writers = [tier, registry, goFuncField, jsx, constAlias, vuex, cFnPtr];
+              const writers = [registry, goFuncField, jsx, constAlias, vuex, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
                   await canRetainReactRouterSynthesis(provider)) {
@@ -403,7 +398,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions],
                 proposalReplacements: writers.flatMap(writer => writer.proposalReplacements),
                 registryUpdates: writers.flatMap(writer => [...writer.registryUpdates]),
-                globalPasses: [...tier.globalPasses, ...goFuncField.globalPasses, ...jsx.globalPasses,
+                globalPasses: [...goFuncField.globalPasses, ...jsx.globalPasses,
                   ...constAlias.globalPasses, ...vuex.globalPasses],
                 constAliasWork: constAlias.work,
               };
