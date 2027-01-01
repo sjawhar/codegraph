@@ -625,8 +625,9 @@ found nothing or if a witness covers that path's bytes. `.codegraph` and each
 
 A missing read fails `UNRECORDED_READ` (exit 1), and the failure lists every
 unrecorded read. These are UNKNOWN (exit 2): an empty inventory or trace, an
-inventory record with no operation, an inventory whose reads under the root
-are all allowances, and an input or option that the CLI cannot read.
+inventory record with no operation, a read through a descriptor with no
+recorded path, an inventory whose reads under the root are all allowances,
+and an input or option that the CLI cannot read.
 
 ### Standalone parity: `standalone-parity.mjs` and `project-query-json.mjs`
 

@@ -823,6 +823,9 @@ const cases = new Map([
   ['next-app-manifest', nextAppManifest],
   ['read-audit', readAudit],
 ]);
+// check-repair.mjs runs these as class A's default, so a new case runs there
+// without being named twice.
+export const INPUT_CONTROL_CASES = Object.freeze([...cases.keys()]);
 
 export async function runInputControls({ cli, baseline, source, scratch, caseName }) {
   const executed = [];

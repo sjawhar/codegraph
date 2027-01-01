@@ -16,6 +16,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CHECK_CODES, CheckFailure, isCheckFailure, readHarnessStops } from './check-failure.mjs';
+import { INPUT_CONTROL_CASES } from './input-controls.mjs';
 import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
 import { finishedFixture } from './sync-memory.mjs';
 
@@ -414,9 +415,9 @@ async function runCase(cls, name, options) {
   }
 }
 
+// Class A runs its own case and every case of input-controls.mjs's table.
 export const DEFAULT_CASES = {
-  A: ['cargo-target-empty', 'cargo-member-added', 'cargo-alias-order', 'csharp-list-order', 'vbproj-ignored',
-    'next-app-manifest', 'workspace-exports-order', 'supported-untracked', 'package-location', 'read-audit'],
+  A: ['cargo-target-empty', ...INPUT_CONTROL_CASES],
   B: ['symlink-loop', 'mode-000', 'sync-controls'], C: ['order', 'optin'], D: ['harness-codes'], E: ['physical-ids'],
 };
 

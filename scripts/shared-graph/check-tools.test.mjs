@@ -35,11 +35,16 @@ const lines = (file) => existsSync(file)
   ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
 
 test('CheckFailure accepts only the planned codes and detail keys', () => {
-  assert.deepEqual([...CHECK_CODES].sort(), [
-    'ALLOCATION_BUDGET', 'BYTE_MISMATCH', 'CONFIG_ACCESS', 'FALSE_REFUSAL', 'FORK_PATCH_MISSING', 'MISSING_DEFINITION',
-    'MISSING_REFUSAL', 'NOT_INDEXED', 'PARSED_FILES', 'PHYSICAL_ID_MISMATCH', 'READ_BUDGET', 'ROW_MISMATCH', 'STALE_READ',
-    'STANDALONE_DIFF', 'SYNC_ABORTED', 'SYNC_BUDGET', 'UNRECORDED_READ', 'WRITE_BUDGET', 'WRONG_DATABASE',
-  ]);
+  // Each planned code is raised by a harness source, and each code a source
+  // raises by name is planned: read from the sources, not copied from the list.
+  const sources = [...readdirSync(here).filter((name) => /\.(?:mjs|cjs)$/.test(name) && !/\.test\./.test(name) &&
+    name !== 'check-failure.mjs').map((name) => join(here, name)), join(here, '..', 'test-shared-graph.mjs')]
+    .map((file) => readFileSync(file, 'utf8')).join('\n');
+  assert.deepEqual(CHECK_CODES.filter((code) => !sources.includes(`'${code}'`)), [], 'planned codes that no harness source raises');
+  const raised = [...sources.matchAll(/(?:new CheckFailure|failWith|\.fail)\(\s*'([A-Z][A-Z_]+)'|defineCheck\(\s*'[^']+',\s*'([A-Z][A-Z_]+)'/g)]
+    .map(([, first, second]) => first ?? second);
+  assert(raised.length > 10, `read only ${raised.length} raised codes`);
+  assert.deepEqual([...new Set(raised)].filter((code) => !CHECK_CODES.includes(code)), [], 'raised codes that are not planned');
   const failure = new CheckFailure('ROW_MISMATCH', { table: 'nodes' }, 'rows differ');
   assert(failure instanceof Error && failure instanceof CheckFailure);
   assert.equal(failure.code, 'ROW_MISMATCH');
@@ -1188,4 +1193,15 @@ test('the audit CLI takes --write-snapshot=<checkout> and refuses a flag it does
   assert.equal(misspelt.status, 2, misspelt.stdout + misspelt.stderr);
   assert.equal(JSON.parse(misspelt.stdout).result, 'unknown');
   assert((misspelt.stdout + misspelt.stderr).includes('--alow'), misspelt.stdout + misspelt.stderr);
+});
+
+test('a read through a descriptor with no recorded path makes the audit UNKNOWN, not a pass', () => {
+  const fixture = auditFixture();
+  fixture.inventory.push({ kind: 'call', pid: 1, thread: 0, op: 'fstatSync', fd: 7, threw: false });
+  const report = auditReads(fixture);
+  assert.equal(report.result, 'unknown', JSON.stringify(report));
+  assert.equal(report.ignored.fd, 1);
+  // A write through a descriptor observes nothing and stays out of the population.
+  fixture.inventory[fixture.inventory.length - 1] = { kind: 'call', pid: 1, thread: 0, op: 'closeSync', fd: 7, threw: false };
+  assert.equal(auditReads(fixture).result, 'pass');
 });

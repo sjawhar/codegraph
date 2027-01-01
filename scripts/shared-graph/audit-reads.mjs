@@ -13,8 +13,8 @@
 //            that found nothing or whose path's bytes a witness covers.
 // Anything else fails UNRECORDED_READ with the path and operation. An empty
 // inventory, an empty trace for a subject that writes one, an inventory with a
-// record that names no operation, or one whose reads under the root are all
-// allowed, is UNKNOWN.
+// record that names no operation or a read through a descriptor with no
+// recorded path, or one whose reads under the root are all allowed, is UNKNOWN.
 //
 // Inputs: faults.cjs call records, including descriptor identities and bounded
 // content receipts, CODEGRAPH_INPUT_TRACE lines with operation descriptors,
@@ -330,6 +330,9 @@ export function auditReads({
     throw Object.assign(failure, { unrecorded });
   }
   if (malformed) return { ...report, result: 'unknown', reason: `${malformed} inventory record(s) name no operation` };
+  if (ignored.fd) {
+    return { ...report, result: 'unknown', reason: `${ignored.fd} read(s) through a descriptor with no recorded path, which the audit cannot place` };
+  }
   if (categories.tracked + categories.traced + categories.nested === 0) {
     return { ...report, result: 'unknown', reason: 'no read under the root has snapshot or witness evidence; allowed reads alone prove nothing' };
   }

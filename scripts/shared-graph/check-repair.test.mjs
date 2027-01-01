@@ -156,6 +156,14 @@ test('each class default runs every case runCase handles, except a census', asyn
   assert.deepEqual(uncoveredDefaults(), []);
 });
 
+test('the class A default runs every case of the input-controls table', async () => {
+  const { DEFAULT_CASES } = await import('./check-repair.mjs');
+  const inputControls = await import('./input-controls.mjs');
+  const names = inputControls.INPUT_CONTROL_CASES;
+  assert(Array.isArray(names) && names.length > 0, 'input-controls.mjs exports no case table (INPUT_CONTROL_CASES)');
+  assert.deepEqual(names.filter((name) => !DEFAULT_CASES.A.includes(name)), []);
+});
+
 test('the default self-check names a planted case, follows an alias and excepts a census', async () => {
   const { DEFAULT_CASES, runCaseGroups, uncoveredDefaults } = await import('./check-repair.mjs');
   const source = readFileSync(driver, 'utf8');
