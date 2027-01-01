@@ -19,8 +19,10 @@
  *
  * The third test closes a gap in the first one: it sees only `.all()`, so an ID list drained
  * with `Array.from(stmt.iterate())` passes it. The publication's capture pass reads the stage
- * connection's temp tables, which `apply` (another connection) cannot reach; a temp-table read
- * there whose size grows with the reach holds that list in memory until `apply` runs.
+ * connection's temp tables, which `apply` (another connection) cannot reach; a whole-table read
+ * of one there whose size grows with the reach holds that list in memory until `apply` runs.
+ * A keyed read (bound parameters, such as the incident edges of one touched node) streams the
+ * rows of one key, and the test does not count it.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -168,7 +170,9 @@ async function editSync(target: Target) {
   const raw = rawReferenceRows();
   // The publication's capture pass: each temp-table statement's largest result, `.all()` or one `iterate()` drained.
   const capture = { active: false, calls: 0, reads: 0, largest: new Map<string, number>() };
-  const held = (sql: string) => capture.active && CONNECTION_TEMP.test(sql) ? statementKey(sql) : undefined;
+  // Only a whole-table read (no bound parameters) of a temp table counts: it drains the table.
+  const held = (sql: string, params: unknown[]) =>
+    capture.active && params.length === 0 && CONNECTION_TEMP.test(sql) ? statementKey(sql) : undefined;
   const note = (key: string, rows: number) => {
     capture.reads += rows;
     if (rows > (capture.largest.get(key) ?? 0)) capture.largest.set(key, rows);
@@ -185,7 +189,7 @@ async function editSync(target: Target) {
     const sql = statementKey(this.sourceSQL);
     if (rows.length > (largest.get(sql) ?? 0)) largest.set(sql, rows.length);
     if (RAW_REFERENCES.test(this.sourceSQL)) rows.forEach(raw.track);
-    const key = held(this.sourceSQL);
+    const key = held(this.sourceSQL, params);
     if (key) note(key, rows.length);
     return rows;
   };
@@ -197,7 +201,7 @@ async function editSync(target: Target) {
   StatementSync.prototype.iterate = function streamed(this: SqliteStatement, ...params: unknown[]) {
     const rows = iterate.apply(this, params);
     const tracked = RAW_REFERENCES.test(this.sourceSQL);
-    const key = held(this.sourceSQL);
+    const key = held(this.sourceSQL, params);
     if (!tracked && !key) return rows;
     return (function* yielded() {
       let count = 0;
@@ -268,7 +272,7 @@ test.runIf(process.platform === 'linux')(
 );
 
 test.runIf(process.platform === 'linux')(
-  'the publication capture drains no temp-table list that grows with the producers the edit reaches', async ({ task }) => {
+  'the publication capture drains no temp table that grows with the producers the edit reaches', async ({ task }) => {
     const { narrow, wide } = await bothEdits();
     const top = (largest: Map<string, number>) => [...largest].sort((a, b) => b[1] - a[1]).slice(0, 8);
     const facts = {
@@ -283,7 +287,7 @@ test.runIf(process.platform === 'linux')(
     expect(narrow.capture.reads).toBeGreaterThan(0);
     const grown = [...wide.capture.largest].filter(([sql, rows]) => rows > 2 * (narrow.capture.largest.get(sql) ?? 0) + 64)
       .map(([sql, rows]) => `${rows} rows (narrow edit: ${narrow.capture.largest.get(sql) ?? 0}) from ${sql}`);
-    expect(grown, `reach ${narrow.visited} -> ${wide.visited}: temp-table results the publication capture holds that grow ` +
+    expect(grown, `reach ${narrow.visited} -> ${wide.visited}: whole temp tables the publication capture drains that grow ` +
       `with the reach: ${grown.join('; ')}`).toEqual([]);
   }, 240_000,
 );
