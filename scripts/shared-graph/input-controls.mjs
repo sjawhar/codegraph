@@ -3,10 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CheckFailure, isCheckFailure } from './check-failure.mjs';
 import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
+import { assertRunFinished } from './sync-memory.mjs';
 
 const initArgs = ['init', '--yes', '--local-only'];
 const statusArgs = ['status', '--json'];
@@ -32,6 +33,10 @@ export class InputFixture extends Fixture {
     writeFileSync(stderr, result.stderr ?? Buffer.alloc(0));
     writeFileSync(exit, JSON.stringify({ status: result.status, signal: result.signal, error: result.error?.code }) + '\n');
     this.streams.push({ label, program, args, cwd, status: result.status, stdout, stderr, exit });
+    // A shared sync or init that dies is FAIL SYNC_ABORTED (C26), not UNKNOWN.
+    if (program === this.cli) {
+      assertRunFinished(args, { cwd, env: this.env(cwd, extra) }, result, { at: label, arm: basename(cwd), fixture: this });
+    }
     this.see(!result.error && result.signal === null && Number.isInteger(result.status),
       `${label} did not complete (${result.error?.code ?? result.signal ?? result.status})`);
     return result;

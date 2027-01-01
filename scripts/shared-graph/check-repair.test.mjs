@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { dyingCli } from './dying-cli.mjs';
 
 const driver = fileURLToPath(new URL('./check-repair.mjs', import.meta.url));
 const cells = [];
@@ -218,4 +219,16 @@ test('an instrument error in one case prints that case as UNKNOWN with exit 2, n
   assert.equal(result?.result, 'unknown', `${JSON.stringify(result)} ${run.stderr}`);
   assert.match(result.reason, /SyntaxError/);
   assert.equal(run.status, 2);
+});
+
+// Runbook row C26: a shared sync that dies (a signal, or V8's heap-exhaustion
+// text) is FAIL SYNC_ABORTED from acceptance.shared-sync-finish, not the case's
+// UNKNOWN.
+test('a shared sync that dies with V8 heap exhaustion is FAIL SYNC_ABORTED, not UNKNOWN', () => {
+  const run = driverRun('B', dyingCli(cell(), stubCli(), { command: 'sync' }), { caseName: 'symlink-loop' });
+  const result = run.byCase['symlink-loop'];
+  assert.equal(result?.result, 'fail', `${JSON.stringify(result)} ${run.stderr}`);
+  assert.equal(result.code, 'SYNC_ABORTED');
+  assert.deepEqual(result.detail, { subject: 'sync in arm shared at shared-sync' });
+  assert.equal(run.status, 1);
 });

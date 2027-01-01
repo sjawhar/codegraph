@@ -49,16 +49,52 @@ export function armLabel(target) {
  * ended by a signal, or V8 reported that its heap was exhausted.
  */
 export function assertSharedRunFinished({ command, target, at = null, exit = null, signal = null, stderr,
-  maxRssBytes = null, heapLimitBytes = null }) {
-  if (!sharedArm(target)) return;
+  maxRssBytes = null, heapLimitBytes = null, arm = null, anyArm = false }) {
+  const shared = sharedArm(target);
+  if (!shared && !anyArm) return;
   const heap = HEAP_EXHAUSTED.exec(text(stderr))?.[0];
   if (!signal && !heap) return;
-  const subject = `${command} in arm ${armLabel(target)}${at ? ` at ${at}` : ''}`;
+  const subject = `${command} in arm ${arm ?? armLabel(target)}${at ? ` at ${at}` : ''}`;
   const how = `${signal ? `ended by ${signal}` : `exited ${exit}`}${heap ? ' with V8 heap exhaustion' : ''}`;
   const memory = `${maxRssBytes ? `peak RSS ${mib(maxRssBytes)}` : 'no peak RSS record'}; `
     + `${heapLimitBytes ? `heap limit ${mib(heapLimitBytes)}` : 'heap limit unknown'}`;
   const tail = text(stderr).split('\n').filter(Boolean).slice(-12).join('\n');
-  throw sharedSyncFinish.fail({ subject }, `shared ${subject} ${how} (${memory})\n${tail}`);
+  throw sharedSyncFinish.fail({ subject }, `${shared ? 'shared' : 'standalone'} ${subject} ${how} (${memory})\n${tail}`);
+}
+
+/**
+ * The same check for a `sync` or `init` that a tool ran itself (check-repair.mjs,
+ * the class controls and standalone-parity.mjs): `result` is its spawnSync
+ * result in `target` ({ cwd, env }). Other commands pass, and so does a run that
+ * the tool's own timeout stopped (`result.error`): the tool reports that one.
+ * `anyArm` checks an arm that is not shared (standalone-parity's --after CLI).
+ * A failure carries `fixture` for the tool's report. Returns `result`.
+ */
+export function assertRunFinished(args, target, result, { at = null, arm = null, anyArm = false, fixture } = {}) {
+  if (!INDEX_COMMANDS.has(args[0]) || result.error) return result;
+  try {
+    assertSharedRunFinished({ command: args[0], target, at, arm, anyArm, exit: result.status, signal: result.signal,
+      stderr: result.stderr });
+  } catch (error) {
+    if (fixture) error.fixture = fixture;
+    throw error;
+  }
+  return result;
+}
+
+// Gives a class-check fixture (repair-fixture.mjs) the check on each `sync` and
+// `init` that its codegraph() runs with the candidate `cli`, setUp's shared init
+// included; another CLI's runs (an older baseline) are not the candidate's. The
+// arm is the checkout directory's name.
+export function finishedFixture(fixture, { cli = fixture.cli } = {}) {
+  const codegraph = fixture.codegraph.bind(fixture);
+  fixture.codegraph = (cwd, args, options = {}) => {
+    const result = codegraph(cwd, args, options);
+    if ((options.cli ?? fixture.cli) !== cli) return result;
+    return assertRunFinished(args, { cwd, env: fixture.env(cwd, options.extra) }, result,
+      { at: options.label ?? null, arm: basename(cwd), fixture });
+  };
+  return fixture;
 }
 
 // The candidate or stock CLI followed by sync or init, run directly or as the

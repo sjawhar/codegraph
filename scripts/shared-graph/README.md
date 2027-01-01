@@ -269,6 +269,16 @@ is a command that cannot start. A stock or standalone run that ends by a signal
 stays a harness error. The c-r3 meter classifies a traced shared `init` from the
 wait status in its receipt, but records no peak RSS for it.
 
+The tools that run the CLI themselves use the same classifier, without the
+wrapper: check-repair's fixtures and the class controls (`finishedFixture`,
+`input-controls.mjs` in `operation`) check each shared `sync` and `init`, and a
+dying one is `FAIL SYNC_ABORTED` with the checkout as the arm, for example
+`sync in arm shared at shared-sync`. A run their own timeout stopped stays
+their `UNKNOWN`, and the interrupted writer of `sync-controls.mjs`, which the
+control kills on purpose, is not checked. In `standalone-parity.mjs` no arm is
+shared; the `--after` CLI is the subject, so its `init` dying is
+`FAIL SYNC_ABORTED` (exit 1) and the `--before` arm's stays `UNKNOWN`.
+
 ## Build-cluster recipe
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through

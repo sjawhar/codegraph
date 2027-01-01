@@ -7,9 +7,10 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { expectCheckFailure } from './check-failure.mjs';
+import { expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { InputFixture } from './input-controls.mjs';
 import { REPO, Unknown } from './repair-fixture.mjs';
+import { dyingCli } from './dying-cli.mjs';
 
 const generation = '00000000-0000-4000-8000-000000000000';
 const reason = 'input derived main.ts';
@@ -25,7 +26,7 @@ const ready = { state: 'ready', initialized: true };
 // A fixture whose CLI is a script: `sync` and a shared `callees` answer as
 // `sync` and `read` say, a standalone `callees` prints the fresh answer, and
 // `status --json` reports the shared generation in `state`.
-function scripted(t, { sync, read, state }) {
+function scripted(t, { sync, read, state, dying }) {
   const scratch = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'input-controls-test-'));
   if (process.env.CHECK_TOOLS_KEEP !== '1') t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const cli = join(scratch, 'codegraph');
@@ -41,7 +42,9 @@ process.stderr.write(result.stderr ?? '');
 process.exitCode = result.status;
 `);
   chmodSync(cli, 0o755);
-  const fixture = new InputFixture(scratch, 'refusal', { 'main.ts': 'export function entry() { return 1; }\n' }, cli);
+  // `dying` names a command that aborts in the shared arm (C26).
+  const program = dying ? dyingCli(scratch, cli, { command: dying }) : cli;
+  const fixture = new InputFixture(scratch, 'refusal', { 'main.ts': 'export function entry() { return 1; }\n' }, program);
   fixture.generation = generation;
   const fresh = fixture.call(fixture.fresh, 'fresh-after', probe);
   assert.equal(fresh.stdout.toString(), freshAnswer, 'the scripted standalone read');
@@ -80,4 +83,15 @@ test('refusal: an accepted sync whose read differs from the fresh answer is STAL
 test('refusal: an accepted sync whose reads refuse is UNKNOWN', (t) => {
   const { fixture, probes } = scripted(t, { sync: { status: 0 }, read: refusedRead, state: ready });
   assert.throws(refusal(fixture, probes), Unknown);
+});
+
+// Runbook row C26: a shared sync that dies (a signal, or V8's heap-exhaustion
+// text) is FAIL SYNC_ABORTED from acceptance.shared-sync-finish, not UNKNOWN.
+test('refusal: a shared sync that dies with V8 heap exhaustion is FAIL SYNC_ABORTED, not UNKNOWN', (t) => {
+  const { fixture, probes } = scripted(t, { sync: refusedSync, read: refusedRead, state: needsRebase, dying: 'sync' });
+  let error;
+  try { refusal(fixture, probes)(); } catch (caught) { error = caught; }
+  assert(isCheckFailure(error, 'SYNC_ABORTED'), `expected CheckFailure SYNC_ABORTED; got ${error?.name}: ${error?.message}`);
+  assert.equal(error.check, 'acceptance.shared-sync-finish');
+  assert.deepEqual(error.detail, { subject: 'sync in arm shared at shared-sync' });
 });

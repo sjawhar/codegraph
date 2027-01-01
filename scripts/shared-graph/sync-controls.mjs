@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { PUBLIC_FIXTURE, REPO, Fixture, Unknown, sweepFile } from './repair-fixture.mjs';
 import { defineCheck, isCheckFailure } from './check-failure.mjs';
+import { finishedFixture } from './sync-memory.mjs';
 import { compareRows } from './rows.mjs';
 
 const require = createRequire(import.meta.url);
@@ -475,8 +476,9 @@ export async function runSyncControls({ cli, baseline, source, scratch, caseName
     let verdict;
     try {
       const subject = spec.warm ? walSubject : publicSubject;
-      fixture = new Fixture(cell, 'fixture', subject.files, { cli: spec.older ? baseline : cli,
-        extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } });
+      // A shared sync or init that dies is FAIL SYNC_ABORTED (C26), not UNKNOWN.
+      fixture = finishedFixture(new Fixture(cell, 'fixture', subject.files, { cli: spec.older ? baseline : cli,
+        extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } }), { cli });
       fixture.caseName = name;
       fixture.setUp();
       if (spec.older) checkOlderReader(fixture, cli);
@@ -659,7 +661,7 @@ function recordSweepCase({ cli, source, scratch }, spec, name, run) {
   const subject = spec.warm ? walSubject : publicSubject;
   let fixture, verdict;
   try {
-    fixture = new Fixture(cell, 'fixture', subject.files, { cli, extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } });
+    fixture = finishedFixture(new Fixture(cell, 'fixture', subject.files, { cli, extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } }));
     fixture.caseName = name;
     fixture.setUp();
     const { DatabaseConnection } = require(packaged(cli, 'db/index.js'));

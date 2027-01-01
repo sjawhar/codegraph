@@ -18,7 +18,8 @@
 // exit status equal. Nothing else is ever explained: no reorder or reparse
 // exemption. Graph rows are always strict and keep their multiplicity.
 // Prints the row accounting as JSON. Exit 0 all rows strict, explained or not
-// applicable, 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, a failed native
+// applicable, 1 STANDALONE_DIFF or SYNC_ABORTED (an --after init that ended by a
+// signal or with V8 heap text, C26), 2 UNKNOWN (no parser evidence, a failed native
 // parser probe, subjects not distinct, a dump with no nodes or files rows or a
 // section cut short, or a --before read that exits nonzero or prints nothing).
 // Admission: a graph table the dump lists with 0 rows is compared like any
@@ -45,6 +46,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CheckFailure, defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
+import { assertRunFinished } from './sync-memory.mjs';
 
 const standaloneReadBytes = defineCheck('standalone.read-bytes', 'BYTE_MISMATCH');
 
@@ -202,10 +204,18 @@ export function graphRows(text) {
 
 // Runs one arm's init in a checkout and reads its parser evidence: the bundles
 // it stored and how many of them the native kernel parsed.
-function initEvidence({ cli }, arm, checkout, out, prefix = arm.name) {
-  const init = cli(arm.cli, ['init', '--yes', '--local-only'], checkout, { CODEGRAPH_SYNTH_TIMINGS: '1' });
+function initEvidence({ cli, env }, arm, checkout, out, prefix = arm.name) {
+  const args = ['init', '--yes', '--local-only'];
+  const extra = { CODEGRAPH_SYNTH_TIMINGS: '1' };
+  const init = cli(arm.cli, args, checkout, extra);
   writeFileSync(join(out, `${arm.name}.init.stdout`), init.stdout);
   writeFileSync(join(out, `${arm.name}.init.stderr`), init.stderr);
+  // The --after CLI is the subject, so its init dying is FAIL SYNC_ABORTED
+  // (C26); the --before arm's stays UNKNOWN.
+  if (arm.name === 'after') {
+    assertRunFinished(args, { cwd: checkout, env: { ...env, ...extra } }, init,
+      { at: prefix === arm.name ? basename(out) : prefix, arm: arm.name, anyArm: true });
+  }
   if (init.status !== 0) throw new Unknown(`${prefix} init exited ${init.status}`);
   const evidence = /^\[store-timing\] bundles=(\d+) \(kernel=(\d+)\)(?: |$)/m.exec(init.stderr.toString());
   if (!evidence) throw new Unknown(`${prefix} init printed no parser evidence`);
@@ -514,6 +524,10 @@ function main(argv) {
     print('pass');
     return 0;
   } catch (error) {
+    if (isCheckFailure(error, 'SYNC_ABORTED')) {
+      print({ code: error.code, check: error.check, detail: error.detail, message: error.message });
+      return 1;
+    }
     if (!(error instanceof Unknown)) throw error;
     print({ unknown: error.message, ...error.fields });
     return 2;

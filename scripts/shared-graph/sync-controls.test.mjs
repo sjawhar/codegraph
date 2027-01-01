@@ -14,6 +14,7 @@ import { test } from 'node:test';
 import { expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { Fixture, PUBLIC_FIXTURE, Unknown, sweepFile } from './repair-fixture.mjs';
 import { assertPublishedRows, locatePair, runOrdinalSweep } from './sync-controls.mjs';
+import { dyingCli } from './dying-cli.mjs';
 
 const require = createRequire(import.meta.url);
 const initArgs = ['init', '--yes', '--local-only'];
@@ -174,4 +175,22 @@ test('census reports a stale vocabulary row the unfaulted sync published', async
 test('census rethrows a harness error instead of recording UNKNOWN', async (t) => {
   const cli = defectiveProduct(t, { lib: { 'db/index.js': 'module.exports = {};\n' } });
   await rejects(census(t, cli), (error) => error instanceof TypeError);
+});
+
+// Runbook row C26: a shared sync that dies (a signal, or V8's heap-exhaustion
+// text) is FAIL SYNC_ABORTED from acceptance.shared-sync-finish, not UNKNOWN.
+test('census reports a shared sync that dies with V8 heap exhaustion as FAIL SYNC_ABORTED, not UNKNOWN', async (t) => {
+  // The controls load the packaged modules beside the launcher, so the wrapper
+  // sits in a bin/ next to the real lib/, as in defectiveProduct.
+  const real = releaseCli();
+  const root = join(scratchDir(t, 'dying'), 'product');
+  mkdirSync(join(root, 'bin'), { recursive: true });
+  symlinkSync(join(dirname(dirname(real)), 'lib'), join(root, 'lib'), 'dir');
+  const cli = dyingCli(join(root, 'bin'), real, { command: 'sync' });
+  const result = await census(t, cli).then((value) => ({ value }), (error) => ({ error }));
+  const { error } = result;
+  assert(isCheckFailure(error, 'SYNC_ABORTED'),
+    `expected CheckFailure SYNC_ABORTED; got ${error ? `${error.name}: ${error.message}` : JSON.stringify(result.value)}`);
+  assert.equal(error.check, 'acceptance.shared-sync-finish');
+  assert.deepEqual(error.detail, { subject: 'sync in arm shared at sweep-sync' });
 });

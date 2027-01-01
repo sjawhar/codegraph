@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CHECK_CODES, CheckFailure, isCheckFailure } from './check-failure.mjs';
 import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
+import { finishedFixture } from './sync-memory.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const faults = join(here, 'faults.cjs');
@@ -71,8 +72,9 @@ const names = (stdout) => JSON.parse(stdout).map((entry) => entry.node.name);
 // answer readable (STALE_READ).
 function damagedSource(cell, options, name, damage, restore) {
   const original = 'export function staleAnchor() { return 9; }\n';
-  const fixture = new Fixture(cell, name, { 'src/main.ts': original, 'control.ts': 'export function control() { return 1; }\n' },
-    options).setUp();
+  // A shared sync or init that dies is FAIL SYNC_ABORTED (C26), not UNKNOWN.
+  const fixture = finishedFixture(new Fixture(cell, name, { 'src/main.ts': original, 'control.ts': 'export function control() { return 1; }\n' },
+    options)).setUp();
   const query = ['query', 'staleAnchor', '--json'];
   const healthy = fixture.codegraph(fixture.checkout, query, { label: 'healthy-query' });
   if (healthy.status !== 0 || names(healthy.stdout).join() !== 'staleAnchor') throw new Unknown('the healthy shared read did not find staleAnchor', fixture);
@@ -109,13 +111,13 @@ function damagedSource(cell, options, name, damage, restore) {
 // A: an empty untracked directory beside the Cargo members changes no fresh
 // answer, so shared sync and reads must not refuse (FALSE_REFUSAL).
 function cargoTargetEmpty(cell, options) {
-  const fixture = new Fixture(cell, 'cargo-target', {
+  const fixture = finishedFixture(new Fixture(cell, 'cargo-target', {
     'Cargo.toml': '[workspace]\nmembers = ["*"]\nresolver = "2"\n',
     'app/Cargo.toml': '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nglob-tools = "0.1.0"\n',
     'app/src/lib.rs': 'pub fn use_workspace() -> i32 { glob_tools::workspace_value() }\n',
     'provider/Cargo.toml': '[package]\nname = "glob-tools"\nversion = "0.1.0"\nedition = "2021"\n',
     'provider/src/lib.rs': 'pub fn workspace_value() -> i32 { 1 }\n',
-  }, options).setUp();
+  }, options)).setUp();
   const call = ['callees', 'use_workspace', '--file', 'app/src/lib.rs', '--json'];
   const healthy = fixture.codegraph(fixture.checkout, call, { label: 'healthy-callees' });
   const callees = healthy.status === 0 ? JSON.parse(healthy.stdout).callees.map((n) => `${n.name}@${n.filePath}`) : [];
@@ -150,7 +152,7 @@ const sharedMode = (result) => {
 
 function xdgMode000(cell, options) {
   if (process.getuid?.() === 0) throw new Unknown('mode 000 needs a non-root identity');
-  const fixture = new Fixture(cell, 'xdg-mode-000', { 'src/main.ts': 'export function optinAnchor() { return 1; }\n' }, options);
+  const fixture = finishedFixture(new Fixture(cell, 'xdg-mode-000', { 'src/main.ts': 'export function optinAnchor() { return 1; }\n' }, options));
   fixture.codegraph(fixture.fresh, ['init', '--yes', '--local-only'], { label: 'standalone-init' });
   const query = ['query', 'optinAnchor', '--json'];
   const status = ['status', '--json'];

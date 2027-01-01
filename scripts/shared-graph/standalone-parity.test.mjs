@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { dyingCli } from './dying-cli.mjs';
 
 const tool = fileURLToPath(new URL('./standalone-parity.mjs', import.meta.url));
 const BEFORE = process.env.STANDALONE_PARITY_BEFORE;
@@ -458,4 +459,14 @@ test('every CLI child runs with a TMPDIR inside the scratch directory', { skip }
   for (const { args, tmpdir } of seen) {
     assert(typeof tmpdir === 'string' && tmpdir.startsWith(`${run.scratch}/`), `${args.join(' ')} ran with TMPDIR ${tmpdir}`);
   }
+});
+
+// Runbook row C26: the --after CLI is the subject, so its init dying (a signal,
+// or V8's heap-exhaustion text) is FAIL SYNC_ABORTED, not UNKNOWN.
+test('an --after init that dies with V8 heap exhaustion is FAIL SYNC_ABORTED, not UNKNOWN', { skip }, (t) => {
+  const run = parity(t, null, { after: dyingCli(cell(), AFTER, { command: 'init', arm: 'any' }) });
+  assert.equal(run.status, 1, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
+  assert.equal(run.report.result?.code, 'SYNC_ABORTED', JSON.stringify(run.report.result));
+  assert.equal(run.report.result.check, 'acceptance.shared-sync-finish');
+  assert.deepEqual(run.report.result.detail, { subject: 'init in arm after at fixture' });
 });
