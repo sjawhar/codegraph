@@ -2,7 +2,7 @@
 // (Task 2's sync-controls.mjs). A fixture is a source clone with an origin, a
 // shared checkout and a fresh checkout as worktrees, a store, and shared.json
 // in a private XDG directory.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -71,6 +71,30 @@ export class Fixture {
         stderr: join(this.root, `${label}.stderr`) });
     }
     return result;
+  }
+
+  // Starts the CLI in the background and records its streams as codegraph() does.
+  // Resolves when it exits, with performance.now() at the exit as `endedAt`.
+  codegraphStarted(cwd, args, { label, extra, cli = this.cli } = {}) {
+    const child = spawn(cli, args, { cwd, env: this.env(cwd, extra), stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout = [], stderr = [];
+    child.stdout.on('data', (data) => stdout.push(data));
+    child.stderr.on('data', (data) => stderr.push(data));
+    const kill = setTimeout(() => child.kill('SIGKILL'), 120_000);
+    return new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (status, signal) => {
+        clearTimeout(kill);
+        const result = { status, signal, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString(),
+          endedAt: performance.now() };
+        if (label) {
+          writeFileSync(join(this.root, `${label}.stdout`), result.stdout);
+          writeFileSync(join(this.root, `${label}.stderr`), result.stderr);
+          this.streams.push({ label, status, stdout: join(this.root, `${label}.stdout`), stderr: join(this.root, `${label}.stderr`) });
+        }
+        resolve(result);
+      });
+    });
   }
 
   setUp() {

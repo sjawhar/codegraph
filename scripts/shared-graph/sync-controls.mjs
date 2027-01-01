@@ -28,6 +28,10 @@ const statusArgs = ['status', '--strict', '--json'];
 const graphTables = ['files', 'nodes', 'edges', 'unresolved_refs'];
 const readyTimeoutMs = 30_000;
 const pauseTimeoutMs = 90_000;
+// Readers that start while the writer is paused in its build answer well inside its pause.
+const buildReadTimeoutMs = 30_000;
+// Readers that start while the writer is paused in its publication must still wait this long.
+const publicationHoldMs = 2_000;
 
 // This input sequence reaches the keyed dependency patch in
 // __tests__/shared-dependency-execution.test.ts (fixture and runIntact).
@@ -58,6 +62,10 @@ const unchangedGraph = defineCheck('sync.previous-graph', 'ROW_MISMATCH');
 const recovery = defineCheck('sync.retry', 'FALSE_REFUSAL');
 const recoveredGraph = defineCheck('sync.retry-graph', 'ROW_MISMATCH');
 const older = defineCheck('sync.older-reader', 'STALE_READ');
+// A reader must not answer while a writer publishes: it could read a half-published state.
+const publicationWait = defineCheck('sync.publication-wait', 'STALE_READ');
+// A reader must not wait for a writer's build (ruling 219, spec R6).
+const buildRead = defineCheck('sync.build-read', 'READ_BUDGET');
 
 const CASES = Object.freeze({
   'pending-write-failure': { storage: true },
@@ -198,7 +206,9 @@ if (isMainThread) {
   return file;
 }
 
+// Stops the writer once `whilePaused` settles, and returns performance.now() at the stop.
 async function withStoppedWriter(fixture, pair, spec, whilePaused) {
+  let stoppedAt;
   const ready = join(fixture.root, 'writer-ready.receipt');
   const release = join(fixture.root, 'writer-release');
   const receipts = join(fixture.root, 'windows.jsonl');
@@ -247,7 +257,8 @@ async function withStoppedWriter(fixture, pair, spec, whilePaused) {
     }
     const windows = captures(receipts).filter(({ pid }) => pid === child.pid);
     verifyPause(fixture, pair, spec, readyRecord, windows, child.pid);
-    whilePaused();
+    await whilePaused();
+    stoppedAt = performance.now();
     if (spec.storage) writeFileSync(release, 'release');
     else if (!child.kill('SIGKILL')) throw new Unknown(`could not signal writer PID ${child.pid}`, fixture);
     const result = await completion;
@@ -269,6 +280,7 @@ async function withStoppedWriter(fixture, pair, spec, whilePaused) {
     if (!closed) child.kill('SIGKILL');
     await completion;
   }
+  return stoppedAt;
 }
 
 function fallbackPlan(fixture) {
@@ -430,37 +442,87 @@ async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
     if (previous.some((rows) => rows.length === 0)) throw new Unknown('held reader did not enumerate all four graph tables', fixture);
     // A WAL publication keeps its pending marker until its COMMIT (rulings 144 and 148).
     const pending = !spec.storage && (spec.window !== 'publication' || spec.route === 'wal');
-    const assertReaders = (when) => {
-      const actual = read(old, `${when}-old`);
-      const decoy = read(decoySymbol, `${when}-decoy`);
+    // A writer holds shared-init.lock shared while it builds, and exclusively from its
+    // late revalidation, which runs inside the registration lock with the publication
+    // (rulings 144 and 219), and while it writes its pending marker.
+    const publishing = spec.storage || spec.rename || spec.window !== 'initial-verification';
+    // Readers run in the background: one that waits for the writer must not stop the harness.
+    const startReaders = (when) => ({
+      old: fixture.codegraphStarted(checkout, query(old), { label: `${when}-old` }),
+      unpublished: fixture.codegraphStarted(checkout, query(added), { label: `${when}-new` }),
+      decoy: fixture.codegraphStarted(checkout, query(decoySymbol), { label: `${when}-decoy` }),
+      status: fixture.codegraphStarted(checkout, statusArgs, { label: `${when}-strict` }),
+      sibling: fixture.codegraphStarted(sibling, query(siblingSymbol), { label: `${when}-sibling` }),
+    });
+    const settled = async (readers) => Object.fromEntries(await Promise.all(
+      Object.entries(readers).map(async ([name, result]) => [name, await result])));
+    const assertUnchanged = (when, r) => {
+      unchangedGraph.assert(sameStreams(r.sibling, siblingCli), detail, `${when}: the populated sibling checkout changed`);
+      unchangedGraph.assert(isDeepStrictEqual(graphRows(reader), previous), detail, `${when}: the held snapshot changed`);
+    };
+    const assertPreviousGraph = (when, r) => {
+      unchangedGraph.assert(r.old.stdout === oldCli.stdout && r.old.stderr === oldCli.stderr &&
+        r.unpublished.stdout === absentCli.stdout && r.unpublished.stderr === absentCli.stderr &&
+        r.decoy.stdout === absentDecoy.stdout && r.decoy.stderr === absentDecoy.stderr, detail,
+      `${when}: the CLI read a different graph before publication`);
+      const freshReader = openReader(DatabaseConnection, pair);
+      try {
+        unchangedGraph.assert(isDeepStrictEqual(graphRows(freshReader), previous), detail,
+          `${when}: fresh graph rows changed before publication`);
+      } finally { freshReader.close(); }
+    };
+    // What readers answer once the writer is stopped.
+    const assertStoppedAnswers = (when, r) => {
       if (pending) {
         const hasPendingMarker = markerIsPending(pair);
         if (hasPendingMarker) copyFileSync(pair.marker, join(fixture.root, `${when}-pending.json`));
-        const status = fixture.codegraph(checkout, statusArgs, { label: `${when}-strict` });
-        const state = json(status.stdout);
-        stale.assert(hasPendingMarker && [actual, decoy].every((r) => r.status === 1 && r.stdout === '') &&
-          status.status === 1 && state?.state === 'needs-rebase' && state.mode === 'shared' &&
+        const state = json(r.status.stdout);
+        stale.assert(hasPendingMarker && [r.old, r.unpublished, r.decoy].every((x) => x.status === 1 && x.stdout === '') &&
+          r.status.status === 1 && state?.state === 'needs-rebase' && state.mode === 'shared' &&
           state.generation === pair.generation && state.refusal === pendingReason, detail,
         `${when}: shared query or strict status did not refuse the pending generation`);
       } else {
-        const unpublished = read(added, `${when}-new`);
-        beforePublish.assert(!existsSync(pair.marker) && [actual, unpublished, decoy].every((r) => r.status === 0), detail,
+        beforePublish.assert(!existsSync(pair.marker) && [r.old, r.unpublished, r.decoy].every((x) => x.status === 0), detail,
           `${when}: a fresh reader could not read the previously published graph`);
-        unchangedGraph.assert(actual.stdout === oldCli.stdout && actual.stderr === oldCli.stderr &&
-          unpublished.stdout === absentCli.stdout && unpublished.stderr === absentCli.stderr &&
-          decoy.stdout === absentDecoy.stdout && decoy.stderr === absentDecoy.stderr, detail,
-        `${when}: the CLI read a different graph before publication`);
-        const freshReader = openReader(DatabaseConnection, pair);
-        try {
-          unchangedGraph.assert(isDeepStrictEqual(graphRows(freshReader), previous), detail,
-            `${when}: fresh graph rows changed before publication`);
-        } finally { freshReader.close(); }
+        assertPreviousGraph(when, r);
       }
-      assertSibling(read, sibling, siblingCli, when, detail);
-      unchangedGraph.assert(isDeepStrictEqual(graphRows(reader), previous), detail, `${when}: the held snapshot changed`);
+      assertUnchanged(when, r);
     };
-    await withStoppedWriter(fixture, pair, spec, () => assertReaders('paused'));
-    assertReaders('stopped');
+    let paused;
+    try {
+      const stoppedAt = await withStoppedWriter(fixture, pair, spec, async () => {
+        paused = startReaders('paused');
+        const { sibling: _sibling, ...checkoutReaders } = paused;
+        if (publishing) {
+          // Publication is exclusive: the checkout's readers wait for it.
+          const early = await Promise.race([
+            ...Object.values(checkoutReaders).map((result) => result.then(() => true)),
+            delay(publicationHoldMs).then(() => false),
+          ]);
+          publicationWait.assert(!early, detail, 'paused: a reader answered while the writer held its publication');
+          return;
+        }
+        // The writer is alive in its build, after its pending marker: readers read the
+        // previously published graph and do not wait for the build (ruling 219).
+        const answers = await Promise.race([settled(paused), delay(buildReadTimeoutMs).then(() => null)]);
+        buildRead.assert(answers !== null, detail, `paused: readers still waited for the build after ${buildReadTimeoutMs} ms`);
+        beforePublish.assert((!pending || markerIsPending(pair)) && [answers.old, answers.unpublished, answers.decoy]
+          .every((x) => x.status === 0) && json(answers.status.stdout)?.state === 'ready', detail,
+        'paused: a reader during the build could not read the previously published graph');
+        assertPreviousGraph('paused', answers);
+        assertUnchanged('paused', answers);
+      });
+      if (publishing) {
+        const answers = await settled(paused);
+        const { sibling: _sibling, ...checkoutAnswers } = answers;
+        publicationWait.assert(Object.values(checkoutAnswers).every((x) => x.endedAt >= stoppedAt), detail,
+          'paused: a reader answered before the writer stopped');
+        assertStoppedAnswers('paused', answers);
+      }
+    } finally {
+      if (paused) await Promise.allSettled(Object.values(paused));
+    }
+    assertStoppedAnswers('stopped', await settled(startReaders('stopped')));
     const retry = fixture.codegraph(checkout, ['sync'], { label: 'retry-sync' });
     const published = read(added, 'retry-new');
     const stillAbsent = read(decoySymbol, 'retry-decoy');
