@@ -1704,6 +1704,12 @@ async function run({
         need(value.readback === 'OK', 'collect', `the readback was refused (${value.refusal}); the output generation is ${value.output.status}`);
         need(value.output.status === 'ABSENT', 'collect', `the output generation is ${value.output.status}, not proven absent`);
         need(settled && pods.collect.complete() !== null, 'collect', 'the collect pod log stream ended without its COLLECT_EXIT line: UNKNOWN');
+        // Review finding 5 (D4): an affirmative end. The stream holds exactly one end-marker line and it is COLLECT_EXIT 0
+        // (143 is SIGTERM, 1 a failure; anything else is malformed), and the collect Job did not end Failed (its
+        // backoffLimit is 0, so a failed pod fails the Job, and MultiKueue copies that to the manager Job).
+        const ends = logLines(pods.collect.complete()).filter((line) => line.startsWith('COLLECT_EXIT'));
+        need(ends.length === 1 && ends[0] === 'COLLECT_EXIT 0', 'collect', 'the collect pod log does not end with exactly one COLLECT_EXIT 0 line');
+        need(pods.collect.managerEnd !== 'Failed', 'collect', `Job ${jobs.collect.name} ended Failed`);
         return value;
       }
       throw new RouteError('collect', 'the collect pod did not serve in time');

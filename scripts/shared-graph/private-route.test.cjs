@@ -1675,13 +1675,16 @@ async function sealObservations() {
 // High 2: deadline is the activeDeadlineSeconds the generated Job carries (cluster-job.cjs sets 10,800 for seal; null:
 // none); world.clock is the virtual time in ms that run's pauses add up to, and harnessRunsAtSeconds holds the harness
 // pod's end until that much virtual time has passed since the first poll after stage.
+// High 5: collectEnd replaces the real collect pod's final `COLLECT_EXIT 0` line in its log (the real server still
+// serves, deletes and exits 0); collectCondition is the collect manager and worker Jobs' terminal condition (the
+// collect Job has backoffLimit 0).
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
   lag = false, streamCut = false, harnessRunsOnPoll = 1, removeAtRun = false, collectPod: makeCollectPod = true, stranger = false, completeDelay = 0,
   managerCondition = 'Complete', workerCondition = 'Complete', podExit = null, streamExit = 0, streamStepFailed = null,
   observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {}, outputGone = false, collectPortTaken = false,
-  collectPrints = null, deadline = 10_800, harnessRunsAtSeconds = 0,
+  collectPrints = null, deadline = 10_800, harnessRunsAtSeconds = 0, collectEnd = null, collectCondition = 'Complete',
 } = {}) {
   const holder = collectPortTaken ? await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -1705,7 +1708,12 @@ async function runWorld(storage, {
       containerStatuses: [{ name: 'build', restartCount: 0, state: { terminated: { exitCode } } }],
     };
   };
-  const podLog = (name) => (world.removed.includes(name) ? undefined : name === podName ? west.logs[podName] : name === collectPodName ? world.server?.run.stdout : undefined);
+  // The collect pod's log as kubectl shows it: the real server's stdout, with its final line replaced by collectEnd.
+  const collectLog = () => {
+    const text = world.server?.run.stdout;
+    return collectEnd !== null && text?.endsWith('COLLECT_EXIT 0\n') ? `${text.slice(0, -'COLLECT_EXIT 0\n'.length)}${collectEnd}\n` : text;
+  };
+  const podLog = (name) => (world.removed.includes(name) ? undefined : name === podName ? west.logs[podName] : name === collectPodName ? collectLog() : undefined);
   // MultiKueue: the manager Job turns Complete (or the condition given); the worker Job, its pod and the pod's log go away.
   const complete = (managerJob, workerJobUid, name, condition = 'Complete') => {
     managerJob.status = { conditions: [{ type: condition, status: 'True' }] };
@@ -1831,7 +1839,11 @@ async function runWorld(storage, {
   // Every kubectl call first sees the collect pod end once its server exited, and then feeds the open streams.
   world.exec = (command, args, options = {}) => {
     const collectPod = west.pods.find((p) => p.metadata.name === collectPodName);
-    if (collectPod && world.server?.run.status !== undefined && !collectPod.status.containerStatuses) terminate(collectPod, world.server.run.status);
+    if (collectPod && world.server?.run.status !== undefined && !collectPod.status.containerStatuses) {
+      terminate(collectPod, world.server.run.status);
+      const worker = west.jobs.find((job) => job.metadata.uid === collectWorkerUid);
+      if (worker) worker.status = { conditions: [{ type: collectCondition, status: 'True' }] };
+    }
     const answer = reply(command, args, options);
     world.flush();
     return answer;
@@ -1873,7 +1885,7 @@ async function runWorld(storage, {
     }
     if (command === 'gcloud') {
       call.kind = 'logging';
-      const logs = { [podName]: west.logs[podName] ?? world.finalLogs[podName], [collectPodName]: world.server?.run.stdout ?? '' };
+      const logs = { [podName]: west.logs[podName] ?? world.finalLogs[podName], [collectPodName]: collectLog() ?? '' };
       const pod = /resource\.labels\.pod_name="([^"]+)"/.exec(args[2] ?? '')?.[1];
       world.loggingReads[pod] = (world.loggingReads[pod] ?? 0) + 1;
       // loggingLag: the pod's last line (its end marker) is not in Cloud Logging for that pod's first reads.
@@ -1923,7 +1935,7 @@ async function runWorld(storage, {
     }
     // The collect Job completes on the first manager read after its server exited.
     if (args[1] === 'theorem-multikueue' && rest === `get job ${collectName} -o json` && world.server?.run.status !== undefined && !world.removed.includes(collectPodName)) {
-      complete(world.collectManager, collectWorkerUid, collectPodName);
+      complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition);
     }
     const logs = /^logs (\S+) (?:-c build|--all-containers=true)$/.exec(rest);
     if (logs && [podName, collectPodName].includes(logs[1])) {
@@ -2709,6 +2721,40 @@ test('run refuses a generated Job without activeDeadlineSeconds at generate, bef
   assert.deepEqual(record.steps.slice(0, 2).map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'failed']], stepsOf(record));
   assert.equal(world.calls.some((c) => ['dry-run', 'create'].includes(c.kind)), false);
   assert.equal(record.status, 'FAIL');
+}));
+
+// High 5 (review finding 5): the collect step needs the collect pod's one end marker to be exactly COLLECT_EXIT 0, and
+// no Failed collect Job. The real collect pod serves the readback and proves the delete each time; only its end line
+// as the log shows it (collectEnd) or the collect Jobs' end condition changes. D4 then keeps the Jobs.
+test('collect fails, and the run keeps its Jobs, when the collect pod log does not end with exactly one COLLECT_EXIT 0 (high 5, D4)', () => withStorage(async (storage) => {
+  const healthy = await runCase(storage, { deleteJobs: true });
+  assert.equal(healthy.record.status, 'PASS', stepsOf(healthy.record));
+  assert.equal(healthy.record.steps.at(-1).step, 'delete-jobs');
+  const ends = ['COLLECT_EXIT 143', 'COLLECT_EXIT 1', 'COLLECT_EXIT zero', 'COLLECT_EXIT 0 0', 'COLLECT_EXIT 0\nCOLLECT_EXIT 143'];
+  const outcomes = {};
+  for (const collectEnd of ends) {
+    const { world, record, session } = await runCase(storage, { world: { collectEnd }, deleteJobs: true });
+    // Control: the readback and the delete succeeded, and the stream run read ends with the planted line.
+    const collected = JSON.parse(fs.readFileSync(path.join(session, 'collect.json'), 'utf8'));
+    assert.deepEqual([collected.readback, collected.output.status], ['OK', 'ABSENT'], collectEnd);
+    const stream = world.calls.filter((c) => c.kind === 'follow' && c.pod === collectPodName).at(-1);
+    assert.ok(fs.readFileSync(stream.file, 'utf8').endsWith(`\n${collectEnd}\n`), collectEnd);
+    outcomes[collectEnd] = { collect: record.steps.find((s) => s.step === 'collect')?.status, run: record.status, jobsKept: record.jobsKept ?? false,
+      deleteJobs: world.calls.some((c) => c.kind === 'delete-job') };
+  }
+  assert.deepEqual(outcomes, Object.fromEntries(ends.map((end) => [end, { collect: 'failed', run: 'FAIL', jobsKept: true, deleteJobs: false }])));
+}));
+
+test('collect fails, and the run keeps its Jobs, when the collect pod printed COLLECT_EXIT 0 but its Job ended Failed (high 5, D4)', () => withStorage(async (storage) => {
+  const { world, record, session } = await runCase(storage, { world: { collectCondition: 'Failed' }, deleteJobs: true });
+  const collected = JSON.parse(fs.readFileSync(path.join(session, 'collect.json'), 'utf8'));
+  assert.deepEqual([collected.readback, collected.output.status], ['OK', 'ABSENT']);
+  const stream = world.calls.filter((c) => c.kind === 'follow' && c.pod === collectPodName).at(-1);
+  assert.ok(fs.readFileSync(stream.file, 'utf8').endsWith('\nCOLLECT_EXIT 0\n'));
+  assert.equal(record.steps.find((s) => s.step === 'collect')?.status, 'failed', stepsOf(record));
+  assert.equal(record.status, 'FAIL');
+  assert.equal(record.jobsKept, true);
+  assert.equal(world.calls.some((c) => c.kind === 'delete-job'), false);
 }));
 
 // D11 (review 10): a run whose wait ended (polls: one round) while the harness pod may still read its input. `job` is
