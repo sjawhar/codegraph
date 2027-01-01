@@ -12,11 +12,30 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as scopedParameterFlow from '../src/shared/scoped-parameter-flow';
 import * as initialReferenceOrder from '../src/shared/replay-initial-reference-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-const EXPECTED_RED: ExpectedRedTable = {};
+const EXPECTED_RED: ExpectedRedTable = {
+  // Ruby flow review (B3RevRFG2) H1: the keyed planner takes a file's language from its path, not the index.
+  'H1: a write-count edit in a file codegraph.json maps to Ruby is keyed with parity (.thor)':
+    { pr: 'b3', reason: /Reference::add_to targets against a fresh index/ },
+  'H1: a new call from a file codegraph.json maps to Ruby is keyed with parity (.thor)':
+    { pr: 'b3', reason: /Reference::add_to targets against a fresh index/ },
+  // H2: the shared planner throws on a Ruby file the index stores over the source limit, and a plain Error on a vanished one.
+  'H2: the base build and a keyed edit keep parity with a Ruby file over the source limit':
+    { pr: 'b3', reason: /Cannot read Ruby parameter-flow input lib\/big\.rb/ },
+  'H2: a sync that grows a Ruby file over the source limit keeps parity':
+    { pr: 'b3', reason: /Cannot read Ruby parameter-flow input lib\/big\.rb/ },
+  'H2: a Ruby flow input that vanishes during a keyed sync refuses as unreadable (vanished)':
+    { pr: 'b3', reason: /Cannot read Ruby parameter-flow input lib\/mention\.rb/ },
+  // H3: an exact replay swallows a shared planner error and publishes a graph with no flow.
+  'H3: a forced exact replay with a checkout-only Ruby file over the source limit keeps parity':
+    { pr: 'b3', reason: /Reference::add_to targets against a fresh index/ },
+  'H3: a Ruby flow planner defect in a forced exact replay propagates (defect)':
+    { pr: 'b3', reason: /the exact replay rejects with the planner defect/ },
+};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -1566,3 +1585,166 @@ test.runIf(process.platform === 'linux').each([
     await expectFresh(checkout.root, directory, latest.getDb());
   } finally { worker.close(); latest.close(); }
 });
+
+// Ruby flow review (B3RevRFG2, ruby-flow "Code nobody reviewed" group) H1-H3, ported from its probes. The oracle of
+// each test is a fresh index of the same checkout; each control arm differs from its failing arm only in the
+// suspected input.
+const rubyFlowTargets = (db: SqliteDatabase) => db.prepare(`SELECT target.qualified_name AS name FROM edges e
+  JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+  WHERE e.kind = 'calls' AND source.qualified_name = 'Reference::add_to'`).all();
+const RUBY_FLOW_DEFINITIONS = Object.fromEntries(Object.entries(RUBY_FLOW_FILES).filter(([file]) => file !== 'lib/mention.rb'));
+const THOR_AS_RUBY = JSON.stringify({ extensions: { '.thor': 'ruby' } });
+const SOURCE_LIMIT = 4 * 1024 * 1024;
+// 80 bytes a line: '# ', 77 characters and a newline.
+const bigRuby = (bytes: number) => `# ${'x'.repeat(77)}\n`.repeat(Math.ceil(bytes / 80));
+const SOURCE_SIZES = [['under', SOURCE_LIMIT - 8192], ['over', SOURCE_LIMIT + 8192]] as const;
+
+/** The flow target first (the finding's own symptom), then the whole graph, against a fresh index of the checkout. */
+async function expectFreshRubyFlow(root: string, published: SqliteDatabase, label: string): Promise<void> {
+  const fresh = await CodeGraph.init(root);
+  try { expect(await fresh.indexAll()).toMatchObject({ success: true }); } finally { fresh.close(); }
+  const oracle = createDatabase(getDatabasePath(root), { readOnly: true }).db;
+  try {
+    expect(rubyFlowTargets(published), `${label}: Reference::add_to targets against a fresh index`).toEqual(rubyFlowTargets(oracle));
+    compareGraphs(published, oracle, `${label}: published graph`);
+  } finally {
+    oracle.close();
+    fs.rmSync(getDatabasePath(root), { force: true });
+  }
+}
+
+async function syncRubyFlowEdit(checkout: SharedCheckout, generation: string, edit: () => void, label: string, keyed: boolean) {
+  edit();
+  const measured = await observeSync(checkout);
+  if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+  const execution = measured.runs.length ? dependencyExecution(measured.runs.at(-1)!.result) : undefined;
+  if (keyed) expect(execution, JSON.stringify(execution)).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try { await expectFreshRubyFlow(checkout.root, latest.getDb(), label); } finally { latest.close(); }
+}
+
+// H1: codegraph.json maps `.thor` to Ruby, so the index stores the file as Ruby and the fresh pass counts its
+// writes; arm `.rb` is the control with the same mapping file.
+test.runIf(process.platform === 'linux').each(['rb', 'thor'] as const)(
+  'H1: a write-count edit in a file codegraph.json maps to Ruby is keyed with parity (.%s)', async extension => {
+    const mention = `lib/mention.${extension}`;
+    const { checkout, generation } = await fixture(4, false,
+      { ...RUBY_FLOW_DEFINITIONS, [mention]: "NOTE = 'add_to'\n", 'codegraph.json': THOR_AS_RUBY });
+    const before = openPublished(checkout, generation);
+    // The mapped file's `add_to` counts as a write, so the flow does not stand before the edit.
+    try { expect(rubyFlowTargets(before.getDb())).toEqual([{ name: 'Table::column' }]); } finally { before.close(); }
+    await syncRubyFlowEdit(checkout, generation, () => write(checkout.root, mention, "NOTE = 'unrelated'\n"), `H1 ${extension}`, true);
+  }, 300_000);
+
+// H1: the edit adds a call into `add_to` from a mapped file: a changed ordinary call and a changed file of the flow.
+test.runIf(process.platform === 'linux').each(['rb', 'thor'] as const)(
+  'H1: a new call from a file codegraph.json maps to Ruby is keyed with parity (.%s)', async extension => {
+    const extra = `lib/extra.${extension}`;
+    const { checkout, generation } = await fixture(4, false, {
+      ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'unrelated'\n", [extra]: 'class Extra\n  def go\n  end\nend\n',
+      'codegraph.json': THOR_AS_RUBY,
+    });
+    await syncRubyFlowEdit(checkout, generation, () => write(checkout.root, extra,
+      'class Extra\n  def go\n    Reference.new.add_to(Table.new)\n  end\nend\n'), `H1c ${extension}`, true);
+  }, 300_000);
+
+// H2: the index stores a Ruby file over the source limit as its size marker, and a pass reads it as empty
+// (file-limits.ts). Arm `under` is the control, 8 KiB below the limit.
+test.runIf(process.platform === 'linux').each(SOURCE_SIZES)(
+  'H2: the base build and a keyed edit keep parity with a Ruby file %s the source limit', async (label, bytes) => {
+    expect(Buffer.byteLength(bigRuby(bytes)) > SOURCE_LIMIT).toBe(label === 'over');
+    const { checkout, generation } = await fixture(4, false,
+      { ...RUBY_FLOW_FILES, 'lib/big.rb': bigRuby(bytes) }, 'clean');
+    await syncRubyFlowEdit(checkout, generation, () => write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n"),
+      `H2 base ${label}`, true);
+  }, 600_000);
+
+// H2: the edit grows a Ruby file the keyed planner reads as changed. The route is not asserted: the contract is
+// parity without a throw.
+test.runIf(process.platform === 'linux').each(SOURCE_SIZES)(
+  'H2: a sync that grows a Ruby file %s the source limit keeps parity', async (label, bytes) => {
+    expect(Buffer.byteLength(bigRuby(bytes)) > SOURCE_LIMIT).toBe(label === 'over');
+    const { checkout, generation } = await fixture(4, false,
+      { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'unrelated'\n", 'lib/big.rb': '# small\n' });
+    await syncRubyFlowEdit(checkout, generation, () => write(checkout.root, 'lib/big.rb', bigRuby(bytes)), `H2 grow ${label}`, false);
+  }, 600_000);
+
+// H2 (unreadable input): a changed Ruby file that the index holds disappears before the keyed planner reads it.
+// Ruling 136 section 5: an unreadable required input retries or refuses and publishes nothing. Arm `kept` is
+// the control: the same seam fires and leaves the file.
+test.runIf(process.platform === 'linux').each(['kept', 'vanished'] as const)(
+  'H2: a Ruby flow input that vanishes during a keyed sync refuses as unreadable (%s)', async arm => {
+    const { checkout, generation } = await fixture(4, false, RUBY_FLOW_FILES);
+    const plan = scopedParameterFlow.planSharedParameterFlows;
+    let fired = 0;
+    vi.spyOn(scopedParameterFlow, 'planSharedParameterFlows').mockImplementation(async (...args) => {
+      if (args[3]?.changedFiles.includes('lib/mention.rb')) {
+        fired++;
+        if (arm === 'vanished') fs.rmSync(path.join(checkout.root, 'lib/mention.rb'));
+      }
+      return plan(...args);
+    });
+    write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
+    const before = fs.statSync(overlayPath(checkout)).ino;
+    const outcome = await syncShared(checkout).then(value => ({ value }), (error: unknown) => ({ error }));
+    expect(fired, 'the keyed planner read the edited file').toBe(1);
+    if (arm === 'kept') {
+      if ('error' in outcome) throw outcome.error;
+      const latest = openPublished(checkout, generation);
+      try { await expectFreshRubyFlow(checkout.root, latest.getDb(), 'H2 kept'); } finally { latest.close(); }
+      return;
+    }
+    if (!('error' in outcome)) throw new Error(`the sync published ${outcome.value} without its input`);
+    expect(String((outcome.error as Error)?.message), (outcome.error as Error)?.stack).toMatch(/Sync refused \(unreadable-required-input\)/);
+    expect(fs.statSync(overlayPath(checkout)).ino, 'nothing was published over the overlay').toBe(before);
+  }, 300_000);
+
+// H3: an exact replay that seeds keyed receipts in a Ruby checkout plans flow with the shared planner. A Ruby
+// file over the limit that exists only in the checkout reads as empty there too; arm `under` is the control.
+test.runIf(process.platform === 'linux').each(SOURCE_SIZES)(
+  'H3: a forced exact replay with a checkout-only Ruby file %s the source limit keeps parity', async (label, bytes) => {
+    expect(Buffer.byteLength(bigRuby(bytes)) > SOURCE_LIMIT).toBe(label === 'over');
+    const runs: replay.OverlayReplay[] = [];
+    const original = replay.replayOverlay;
+    const forced = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      const result = await original({ ...options, forceExactReplay: true, measureReplayWork: true });
+      runs.push(result);
+      return result;
+    });
+    const { checkout, generation } = await fixture(4, false, { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'unrelated'\n" },
+      'clean', root => write(root, 'lib/big.rb', bigRuby(bytes))).finally(() => forced.mockRestore());
+    expect(runs).toHaveLength(1);
+    const exact = openPublished(checkout, generation);
+    try { await expectFreshRubyFlow(checkout.root, exact.getDb(), `H3 exact ${label}`); } finally { exact.close(); }
+  }, 600_000);
+
+// H3: any other error of the shared planner in that exact replay (here a defect) must not publish a graph without
+// flow: it propagates. Arm `none` is the control: the same seam counts the plan and lets it run.
+test.runIf(process.platform === 'linux').each(['none', 'defect'] as const)(
+  'H3: a Ruby flow planner defect in a forced exact replay propagates (%s)', async arm => {
+    const injected = new TypeError('injected Ruby flow planner defect');
+    const original = replay.replayOverlay;
+    const forced = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options =>
+      original({ ...options, forceExactReplay: true, measureReplayWork: true }));
+    let planned = 0;
+    const outcome = await fixture(4, false, RUBY_FLOW_FILES, 'clean', root => {
+      write(root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
+      // Installed after the base build, so only the exact replay's plan (no scope) meets it.
+      const plan = scopedParameterFlow.planSharedParameterFlows;
+      vi.spyOn(scopedParameterFlow, 'planSharedParameterFlows').mockImplementation(async (...args) => {
+        if (args[3] === undefined) {
+          planned++;
+          if (arm === 'defect') throw injected;
+        }
+        return plan(...args);
+      });
+    }).then(value => ({ value }), (error: unknown) => ({ error })).finally(() => forced.mockRestore());
+    expect(planned, 'the exact replay planned flow with the shared planner').toBe(1);
+    if (arm === 'none') {
+      if ('error' in outcome) throw outcome.error;
+      const exact = openPublished(outcome.value.checkout, outcome.value.generation);
+      try { await expectFreshRubyFlow(outcome.value.checkout.root, exact.getDb(), 'H3 none'); } finally { exact.close(); }
+      return;
+    }
+    expect('error' in outcome ? outcome.error : undefined, 'the exact replay rejects with the planner defect').toBe(injected);
+  }, 300_000);
