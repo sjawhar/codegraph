@@ -64,7 +64,7 @@ async function settleReactRender(input: SynthesisSettlerInput, maxPerChannel: nu
   const derivedPartitions: DerivedPartitionUpdate[] = [];
   const proposalReplacements: SynthesisProposalReplacement[] = [];
 
-  const selected = new Set<string>([...input.met.get(boundary) ?? [], ...input.candidates]);
+  const selected = new Set<string>([...input.met.get(boundary) ?? []]); // CONTROL: the candidates are dropped
   const lookedUp = new Set<string>();
   function select(kind: string, key: string) {
     const address = JSON.stringify([kind, key]);
