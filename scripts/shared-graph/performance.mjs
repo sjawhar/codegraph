@@ -8,6 +8,7 @@ import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure
 import { applyMergeEdit, editSizes, editsPerSize, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { applyEdits, editableFiles, fileDifferences, freshFileDifferenceCensus } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
+import { createRequire } from 'node:module';
 import { assertEffectiveStatusDifferences } from './status.mjs';
 import { runWithDelay } from './timed-control.mjs';
 
@@ -119,6 +120,13 @@ function saveIndexes(scratch, label, dirs) {
   };
 }
 
+// A shared graph is compared with a fresh index as published (rows.mjs): the
+// search tables and the logical edge and reference order too, read through
+// the CLI's own readers.
+const requireBundle = createRequire(import.meta.url);
+const publishedRows = ({ cli, dist }) => ({ published: true,
+  readers: requireBundle(join(dist ?? join(cli, '..', '..', 'lib', 'dist'), 'db', 'queries.js')).QueryBuilder });
+
 export function measureAgeWitness(ctx, oldBase, newestBase, freshDatabasePath, freshArm) {
   const old = freshFileDifferenceCensus(ctx, oldBase, freshDatabasePath, freshArm);
   const newest = freshFileDifferenceCensus(ctx, newestBase, freshDatabasePath, freshArm);
@@ -216,7 +224,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
               assert.deepEqual(fileDifferences(base.manifest.files, graph, 'temp'), expected, `${label}: shared indexed the wrong edits`);
               if (oracle) {
                 const rowOptions = { zero: ['unresolved_refs'] };
-                compareRows(oracle, graph, 'temp', `${label}: shared vs fresh`, rowOptions);
+                compareRows(oracle, graph, 'temp', `${label}: shared vs fresh`, { ...rowOptions, ...publishedRows(ctx) });
                 compareRows(oracle, stockDb, 'main', `${label}: stock vs fresh`, rowOptions);
               }
             } finally {
@@ -371,7 +379,7 @@ export function runPerformance(ctx) {
         }
         if (oracle) {
           const rowOptions = { zero: ['unresolved_refs'] };
-          compareRows(oracle, actual, 'temp', `${kind} ${edited.length} files: shared vs fresh`, rowOptions);
+          compareRows(oracle, actual, 'temp', `${kind} ${edited.length} files: shared vs fresh`, { ...rowOptions, ...publishedRows(ctx) });
           compareRows(oracle, expected, 'main', `${kind} ${edited.length} files: stock vs fresh`, rowOptions);
         }
       } finally {

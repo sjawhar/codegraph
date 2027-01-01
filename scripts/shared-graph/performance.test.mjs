@@ -421,6 +421,14 @@ const removeOneEdge = file => db => {
   return edge;
 };
 
+// A vocabulary row for a name the graph still holds, under a segment a fresh
+// index does not derive from it: the shape a stale shared vocabulary leaves.
+const staleVocabulary = db => {
+  assert(db.prepare("SELECT 1 FROM nodes WHERE name = 'fixture50'").get() === undefined, 'fixture50 must come from the base');
+  assert.equal(db.prepare("INSERT INTO name_segment_vocab (segment, name) VALUES ('stalevocab', 'fixture50')").run().changes, 1);
+  return 'stalevocab';
+};
+
 test('c-r9 synthetic timed trials compare the shared graph with a fresh index', t => {
   const { context, git } = performanceFixture(t);
   let edited;
@@ -436,6 +444,31 @@ test('c-r9 synthetic timed trials compare the shared graph with a fresh index', 
   });
   assert.equal(planted.length, 1);
   assert.match(edited, /^prior-\d+\.ts$/);
+});
+
+test('c-r9 edit sample compares the shared search vocabulary with a fresh index', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { context, sample } = fixture;
+  const { observe, accepted, planted } = plantAfterFirstSharedSync(context, staleVocabulary);
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe, selectedEdits: { newest: sample }, sampleShape }), error => {
+    if (error === accepted) return false;
+    return isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.search-index' &&
+      error.detail.table === 'name_segment_vocab' && error.message.startsWith(`newest PR ${sample[0].number}: shared vs fresh: `);
+  });
+  assert.deepEqual(planted, ['stalevocab']);
+});
+
+test('c-r9 synthetic timed trials compare the shared search vocabulary with a fresh index', t => {
+  const { context } = performanceFixture(t);
+  const { observe, accepted, planted } = plantAfterFirstSharedSync(context, staleVocabulary);
+  t.mock.method(console, 'log', () => {});
+  assert.throws(() => runPerformance({ ...context, run: observe }), error => {
+    if (error === accepted) return false;
+    return isCheckFailure(error, 'ROW_MISMATCH') && error.check === 'rows.search-index' &&
+      error.detail.table === 'name_segment_vocab' && error.message.startsWith('newest 1 files: shared vs fresh: ');
+  });
+  assert.deepEqual(planted, ['stalevocab']);
 });
 
 function oldPinnedFixture(t) {
