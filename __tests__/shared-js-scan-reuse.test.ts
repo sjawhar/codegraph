@@ -50,8 +50,8 @@ it('scans receiver candidates, bindings, and imported declarations once in each 
       if (pattern instanceof RegExp && this.includes('const engine = make();')) {
         if (pattern.source === String.raw`\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]`) scans[viewIndex]!.receiver++;
         if (pattern.source === String.raw`\b(?:const|let|var)\s`) scans[viewIndex]!.bindings++;
-        if (pattern.source === String.raw`\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(` &&
-            this.includes("'./factory'")) scans[viewIndex]!.awaited++;
+        // The parse's scan for awaited declarations; a raw-text scan would count too.
+        if (pattern.source === String.raw`\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(`) scans[viewIndex]!.awaited++;
       }
       if (pattern instanceof RegExp && this.includes('export function make(): Engine') &&
           pattern.source === String.raw`(?<![\w$.])function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]`) {
@@ -289,7 +289,7 @@ it.each(['sparse hole', 'custom iterator'])('keeps import witness probes when th
   }
 });
 
-it('keeps each witnessed occurrence’s raw awaited eligibility when sharing the parsed file', async () => {
+it('types each witnessed occurrence from the parsed names, whether or not views share the parsed file', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-await-eligibility-'));
   let graph: CodeGraph | undefined;
   try {
@@ -307,11 +307,13 @@ it('keeps each witnessed occurrence’s raw awaited eligibility when sharing the
     ].join('\n'));
     fs.writeFileSync(path.join(root, 'factory.ts'), [
       'export class Engine { run(): void {} }',
+      // A second `run`, so a receiver left untyped does not resolve by its name alone.
+      'export class Decoy { run(): void {} }',
       'export async function makeAsync(): Promise<Engine> { return new Engine(); }',
     ].join('\n'));
     graph = await CodeGraph.init(root, { index: true });
     const caller = graph.getNodesInFile(filePath).find(node => node.name === 'drive')!;
-    const target = graph.getNodesInFile('factory.ts').find(node => node.name === 'run')!;
+    const target = graph.getNodesInFile('factory.ts').find(node => node.name === 'run' && /Engine/.test(node.qualifiedName))!;
     const { queries } = graph;
     const capture = (shareView: boolean) => {
       const { db } = createDatabase(':memory:');
@@ -343,7 +345,7 @@ it('keeps each witnessed occurrence’s raw awaited eligibility when sharing the
       }
     };
     const cold = capture(false);
-    expect(cold.targets[0]).toBe(target.id);
+    expect(cold.targets).toEqual([target.id, target.id]);
     expect(cold.witnessRows).toHaveLength(2);
     expect(new Set(cold.postings.map(row => row.producer))).toEqual(new Set([1, 2]));
     expect(capture(true)).toEqual(cold);

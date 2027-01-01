@@ -25149,11 +25149,11 @@ type InferScanState = { hi: number; ansIdx: number; ansType: string | null; ansR
 const INFER_SCAN_STATES = new WeakMap<ResolutionContext, Map<string, InferScanState>>();
 
 /** Awaited inference caches are scoped to the resolver's stable-source window.
- * Negative file eligibility avoids scanning ordinary receiver misses; call-site
- * keys distinguish shadowed bindings and sibling blocks. Both caches are bounded
+ * A file with no `await` is negative without a parse; call-site keys
+ * distinguish shadowed bindings and sibling blocks. Both caches are bounded
  * and are invalidated with file/import caches on sync. */
 type AwaitedType = { name: string | null; filePath: string };
-type AwaitedSource = { source: string; names: Set<string>; parsed?: AwaitedFile };
+type AwaitedSource = { source: string; parsed?: AwaitedFile };
 type AwaitedFile = {
   code: string; offsets: number[]; names: Set<string>;
   scopes: { start: number; end: number; parent: number }[];
@@ -26518,9 +26518,12 @@ function awaitedNames(code: string): Set<string> {
   return new Set(Array.from(code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g), m => m[1]!));
 }
 
+/** A pre-filter only. The stripper blanks comments and strings with spaces and
+ * copies every other character in place, so an awaited declaration in the
+ * parsed text has its `await` in the raw text too. The parsed names alone
+ * decide a receiver. */
 function readAwaitedSource(source: string): AwaitedSource | null {
-  const names = awaitedNames(source);
-  return names.size ? { source, names } : null;
+  return source.includes('await') ? { source } : null;
 }
 
 function readAwaitedFile(source: string): AwaitedFile {
@@ -26571,14 +26574,14 @@ function inferEsmAwaitedCallType(
     if (files.size >= 256) files.delete(files.keys().next().value!);
     files.set(ref.filePath, file);
   }
-  if (!file?.names.has(receiverName)) return null;
+  if (!file) return null;
   if ('source' in file) {
-    // Each context checks the raw names until it first needs the sanitized
-    // index. Sharing the index must not advance another context's gate.
+    // The first receiver of a file parses it; the answer for every receiver
+    // comes from the parsed names, whatever was looked up before it.
     file = file.parsed ??= readAwaitedFile(file.source);
     files.set(ref.filePath, file);
-    if (!file.names.has(receiverName)) return null;
   }
+  if (!file.names.has(receiverName)) return null;
   let memo = AWAITED_TYPE_MEMO.get(context);
   if (!memo) { memo = new Map(); AWAITED_TYPE_MEMO.set(context, memo); }
   const key = `${ref.filePath}|${ref.line}|${ref.column}|${receiverName}`;
