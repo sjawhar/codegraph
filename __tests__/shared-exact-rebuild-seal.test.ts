@@ -35,6 +35,7 @@ const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: deferred producers in the base': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: a deferred producer added by the edit': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: the next edit changes a deferred answer': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -217,6 +218,13 @@ const ROWS: Record<string, Row> = {
     files: subjectFiles,
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['reader0.ts', deferredReader], next: extraTs },
+  // The next edit gives Base0 a draw0, so the deferred reader's answer changes: the keyed route must
+  // rerun that deferred producer from the seeded receipts, and parity checks its new edge.
+  'the next edit changes a deferred answer': {
+    files: { ...subjectFiles, 'reader0.ts': deferredReader },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'],
+    next: ['base0.ts', 'export class Base0 { draw0(): void {} }\n'] },
 };
 
 // Repair plan 4.3 through exact replay: the exact rebuild seals the keyed receipts, the next edit is
