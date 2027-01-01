@@ -94,13 +94,15 @@ function publishInitialFlowPartitions(db: SqliteDatabase, partitions: readonly D
 const FLOW_EDGE = `e.kind = 'calls' AND CASE WHEN json_valid(e.metadata) THEN json_type(e.metadata, '$.parameterFlow') END = 'text'`;
 
 /**
- * Record a winner for each overlay edge of a Ruby checkout, as a keyed publication does, so
- * that a keyed successor can put an ordinary call that flow gives back at its logical place.
+ * Record a winner for each overlay edge, as a keyed publication does, so that a keyed successor
+ * puts an edge it replaces at its logical place (without the receipt it publishes in physical
+ * edge order, a replaced edge last), and in a Ruby checkout an ordinary call that flow gives back.
  * A raw edge is owned by its extracted row and a reference edge by its first attempt in phase,
- * batch and attempt order; a flow edge is placed by the flow output partitions. An edge with
- * no such owner leaves the receipt unsealed, and the successor keeps its physical edge order.
+ * batch and attempt order; a flow edge (`flow`: the seed published flow partitions) is placed by
+ * the flow output partitions. An edge with no such owner leaves the receipt unsealed, and the
+ * successor keeps its physical edge order.
  */
-function sealInitialEdgeOrder(db: SqliteDatabase): readonly string[] {
+function sealInitialEdgeOrder(db: SqliteDatabase, flow: boolean): readonly string[] {
   if (db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER)) return [];
   const identity = (alias: string) => `${alias}.source = e.source AND ${alias}.target = e.target AND ${alias}.kind = e.kind
     AND ifnull(${alias}.line, -1) = ifnull(e.line, -1) AND ifnull(${alias}.col, -1) = ifnull(e.col, -1)`;
@@ -136,13 +138,15 @@ function sealInitialEdgeOrder(db: SqliteDatabase): readonly string[] {
   const put = db.prepare(`INSERT INTO main.${REPLAY_EDGE_ORDER_WINNERS} (edge_id, phase, raw_id, owner, attempt) VALUES (?, ?, ?, ?, ?)`);
   for (const winner of winners) put.run(...winner);
   // Published readers place flow edges by the flow output partitions only under this key.
-  db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)').run(REPLAY_FLOW_ORDER_KEY, '1', Date.now());
-  for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
-    const matched = (side: 'OLD' | 'NEW') => `${side}.key = '${REPLAY_FLOW_ORDER_KEY}'`;
-    const when = operation === 'UPDATE' ? `${matched('OLD')} OR ${matched('NEW')}` :
-      matched(operation === 'DELETE' ? 'OLD' : 'NEW');
-    db.exec(`CREATE TRIGGER IF NOT EXISTS main.dependency_flow_order_${operation.toLowerCase()}
-      AFTER ${operation} ON project_metadata WHEN ${when} BEGIN DELETE FROM resolution_dependency_seal; END`);
+  if (flow) {
+    db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)').run(REPLAY_FLOW_ORDER_KEY, '1', Date.now());
+    for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+      const matched = (side: 'OLD' | 'NEW') => `${side}.key = '${REPLAY_FLOW_ORDER_KEY}'`;
+      const when = operation === 'UPDATE' ? `${matched('OLD')} OR ${matched('NEW')}` :
+        matched(operation === 'DELETE' ? 'OLD' : 'NEW');
+      db.exec(`CREATE TRIGGER IF NOT EXISTS main.dependency_flow_order_${operation.toLowerCase()}
+        AFTER ${operation} ON project_metadata WHEN ${when} BEGIN DELETE FROM resolution_dependency_seal; END`);
+    }
   }
   sealReplayEdgeOrder(db);
   return [REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT];
@@ -302,8 +306,10 @@ export function prepareInitialReferenceOrder(
           if (flowPartitions) publishInitialFlowPartitions(db, flowPartitions);
           writeReferenceHighWaterMark(db, highWaterMark);
           publishBundleOrder(db, order);
+          // Every seed seals the edge order receipt it can prove, so the keyed successor of an exact
+          // rebuild keeps the logical edge order (repair plan 4.3), not only in a Ruby checkout.
           // The synthesis seed and the edge order seal both name the edge order winner and anchor tables: seal each once.
-          return [...new Set([...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? [], ...(flowPartitions ? sealInitialEdgeOrder(db) : [])])];
+          return [...new Set([...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? [], ...sealInitialEdgeOrder(db, flowPartitions !== undefined)])];
         })();
       } catch (error) {
         if (error instanceof UnclosedDerivedEdges) return undefined;
