@@ -445,6 +445,57 @@ test.runIf(process.platform === 'linux')('an exact rebuild whose seed rolls back
   await expectFreshParity(checkout, generation, directory, 'rolled-back seed: next edit');
 }, 180_000);
 
+const goMethods = 'package p\nfunc (*Alpha) First() {}\nfunc (*Beta) Second() {}\n';
+const goOwners = {
+  'go.mod': 'module example.com/p\n\ngo 1.22\n',
+  'owners.go': 'package p\ntype Alpha struct{}\ntype Beta struct{}\ntype Firster interface{ First() }\n',
+  'methods.go': goMethods,
+};
+
+// B1Lead decision D-c: a synthesis proposal payload that is not JSON is damage (the seal stores JSON.stringify
+// output). The exact rebuild's synthesis seed reads the base's proposals: on such a payload it seeds no keyed
+// receipts and the overlay records that damage as its cause, so the rebuild publishes its exact graph and the sync
+// does not end in an untyped error. The test writes the damage into the sealed base with the table's triggers put
+// back, and checks that it changed rows. Census mode, as production.
+test.runIf(process.platform === 'linux')('an exact rebuild over a base proposal payload that is not JSON records the damage', async () => {
+  const { checkout, generation, directory } = await fixture(goOwners);
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  apply(checkout.root, ['methods.go', `${goMethods}func (*Beta) Third() {}\n`]);
+  const keyed = await observeSync(checkout);
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const mode = fs.statSync(base).mode & 0o777;
+  let damaged = 0;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const db = createDatabase(base).db;
+    try {
+      const table = 'synthesis_go_structural';
+      const triggers = db.prepare(`SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?`)
+        .all(table) as { name: string; sql: string }[];
+      db.transaction(() => {
+        for (const { name } of triggers) db.exec(`DROP TRIGGER main."${name.replaceAll('"', '""')}"`);
+        damaged = Number(db.prepare(`UPDATE main.${table} SET edge = '{'`).run().changes);
+        for (const { sql } of triggers) db.exec(sql);
+      })();
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
+  apply(checkout.root, ['methods.go', `${goMethods}func (*Alpha) Fourth() {}\n`]);
+  const rebuilt = await observeSync(checkout, true);
+  const published = rebuilt.outcome.kind === 'ready' ? publishedReceipts(checkout, generation) : null;
+  const evidence = JSON.stringify({ keyed, damaged, rebuilt, published });
+  console.log(`R9_B2_SEED_DAMAGED_PROPOSALS ${evidence}`);
+  expect(damaged, `the base had no Go structural proposal to damage: ${evidence}`).toBeGreaterThan(0);
+  expect(rebuilt.outcome, `the exact rebuild over a damaged base proposal payload did not publish: ${evidence}`)
+    .toMatchObject({ kind: 'ready' });
+  expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
+  expect(published?.receipts, `the seed over a damaged base proposal payload published keyed receipts: ${evidence}`)
+    .not.toEqual(KEYED_RECEIPTS);
+  expect(published?.recordedReason, `the exact rebuild over a damaged base proposal payload recorded another cause: ${evidence}`)
+    .toBe('damaged-synthesis-proposal-receipt');
+  await expectFreshParity(checkout, generation, directory, 'damaged base proposals: exact rebuild');
+}, 180_000);
+
 /** The fields of a derived posting key: each is a code-unit count, a colon, UTF-16LE hex and a colon. */
 function derivedFields(key: string): string[] {
   const fields: string[] = [];
