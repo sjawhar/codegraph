@@ -7,15 +7,19 @@
  * takes: a file another file depends on (a worker class, a target page) meets
  * the dependent file's stored reads, so it needs no candidate.
  */
+import type { Node } from '../../types';
 import type { ResolutionContext } from '../types';
 import {
   arkuiRouterDomain,
   arkuiRouterFileEdges,
   sidekiqDispatchDomain,
   sidekiqDispatchFileEdges,
+  vueNuxtComponents,
+  vueTemplateDomain,
+  vueTemplateFileEdges,
 } from '../callback-synthesizer';
 import type { SynthesisChange } from '../synthesis-pass-evaluators';
-import { partitionedEvaluator, type PartitionedEvaluator } from './partitioned';
+import { partitionedEvaluator, partitionedTableEvaluator, type PartitionedEvaluator } from './partitioned';
 
 /**
  * The changed files a file domain takes, by the domain's own filter: `domain`
@@ -55,5 +59,18 @@ export const FILE_EVALUATORS: Record<string, PartitionedEvaluator> = {
     domain: (view) => arkuiRouterDomain(view.ctx),
     item: (key, view) => arkuiRouterFileEdges(key, view.ctx),
     candidates: (change) => changedDomainFiles('arkuiRoutes', change, arkuiRouterDomain),
+  }),
+  /**
+   * One partition per `.vue` file. The Nuxt component map (vueNuxtComponents,
+   * from every component node) is the pass's table, read in `#domain`; a file
+   * records by key what it asked of it: each basename a component answering a
+   * Nuxt tag can carry (`name`), and the component it chose (`file-name`).
+   */
+  vueEdges: partitionedTableEvaluator<Map<string, Node>>({
+    pass: 'vueEdges',
+    table: (view, onYield) => vueNuxtComponents(view.ctx, onYield),
+    domain: (view) => vueTemplateDomain(view.ctx),
+    item: (key, nuxtComponents, view) => vueTemplateFileEdges(key, nuxtComponents, view.ctx),
+    candidates: (change) => changedDomainFiles('vueEdges', change, vueTemplateDomain),
   }),
 };
