@@ -24,13 +24,18 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
-import { generationDirectory, openSharedIndex } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 // Families the exact replay seed does not seal yet (planner's eighteenth change log; B2Lead4, 2027-01-01:
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  // Review MEDIUM-2 (L5Review): the recorded cause is an open string, so any stored value reads as an edit shape.
+  'a recorded cause outside the closed list is damage': { pr: 'b2',
+    reason: /^the next edit took a foreign recorded cause for an edit shape: .*EditShapeFallback: not-a-recorded-cause/s },
+  'a rebuild over a damaged synthesis span records damage': { pr: 'b2',
+    reason: /^the next edit after the rebuild over a damaged synthesis span is no damage exit: .*EditShapeFallback: unproved-initial-synthesis-span/s },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -294,6 +299,88 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('an unsealed ex
   expect(published.recordedReason, `the exact rebuild published no keyed receipts and recorded no cause: ${evidence}`).not.toBeNull();
   expect(next.runs.map(run => run.route?.reason), `the next edit does not report the recorded cause: ${evidence}`)
     .toEqual([published.recordedReason]);
+}, 180_000);
+
+/** One sync with the sync record on: the observation and the record it wrote (ruling 136 §5 exits name their class there). */
+async function recordedSync(checkout: SharedCheckout, directory: string) {
+  const file = path.join(fs.mkdtempSync(path.join(directory, 'record-')), 'sync-record.json');
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', file);
+  try {
+    const observed = await observeSync(checkout);
+    const record = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) as { route?: string; reason?: string } : null;
+    return { ...observed, record };
+  } finally { vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined); }
+}
+
+// Review MEDIUM-2: the cause an exact rebuild records is read back by the next edit's predecessor proof. A stored
+// value that no writer stores is damage: the next edit leaves as IncompatibleOrDamaged (its sync record says
+// `rebuild:`) and rebuilds from the base, never as an edit-shape exit named by whatever the overlay holds.
+test.runIf(process.platform === 'linux')('a recorded cause outside the closed list is damage', async () => {
+  const { checkout, generation, directory } = await fixture(pyGo);
+  write(checkout.root, 'provider.py', 'def action():\n    return 2\n');
+  const keyed = await observeSync(checkout);
+  // Control: without the planted value the next edit is keyed.
+  expect(keyed.runs.map(run => run.route), JSON.stringify(keyed)).toMatchObject([{ route: 'keyed' }]);
+  const overlay = createDatabase(overlayPath(checkout)).db;
+  try {
+    overlay.prepare('INSERT OR REPLACE INTO project_metadata VALUES (?, ?, ?)')
+      .run('overlay_unordered_reason', 'not-a-recorded-cause', Date.now());
+  } finally { overlay.close(); }
+  write(checkout.root, 'provider.py', 'def action():\n    return 3\n');
+  const next = await recordedSync(checkout, directory);
+  const evidence = JSON.stringify({ keyed, next });
+  console.log(`R9_B2_FOREIGN_CAUSE ${evidence}`);
+  expect(next.outcome, `the next edit took a foreign recorded cause for an edit shape: ${evidence}`).toMatchObject({ kind: 'ready' });
+  const route = next.runs.map(run => run.route);
+  expect(route, evidence).toMatchObject([{ route: 'fallback' }]);
+  expect(route[0]?.reason, evidence).not.toBe('not-a-recorded-cause');
+  expect(next.record?.route, `the foreign recorded cause is no IncompatibleOrDamaged exit: ${evidence}`).toBe(`rebuild:${route[0]?.reason}`);
+  await expectFreshParity(checkout, generation, directory, 'after a foreign recorded cause');
+}, 180_000);
+
+const spanReader = (target: string) => `import provider\n\ndef read_provider():\n    return provider.${target}()\n`;
+const spanFiles = {
+  'provider.py': 'def existing_action():\n    return 1\n\ndef alternate_action():\n    return 2\n\ndef intermediate_action():\n    return 3\n',
+  'reader.py': spanReader('existing_action'), 'go.mod': 'module example.com/background\n\ngo 1.22\n',
+  'owners.go': 'package background\ntype Alpha struct{}\ntype Beta struct{}\ntype Firster interface{ First() }\n',
+  'methods.go': 'package background\nfunc (*Alpha) First() {}\nfunc (*Beta) Second() {}\n',
+};
+
+// Review MEDIUM-2: a cause that is damage, not an edit shape. The base's schedule records a sealed synthesis span
+// that its span row no longer certifies (F9). The keyed route refuses that base as IncompatibleOrDamaged and the
+// sync rebuilds through exact replay, which publishes the exact graph without keyed receipts. The next edit must
+// leave for the same damage the keyed route found on this base, not as an edit shape.
+test.runIf(process.platform === 'linux')('a rebuild over a damaged synthesis span records damage', async () => {
+  const { checkout, generation, directory } = await fixture(spanFiles);
+  write(checkout.root, 'reader.py', spanReader('intermediate_action'));
+  const keyed = await observeSync(checkout);
+  expect(keyed.runs.map(run => run.route), JSON.stringify(keyed)).toMatchObject([{ route: 'keyed' }]);
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const mode = fs.statSync(base).mode & 0o777;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const db = createDatabase(base).db;
+    try {
+      expect(db.prepare('UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1').run().changes).toBe(1);
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
+  write(checkout.root, 'reader.py', spanReader('alternate_action'));
+  const damaged = await recordedSync(checkout, directory);
+  const published = damaged.outcome.kind === 'ready' ? publishedReceipts(checkout, generation) : null;
+  // The base's own content would leave nothing to replay: the next edit returns to the keyed step's content.
+  write(checkout.root, 'reader.py', spanReader('intermediate_action'));
+  const next = await recordedSync(checkout, directory);
+  const evidence = JSON.stringify({ keyed, damaged, published, next });
+  console.log(`R9_B2_DAMAGED_SPAN ${evidence}`);
+  // Live-damage control: the keyed route refused the damaged base as IncompatibleOrDamaged and the sync rebuilt.
+  expect(damaged.outcome, evidence).toMatchObject({ kind: 'ready' });
+  expect(damaged.record?.route, evidence).toMatch(/^rebuild:/);
+  expect(next.outcome, `the next edit after the rebuild over a damaged synthesis span is no damage exit: ${evidence}`)
+    .toMatchObject({ kind: 'ready' });
+  expect(next.runs.length, `the next edit replayed nothing: ${evidence}`).toBe(1);
+  expect(next.record?.route, `the next edit does not leave for the damage the keyed route found: ${evidence}`).toBe(damaged.record?.route);
+  await expectFreshParity(checkout, generation, directory, 'after a damaged synthesis span');
 }, 180_000);
 
 // S-e (repair plan 1.3 D3): a base without the raw reference bundle index has an older format. The
