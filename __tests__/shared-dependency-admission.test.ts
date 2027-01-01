@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { expect, test } from 'vitest';
+import { expect } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -20,6 +20,28 @@ import { patchWork } from '../src/shared/replay-patch-storage';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 import { ResolutionProducers } from '../src/shared/resolution-producers';
 import type { Edge } from '../src/types';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+/**
+ * Expected reds of this file (repair plan section 1, "Test files land first"; B2 review batch 3 L-3).
+ * The D3 carry (`carryIncidentEdges` in src/shared/replay-dependency-publication.ts) keeps a base edge
+ * into a touched node whose answer is unchanged, and re-publishes it with its reference winner. An edge
+ * no reference produced has no winner and leaves the keyed route: a synthesis pass's edge
+ * (metadata.synthesizedBy) under `unselected-synthesis-incident-edge`, which c3 closes (C3Lead4,
+ * 2027-01-01: the pass's scoped settlement keeps or replaces it, repair plan section 3 step 3); a
+ * post-extract framework's edge under `unselected-post-extract-incident-edge`, which b3 closes (D5).
+ * Each pattern is the whole exit name, so a row also fails when its edge leaves under the other reason.
+ */
+const EXPECTED_RED: ExpectedRedTable = {
+  'the carry of a synthesized edge into an unchanged touched node keeps it': {
+    pr: 'c3', reason: /^unselected-synthesis-incident-edge$/,
+  },
+  'the carry of a post-extract edge into an unchanged touched node keeps it': {
+    pr: 'b3', reason: /^unselected-post-extract-incident-edge$/,
+  },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 const preferred: Edge = { source: 'caller', target: 'target', kind: 'calls', line: 1, column: 0,
   metadata: { binding: 'preferred' } };
@@ -170,14 +192,16 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
   }
 });
 
-// B2Review LOW-5: the D3 carry keeps a base edge into a touched node whose answer is unchanged, and re-publishes it with
-// its reference winner. An edge with no winner leaves the keyed route. A synthesis pass's edge (metadata.synthesizedBy)
-// leaves under its own reason, which c3 closes (C3Lead4, 2027-01-01: the pass's settlement keeps or replaces it, repair
-// plan section 3 step 3); a post-extract framework edge keeps the post-extract reason, which b3 closes (D5).
+// B2Review LOW-5 and batch 3 L-3: the D3 carry of a base edge into a touched node whose answer did not change.
+// A reference's edge is carried with its winner (the control row, green now); the two edges no reference produced
+// are the expected reds above.
+const sortedGraph = (rows: readonly unknown[]) => rows.map(row => JSON.stringify(row)).sort();
+
 test.each([
-  ['a synthesized edge', { synthesizedBy: 'callback', registeredAt: 'owner.ts:1' }, 'unselected-synthesis-incident-edge'],
-  ['a post-extract edge', { framework: 'express' }, 'unselected-post-extract-incident-edge'],
-])('the carry of %s into a touched node leaves under its own reason', (_label, unproduced, reason) => {
+  ['a reference edge', undefined],
+  ['a synthesized edge', { synthesizedBy: 'callback', registeredAt: 'owner.ts:1' }],
+  ['a post-extract edge', { framework: 'express' }],
+] as const)('the carry of %s into an unchanged touched node keeps it', (_label, unproduced) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-carry-unproduced-'));
   const basePath = path.join(root, 'base.db');
   const priorPath = path.join(root, 'prior.db');
@@ -187,6 +211,9 @@ test.each([
   const paths = [...sourcePaths].sort();
   try {
     buildFixture(basePath, { unproduced });
+    // The edit re-extracts target.ts with the same node, so a fresh index of the edited tree is the same fixture.
+    const fresh = buildFixture(path.join(root, 'fresh.db'), { unproduced });
+    expect(fresh.length, 'UNKNOWN: the fixture has no edge to carry').toBeGreaterThan(0);
     const prior = DatabaseConnection.initialize(priorPath);
     try {
       const db = prior.getDb();
@@ -199,7 +226,6 @@ test.each([
       capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
     } finally { prior.close(); }
 
-    // The edit re-extracts target.ts with the same node: its answer facts do not change.
     const extracted = DatabaseConnection.initialize(extractedPath);
     try {
       const db = extracted.getDb();
@@ -223,10 +249,22 @@ test.each([
     new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
     const writes = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
     const settled = prepareBundleSettlement(db, replacement, selection, new Map(paths.map((p, i) => [p, i])), 5000, writes);
-    const publish = () => dependencyPublication(db, [file], patchWork(0, 'in-place'), {
+    const apply = dependencyPublication(db, [file], patchWork(0, 'in-place'), {
       bundles: settled.bundles, orderPatch: settled.orderPatch, derivedPartitions: [], settledEdges: settled.settledEdges,
     });
-    expect(publish).toThrow(new RegExp(`^${reason}$`));
+    db.exec('DETACH DATABASE prior_overlay');
+    const { db: writer } = createDatabase(priorPath);
+    try {
+      writer.exec('PRAGMA foreign_keys = OFF');
+      attachImmutableBase(writer, basePath);
+      writer.transaction(() => apply(writer))();
+    } finally { writer.close(); }
+    const { db: reopened } = createDatabase(priorPath, { readOnly: true });
+    try {
+      attachBase(reopened, basePath);
+      expect(sortedGraph(graph(reopened)), 'the published graph equals a fresh index of the edited tree')
+        .toEqual(sortedGraph(fresh));
+    } finally { reopened.close(); }
   } finally {
     stage.close();
     fs.rmSync(root, { recursive: true, force: true });
