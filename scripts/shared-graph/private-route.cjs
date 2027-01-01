@@ -1016,6 +1016,11 @@ class Handler(BaseHTTPRequestHandler):
 
 server = HTTPServer(('127.0.0.1', C['port']), Handler)
 server.timeout = 5
+# Port 0 is for tests only (a Job always has its fixed port): the kernel picked a free port at this bind, so no other
+# socket can take it between a probe and the bind; the test reads it from <work>/port.
+if C['port'] == 0:
+    with open(os.path.join(C['work'], 'port'), 'x') as out:
+        out.write('%d\n' % server.server_address[1])
 pinned = '%s %s %s %s' % (C['bucket'], C['object'], C['generation'], C['sha256'])
 say('REFUSED %s %s' % (pinned, refused) if refused else 'SERVING ' + pinned)
 while not state['stopped'] and time.monotonic() - state['last'] < C['idle']:
@@ -1036,7 +1041,7 @@ function collectJob({ template, profile, run, repositoryId, podUid, resultLine, 
   const result = parseResultLine(resultLine);
   need(sameObject(result, outputObject(route, podUid)), 'collect-job', 'RESULT_OBJECT does not name this pod\'s output object');
   need(SAFE_OBJECT.test(result.object) && !result.object.includes('..'), 'collect-job', 'the object name has characters the Job does not take');
-  need(Number.isInteger(port) && port > 1023 && port < 65536, 'collect-job', 'the port must be an unprivileged TCP port');
+  need(port === 0 || (Number.isInteger(port) && port > 1023 && port < 65536), 'collect-job', 'the port must be an unprivileged TCP port (0: any free port, tests only)');
   scriptPlace(storageUrl, scratch, 'collect-job');
   const work = `${scratch}/collect`;
   const config = {

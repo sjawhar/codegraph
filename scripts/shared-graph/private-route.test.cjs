@@ -552,16 +552,10 @@ function fakeGcloud(storage) {
   return bin;
 }
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
+// The port a collect pod started with port 0 bound (the kernel's choice), which it writes to <work>/port before its
+// SERVING or REFUSED line. A port this test picked and closed before the pod bound it could be taken in between:
+// under parallel load another socket's ephemeral port did, and the pod ended with COLLECT_EXIT 1 (EADDRINUSE).
+const boundPort = (scratchRoot) => Number(fs.readFileSync(path.join(scratchRoot, 'collect', 'port'), 'utf8'));
 
 // Runs a Job's bash script on this machine as its pod would, with a fake gcloud on
 // PATH. stdout is kept (and appended to logFile) as `kubectl logs` would show it.
@@ -596,12 +590,12 @@ function watch(child, logFile) {
   return run;
 }
 
-// The collect Job of the rehearsal profile, pointed at the fake storage and a free port, running locally.
+// The collect Job of the rehearsal profile, pointed at the fake storage and port 0, running locally; `port` is the
+// port it bound, readable once it printed SERVING or REFUSED.
 async function collectPod(storage, resultLine, logFile) {
-  const port = await freePort();
   const scratchRoot = plainDir('scratch');
-  const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine, port, storageUrl: storage.baseUrl, scratch: scratchRoot });
-  return { port, scratchRoot, job, run: startScript(job, storage, logFile) };
+  const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine, port: 0, storageUrl: storage.baseUrl, scratch: scratchRoot });
+  return { scratchRoot, job, run: startScript(job, storage, logFile), get port() { return boundPort(scratchRoot); } };
 }
 
 test('the collect Job runs as the profile account, once, for at most an hour, without a token mount, and names only its ciphertext', () => {
@@ -674,7 +668,8 @@ test('the collect pod serves the exact generation on loopback, deletes only that
     assert.equal(pod.run.stderr, '');
     assert.deepEqual(storage.requests.map((r) => [r.method, r.query.alt ?? null, r.query.ifGenerationMatch ?? r.query.generation]),
       [['GET', null, generation], ['GET', 'media', generation], ['DELETE', null, generation], ['GET', 'json', generation]]);
-    assert.deepEqual(fs.readdirSync(path.join(pod.scratchRoot, 'collect')), ['serve.py']);
+    // No ciphertext is left: the work dir holds the script and (port 0, tests only) the port file.
+    assert.deepEqual(fs.readdirSync(path.join(pod.scratchRoot, 'collect')).sort(), ['port', 'serve.py']);
     // D10: on this versioned bucket the DELETE names the exact generation (a DELETE without it would only make
     // the live version noncurrent, and the GET above would answer 200); the older generation is not touched.
     assert.deepEqual(storage.requests.filter((r) => r.method === 'DELETE').map((r) => [r.query.generation, r.query.ifGenerationMatch]),
@@ -1455,7 +1450,8 @@ async function runWorld(storage, {
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => resolve(server));
   }) : null;
-  const port = holder ? holder.address().port : await freePort();
+  // The collect pod binds port 0 (boundPort), or the port another server holds.
+  const port = holder ? holder.address().port : 0;
   const state = clusterState({ log: certLine(podKey().cert) });
   const { manager, west } = state.clusters;
   const harnessJob = manager.jobs[0];
@@ -1556,7 +1552,8 @@ async function runWorld(storage, {
     if (eventsMode === 'expire') Object.assign(world.events, { manager: { ...world.events.manager, [jobName]: [] }, west: { ...world.events.west, [jobName]: [], [podName]: [] } });
   };
   const startCollect = () => {
-    const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine: world.resultLine, port, storageUrl: storage.baseUrl, scratch: plainDir('scratch') });
+    world.collectScratch = plainDir('scratch');
+    const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine: world.resultLine, port, storageUrl: storage.baseUrl, scratch: world.collectScratch });
     world.collectManager = { kind: 'Job', metadata: { name: collectName, namespace: 'builds', uid: collectManagerUid }, spec: { managedBy: MULTIKUEUE, template: { spec: { containers: [buildContainer] } } } };
     manager.jobs.push(world.collectManager);
     west.jobs.push({
@@ -1701,7 +1698,10 @@ async function runWorld(storage, {
   return world;
 }
 
-async function runCase(storage, { world: options = {}, deleteJobs = false, polls } = {}) {
+// The collect pod is the real script (python3), so it takes longer to serve or end when the machine is loaded: the
+// collect rounds (20 ms each, whatever the interval) allow about 30 s; a test's polls replace them.
+async function runCase(storage, { world: options = {}, deleteJobs = false, polls: given = {} } = {}) {
+  const polls = { collect: [5_000, 1_500], collectEnd: [5_000, 1_500], ...given };
   const world = await runWorld(storage, options);
   const data = inputs();
   world.privateDir = privateDir();
@@ -1712,7 +1712,7 @@ async function runCase(storage, { world: options = {}, deleteJobs = false, polls
       privateDir: world.privateDir, sessionDir: session, profile: 'rehearsal', run: RUN, target: 'codegraph', mode: 'seal', head: HEAD,
       archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: Object.values(data.files), canary: data.canary,
       rehearsalFrom: '426559e2'.padEnd(40, '0'), deleteJobs, exec: world.exec, storage: storage.client(), follow: world.follow, polls,
-      forward: async () => ({ url: `http://127.0.0.1:${world.port}`, stop() {} }),
+      forward: async () => ({ url: `http://127.0.0.1:${world.port || boundPort(world.collectScratch)}`, stop() {} }),
       pause: () => { world.pauses += 1; return new Promise((resolve) => setTimeout(resolve, 20)); },
     });
     // The collect pod exits 0 once it proved its generation deleted (also after a refused readback, D2).
@@ -2140,7 +2140,7 @@ test('run reads Cloud Logging again until the pod\'s end marker is in its entrie
 // SessA's hand-off 4: a collect pod that failed before it served (COLLECT_FAILED <step>, then COLLECT_EXIT) ends the
 // collect step at once, naming only the fixed step word, not after the whole collect deadline.
 test('collect stops waiting once the collect pod stream holds COLLECT_FAILED or COLLECT_EXIT, and names only the fixed step word', () => withStorage(async (storage) => {
-  const rounds = 400;
+  const rounds = 1_500;
   const { world, record } = await runCase(storage, { world: { outputGone: true }, polls: { collect: [1, rounds] } });
   const collect = record.steps.find((s) => s.step === 'collect');
   assert.equal(collect?.status, 'failed', stepsOf(record));
@@ -2454,10 +2454,11 @@ test('end to end: the generated Job\'s pod, stage, collect and route-canary meet
     assert.equal(world.pinValues.filter((value) => pod.stdout.includes(value)).length, 0, 'the pod stdout holds a pin value');
 
     // collect-job and collect: the collect pod serves that generation; collect authenticates it, then has it deleted.
-    const port = await freePort();
-    const collectJob = lib().collectJob({ template: jobTemplate, profile: 'private', run: RUN, repositoryId: 123456789, podUid, resultLine, port, storageUrl: storage.baseUrl, scratch: plainDir('scratch') });
+    const scratch = plainDir('scratch');
+    const collectJob = lib().collectJob({ template: jobTemplate, profile: 'private', run: RUN, repositoryId: 123456789, podUid, resultLine, port: 0, storageUrl: storage.baseUrl, scratch });
     server = startScript(collectJob, storage);
     assert.equal(await server.waitFor(/^SERVING /m), true, server.stdout);
+    const port = boundPort(scratch);
     const state = clusterState({ pods: [workerPod({ uid: collectPodUid })] });
     const collected = await lib().collect({
       privateDir: dir, profile: 'private', run: RUN, repositoryId: 123456789, resultLine, collectJob: { name: jobName, uid: managerUid },
