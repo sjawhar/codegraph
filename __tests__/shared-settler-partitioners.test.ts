@@ -112,11 +112,13 @@ const SETTLERS: readonly Settler[] = [
         evaluated: 1,
       },
       {
-        title: 'a setState caller that moves to another class re-runs both classes',
+        // Switch is a new class: no stored read meets it, so only the settler's
+        // candidates (a changed class node) can select it.
+        title: 'a setState caller that moves to a new class re-runs the old class and the new one',
         edit: {
           'src/Counter.tsx': "import React from 'react';\nexport class Counter extends React.Component {\n  render() { return <div />; }\n}\n",
-          'src/Toggle.tsx': "import React from 'react';\nexport class Toggle extends React.Component {\n  flip() { this.setState({ on: true }); }\n" +
-            "  increment() { this.setState({ n: 1 }); }\n  render() { return <span />; }\n}\n",
+          'src/Switch.tsx': "import React from 'react';\nexport class Switch extends React.Component {\n" +
+            "  increment() { this.setState({ n: 1 }); }\n  render() { return <b />; }\n}\n",
         },
         evaluated: 2,
       },
