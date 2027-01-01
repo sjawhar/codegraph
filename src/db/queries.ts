@@ -504,6 +504,9 @@ export const DOMINANT_FILE_SQL = `
 
 export const SHARED_FILE_EDGE_TOTALS = 'shared_file_edge_totals';
 
+/** getNodesByFileAndName's statement, and the one searchesFileNodesByName asks SQLite to plan. */
+const NODES_BY_FILE_AND_NAME_SQL = 'SELECT * FROM nodes WHERE file_path = ? AND name = ? ORDER BY start_line, id';
+
 // A row can be hidden by its own mask and by either endpoint's mask.
 const MASKED_BASE_EDGE_IDS = `
   SELECT base_id AS id FROM main.mask_edge
@@ -1556,12 +1559,32 @@ export class QueryBuilder {
   /** The nodes of a file with one name, in {@link getNodesByFile} order, decoding only those rows. */
   getNodesByFileAndName(filePath: string, name: string): Node[] {
     if (!this.stmts.getNodesByFileAndName) {
-      this.stmts.getNodesByFileAndName = prepareNodeStatement(
-        this.db,
-        'SELECT * FROM nodes WHERE file_path = ? AND name = ? ORDER BY start_line, id'
-      );
+      this.stmts.getNodesByFileAndName = prepareNodeStatement(this.db, NODES_BY_FILE_AND_NAME_SQL);
     }
     return this.stmts.getNodesByFileAndName.all(filePath, name);
+  }
+
+  /**
+   * Whether SQLite plans {@link getNodesByFileAndName} as a search of the name's rows alone, as it
+   * does once it has statistics (ANALYZE, `PRAGMA optimize`). Without them (a first index) it
+   * searches the file's rows for each name, and over the shared views the overlay's shard, if it has
+   * none, the same way. False for those plans, for a scan of any table, and for any plan this does
+   * not recognise; a scan of the view's own rows (its co-routine) reads only what the searches found.
+   * Asked of the plan at each call, since statistics change it.
+   */
+  searchesFileNodesByName(): boolean {
+    try {
+      const details = (this.db.prepare(`EXPLAIN QUERY PLAN ${NODES_BY_FILE_AND_NAME_SQL}`).all('', '') as Array<{ detail: string }>)
+        .map((row) => row.detail);
+      const derived = new Set(details.flatMap((detail) => /^(?:CO-ROUTINE|MATERIALIZE) (\S+)$/.exec(detail)?.[1] ?? []));
+      return details.some((detail) => /^SEARCH \S+ USING (?:COVERING )?INDEX \S+ \(name=\?/.test(detail))
+        && !details.some((detail) => {
+          const scan = /^SCAN (\S+)/.exec(detail);
+          return scan ? !derived.has(scan[1]!) : /\(file_path=\?\)$/.test(detail);
+        });
+    } catch {
+      return false;
+    }
   }
 
   /**
