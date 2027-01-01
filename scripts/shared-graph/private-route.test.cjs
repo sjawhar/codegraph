@@ -85,14 +85,27 @@ function inputs() {
   return { dir, canary, canaryValue, files };
 }
 
-// Cloud Storage JSON API subset with generations. Responses are pretty printed
-// as the real service prints them.
+// Cloud Storage JSON API subset of a versioned bucket (theorem-build-io has versioning on: rehearsal defect 3).
+// `objects` holds each name's live version, `noncurrent` its older versions by generation. A DELETE that names a
+// generation removes that generation; one without it only makes the live version noncurrent. A listing shows
+// noncurrent versions only with versions=true. Responses are pretty printed as the real service prints them.
 async function fakeStorage({ token = 'fake-token' } = {}) {
   const objects = new Map();
+  const noncurrent = new Map();
   const requests = [];
   // bareNotFound: a 404 whose reason is not notFound, which proves nothing.
   const faults = { forbidden: new Set(), ignoreDelete: new Set(), bareNotFound: new Set() };
   let next = 1767225600000001n;
+  const versionsOf = (key) => [...(objects.has(key) ? [objects.get(key)] : []),
+    ...[...(noncurrent.get(key) ?? new Map())].map(([generation, data]) => ({ generation, data }))];
+  // The live version becomes noncurrent, as a versioned bucket keeps it.
+  const retire = (key) => {
+    const live = objects.get(key);
+    if (!live) return;
+    if (!noncurrent.has(key)) noncurrent.set(key, new Map());
+    noncurrent.get(key).set(live.generation, live.data);
+    objects.delete(key);
+  };
   const meta = (bucket, name, o) => ({
     kind: 'storage#object', id: `${bucket}/${name}/${o.generation}`, name, bucket,
     generation: o.generation, metageneration: '1', contentType: 'application/octet-stream',
@@ -127,8 +140,9 @@ async function fakeStorage({ token = 'fake-token' } = {}) {
     if (req.method === 'GET' && (match = /^\/storage\/v1\/b\/([^/]+)\/o$/.exec(url.pathname))) {
       const bucket = decodeURIComponent(match[1]);
       if (faults.forbidden.has('*') || faults.forbidden.has(`list:${bucket}/${query.prefix ?? ''}`)) return error(403, 'forbidden');
-      const items = [...objects].filter(([key]) => key.startsWith(`${bucket}/${query.prefix ?? ''}`))
-        .map(([key, o]) => meta(bucket, key.slice(bucket.length + 1), o));
+      const listed = [...new Set([...objects.keys(), ...noncurrent.keys()])].filter((key) => key.startsWith(`${bucket}/${query.prefix ?? ''}`)).sort();
+      const items = listed.flatMap((key) => (query.versions === 'true' ? versionsOf(key) : objects.has(key) ? [objects.get(key)] : [])
+        .map((o) => meta(bucket, key.slice(bucket.length + 1), o)));
       return json(200, { kind: 'storage#objects', items });
     }
     if ((match = /^\/storage\/v1\/b\/([^/]+)\/o\/([^/]+)$/.exec(url.pathname))) {
@@ -137,20 +151,27 @@ async function fakeStorage({ token = 'fake-token' } = {}) {
       const key = `${bucket}/${name}`;
       if (faults.forbidden.has(key) || faults.forbidden.has('*')) return error(403, 'forbidden');
       const object = objects.get(key);
+      // The version a request acts on: the named generation, else the live one.
+      const chosen = query.generation ? versionsOf(key).find((v) => v.generation === query.generation) : object;
       if (req.method === 'GET') {
         if (!query.generation) return error(400, 'fake requires a generation on every read');
-        if (!object || object.generation !== query.generation) return error(404, faults.bareNotFound.has(key) ? 'gone' : 'notFound');
+        if (!chosen) return error(404, faults.bareNotFound.has(key) ? 'gone' : 'notFound');
         if (query.alt === 'media') {
           res.writeHead(200, { 'content-type': 'application/octet-stream' });
-          return res.end(object.data);
+          return res.end(chosen.data);
         }
-        return json(200, meta(bucket, name, object));
+        return json(200, meta(bucket, name, chosen));
       }
       if (req.method === 'DELETE') {
         if (!query.ifGenerationMatch) return error(400, 'fake requires a generation precondition');
-        if (!object) return error(404, 'notFound');
-        if (object.generation !== query.ifGenerationMatch) return error(412, 'conditionNotMet');
-        if (!faults.ignoreDelete.has(key)) objects.delete(key);
+        if (!chosen) return error(404, 'notFound');
+        // The precondition is checked against the version the request acts on.
+        if (chosen.generation !== query.ifGenerationMatch) return error(412, 'conditionNotMet');
+        if (!faults.ignoreDelete.has(key)) {
+          if (!query.generation) retire(key);
+          else if (object?.generation === chosen.generation) objects.delete(key);
+          else noncurrent.get(key).delete(chosen.generation);
+        }
         res.writeHead(204);
         return res.end();
       }
@@ -160,13 +181,17 @@ async function fakeStorage({ token = 'fake-token' } = {}) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   return {
-    baseUrl, token, objects, requests, faults,
+    baseUrl, token, objects, noncurrent, requests, faults,
     client: () => lib().createStorage({ baseUrl, token: async () => token }),
+    // A new live version; the old live version becomes noncurrent.
     put(bucket, name, data) {
       const generation = String(next++);
+      retire(`${bucket}/${name}`);
       objects.set(`${bucket}/${name}`, { generation, data });
       return generation;
     },
+    // Every generation the bucket still holds under one name, live first.
+    versions: (bucket, name) => versionsOf(`${bucket}/${name}`).map((v) => v.generation),
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -625,7 +650,7 @@ test('collect-job refuses a RESULT_OBJECT line of another run, pod, bucket or me
 
 test('the collect pod serves the exact generation on loopback, deletes only that generation, and prints only SERVING and DELETED', () => withStorage(async (storage) => {
   const bytes = randomBytes(5000);
-  storage.put('theorem-build-io', outputName, randomBytes(10)); // an older generation, replaced
+  const older = storage.put('theorem-build-io', outputName, randomBytes(10)); // an older generation, now noncurrent
   const generation = storage.put('theorem-build-io', outputName, bytes);
   const pod = await collectPod(storage, resultLineOf('theorem-build-io', outputName, generation, bytes));
   try {
@@ -650,6 +675,11 @@ test('the collect pod serves the exact generation on loopback, deletes only that
     assert.deepEqual(storage.requests.map((r) => [r.method, r.query.alt ?? null, r.query.ifGenerationMatch ?? r.query.generation]),
       [['GET', null, generation], ['GET', 'media', generation], ['DELETE', null, generation], ['GET', 'json', generation]]);
     assert.deepEqual(fs.readdirSync(path.join(pod.scratchRoot, 'collect')), ['serve.py']);
+    // D10: on this versioned bucket the DELETE names the exact generation (a DELETE without it would only make
+    // the live version noncurrent, and the GET above would answer 200); the older generation is not touched.
+    assert.deepEqual(storage.requests.filter((r) => r.method === 'DELETE').map((r) => [r.query.generation, r.query.ifGenerationMatch]),
+      [[generation, generation]]);
+    assert.deepEqual(storage.versions('theorem-build-io', outputName), [older]);
   } finally {
     await pod.run.stop();
   }
@@ -982,6 +1012,34 @@ test('delete reports UNKNOWN, never absent, when storage answers 403', () => wit
   assert.deepEqual(cleanup.map((c) => c.status), ['ABSENT', 'UNKNOWN']);
   assert.equal(cleanup[1].http, 403);
   assert.equal(storage.objects.has(`${targets[1].bucket}/${targets[1].object}`), true);
+}));
+
+// D10 (review 9, rehearsal defect 3): the bucket keeps versions. A DELETE without `generation` only makes the live
+// version noncurrent, and the exact-generation GET still answers 200.
+test('delete names the exact generation on a versioned bucket, so the generation is gone and its GET proves 404 (D10)', () => withStorage(async (storage) => {
+  const targets = outputAndInput(storage);
+  const cleanup = await lib().deleteObjects({ objects: targets, storage: storage.client() });
+  assert.deepEqual(cleanup.map((c) => [c.status, c.http]), [['ABSENT', 404], ['ABSENT', 404]]);
+  for (const t of targets) assert.deepEqual(storage.versions(t.bucket, t.object), [], t.object);
+  assert.deepEqual(storage.requests.filter((r) => r.method === 'DELETE').map((r) => [r.query.generation, r.query.ifGenerationMatch]),
+    targets.map((t) => [t.generation, t.generation]));
+  // Control: this fake is a versioned bucket. A DELETE with only the precondition answers 204 and the generation stays.
+  const kept = { bucket: 'theorem-build-io', object: `in/infra/run-1/${otherUid}/inputs.p7m` };
+  kept.generation = storage.put(kept.bucket, kept.object, randomBytes(10));
+  const answer = await fetch(`${storage.baseUrl}/storage/v1/b/${kept.bucket}/o/${encodeURIComponent(kept.object)}?ifGenerationMatch=${kept.generation}`,
+    { method: 'DELETE', headers: { Authorization: `Bearer ${storage.token}` } });
+  assert.equal(answer.status, 204);
+  assert.deepEqual(await storage.client().probe(kept, kept.generation), { http: 200, status: 'PRESENT' });
+}));
+
+test('the object-name listing asks for every version, so the name of a noncurrent generation is listed (D10)', () => withStorage(async (storage) => {
+  const name = `in/infra/run-1/${podUid}/inputs.p7m`;
+  const older = storage.put('theorem-build-io', name, randomBytes(10));
+  storage.put('theorem-build-io', name, randomBytes(10));
+  storage.objects.delete(`theorem-build-io/${name}`); // the live version is gone; the older one stays noncurrent
+  assert.deepEqual(storage.versions('theorem-build-io', name), [older]);
+  assert.deepEqual(await storage.client().list('theorem-build-io', 'in/infra/run-1/'), [name]);
+  assert.deepEqual(storage.requests.map((r) => [r.method, r.query.versions]), [['GET', 'true']]);
 }));
 
 test('delete reports FAILED, never absent, for a 404 whose reason is not notFound', () => withStorage(async (storage) => {

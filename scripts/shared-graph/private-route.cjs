@@ -296,12 +296,13 @@ function createStorage({ baseUrl = STORAGE_URL, token = async () => gcloudToken(
         && Number(object.size) === size, 'upload', `storage answered for another object than ${gsUrl(target)}`);
       return { generation: object.generation, size };
     },
-    // Every object name under a prefix (all pages), for the canary check's object-names source.
+    // Every object name under a prefix (all pages, every version: D10), for the canary check's object-names
+    // source. On a versioned bucket a noncurrent version keeps its name; a listing without versions=true hides it.
     async list(bucket, prefix) {
       const names = [];
       let pageToken;
       do {
-        const query = { prefix, fields: 'items(name),nextPageToken', ...(pageToken ? { pageToken } : {}) };
+        const query = { prefix, versions: 'true', fields: 'items(name,generation),nextPageToken', ...(pageToken ? { pageToken } : {}) };
         const response = await fetch(`${base}/storage/v1/b/${encodeURIComponent(bucket)}/o?${new URLSearchParams(query)}`, { headers: await authorization() });
         if (!response.ok) throw await failure('list', response, { bucket, object: prefix });
         const page = await response.json();
@@ -310,8 +311,10 @@ function createStorage({ baseUrl = STORAGE_URL, token = async () => gcloudToken(
       } while (pageToken);
       return names;
     },
+    // D10: `generation` selects the exact generation (without it the DELETE acts on the live version, and on a
+    // versioned bucket only makes it noncurrent); ifGenerationMatch is the precondition on that generation.
     async remove(target, generation) {
-      const response = await fetch(objectUrl(target.bucket, target.object, { ifGenerationMatch: generation }), {
+      const response = await fetch(objectUrl(target.bucket, target.object, { generation, ifGenerationMatch: generation }), {
         method: 'DELETE', headers: await authorization(),
       });
       await response.body?.cancel();
@@ -934,7 +937,8 @@ class Handler(BaseHTTPRequestHandler):
         if asked != {'object': C['object'], 'generation': C['generation'], 'sha256': C['sha256']}:
             return self.answer(409, {'status': None, 'reason': 'not-the-served-object'})
         try:
-            with storage('DELETE', {'ifGenerationMatch': C['generation']}) as response:
+            # D10: generation selects that generation; ifGenerationMatch is its precondition.
+            with storage('DELETE', {'generation': C['generation'], 'ifGenerationMatch': C['generation']}) as response:
                 deleted = response.status
             with storage('GET', {'generation': C['generation'], 'alt': 'json'}) as response:
                 status = response.status
