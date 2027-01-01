@@ -22,7 +22,11 @@
  * case is green at b2's head: each reader reads the file through its own view, and
  * the later one hits a routed memo whose reads name it. The Go case is c1's expected
  * red: its readers post the changed file and the graph matches, but the memo is not
- * routed, so no later reader hits a routed memo.
+ * routed, so no later reader hits a routed memo. The green Python case's later reader
+ * also reads lib.py itself, for the method it takes (probe Job b2l8-gapsc-pyml-probe1),
+ * so a second Python case has a later reader that takes no method in the parent: it
+ * reads lib.py only through PYTHON_MEMBER_LINES, which is not routed, and is c1's
+ * expected red.
  */
 import { describe } from 'vitest';
 import { expectSecondReader, runReaderCase, type ReaderCase } from './shared-d3-reader-fixture';
@@ -131,6 +135,16 @@ const EXPECTED_RED: ExpectedRedTable = {
   'expo bindingMemo: a changed native module type reaches the second call (catch-all removed)': {
     pr: 'c1',
     reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+  // The later reader reads lib.py only through PYTHON_MEMBER_LINES, which is not routed, so the
+  // keyed sync never re-runs it (Job b2l8-gapsc-pyc-red1); c1 routes the memo.
+  'PYTHON_MEMBER_LINES: a removed instance assignment unshadows the later member value': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 1 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): edge -\["c_second\.py:second","references","lib\.py:update@8"[^\n]*$/,
+  },
+  'PYTHON_MEMBER_LINES: a removed instance assignment unshadows the later member value (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): edge -\["c_second\.py:second","references","lib\.py:update@8"[^\n]*$/,
   },
   'GO_SCOPE_INDEXES: a receiver type argument that shadows the result type reaches the later caller': {
     pr: 'c1',
@@ -405,6 +419,25 @@ const cases: Record<string, D3Case> = {
     },
     change: {
       'lib.py': 'class Box:\n    def __init__(self):\n        self.update = 1\n\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+    },
+  },
+  // PYTHON_MEMBER_LINES again, with the later reader depending on the memoized file only through
+  // the memo (gaps item PY-C). The instance assignment shadows update in the parent, so
+  // pythonMembers answers with the class and the member value takes no target: the reader
+  // never reads a method of lib.py (isPythonProperty reads the file only for a method it
+  // would take). Its other reads of lib.py name nodes, exports and the module file, which the
+  // change leaves. The change renames the assignment to xpdate at the same length, so in a
+  // fresh index Box.update in c_second.py names the method. The first reader's fill of the
+  // memo reads lib.py; the later one hits it.
+  'PYTHON_MEMBER_LINES: a removed instance assignment unshadows the later member value': {
+    memo: 'a1 PYTHON_MEMBER_LINES',
+    before: {
+      'lib.py': 'class Box:\n    def __init__(self):\n        self.update = 1\n\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+      'b_first.py': 'from lib import Box\n\n\ndef first():\n    return Box.get\n',
+      'c_second.py': 'from lib import Box\n\n\ndef second():\n    return Box.update\n',
+    },
+    change: {
+      'lib.py': 'class Box:\n    def __init__(self):\n        self.xpdate = 1\n\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
     },
   },
   // GO_SCOPE_INDEXES (goScopeIndex, rows-a1 name-matcher.ts 4002): goSignatureResultType reads
