@@ -1,0 +1,70 @@
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { UnresolvedReference } from '../types';
+import { PREREQUISITE_REFERENCES } from './replay-facts';
+import { REFERENCE_FIELDS } from './replay-references';
+
+/**
+ * Repair plan D2, seal family 3: the exact replay seed's post-extract receipts.
+ *
+ * Exact replay with a prior overlay runs post-extract on the base build's path
+ * (`ReferenceResolver.postExtractPartitions`), so the seed records the derived
+ * partitions of a full evaluation, for the framework set this replay detected,
+ * as the base build records them. The keyed route reads them for a prior overlay
+ * (`priorDerivedReads`).
+ *
+ * A framework can append references after extraction (a React route table). The
+ * base build keeps them after the raw stream (`resolution_post_extract_refs`, the
+ * framework suffix) with sealed order postings. When this replay appends the same
+ * suffix, each appended producer takes its base suffix ID, and the overlay
+ * inherits the base's suffix and its order. Any other suffix is not sealed.
+ */
+const FRAMEWORK_REFERENCES = 'resolution_post_extract_refs';
+const FRAMEWORK_ORDER = 'initial_framework_order';
+
+/** The seed's producer order: raw occurrences, then the inherited framework suffix. */
+export const INITIAL_REFERENCE_ORDER = 'temp.initial_reference_order';
+/** Each ordered producer's payload as this replay read it. */
+export const INITIAL_REFERENCE_INPUT = 'temp.initial_reference_input';
+
+/**
+ * The base's framework suffix IDs, in order, when `appended` repeats that suffix
+ * payload for payload (the normalization `insertUnresolvedRefsBatch` and the
+ * replay feed's staging use). Undefined when the suffix differs.
+ */
+export function matchBaseFrameworkSuffix(db: SqliteDatabase, appended: readonly UnresolvedReference[]): number[] | undefined {
+  const hasSuffix = db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(FRAMEWORK_REFERENCES);
+  const rows = hasSuffix
+    ? db.prepare(`SELECT id, ${REFERENCE_FIELDS}, status FROM base.${FRAMEWORK_REFERENCES} ORDER BY id`).all()
+    : [];
+  if (rows.length !== appended.length) return undefined;
+  const fields = REFERENCE_FIELDS.split(', ');
+  for (const [index, ref] of appended.entries()) {
+    const row = rows[index]!;
+    const expected = [ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column,
+      ref.candidates ? JSON.stringify(ref.candidates) : null, ref.filePath ?? '', ref.language ?? 'unknown'];
+    if (row.status !== 'pending' || fields.some((field, position) => row[field] !== expected[position])) return undefined;
+  }
+  return rows.map(row => row.id as number);
+}
+
+/** Stage the inherited suffix: the feed's fresh ordinals from `firstId`, each with its base ID. */
+export function stageBaseFrameworkSuffix(db: SqliteDatabase, ids: readonly number[], firstId: number | undefined): void {
+  db.exec(`CREATE TEMP TABLE ${FRAMEWORK_ORDER} (id INTEGER PRIMARY KEY, fact INTEGER NOT NULL UNIQUE)`);
+  if (!ids.length) return;
+  if (firstId === undefined) throw new Error('The replay feed staged no framework suffix for its appended references');
+  const put = db.prepare(`INSERT INTO temp.${FRAMEWORK_ORDER} VALUES (?, ?)`);
+  db.transaction(() => { for (const [index, id] of ids.entries()) put.run(firstId + index, id); })();
+}
+
+/** The seed reads raw occurrences and the staged suffix as one producer order. */
+export function installInitialReferenceOrder(db: SqliteDatabase): void {
+  const suffix = db.prepare(`SELECT 1 FROM temp.${FRAMEWORK_ORDER} LIMIT 1`).get() !== undefined;
+  db.exec(`CREATE TEMP VIEW initial_reference_order AS
+      SELECT id, fact, local, prerequisite FROM temp.replay_ref_order
+      ${suffix ? `UNION ALL SELECT f.id, f.fact, 0 AS local, b.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite
+        FROM temp.${FRAMEWORK_ORDER} f CROSS JOIN base.${FRAMEWORK_REFERENCES} b ON b.id = f.fact` : ''};
+    CREATE TEMP VIEW initial_reference_input AS
+      SELECT id, ${REFERENCE_FIELDS} FROM temp.replay_ref_input
+      ${suffix ? `UNION ALL SELECT r.id, ${REFERENCE_FIELDS.split(', ').map(field => `r.${field}`).join(', ')}
+        FROM temp.replay_post_extract_refs r CROSS JOIN temp.${FRAMEWORK_ORDER} f ON f.id = r.id` : ''};`);
+}

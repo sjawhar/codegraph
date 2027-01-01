@@ -32,9 +32,12 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: callback synthesis (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: JSX synthesis (React)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: a mount prefix (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  // Family 3 seals this row's framework suffix; its JSX synthesis outputs are family 1. Once the synthesis
+  // seed lands, the exact rebuild seals and the row names b3 (the keyed route refuses a base with a
+  // framework suffix, unproved-post-extract-reference-delta):
+  // { pr: 'b3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"/ }
+  '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b2-seal-pending',
+    reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-synthesis-outputs"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

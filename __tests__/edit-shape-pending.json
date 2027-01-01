@@ -174,12 +174,6 @@
     "closedBy": "b3"
   },
   {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-r9-review-controls.test.ts",
-    "testName": "B4: stays keyed on a base whose React route table adds references",
-    "closedBy": "b2"
-  },
-  {
     "reason": "unproved-synthesis-passes: cppEdges, cppTemplateEdges",
     "testFile": "__tests__/shared-r9-review-controls.test.ts",
     "testName": "B5: stays keyed on an unrelated edit in a project with a cpp file",
@@ -295,6 +289,12 @@
   },
   {
     "reason": "changed-post-extract-scope",
+    "testFile": "__tests__/shared-selection-sources.test.ts",
+    "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unsealed-exact-framework-change",
     "testFile": "__tests__/shared-selection-sources.test.ts",
     "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
     "closedBy": "b3"

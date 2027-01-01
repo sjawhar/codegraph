@@ -31,6 +31,8 @@ import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-refusals';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
+import { matchBaseFrameworkSuffix, stageBaseFrameworkSuffix } from './replay-initial-post-extract';
+import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { countSyncWork } from './sync-record';
 import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-exit';
 
@@ -254,6 +256,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     // A sealed version 2 schedule is a base with deferred producers: the seed records them too.
     const initialOrderEligible = options.discovery !== undefined &&
       baseDependencyReceipt === 'sealed' && (baseScheduleVersion === 1 || baseScheduleVersion === 2);
+    // Post-extract takes the base build's path, so the seed records its derived partitions (family 3).
+    const postExtractPartitions: DerivedPartitionUpdate[] | undefined = initialOrderEligible ? [] : undefined;
+    resolver.postExtractPartitions = postExtractPartitions;
     const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const dependencyCapture = initialOrderEligible ? new ResolutionDependencyCapture(logicalDb, () => false) : undefined;
     let outcomes: ReplayDependencyOutcomes | undefined;
@@ -289,19 +294,24 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       },
       undefined,
       phases,
-      (canStream, appended, postExtractUnchanged) => {
-        const frameworksUnchanged = initialOrderEligible &&
-          JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
-        if (initialOrderEligible && canStream && !appended.length && postExtractUnchanged && frameworksUnchanged) {
+      (canStream, appended) => {
+        // Repair plan D2, family 3: the partitions above cover any post-extract change. Appended
+        // references seal when they repeat the base's framework suffix. Another framework set stays
+        // unsealed: keyed replay takes the base's set as its predecessor's (previousFrameworks in
+        // replay-dependency-patch.ts), so it would keep extraction and hooks run under the other set.
+        const frameworksUnchanged = JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
+        const suffix = initialOrderEligible && canStream && frameworksUnchanged ? matchBaseFrameworkSuffix(db, appended) : undefined;
+        if (suffix) {
           captureInitialOrder = true;
           // Every producer needs its exact outcome and reads to seed a predecessor.
-          const feed = references.prepare(true);
+          const feed = references.prepare(true, undefined, appended);
+          stageBaseFrameworkSuffix(db, suffix, feed?.postExtractStart);
           postExtractReferencesStreamed = feed !== undefined;
           return feed;
         }
         if (initialOrderEligible) {
           unsealed = !frameworksUnchanged ? 'unsealed-exact-framework-change'
-            : appended.length ? 'unsealed-exact-appended-references' : 'unsealed-exact-post-extract-scope';
+            : canStream ? 'unsealed-exact-appended-references' : 'unsealed-exact-post-extract-scope';
         }
         // Keep the exact control physical when a hook mutates the pending set.
         const feed = references.prepare(canStream && appended.length === 0, undefined, appended);
@@ -342,6 +352,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         else initialOrder = prepared;
       }
     }
+    if (initialOrder) publishDerivedPartitions(db, postExtractPartitions ?? []);
     // The seed orders no checkout with a Ruby file until b3: the overlay records why it has no keyed receipts.
     const unordered = dependencyCapture !== undefined && hasRubyFile(db);
     sealReplay(logicalDb, work);

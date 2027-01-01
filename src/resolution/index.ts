@@ -92,6 +92,7 @@ import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outco
 import { planSharedParameterFlows } from '../shared/scoped-parameter-flow';
 import { EditShapeRefusal } from '../shared/edit-shape-exit';
 import { runScopedPostExtract } from '../shared/scoped-post-extract';
+import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { observeResolutionContext } from './dependency-reads';
 import { readPythonLookup } from './import-resolver';
@@ -711,6 +712,11 @@ export class ReferenceResolver {
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
   baseDerivedDb?: SqliteDatabase;
+  /**
+   * Exact replay's keyed seed (repair plan D2): post-extract takes the base build's path and
+   * collects each partition of the full evaluation here instead of writing it to a base.
+   */
+  postExtractPartitions?: DerivedPartitionUpdate[];
   referenceDependencies?: {
     capture: ResolutionDependencyCapture;
     producer: (ref: UnresolvedRef) => number | undefined;
@@ -834,7 +840,7 @@ export class ReferenceResolver {
     onHookFailure?: () => void): number {
     let updated = 0;
     this.clearCaches();
-    if (this.baseDerivedDb) {
+    if (this.baseDerivedDb || this.postExtractPartitions) {
       const result = runScopedPostExtract(this.frameworks, this.context, undefined, {
         applyNodes: nodes => {
           for (const node of nodes) this.queries.updateNode(node);
@@ -844,7 +850,8 @@ export class ReferenceResolver {
           updated += this.reconcileCrossFileNodes(crossFile, beforeReferenceMutation, appendReferences);
         },
       });
-      writeDerivedReads(this.baseDerivedDb, result.updates.flatMap(update => update.reads));
+      if (this.baseDerivedDb) writeDerivedReads(this.baseDerivedDb, result.updates.flatMap(update => update.reads));
+      else this.postExtractPartitions!.push(...result.updates);
       if (updated > 0) this.clearCaches();
       return updated;
     }
@@ -3538,10 +3545,12 @@ export class ReferenceResolver {
       postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined) | undefined,
   ): ReplayReferenceFeed | undefined {
     // React's table reconciliation can append pending inputs or delete a node
-    // whose references still live in the raw input stream.
-    let canStream = prepare !== undefined && !this.frameworks.some(framework =>
+    // whose references still live in the raw input stream. The keyed seed's
+    // post-extract takes the base build's path, where a failing hook throws
+    // instead of leaving the pending set unknown, so every framework streams.
+    let canStream = prepare !== undefined && (this.postExtractPartitions !== undefined || !this.frameworks.some(framework =>
       (framework.crossFileNodes && framework !== reactResolver) ||
-      (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
+      (framework.postExtract && framework !== reactResolver && framework !== expressResolver)));
     const appended: UnresolvedReference[] = [];
     if (!canStream) prepare?.(false, appended, false);
     const fallback: { failure?: { error: unknown } } = {};
