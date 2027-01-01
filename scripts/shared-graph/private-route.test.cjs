@@ -1077,7 +1077,7 @@ function cloudLogging(args, logs) {
 // the harness pod (its INPUT_CERT line, then the pod's end of the route with real
 // openssl and tar on what stage uploaded), and the real collect Job script running
 // here once the collect Job is created. route-canary.cjs and gcloud are faked.
-async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'result' } = {}) {
+async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null } = {}) {
   const port = await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
   const { manager, west } = state.clusters;
@@ -1129,7 +1129,8 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
       call.kind = args[1];
       if (args[1] === 'canary-check') world.manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--sources') + 1], 'utf8'));
       fs.writeFileSync(args[args.indexOf('--out') + 1], JSON.stringify({ status: 'PASS', reasons: [] }));
-      return ok('');
+      if (args[1] === 'canary-check' && canaryAnswer) return canaryAnswer;
+      return ok(args[1] === 'canary-check' ? 'CANARY_CHECK PASS sources=1 unknown=0 findings=0\n' : '');
     }
     if (command === 'gcloud') {
       call.kind = 'logging';
@@ -1240,6 +1241,32 @@ test('run reads Cloud Logging as JSON entries that route-canary reads with each 
   const verdict = canary.canaryCheck({ canary: data.canaryValue, sources: canary.readManifest(manifest) });
   const read = Object.fromEntries(verdict.sources.map((s) => [s.id, [s.status, s.reason]]));
   assert.deepEqual([read['harness-cloud-logging'], read['collect-cloud-logging']], [['READ', null], ['READ', null]]);
+}));
+
+// The canary check's verdict lines (route-canary.cjs usage: CANARY_CHECK, FOUND, UNKNOWN_SOURCE) go into
+// run.json and the run CLI's output, so a report names each source found or not read.
+test('run records the CANARY_CHECK, FOUND and UNKNOWN_SOURCE lines in run.json and its CLI lines', () => withStorage(async (storage) => {
+  const printed = ['CANARY_CHECK FAIL sources=21 unknown=1 findings=2', 'FOUND harness-pod-log canary raw,lower 3',
+    'FOUND receipt-collect.json sentinel#0 base64-1 1', 'UNKNOWN_SOURCE object-names-output unreadable'];
+  const { record, session } = await runCase(storage, { world: { canaryAnswer: { status: 1, stdout: `${printed.join('\n')}\n`, stderr: '' } } });
+  const expected = {
+    verdict: 'FAIL', exit: 1, sources: 21,
+    found: [{ source: 'harness-pod-log', needle: 'canary', forms: ['raw', 'lower'], count: 3 },
+      { source: 'receipt-collect.json', needle: 'sentinel#0', forms: ['base64-1'], count: 1 }],
+    unknown: [{ source: 'object-names-output', reason: 'unreadable' }],
+  };
+  assert.deepEqual(record.canaryCheck, expected);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'run.json'), 'utf8')).canaryCheck, expected);
+  assert.equal(record.status, 'FAIL');
+  const lines = lib().runLines(record);
+  assert.deepEqual(lines.filter((line) => /^(CANARY_CHECK|FOUND|UNKNOWN_SOURCE) /.test(line)), printed);
+  assert.equal(lines.at(-1), 'RUN FAIL');
+  // A verdict line that disagrees with the exit status, or no verdict line, is ERROR.
+  for (const answer of [{ status: 0, stdout: 'CANARY_CHECK FAIL sources=21 unknown=0 findings=1\n' }, { status: 0, stdout: '' }]) {
+    const other = await runCase(storage, { world: { canaryAnswer: { ...answer, stderr: '' } } });
+    assert.equal(other.record.canaryCheck.verdict, 'ERROR', answer.stdout);
+    assert.equal(other.record.status, 'FAIL');
+  }
 }));
 
 test('run creates no Job when the server dry-run does not answer kueue.x-k8s.io/multikueue', () => withStorage(async (storage) => {

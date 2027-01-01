@@ -1076,6 +1076,42 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage })
   return manifest;
 }
 
+// route-canary canary-check prints `CANARY_CHECK <verdict> sources=N unknown=N findings=N`, then
+// `FOUND <source> <needle> <forms> <count>` and `UNKNOWN_SOURCE <source> <reason>`: source ids, needle
+// labels, form names and fixed reasons only. A verdict line that disagrees with the exit status is ERROR.
+const CHECK_WORD = '[A-Za-z0-9][A-Za-z0-9._:#-]{0,127}';
+function canaryLines(answer) {
+  const byExit = { 0: 'PASS', 1: 'FAIL', 2: 'UNKNOWN' }[answer.status] ?? 'ERROR';
+  const result = { verdict: 'ERROR', exit: Number.isInteger(answer.status) ? answer.status : null, sources: null, found: [], unknown: [] };
+  const verdicts = [];
+  for (const line of logLines(answer.stdout ?? '')) {
+    let match;
+    if ((match = /^CANARY_CHECK (PASS|FAIL|UNKNOWN) sources=([0-9]{1,6}) unknown=[0-9]{1,6} findings=[0-9]{1,9}$/.exec(line))) {
+      verdicts.push(match[1]);
+      result.sources = Number(match[2]);
+    } else if ((match = new RegExp(`^FOUND (${CHECK_WORD}) (${CHECK_WORD}) ([a-z0-9,-]{1,200}) ([1-9][0-9]{0,9})$`).exec(line))) {
+      result.found.push({ source: match[1], needle: match[2], forms: match[3].split(','), count: Number(match[4]) });
+    } else if ((match = new RegExp(`^UNKNOWN_SOURCE (${CHECK_WORD}) ([a-z-]{1,40})$`).exec(line))) {
+      result.unknown.push({ source: match[1], reason: match[2] });
+    }
+  }
+  if (verdicts.length === 1 && verdicts[0] === byExit) result.verdict = byExit;
+  return result;
+}
+
+// The run CLI's lines: one per step, the canary check's own lines, then the verdict.
+function runLines(record) {
+  const lines = record.steps.map((entry) => `STEP ${entry.step} ${entry.status}`);
+  const check = record.canaryCheck;
+  if (check) {
+    lines.push(`CANARY_CHECK ${check.verdict} sources=${check.sources ?? '-'} unknown=${check.unknown.length} findings=${check.found.length}`);
+    for (const found of check.found) lines.push(`FOUND ${found.source} ${found.needle} ${found.forms.join(',')} ${found.count}`);
+    for (const unknown of check.unknown) lines.push(`UNKNOWN_SOURCE ${unknown.source} ${unknown.reason}`);
+  }
+  lines.push(`RUN ${record.status}`);
+  return lines;
+}
+
 // One end-to-end run of the route for one Job (contract, Session side run). Receipts
 // go to the session dir; plaintext and raw logs only to the private dir.
 async function run({
@@ -1217,8 +1253,8 @@ async function run({
     await step('canary-check', async () => {
       const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage });
       const answer = exec(process.execPath, [routeCanary, 'canary-check', '--canary-file', canary, '--sources', manifest, '--out', path.join(session, 'canary-verdict.json')]);
-      const verdict = { 0: 'PASS', 1: 'FAIL', 2: 'UNKNOWN' }[answer.status] ?? 'ERROR';
-      need(verdict === 'PASS', 'canary-check', `the canary check verdict is ${verdict}`);
+      record.canaryCheck = canaryLines(answer);
+      need(record.canaryCheck.verdict === 'PASS', 'canary-check', `the canary check verdict is ${record.canaryCheck.verdict}`);
     }).catch(() => {});
     if (deleteJobs) {
       await step('delete-jobs', () => {
@@ -1355,8 +1391,7 @@ const commands = {
       template: JSON.parse(fs.readFileSync(values.template, 'utf8')), files: positionals, canary: values.canary,
       rehearsalFrom: values['rehearsal-from'], deleteJobs: values['delete-jobs'] === true,
     });
-    for (const entry of record.steps) console.log(`STEP ${entry.step} ${entry.status}`);
-    console.log(`RUN ${record.status}`);
+    for (const line of runLines(record)) console.log(line);
     return record.status === 'PASS' ? 0 : 1;
   },
 };
@@ -1391,7 +1426,7 @@ module.exports = {
   ROUTE, AUTH_ENVELOPED_OID, STEPS, RouteError,
   profileRoute, checkPrivateDir, keygen, authEnveloped, encrypt, decrypt, tarEntries,
   createStorage, stage, collect, parseResultLine, deleteObjects, routeTarget, privateRepositoryId,
-  collectJob, findWorkerPod, podCert, portForward, run, main,
+  collectJob, findWorkerPod, podCert, portForward, run, runLines, canaryLines, main,
 };
 
 if (require.main === module) {
