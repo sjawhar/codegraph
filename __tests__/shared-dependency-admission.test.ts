@@ -5,6 +5,7 @@ import { expect, test } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import type { UnresolvedRef } from '../src/resolution/types';
 import { attachBase, attachImmutableBase, initializeMasks } from '../src/shared/attachment';
 import { openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { prepareBundleSettlement } from '../src/shared/replay-bundle-settlement';
@@ -127,7 +128,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
     const { feed } = settled;
     const window = feed.readWindow!(0, 5000, false);
     expect(window.rows.map(ref => ref.rowId)).toEqual([3]);
-    const ref = window.rows[0]!;
+    const ref = window.rows[0]! as UnresolvedRef;
     capture.begin(ref.rowId, ref.fromNodeId);
     capture.end(true);
     capture.flush();

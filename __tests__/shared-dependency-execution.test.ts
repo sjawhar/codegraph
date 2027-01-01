@@ -123,7 +123,7 @@ function readerFailures(db: SqliteDatabase) {
 }
 
 function graphRows(db: SqliteDatabase, tables?: readonly string[]) {
-  return Object.fromEntries(Object.entries({
+  return Object.fromEntries(Object.entries<readonly string[]>({
     files: ['modified_at', 'indexed_at'], nodes: ['rowid', 'updated_at'], edges: ['id'],
     unresolved_refs: ['id'], object_members: ['id'], synthesis_inputs: [],
   }).filter(([table]) => !tables || tables.includes(table)).map(([table, omit]) => {
@@ -744,7 +744,7 @@ async function verifyNestedPythonInitializer(tracking: 'tracked' | 'untracked') 
     expect(measured.outcome.generation).toBe(generation);
     expect(measured.runs).toHaveLength(1);
     const { result, discoveredChanges } = measured.runs[0]!;
-    expect([...discoveredChanges].sort()).toEqual(changedPaths);
+    expect([...discoveredChanges!].sort()).toEqual(changedPaths);
     expect([...result.changedPaths].sort()).toEqual(changedPaths);
     const execution = dependencyExecution(result);
     expect(execution, execution?.reason).toMatchObject({ route: 'keyed', donorBytes: 0 });
@@ -824,7 +824,7 @@ test.runIf(process.platform === 'linux')('stamps competing Python import roots i
     ]]]);
     return measured;
   }).finally(() => fingerprint.mockRestore());
-  expect(measured.outcome.generation).toBe(generation);
+  expect(measured.outcome).toMatchObject({ kind: 'ready', generation });
   expect(measured.runs).toHaveLength(1);
   const { result, discoveredChanges } = measured.runs[0]!;
   expect(discoveredChanges).toEqual(['publication.ts']);
