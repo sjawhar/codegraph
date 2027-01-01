@@ -31,8 +31,9 @@ import { sharedCheckout } from '../src/shared/config';
 import * as selection from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { classifyInheritedInputChanges } from '../src/shared/replay-dependency-selection';
 import * as hierarchyVisibility from '../src/shared/replay-hierarchy-visibility';
-import { generationDirectory, openSharedIndex } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, readManifest } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const repo = 'github.com/example/selection-sources';
@@ -181,17 +182,18 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'c1',
     reason: /named readers missing from producers: \[[^\]]*lib\/c\.dart:\d+:imports:package:app1\/a\.dart/,
   },
-  // Repair plan 1.3 R2 `:124` baseInputsMatch (B6): a changed base resolver input leaves the keyed
-  // patch before selection, and b1's strict mode throws at that edit-shape exit, so arm S never
-  // selects. Closed by b3's resolver-inputs port (D5).
-  'same readers: file addition through an import': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper/,
-  },
-  // The same exit: the parent's include search probed the missing src/util.h (R2 `:124`, B6).
+  // The C++ include row after b3 (D5): P's only posting of the changed `kind src/util.h` operation has
+  // producer 0, which the keyed patch counts as an unowned reader (replay-dependency-selection.ts,
+  // the same rule at b2 and in the saved patch). The base build posts it: the C function-pointer
+  // synthesis pass (runPassOnMain -> captureCFnPtrSynthesis -> cFnPointerDispatchEdges ->
+  // resolveInclude -> includeExists -> fileExists -> captureInputMemo) probes the includer's
+  // directory with no reference producer active, so readInputKey (resolution-dependencies.ts) keeps
+  // it unowned and flush posts producer 0. No reference reader reads src/util.h (probe Jobs
+  // b3-resolver-inputs-probe2 and -probe3). Owning a whole-graph pass's input reads is c2's work
+  // (repair plan: the C++ include search's second-reader test "is then c2's red").
   'same readers: cpp include header in an earlier search directory': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*src\/util\.h/,
+    pr: 'c2',
+    reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
   },
   // The C++ supertype row: the unselected reader's edge reaches the replaced b.h, so the stage
   // refuses (replay-dependency-publication.ts:85-90) before the fresh index can see the miss
@@ -199,26 +201,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   'kind supertype alone control: visibility plan withheld, selected through no kind, a fresh index rejects the sync': {
     pr: 'b2',
     reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
-  },
-  // The path-exists and input-operation rows: the added helper.ts answers the import's file probe and
-  // its resolver input, a base resolver input the keyed patch checks before selection (R2 `:124`
-  // baseInputsMatch, B6), so b1's strict mode throws at that exit before arm S selects. Each reason
-  // also requires the named reader's posting of the row's kind in P. Closed by b3 (D5).
-  'kind path-exists alone': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"path-exists\|/,
-  },
-  'kind path-exists alone control: selected through no kind, a fresh index rejects the sync': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"path-exists\|/,
-  },
-  'kind input-operation alone': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"input-operation\|/,
-  },
-  'kind input-operation alone control: selected through no kind, a fresh index rejects the sync': {
-    pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"input-operation\|/,
   },
 };
 
@@ -451,12 +433,22 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     writeFiles(targetRoot, spec.change);
     vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
     const written = Object.keys(spec.change);
-    // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T.
+    // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T;
+    // changedInputOperations are P's changed resolver operations that P's readers own, every
+    // posting a positive producer (T3 39837f8cf, src/shared/base-resolution-scope.ts).
+    const inheritedInputs = readManifest(checkout.repoDir, generation).resolutionInputs;
     const parentBaseArm = (db: SqliteDatabase): Arm => {
       const indexed = db.prepare(`SELECT 1 FROM base.files WHERE path = @file
         UNION ALL SELECT 1 FROM main.files WHERE path = @file LIMIT 1`);
       const changedPaths = written.filter(file => indexed.get({ file }) !== undefined);
-      const source = selection.parentBaseSelectionSource(db, { changedPaths, inputPaths: written });
+      const posted = db.prepare(`SELECT producer FROM base.resolution_dependency_posting
+        WHERE kind = 'input-operation' AND key = ?`);
+      const changedInputOperations = classifyInheritedInputChanges(targetRoot, inheritedInputs).changedOperations
+        .filter(operation => {
+          const producers = posted.all(operation).map(row => Number(row.producer));
+          return producers.length > 0 && producers.every(producer => Number.isSafeInteger(producer) && producer > 0);
+        });
+      const source = selection.parentBaseSelectionSource(db, { changedPaths, inputPaths: written, changedInputOperations });
       const selectors = new Map<number, string[]>();
       return {
         result: selection.selectChangedReaders(source.views,

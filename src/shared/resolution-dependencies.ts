@@ -16,6 +16,7 @@ export type DerivedRead = {
 
 export const DEPENDENCY_POSTINGS = 'resolution_dependency_posting';
 export const INPUT_OPERATION_POSTING_KIND = 'input-operation';
+export const INPUT_OPERATION_OWNERSHIP_KEY = 'resolution_input_operation_ownership_v1';
 export const DERIVED_LOOKUP_POSTING_KIND = 'derived-lookup';
 export const DERIVED_PARTITION_POSTING_KIND = 'derived-partition';
 export const HIERARCHY_VISIBILITY_KIND = 'hierarchy-visibility';
@@ -73,6 +74,7 @@ export function sealBaseUnownedInputOperations(
     }
     // Inserting a posting invalidates the existing seal through its trigger.
     db.exec(`INSERT OR IGNORE INTO main.${DEPENDENCY_SEAL} VALUES (1)`);
+    db.prepare('INSERT INTO main.project_metadata VALUES (?, ?, ?)').run(INPUT_OPERATION_OWNERSHIP_KEY, '1', Date.now());
   })();
 }
 

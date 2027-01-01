@@ -14,7 +14,6 @@ import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
-import { replayInput } from '../resolution/input-reader';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
@@ -26,7 +25,7 @@ import { UnprovedDependencyFeed } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
-import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
+import { matchingBaseReferencePopulation, seekChangedReferenceDependencies, type UnprovedInputOperation } from './replay-dependency-selection';
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
   writeDependencySnapshot } from './replay-dependency-stage';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -45,7 +44,7 @@ import type { ReplayReferenceWrites } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { bundleSynthesisInputs } from './replay-synthesis-inputs';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
-import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { dependencyReceipt, INPUT_OPERATION_OWNERSHIP_KEY, ResolutionDependencyCapture } from './resolution-dependencies';
 import { readSharedFlowOutputOrders } from './scoped-parameter-flow';
 import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
 import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
@@ -63,7 +62,7 @@ import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesi
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
 import { asUnreadableInput, EditShapeRefusal, noteEditShapeExit } from './edit-shape-exit';
-import { ReplayInputChecks, type InputWitness } from './witnesses';
+import { ReplayInputChecks } from './witnesses';
 
 const BATCH_SIZE = 5000;
 
@@ -71,10 +70,6 @@ export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
   constructor(reason: string, readonly verifiedExtractionPath?: string, cause?: unknown) {
     super(reason, { cause });
   }
-}
-
-function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
-  return inputs.every(witness => replayInput(root, witness));
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
@@ -121,6 +116,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   const scan = authorizedSourceScan(checkoutRoot, verificationInputs);
   if (!scan) throw new Error('Keyed replay has no source scan authorized for its verification inputs');
   const inputPaths = discovery.paths;
+  // Changed inherited resolver inputs (D5): each operation's `input-operation` key
+  // selects its readers, and its path reaches the derived passes as a changed input.
+  const changedInputOperations = options.inheritedInputChanges?.changedOperations ?? [];
+  const inheritedInputPaths = options.inheritedInputChanges?.currentOperations.flatMap(({ op }) =>
+    path.isAbsolute(op.path) ? [] : [op.path]) ?? [];
+  const derivedInputPaths = [...new Set([...inputPaths, ...inheritedInputPaths])];
   const offsets = new Map(scan.paths.map((file, order) => [file, order]));
   const directory = fs.mkdtempSync(path.join(options.workArea, '.dependency-'));
   const stageDbPath = path.join(directory, 'stage.db');
@@ -142,10 +143,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       requireIntact(baseSourcePaths, 'missing-base-source-paths');
       if (!stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize)) return undefined;
     }
-    const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
-    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) {
-      noteEditShapeExit('changed-base-predecessor-input');
-      return undefined;
+    // A base build records that its unowned input operations are posted with producer 0;
+    // an older base cannot prove which readers own a changed resolver input.
+    if (changedInputOperations.length) {
+      requireIntact(db.prepare('SELECT 1 FROM base.project_metadata WHERE key = ? AND value = ?')
+        .get(INPUT_OPERATION_OWNERSHIP_KEY, '1'), 'missing-base-input-operation-ownership');
     }
     attachPriorOverlay(db, predecessor);
     // Every publication route seals these receipts, so a predecessor without them is damaged or older.
@@ -176,12 +178,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
-    if (!inputPaths.length && !changed.length && !moved.size) {
+    if (!inputPaths.length && !changed.length && !moved.size && !changedInputOperations.length) {
       // The unchanged route: the proven predecessor is current, so the publication changes no graph row.
       work.dependencyExecution = { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
       if (fromBase) db.exec('DETACH DATABASE prior_overlay');
       return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: [], sourcePaths: scan.paths,
-        witnesses: [...inheritedInputs], referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
+        witnesses: [], referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
         referenceWrites: { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 }, replayWork: work,
         publication: { kind: 'patched', ...(fromBase ? {} : { apply: () => undefined }), validate(candidate) {
           requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
@@ -283,10 +285,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     (canStream, appended, postExtractUnchanged) => {
       requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
+      let unprovedInputOperation: UnprovedInputOperation | undefined;
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
-        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0,
+        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, changedInputOperations,
+          onUnprovedInputOperation: reason => { unprovedInputOperation ??= reason; },
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
-      requirePatch(selection, 'missing-touched-dependency-reads');
+      requirePatch(selection, unprovedInputOperation ?? 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
       const visibility = planHierarchyVisibility(db, {
         ranks, predecessor: openBundleReferenceOrder(db, BATCH_SIZE, 'prior_overlay'),
@@ -296,7 +300,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       const bundle = prepareBundleSettlement(db, stage, selection, offsets, BATCH_SIZE, writes, {
         order: ranks, initialVisibilityReaders: visibility.select(), afterBatch: visibility.afterBatch,
         async settleSynthesis(context) {
-          const inputs = bundleSynthesisInputs(db, bundle, selection, new Set([...changed, ...moved]), inputPaths);
+          const inputs = bundleSynthesisInputs(db, bundle, selection, new Set([...changed, ...moved]), derivedInputPaths);
+          // Some linked passes record the alias map lookup rather than each config read.
+          if (inheritedInputPaths.some(file => /\.jsonc?$/i.test(file))) {
+            inputs.changedLookups = [...inputs.changedLookups, { kind: 'alias-config', key: '' }];
+          }
           const result = await settleBundleSynthesis(db, queries, context, {
             ...inputs,
             onYield: createYielder(),
@@ -423,7 +431,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       postExtract = runScopedPostExtract(active, context, {
         previous: priorDerivedReads(db),
         changedPaths: [...new Set([...changed, ...moved])],
-        changedInputPaths: inputPaths,
+        changedInputPaths: derivedInputPaths,
         changedNodePaths: new Set(changed),
         changedNodeIds: new Set(db.prepare(`SELECT id FROM temp.dependency_touched_node UNION SELECT id FROM main.nodes`)
           .all().map(row => row.id)),
@@ -446,7 +454,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requirePatch(bundle, 'missing-bundle-settlement');
     const stats = work.dependencyExecution;
     requirePatch(stats, 'missing-dependency-execution');
-    capture.flush();
     work.sealEdgesVisited = bundle.arbitration.candidateRows;
     stats.producerVisits = stats.exactAttempts = bundle.exactProducers;
     work.rawReferencesVisited = bundle.exactProducers;
@@ -478,6 +485,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
       scan.paths.filter(file => file.endsWith('.py')));
+    // The metadata stamp reads resolver inputs too: flush their postings after it.
+    capture.flush();
     const owners = new Map(bundle.edgeOwners);
     const settledEdges = new Set(bundle.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();
@@ -503,7 +512,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         (fromBase || !!db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
           .get(REPLAY_EDGE_ORDER_RECEIPT)) },
     });
-    const witnesses = [...inheritedInputs, ...checks.observed()];
+    const witnesses = checks.observed();
     publication.source.witnesses = witnesses.length;
     publication.source.filePathVisits = scan.paths.length;
     phases?.finish();

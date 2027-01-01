@@ -406,9 +406,8 @@ export function observeInputText(input: InputReader, observe: (file: string, ans
   return reader;
 }
 
-export function replayInput(root: string, witness: InputWitness): boolean {
+export function readInputWitness(root: string, operation: InputOperation): InputWitness {
   const reader = createInputReader(root, undefined, { replayed: true });
-  const operation = witness.op;
   let answer: unknown;
   switch (operation.op) {
     case 'readText': answer = readerState.get(reader)!.read(operation.path, operation).bytes; break;
@@ -424,7 +423,11 @@ export function replayInput(root: string, witness: InputWitness): boolean {
         : reader.derived(operation.name, operation.path, operation);
       break;
   }
-  return answerDigest(operation, answer) === witness.digest;
+  return { op: operation, digest: answerDigest(operation, answer) };
+}
+
+export function replayInput(root: string, witness: InputWitness): boolean {
+  return readInputWitness(root, witness.op).digest === witness.digest;
 }
 
 export type ContextReads = Pick<ResolutionContext, 'readFile' | 'fileExists' | 'listDirectories' | 'readCSharpProjectFiles' | 'readVbProjectInfo'>;

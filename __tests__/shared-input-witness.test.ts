@@ -9,7 +9,6 @@ import { buildBase } from '../src/shared/build';
 import { git, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as snapshotOps from '../src/shared/snapshot';
-import { openSharedIndex } from '../src/shared/store';
 
 vi.mock('fs', async importOriginal => ({ ...await importOriginal<typeof fs>() }));
 
@@ -189,7 +188,7 @@ it('seals the bytes actually returned even when they are restored before recordi
   expect(replayInput(root, witnesses[0]!)).toBe(false);
 });
 
-it.runIf(process.platform !== 'win32')('refuses shared sync when an ignored package link changes location without changing bytes', async () => {
+it.runIf(process.platform !== 'win32')('resolves again when an ignored package link changes location without changing bytes', async () => {
   const packageName = 'react-hook-form';
   const fromFile = 'main.ts';
   const { root, fresh, freshAfter, shared, write } = sharedFixture({
@@ -237,11 +236,15 @@ it.runIf(process.platform !== 'win32')('refuses shared sync when an ignored pack
   expect(observed[0]!.digest).not.toBe(sealed!.digest);
   expect(replayInput(shared.root, observed[0]!)).toBe(true);
   expect(replayInput(shared.root, sealed!)).toBe(false);
-  await expect(syncShared(shared)).rejects.toMatchObject({ state: 'needs-rebase', detail: `input derived ${fromFile}` });
-  const refused = openSharedIndex(shared);
-  refused.connection?.close();
-  expect(refused.status.state).toBe('needs-rebase');
-  expect(refused.connection).toBeNull();
+  // D5 resolver-inputs: the changed derived operation posts its input-operation key, so the sync
+  // resolves its readers again instead of refusing, and the overlay matches the fresh index.
+  await syncShared(shared);
+  const overlay = await CodeGraph.open(shared.root, { readOnly: true });
+  try {
+    const caller = overlay.getNodesInFile(fromFile).find(node => node.name === 'entry');
+    expect(caller).toBeDefined();
+    expect(overlay.getOutgoingEdgesFrom([caller!.id], ['calls']).map(edge => overlay.getNode(edge.target)?.name)).toEqual([]);
+  } finally { overlay.close(); }
 }, 120_000);
 
 it('syncs an in-scope untracked source addition that satisfies a former missing-path read', async () => {
