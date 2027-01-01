@@ -76,11 +76,13 @@ const KEYED_ROW_BOUND = 512;
 const POSTINGS_PER_REFERENCE_GROWTH = 1.5;
 // M6 (plan 2.1, C2Lead2's decision on 2027-01-01): the CLI's peak RSS (VmHWM) for the next edit may
 // grow by at most this factor from the smallest background to the largest, on each row whose CLI
-// runs with the row's passes. Growth Job c2l2-detect2-growth1 at 469e5233 (UID
-// 236f854b-689f-41d6-8941-d144035bb4fb) read at most 1.064x outside the angular row, whose 1.22x
-// fan-out (finding F1) shows the bound can fire. Red Job 2 (UID 810de657-77ea-47c3-a77d-9a4aeba23c64)
-// once read the batch boundary at 1.18x and a later run with the same counters at 1.04x. A row
-// whose passes are disabled in this process has no comparable reading: it records why and asserts nothing.
+// runs with the row's passes. Growth Job c2l2-detect2-growth2 at b59bbca1 (UID
+// b4c46472-b475-41c0-97b9-42ab60221d3b) read 1.139x on the angular row (finding F1) and at most
+// 1.036x on every other row. Set to 1.01, the bound failed the django, javascript, java and dart
+// rows (control Job c2l2-detect2-ctl-m6, UID 45f8779b-1a1f-48e3-9d7e-46936b3e6cfb). Red Job 2
+// (UID 810de657-77ea-47c3-a77d-9a4aeba23c64) once read the batch boundary at 1.18x and a later run
+// with the same counters at 1.04x. A row whose passes are disabled in this process has no
+// comparable reading: it records why and asserts nothing.
 const RSS_GROWTH = 1.15;
 // The five QueryBuilder scans ruling 191a counts while resolution runs (plan 4.2).
 // When b1's record is present its own scan names are checked against these.
