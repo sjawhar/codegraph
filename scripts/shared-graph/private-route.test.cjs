@@ -1333,6 +1333,15 @@ test('run writes no canary bytes in any form to the session dir, while the priva
   assert.equal(new Set(scan(planted).map((hit) => hit.split(':')[0])).size, forms.length);
 }));
 
+test('run keeps the Jobs after a FAIL verdict even when asked to delete them (D4)', () => withStorage(async (storage) => {
+  const { world, record } = await runCase(storage, { world: { harnessPrints: 'failed' }, deleteJobs: true });
+  assert.equal(record.status, 'FAIL');
+  assert.equal(world.calls.some((c) => c.kind === 'delete-job'), false);
+  assert.equal(record.steps.some((s) => s.step === 'delete-jobs'), false);
+  assert.equal(record.jobsKept, true);
+  assert.deepEqual(lib().runLines(record).slice(-2), ['JOBS KEPT', 'RUN FAIL']);
+}));
+
 test('run deletes each Job only with its UID as a precondition, and only when asked', () => withStorage(async (storage) => {
   const kept = await runCase(storage);
   assert.equal(kept.world.calls.some((c) => c.kind === 'delete-job'), false);

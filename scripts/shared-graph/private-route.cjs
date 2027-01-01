@@ -1130,6 +1130,8 @@ function runLines(record) {
     for (const found of check.found) lines.push(`FOUND ${found.source} ${found.needle} ${found.forms.join(',')} ${found.count}`);
     for (const unknown of check.unknown) lines.push(`UNKNOWN_SOURCE ${unknown.source} ${unknown.reason}`);
   }
+  // D4: after a FAIL verdict the Jobs stay for inspection until their TTL removes them.
+  if (record.jobsKept) lines.push('JOBS KEPT');
   lines.push(`RUN ${record.status}`);
   return lines;
 }
@@ -1284,7 +1286,10 @@ async function run({
       record.canaryCheck = canaryLines(answer);
       need(record.canaryCheck.verdict === 'PASS', 'canary-check', `the canary check verdict is ${record.canaryCheck.verdict}`);
     }).catch(() => {});
-    if (deleteJobs) {
+    // D4: --delete-jobs deletes the Jobs only after a PASS verdict; after a FAIL their TTL removes them.
+    const passed = steps.every((entry) => entry.status === 'ok') && steps.some((entry) => entry.step === 'canary-check');
+    if (deleteJobs && !passed) record.jobsKept = true;
+    if (deleteJobs && passed) {
       await step('delete-jobs', () => {
         for (const job of Object.values(jobs)) {
           const options = { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Foreground', preconditions: { uid: job.uid } };
