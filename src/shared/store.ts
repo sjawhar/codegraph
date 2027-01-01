@@ -6,7 +6,8 @@ import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { DIRECTORY_TOKEN_NAME, readDirectoryToken } from '../db/fts-scorer';
 import { getCodeGraphDir } from '../directory';
 import type { SharedCheckout } from './config';
-import { atomicWrite, fileIdentity, fsyncPath, holdLock, openOwnedDirectory, ownedEntry, missing, type HeldFileLock } from './files';
+import { atomicWrite, exclusivelyLocked, fileIdentity, fsyncPath, holdLock, openOwnedDirectory, ownedEntry, missing, tryLock,
+  type HeldFileLock } from './files';
 import { readOverlayPublicationRevision, SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY,
   SHARED_OVERLAY_PUBLICATION_REVISION, SHARED_OVERLAY_WAL_VERIFICATION } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
@@ -213,8 +214,33 @@ export interface LockedOverlay {
   lockCheckoutIdentity: () => HeldFileLock;
   createDirectoryIdentity: () => DirectoryObservation;
   verifyDirectory: () => void;
+  /** Whether this holds shared-init.lock exclusively now. A writer holds it shared while it builds. */
+  readersExcluded: () => boolean;
+  /**
+   * A writer's: holds shared-init.lock shared, so that readers read the published
+   * overlay while it builds (ruling 219). With `vouch`, it first takes the
+   * live-marker lock, which tells readers that the pending marker on disk is this
+   * writer's own and that it has published nothing since readers could read.
+   * Without an argument it shares again as it last did, and does nothing if it
+   * never shared.
+   */
+  shareWithReaders: (vouch?: boolean) => void;
+  /** A writer's: holds shared-init.lock exclusively again, waiting for open readers, then stops vouching. */
+  excludeReaders: () => void;
+  /** A reader's: whether a live writer vouches for the pending marker now. */
+  writerVouches: () => boolean;
   release: () => void;
 }
+
+/**
+ * Writers (`init`, `sync` and `uninit`) serialize on this lock for their whole
+ * run. A writer takes it before shared-init.lock and never waits for it while it
+ * holds shared-init.lock, because the writer that holds it may need
+ * shared-init.lock exclusively to publish.
+ */
+const WRITER_LOCK = 'shared-writer.lock';
+/** Held exclusively by a writer while readers may read past its own pending marker. */
+const LIVE_MARKER_LOCK = 'shared-live-marker.lock';
 
 interface HeldCheckout {
   fd: number;
@@ -227,7 +253,7 @@ interface HeldSiblingCheckout extends HeldCheckout {
 
 export function lockOverlay(
   location: OverlayLocation, mode: OverlayLockMode,
-  { create, siblingOf }: { create?: HeldCheckout; siblingOf?: HeldSiblingCheckout } = {},
+  { create, siblingOf, writer = false }: { create?: HeldCheckout; siblingOf?: HeldSiblingCheckout; writer?: boolean } = {},
 ): LockedOverlay | undefined {
   const { root, entry, directory, insideCheckout } = location;
   let fd: number;
@@ -238,11 +264,18 @@ export function lockOverlay(
     throw error;
   }
   let unlock: (() => void) | undefined;
+  let exclusive = mode === 'wait-exclusive' || mode === 'try-exclusive';
+  let writerUnlock: (() => void) | undefined;
+  let vouchUnlock: (() => void) | undefined;
   let rootFd = -1;
   const release = () => {
     if (fd < 0) return;
-    try { unlock?.(); } finally {
-      try { if (rootFd >= 0) fs.closeSync(rootFd); } finally { fs.closeSync(fd); fd = -1; }
+    try { vouchUnlock?.(); } finally {
+      try { unlock?.(); } finally {
+        try { writerUnlock?.(); } finally {
+          try { if (rootFd >= 0) fs.closeSync(rootFd); } finally { fs.closeSync(fd); fd = -1; }
+        }
+      }
     }
   };
   try {
@@ -311,9 +344,66 @@ export function lockOverlay(
         return undefined;
       }
     }
+    if (writer) {
+      if (!exclusive) throw new Error('A shared index writer needs the exclusive overlay lock');
+      const writerLock = path.join(anchor, WRITER_LOCK);
+      writerUnlock = tryLock(writerLock, 'try-exclusive', { verifyEntry: true });
+      if (!writerUnlock) {
+        if (mode === 'try-exclusive') throw new Error(`Could not lock ${writerLock}: another command holds the lock`);
+        // Another writer holds it, and may hold shared-init.lock shared while it
+        // builds: release shared-init.lock before waiting, then take it again.
+        const waiting = unlock!;
+        unlock = undefined;
+        waiting();
+        writerUnlock = holdLock(writerLock, 'wait-exclusive', { verifyEntry: true });
+        unlock = holdLock(lock, mode, { existing: true, verifyEntry: true });
+      }
+    }
     verifyDirectory();
+    const liveMarkerLock = path.join(anchor, LIVE_MARKER_LOCK);
+    let vouching: boolean | undefined;
+    const requireWriter = () => {
+      if (!writer) throw new Error('Only a shared index writer lets readers in while it builds');
+    };
     return {
       filename, location, mode, verifyDirectory, release,
+      readersExcluded: () => exclusive && unlock !== undefined,
+      shareWithReaders: (vouch = vouching) => {
+        requireWriter();
+        if (vouch === undefined || !exclusive) return;
+        verifyDirectory();
+        vouching = vouch;
+        if (vouch) {
+          // Only writers take this lock, and they serialize on the writer lock.
+          vouchUnlock = tryLock(liveMarkerLock, 'try-exclusive', { verifyEntry: true });
+          if (!vouchUnlock) throw new Error(`Could not lock ${liveMarkerLock}: another command holds the lock`);
+        }
+        const held = unlock;
+        unlock = undefined;
+        exclusive = false;
+        held?.();
+        unlock = holdLock(lock, 'shared', { existing: true, verifyEntry: true });
+      },
+      excludeReaders: () => {
+        requireWriter();
+        if (exclusive && unlock) return;
+        const held = unlock;
+        unlock = undefined;
+        held?.();
+        unlock = holdLock(lock, 'wait-exclusive', { existing: true, verifyEntry: true });
+        exclusive = true;
+        // No reader is open now, so none can have read past the marker on this writer's word.
+        const vouched = vouchUnlock;
+        vouchUnlock = undefined;
+        vouched?.();
+        verifyDirectory();
+      },
+      writerVouches: () => {
+        try { return exclusivelyLocked(liveMarkerLock); } catch (error) {
+          if (missing(error)) return false;
+          throw error;
+        }
+      },
       checkoutIdentity: () => directoryIdentity(rootFd, root),
       directoryIdentity: () => directoryIdentity(fd, directory),
       verifyUnboundToken: () => { readDirectoryToken(fd); },
@@ -437,7 +527,7 @@ function checkBindingAliases(
 }
 
 export function updateOverlayBinding(checkout: SharedCheckout, overlay: LockedOverlay, owner: string, databaseOwner = owner): void {
-  if (overlay.mode !== 'wait-exclusive' && overlay.mode !== 'try-exclusive') {
+  if (!overlay.readersExcluded()) {
     throw new Error('Updating the overlay owner requires the exclusive overlay lock');
   }
   withOverlayRegistrationLock(checkout, overlay.verifyDirectory, () => {
@@ -1343,10 +1433,15 @@ export function openLockedSharedIndex(
     };
     const refreshMarks = purpose !== 'observe';
     try { checkBaseForRelease(checkout, generation, supplier, refreshMarks); } finally { validate(); }
-    const found = readRefusalMarker(filename);
+    const onDisk = readRefusalMarker(filename);
     validate();
-    const verifyingExclusively = purpose === 'verify' &&
-      (overlay.mode === 'wait-exclusive' || overlay.mode === 'try-exclusive');
+    // A live writer that vouches has written this pending marker itself and has
+    // published nothing since readers could read. A reader then reads the
+    // published graph, as it did before that writer started (ruling 219). A
+    // killed writer vouches for nothing, so its marker refuses.
+    const found = onDisk?.pending && onDisk.revision === undefined && onDisk.generation === generation &&
+      purpose !== 'verify' && overlay.writerVouches() ? null : onDisk;
+    const verifyingExclusively = purpose === 'verify' && overlay.readersExcluded();
     const refusesGeneration = (marker: NonNullable<typeof found>) => marker.generation !== generation &&
       !(verifyingExclusively && withOverlayRegistrationLock(checkout, validate, () => hasInterruptedOverlayPublication(
         checkout, verifiedOwner, generation, marker.generation, engineHash, overlay.location.directory)));

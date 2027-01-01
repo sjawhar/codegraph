@@ -40,7 +40,7 @@ export async function initShared(checkout: SharedCheckout, options: {
   const local = location.directory;
   const repo = checkout.repository.repo;
   let selected = options.base;
-  let locked = lockOverlay(location, 'wait-exclusive');
+  let locked = lockOverlay(location, 'wait-exclusive', { writer: true });
   let initialBaseLease: HeldFileLock | undefined;
   let prepared: PreparedOverlay | undefined;
   let releasePrevious: (() => void) | undefined;
@@ -61,7 +61,7 @@ export async function initShared(checkout: SharedCheckout, options: {
         fs.mkdirSync(directory, { mode: 0o700 });
         indexIdentity = fileIdentity(fs.lstatSync(directory, { bigint: true }));
       }
-      locked = lockOverlay(location, 'try-exclusive', { create: { fd: admission.fd, indexIdentity } });
+      locked = lockOverlay(location, 'try-exclusive', { create: { fd: admission.fd, indexIdentity }, writer: true });
       if (!locked) throw new SharedIndexError('incompatible', `Could not lock the overlay directory at ${local}`);
     }
     const overlay = locked.filename;
@@ -200,6 +200,7 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
     makeGitignoreLocalOnly(checkout.root, local);
     const ownerRecord = owner.record;
     if (ownerRecord !== undefined && previousOwnerRecord === undefined && !existsOverlay(overlay)) {
+      locked.excludeReaders();
       withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
         if (readOverlayOwnerRecord(overlay) !== undefined || existsOverlay(overlay) ||
             readOverlayBinding(checkout, locked, ownerRecord)?.id !== owner.id) refuseOverlayOwnership(locked);
@@ -225,8 +226,11 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
       prior?.close();
       // Returns the reason when final verification does not prove a sparse candidate.
       // Nothing is published then, and the caller stages the inputs again.
-      const publishStage = (candidate: PreparedStage): string | undefined =>
-        withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
+      const publishStage = (candidate: PreparedStage): string | undefined => {
+        // Readers take the registration lock while they hold shared-init.lock, so
+        // a writer keeps them out before it takes the registration lock.
+        locked.excludeReaders();
+        return withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
           if (readOverlayBinding(checkout, locked, owner.record)?.id !== owner.id) refuseOverlayOwnership(locked);
           owner.verify?.();
           try {
@@ -253,9 +257,12 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
           reportVerificationWindow('publication', 'private-swap', 'end', 'rename');
           return undefined;
         });
+      };
       const failedPatch = preparedDb && publishStage(preparedDb);
       if (preparedDb?.replayExactly && failedPatch !== undefined) {
         discardStage(staged, preparedDb);
+        // Final verification failed before anything was published.
+        locked.shareWithReaders();
         // A re-entry after an unproved patch verifies again before it publishes.
         reportVerificationWindow('initial-verification', null, 'start');
         const exact = await preparedDb.replayExactly(failedPatch);
@@ -273,6 +280,7 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
         console.warn(`Could not remove overlay staging directory ${staged}: ${String(error)}`);
       }
     }
+    locked.excludeReaders();
     cleanReadyOverlay(checkout, locked, owner.id);
     cleanPublicationReservations(checkout, locked, owner.id, generation, explicit, previousGeneration);
   } finally {
@@ -928,6 +936,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
       try {
         if (live && donor && receipt.discovery && inherited && fallback === undefined) {
           reportVerificationWindow('initial-verification', null, 'end');
+          locked.excludeReaders();
           publishWalOverlay(checkout, locked, base, prepared, owner.id, live, receipt, {
             paths: result.sourcePaths, witnesses: mergeReplayWitnesses(inherited, result.witnesses), publication: patch,
           }, patch.apply.bind(patch));
@@ -937,6 +946,8 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
       } catch (error) {
         if (!(error instanceof UnprovedOverlayPatch)) throw error;
         rejection = error.message;
+        // The rollback published nothing, so readers read the published overlay again.
+        locked.shareWithReaders();
         // The exact replay verifies the inputs again before the private-swap route.
         reportVerificationWindow('initial-verification', null, 'start');
       } finally {
@@ -1032,7 +1043,7 @@ function verifyStagedInputs(root: string, prepared: PreparedOverlay, base: strin
 }
 
 export async function syncShared(checkout: SharedCheckout): Promise<string> {
-  const locked = lockOverlay(overlayLocation(checkout), 'wait-exclusive');
+  const locked = lockOverlay(overlayLocation(checkout), 'wait-exclusive', { writer: true });
   if (!locked) {
     const { status, connection } = openSharedIndex(checkout);
     connection?.close();
@@ -1068,6 +1079,10 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       } catch (error) {
         throw failedPendingMarker(overlay, previousMarker, error);
       }
+      // Until it publishes, this sync changes nothing that a reader reads, so
+      // readers read the published overlay while it builds (ruling 219). It
+      // vouches for its own pending marker only if readers could read before it.
+      locked.shareWithReaders(status.refusal === undefined);
       const prepared = prepareOverlay(checkout, generation, baseDatabase(checkout, generation));
       const db = connection.getDb();
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
@@ -1086,6 +1101,7 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       connection.close();
       reportVerificationWindow('initial-verification', null, 'end');
       checkBaseForRelease(checkout, generation);
+      locked.excludeReaders();
       withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
         if (readOverlayOwner(checkout, locked) !== owner) refuseOverlayOwnership(locked);
         const previous = readOverlayRegistration(checkout, owner);
@@ -1120,6 +1136,8 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       if (connection.isOpen()) connection.close();
     }
   } catch (error) {
+    // A refusal is stored with readers kept out, as a publication is.
+    excludeReadersAfter(locked, error);
     if (error instanceof SharedIndexError && error.state === 'needs-rebase') {
       // The pending marker replaced the previous refusal, even when the reason repeats.
       persistRefusal(checkout, locked, owner, generation, error.detail);
@@ -1129,6 +1147,20 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
   cleanReadyOverlay(checkout, locked, owner, status.publicationRevision ?? 0);
   cleanPublicationReservations(checkout, locked, owner, generation, explicit);
   return generation;
+}
+
+/**
+ * Takes shared-init.lock exclusively again after a failure, before the failure
+ * is stored. If this process's own open read keeps it from that, the failure
+ * stands with the pending marker in place, so readers refuse as after a kill.
+ */
+function excludeReadersAfter(locked: LockedOverlay, failure: unknown): void {
+  try {
+    locked.excludeReaders();
+  } catch (error) {
+    console.warn(`Could not lock the overlay to record the failure: ${String(error)}`);
+    throw failure;
+  }
 }
 
 function persistRefusal(checkout: SharedCheckout, locked: LockedOverlay, owner: string, generation: string, reason: string): void {
@@ -1234,7 +1266,8 @@ function writeRefusal(locked: LockedOverlay, owner: string, detail: string | nul
 }
 
 export function uninitShared(checkout: SharedCheckout): void {
-  const locked = lockOverlay(overlayLocation(checkout), 'wait-exclusive');
+  // Uninit builds nothing, so it keeps readers out from its start to the unlink.
+  const locked = lockOverlay(overlayLocation(checkout), 'wait-exclusive', { writer: true });
   if (!locked) return;
   const overlay = locked.filename;
   try {

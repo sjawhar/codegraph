@@ -386,3 +386,167 @@ describe.runIf(process.platform === 'linux')('a shared index read open in the sa
     }
   }, SYNC_TEST_MS);
 });
+
+// Ruling 219: a reader that starts while a sync builds reads the last published
+// graph at once. It waits at most for the publication step, never for the build.
+const READ_BOUND_MS = 1_000;
+// A reader that waits for the sync is killed here, long after it missed READ_BOUND_MS.
+const READER_LIMIT_MS = 10_000;
+// How long the paused sync waits for the test before it goes on by itself.
+const PAUSE_LIMIT_MS = 60_000;
+
+// The sync pauses where its initial verification starts: after it wrote its
+// pending marker and before it reads the checkout's inputs or builds anything.
+// The product calls the hook synchronously, so the pause blocks the sync.
+const pausedSync = `
+const dist = process.argv[1];
+const root = process.argv[2];
+const resume = process.argv[3];
+const limit = Number(process.argv[4]);
+const fs = require('node:fs');
+const out = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+const gate = new Int32Array(new SharedArrayBuffer(4));
+let paused = false;
+globalThis[Symbol.for('codegraph.harness.verification-window')] = (receipt) => {
+  if (paused || receipt.window !== 'initial-verification' || receipt.edge !== 'start') return;
+  paused = true;
+  out({ name: 'paused', pid: process.pid, at: Date.now() });
+  const deadline = Date.now() + limit;
+  while (!fs.existsSync(resume) && Date.now() < deadline) Atomics.wait(gate, 0, 0, 25);
+  out({ name: 'resumed', byTest: fs.existsSync(resume), at: Date.now() });
+};
+const { sharedCheckout } = require(dist + '/shared/config.js');
+const { syncShared } = require(dist + '/shared/init.js');
+(async () => {
+  try { out({ name: 'sync', outcome: 'completed', generation: await syncShared(sharedCheckout(root)), at: Date.now() }); }
+  catch (error) { out({ name: 'sync', outcome: 'refused', message: String(error && error.message), at: Date.now() }); }
+})().catch((error) => { process.stderr.write(String(error && error.stack)); process.exit(2); });
+`;
+
+// A product reader in its own process: the time from the open to the answer.
+const timedReader = `
+const dist = process.argv[1];
+const root = process.argv[2];
+const CodeGraph = require(dist + '/index.js').default;
+const { sharedCheckout } = require(dist + '/shared/config.js');
+const out = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+const checkout = sharedCheckout(root);
+const started = Date.now();
+const { graph, status } = CodeGraph.openShared(checkout);
+if (!graph) {
+  out({ name: 'read', outcome: 'refused', state: status.state, refusal: status.refusal, ms: Date.now() - started });
+} else {
+  const nodes = graph.getNodesInFile('main.ts').map(node => [node.kind, node.name, node.qualifiedName, node.startLine, node.endLine])
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const ms = Date.now() - started;
+  graph.close();
+  out({ name: 'read', outcome: 'answered', nodes, ms });
+}
+`;
+
+/** The nodes of main.ts in a fresh standalone index of a copy of the checkout's tree now. */
+async function freshNodes(root: string): Promise<unknown[]> {
+  const copy = path.join(temporaryDirectory('codegraph-fresh-tree-'), 'tree');
+  fs.cpSync(root, copy, { recursive: true, filter: source => !['.git', '.codegraph'].includes(path.basename(source)) });
+  const fresh = await CodeGraph.init(copy);
+  try {
+    expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
+    return fresh.getNodesInFile('main.ts').map(node => [node.kind, node.name, node.qualifiedName, node.startLine, node.endLine])
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  } finally { fresh.close(); }
+}
+
+describe.runIf(process.platform === 'linux')('a shared index read that starts while a sync builds', () => {
+  test(`answers within ${READ_BOUND_MS} ms with the graph of the last completed sync, and with the new graph after the sync`, async () => {
+    const { checkout, generation, root } = await sharedFixture();
+    const before = await freshNodes(root);
+    fs.appendFileSync(path.join(root, 'main.ts'), 'export function added() { return 2; }\n');
+    const after = await freshNodes(root);
+    // Precondition: the edit changes the graph, so the two answers differ.
+    expect(after).not.toEqual(before);
+    vi.stubEnv('CODEGRAPH_HARNESS_FAULT', '{}');
+    const resume = path.join(temporaryDirectory('codegraph-sync-resume-'), 'resume');
+    const writerLines: Array<Record<string, unknown>> = [];
+    const paused = Promise.withResolvers<void>();
+    let writerEnded = false;
+    const writer = probe(pausedSync, [DIST, root, resume, String(PAUSE_LIMIT_MS)], line => {
+      writerLines.push(...lines(line));
+      if (lines(line)[0]?.name === 'paused') paused.resolve();
+    }, SYNC_PROBE_LIMIT_MS);
+    writer.then(() => { writerEnded = true; }, () => { writerEnded = true; });
+    try {
+      await Promise.race([paused.promise, writer.then(r => { throw new Error(`The sync ended before it paused: ${r.stdout}${r.stderr}`); })]);
+      // Precondition: the sync is paused in its build, after it wrote its pending marker.
+      expect(writerEnded).toBe(false);
+      expect(JSON.parse(fs.readFileSync(`${overlayPath(checkout)}.refusal`, 'utf8'))).toMatchObject({ generation, pending: true });
+      const during = await probe(timedReader, [DIST, root], undefined, READER_LIMIT_MS);
+      const read = lines(during.stdout).find(line => line.name === 'read');
+      expect(read?.ms ?? Number.POSITIVE_INFINITY, during.timedOut
+        ? `the reader was still waiting after ${during.waitedMs} ms` : `${during.stdout}${during.stderr}`).toBeLessThan(READ_BOUND_MS);
+      expect(read).toMatchObject({ outcome: 'answered', nodes: before });
+      // The sync was still paused in its build while the reader answered.
+      expect(writerLines.map(line => line.name)).toEqual(['paused']);
+    } finally {
+      fs.writeFileSync(resume, '');
+    }
+    const result = await writer;
+    expect(result.timedOut, `the sync did not end: ${result.stdout}`).toBe(false);
+    expect(result.code, result.stderr).toBe(0);
+    expect(lines(result.stdout).map(line => [line.name, line.outcome ?? line.byTest])).toEqual([
+      ['paused', undefined], ['resumed', true], ['sync', 'completed'],
+    ]);
+    expect(lines(result.stdout).at(-1)!.generation).toBe(generation);
+    // A reader that starts after the publication reads the new graph.
+    const published = await probe(timedReader, [DIST, root], undefined, READER_LIMIT_MS);
+    expect(published.code, published.stderr).toBe(0);
+    expect(lines(published.stdout).find(line => line.name === 'read')).toMatchObject({ outcome: 'answered', nodes: after });
+  }, SYNC_TEST_MS);
+
+  // Only a writer that started while readers could read lets them past its own
+  // pending marker. After a killed sync, readers refuse, and they keep refusing
+  // while the next sync builds.
+  test('keeps refusing, without waiting, while a sync builds after a killed sync left its marker', async () => {
+    const { checkout, generation, root } = await sharedFixture();
+    fs.appendFileSync(path.join(root, 'main.ts'), 'export function added() { return 2; }\n');
+    const after = await freshNodes(root);
+    vi.stubEnv('CODEGRAPH_HARNESS_FAULT', '{}');
+    const resume = path.join(temporaryDirectory('codegraph-sync-resume-'), 'resume');
+    const startPaused = async () => {
+      const seen: Array<Record<string, unknown>> = [];
+      const paused = Promise.withResolvers<number>();
+      const writer = probe(pausedSync, [DIST, root, resume, String(PAUSE_LIMIT_MS)], line => {
+        seen.push(...lines(line));
+        const [first] = lines(line);
+        if (first?.name === 'paused') paused.resolve(first.pid as number);
+      }, SYNC_PROBE_LIMIT_MS);
+      const pid = await Promise.race([paused.promise,
+        writer.then(r => { throw new Error(`The sync ended before it paused: ${r.stdout}${r.stderr}`); })]);
+      return { writer, pid, seen };
+    };
+    // A reader that waited for the build would be killed at READER_LIMIT_MS, long
+    // before the test resumes the sync; the 1 s bound is the first test's.
+    const readNow = async () => {
+      const reader = await probe(timedReader, [DIST, root], undefined, READER_LIMIT_MS);
+      expect(reader.timedOut, `the reader was still waiting after ${reader.waitedMs} ms`).toBe(false);
+      expect(reader.code, reader.stderr).toBe(0);
+      return lines(reader.stdout).find(line => line.name === 'read');
+    };
+    const killed = await startPaused();
+    process.kill(-killed.pid, 'SIGKILL');
+    expect((await killed.writer).code).toBeNull();
+    // Precondition: the killed sync left its pending marker, and readers refuse.
+    expect(JSON.parse(fs.readFileSync(`${overlayPath(checkout)}.refusal`, 'utf8'))).toMatchObject({ generation, pending: true });
+    expect(await readNow()).toMatchObject({ outcome: 'refused', state: 'needs-rebase' });
+    const next = await startPaused();
+    try {
+      expect(await readNow()).toMatchObject({ outcome: 'refused', state: 'needs-rebase' });
+      expect(next.seen.map(line => line.name)).toEqual(['paused']);
+    } finally {
+      fs.writeFileSync(resume, '');
+    }
+    const result = await next.writer;
+    expect(result.code, result.stderr).toBe(0);
+    expect(lines(result.stdout).at(-1)).toMatchObject({ name: 'sync', outcome: 'completed', generation });
+    expect(await readNow()).toMatchObject({ outcome: 'answered', nodes: after });
+  }, SYNC_TEST_MS);
+});

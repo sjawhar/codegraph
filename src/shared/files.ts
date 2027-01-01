@@ -78,11 +78,28 @@ function trackLock(identity: string, mode: LockMode): () => void {
   };
 }
 
-export function holdLock(
-  filename: string,
-  mode: LockMode,
-  options: { legacy?: boolean; directory?: boolean; existing?: boolean; verifyEntry?: boolean } = {},
-): HeldFileLock {
+type LockOptions = { legacy?: boolean; directory?: boolean; existing?: boolean; verifyEntry?: boolean };
+
+export function holdLock(filename: string, mode: LockMode, options: LockOptions = {}): HeldFileLock {
+  return lockFile(filename, mode, options, false)!;
+}
+
+/**
+ * A nonblocking lock that another open file description may hold: undefined
+ * when one holds a conflicting lock. Any other failure throws.
+ */
+export function tryLock(filename: string, mode: 'try-shared' | 'try-exclusive', options: LockOptions = {}): HeldFileLock | undefined {
+  return lockFile(filename, mode, options, true);
+}
+
+/** Whether an open file description, this process's included, holds an exclusive lock on the existing file now. */
+export function exclusivelyLocked(filename: string): boolean {
+  const probe = tryLock(filename, 'try-shared', { existing: true });
+  probe?.();
+  return probe === undefined;
+}
+
+function lockFile(filename: string, mode: LockMode, options: LockOptions, busy: boolean): HeldFileLock | undefined {
   const readOnly = mode === 'shared' || mode === 'try-shared' || options.directory;
   const access = readOnly ? fs.constants.O_RDONLY : fs.constants.O_RDWR | (options.existing ? 0 : fs.constants.O_CREAT);
   // A FIFO at a lock path must not block before fstat can reject it.
@@ -110,6 +127,11 @@ export function holdLock(
     if (lock.error) {
       const indexes = options.legacy ? 'Legacy CodeGraph indexes on Linux' : 'Shared indexes';
       throw new Error(`${indexes} require the flock command`, { cause: lock.error });
+    }
+    // flock(1) exits 1 with no message when -n finds a conflicting lock.
+    if (busy && lock.status === 1 && !lock.stderr?.length) {
+      fs.closeSync(fd);
+      return undefined;
     }
     if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
     const revalidate = (): void => {
