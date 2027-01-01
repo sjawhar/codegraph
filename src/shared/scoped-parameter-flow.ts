@@ -12,12 +12,13 @@ import {
 import { countRubyFlowWrites, createRubyFlowSources } from '../resolution/ruby-parameter-flow';
 import type { ResolutionContext, ResolvedRef } from '../resolution/types';
 import type { Edge, Node, UnresolvedReference } from '../types';
-import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
+import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { RUBY_FLOW_BOUNDARY as boundary, RUBY_FLOW_OUTPUT_PASS as outputPass,
   type SharedFlowOutput, type SharedFlowOutputOrder } from './replay-flow-output-order';
-import { requirePatch } from './replay-patch-storage';
+import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
 import { IncompatibleOrDamaged, parseIntact, requireIntact } from './replay-refusals';
+import { REFERENCE_FIELDS } from './replay-references';
 import type { DerivedRead } from './resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup } from './resolution-producers';
 
@@ -222,6 +223,51 @@ function retainedOrdinaryCalls(db: SqliteDatabase): (site: FlowInputReceipt) => 
     requirePatch(matches.length === 1, 'missing-or-ambiguous-ruby-base-ordinary-winner');
     return matches[0]!;
   };
+}
+
+/** Project the ordinary inputs that the prior flow removed, for the pre-flow checkpoint only. */
+export function projectOrdinaryRubyFlowCheckpoint(db: SqliteDatabase, owners: Map<number, ReplayEdgeOwner>): void {
+  const callers = db.prepare(`SELECT n.id FROM checkpoint.nodes n
+    WHERE n.language = 'ruby' AND n.kind = 'method'
+      AND NOT EXISTS (SELECT 1 FROM temp.dependency_touched_file f WHERE f.path = n.file_path)`);
+  const prior = priorDerivedReads(db);
+  const ordinaryEdge = retainedOrdinaryCalls(db);
+  const liveEdge = db.prepare(`SELECT 1 FROM temp.edges WHERE source = ? AND target = ? AND kind = 'calls'
+    AND ifnull(line, -1) = ? AND ifnull(col, -1) = ? LIMIT 1`);
+  const target = db.prepare('SELECT 1 FROM temp.nodes WHERE id = ?');
+  const retainedProducer = db.prepare(`SELECT 1 FROM temp.dependency_raw_refs WHERE id = @producer
+    AND NOT EXISTS (SELECT 1 FROM temp.dependency_selected_ref s WHERE s.id = @producer)`);
+  const priorOutcome = db.prepare('SELECT outcome FROM prior_overlay.resolution_reference_producers WHERE raw_id = ?');
+  const baseOutcome = db.prepare('SELECT outcome FROM base.resolution_reference_producers WHERE raw_id = ?');
+  const liveRef = db.prepare('SELECT 1 FROM temp.unresolved_refs WHERE id = ? LIMIT 1');
+  const putEdge = db.prepare(`INSERT INTO checkpoint.edges (id, ${PATCH_EDGE_FIELDS}) VALUES (?, ?, ?, 'calls', ?, ?, ?, ?)`);
+  const putRef = db.prepare(`INSERT INTO checkpoint.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
+    VALUES (?, ?, ?, 'calls', ?, ?, ?, ?, 'ruby', 'failed', ?)`);
+  let nextEdgeId = db.prepare('SELECT max(0, coalesce(max(id), 0)) AS id FROM checkpoint.edges').get()!.id as number;
+  for (const { id } of callers.iterate()) {
+    for (const { partition } of prior.byLookup(boundary, inputPass, 'caller', id)) {
+      const input = receiptInput(partition);
+      if (input.targetId !== null) {
+        const { callerId, targetId, line, column } = input;
+        if (!target.get(targetId) || liveEdge.get(callerId, targetId, line, column)) continue;
+        const { owner, metadata, provenance } = ordinaryEdge(input);
+        if ((owner.phase !== 'prerequisite' && owner.phase !== 'dependent') ||
+            !retainedProducer.get({ producer: owner.rawId })) continue;
+        const edgeId = ++nextEdgeId;
+        requirePatch(Number.isSafeInteger(edgeId), 'ruby-flow-checkpoint-edge-id-overflow');
+        putEdge.run(edgeId, callerId, targetId, metadata, line, column, provenance);
+        owners.set(edgeId, owner);
+      } else {
+        for (const producer of input.producerIds) {
+          if (!retainedProducer.get({ producer }) || liveRef.get(producer) || liveRef.get(-producer)) continue;
+          const outcome = priorOutcome.get(producer) ?? baseOutcome.get(producer);
+          if (outcome?.outcome !== 'failed') continue;
+          putRef.run(producer, input.callerId, input.refName, input.line, input.column, input.failedCandidates,
+            input.filePath, referenceNameTail(input.refName, 'calls'));
+        }
+      }
+    }
+  }
 }
 
 type Callers = { get(id: string): { filePath: string } | undefined };
