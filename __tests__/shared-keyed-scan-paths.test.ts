@@ -369,6 +369,8 @@ const rootChanges: Record<string, StepsCase> = {
   // (or its absence) under PYTHON_ROOT_SET_PRODUCER, which the root-set key proves.
   'a Python config added': { before: declaredLib, steps: [{ 'pyproject.toml': where('lib') }] },
   'a Python config deleted': { before: { ...declaredLib, 'pyproject.toml': where('lib') }, steps: [{ 'pyproject.toml': null }] },
+  // An ignored config is no discovered path: only the changed read names it.
+  'an ignored Python config added': { before: { ...declaredLib, '.gitignore': 'pyproject.toml\n' }, steps: [{ 'pyproject.toml': where('lib') }] },
   'a tool config added below the top': {
     before: { 'svc/app/main.py': callsHelper('helpers'), 'svc/app/lib/util.py': helper, 'svc/shared/helpers.py': helper },
     steps: [{ 'svc/app/pytest.ini': '[pytest]\npythonpath = ../shared\n' }],
