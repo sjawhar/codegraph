@@ -431,7 +431,7 @@ function carryIncidentEdges(
           if (id > 0) continue;
           const winners = baseWinner.all(-id);
           const { id: _baseId, ...payload } = edge;
-          if (!winners.length && synthesizedEdge(edge)) {
+          if (!winners.length) {
             // An edge no reference produced, which a synthesis pass wrote: it belongs to its pass's settlement
             // (repair plan section 3 step 3), which withdrew it above if a selected partition of the pass re-ran.
             // Kept, it is carried at the position the base's sealed proposals give it, as the arbitration's
