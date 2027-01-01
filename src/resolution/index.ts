@@ -1167,7 +1167,7 @@ export class ReferenceResolver {
       replayInputMemo(this.input, this.fileCache, filePath);
       return this.fileCache.get(filePath)?.includes(needle) ?? false;
     }
-    return readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES).bytes?.includes(needle) ?? false;
+    return readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES, { statBeforeRead: true }).bytes?.includes(needle) ?? false;
   }
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */

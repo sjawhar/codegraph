@@ -2213,7 +2213,7 @@ export function loadCppIncludeDirsFromCompileDB(projectRoot: string, input = cre
 /** The include directories the compilation database at `dbPath` names; null when it can't be read. */
 export function readCompileDbIncludeDirs(dbPath: string, projectRoot: string, input: InputReader = createInputReader(projectRoot)): string[] | null {
   try {
-    const content = input.readText(path.resolve(dbPath));
+    const content = input.readText(dbPath, { fromCwd: true });
     if (content === null) return null;
     const entries = JSON.parse(content) as Array<{
       directory: string;

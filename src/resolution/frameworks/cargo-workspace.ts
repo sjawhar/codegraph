@@ -9,6 +9,7 @@
 
 import * as path from 'path';
 import picomatch from 'picomatch';
+import { logDebug } from '../../errors';
 import { ResolutionContext } from '../types';
 import type { InputReader } from '../input-reader';
 import { escapesRoot } from '../../utils';
@@ -208,7 +209,13 @@ function expandGlobMember(member: string, input: InputReader, directory: string)
 
   function walk(dir: string, depth: number): void {
     if (depth > MAX_GLOB_WALK_DEPTH) return;
-    const children = input.list(path.posix.join(directory, dir), { entries: 'directory', skip: CARGO_SKIP_DIRS, dot: false });
+    const relativePath = path.posix.join(directory, dir);
+    const children = input.list(relativePath, {
+      entries: 'directory',
+      skip: CARGO_SKIP_DIRS,
+      dot: false,
+      onError: error => logDebug('Failed to list directory for resolution', { relativePath, error: String(error) }),
+    });
     for (const child of children) {
       const rel = dir === '.' ? child : `${dir}/${child}`;
       if (matcher(rel) && !seen.has(rel)) {

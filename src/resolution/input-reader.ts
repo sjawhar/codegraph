@@ -41,7 +41,7 @@ interface ReadOptions {
   profile?: ReadProfile;
   onError?: (error: unknown) => void;
 }
-type TextOptions = ReadOptions & { maxBytes?: number; allowSpecialFile?: boolean };
+type TextOptions = ReadOptions & { maxBytes?: number; allowSpecialFile?: boolean; fromCwd?: true; statBeforeRead?: true };
 type ListOptions = ReadOptions & Pick<Extract<InputOperation, { op: 'list' }>, 'entries' | 'skip' | 'dot'>;
 
 export interface InputReader {
@@ -71,6 +71,7 @@ interface ReaderOptions {
 
 interface ReaderState {
   root: string;
+  suppliedRoot: string;
   discovery?: ManifestDiscovery | null;
   dependencies?: ReaderOptions['dependencies'];
   read: (file: string, options?: Parameters<InputReader['readText']>[1]) => TextRead;
@@ -173,7 +174,7 @@ export const DERIVED_EVALUATORS: { readonly [N in DerivedInput]: (reader: InputR
   },
   'cargo-aliases': (reader, directory) => readCargoWorkspaceCrateMap(reader, directory),
   'cpp-include-dirs': (reader, directory) => {
-    const root = path.resolve(readerState.get(reader)!.root, directory);
+    const root = path.join(readerState.get(reader)!.suppliedRoot, directory);
     return loadCppIncludeDirsFromCompileDB(root, reader) ?? loadCppIncludeDirsHeuristic(root, reader);
   },
   'package-location': installedPackageName,
@@ -199,13 +200,18 @@ function answerDigest(operation: InputOperation, answer: unknown): string {
 }
 
 /** A single open provides the bytes delivered to both the consumer and the snapshot verifier. */
-function readTextBytes(file: string, { maxBytes: limit, allowSpecialFile, onError }: TextOptions): TextRead {
+function readTextBytes(file: string, { maxBytes: limit, allowSpecialFile, onError, statBeforeRead }: TextOptions): TextRead {
   try {
     if (allowSpecialFile) {
       const size = limit === undefined ? undefined : fs.statSync(file).size;
       if (limit !== undefined && size !== undefined && size > limit) return { bytes: null, size };
       const bytes = fs.readFileSync(file);
       return { bytes, size: bytes.length };
+    }
+    if (statBeforeRead) {
+      const info = fs.statSync(file);
+      if (!info.isFile()) return { bytes: null };
+      if (limit !== undefined && info.size > limit) return { bytes: null, size: info.size };
     }
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
     try {
@@ -245,8 +251,8 @@ function kindOf(info: fs.Stats | undefined): InputKind {
   return 'other';
 }
 
-export function createInputReader(root: string, record?: InputRecorder, options: ReaderOptions = {}): InputReader {
-  root = path.resolve(root);
+export function createInputReader(suppliedRoot: string, record?: InputRecorder, options: ReaderOptions = {}): InputReader {
+  const root = path.resolve(suppliedRoot);
   const trace = options.trace === false ? undefined : process.env.CODEGRAPH_INPUT_TRACE;
   const state: { discovery?: ManifestDiscovery | null } = {};
   const probe = options.probe ?? (<T>(_op: InputOperation, read: () => T) => read());
@@ -278,12 +284,16 @@ export function createInputReader(root: string, record?: InputRecorder, options:
     }
 
     function text(relative: string, opts: Parameters<InputReader['readText']>[1] = {}): TextRead {
-      const operation: InputOperation = { op: 'readText', path: relativePath(relative), profile: opts.profile ?? profile };
+      const operation: InputOperation = {
+        op: 'readText', path: relativePath(opts.fromCwd ? path.relative(root, relative) : relative),
+        profile: opts.profile ?? profile,
+      };
       if (opts.maxBytes !== undefined) operation.maxBytes = opts.maxBytes;
       if (opts.allowSpecialFile) operation.allowSpecialFile = true;
       const seq = trace ? ++sequence : 0;
       const read = probeRead(operation, seq, () => {
-        const full = filename(operation.path, operation.profile);
+        // A resolver's supplied compile database path uses cwd semantics.
+        const full = opts.fromCwd && operation.profile === 'resolver' ? relative : filename(operation.path, operation.profile);
         return full === null ? { bytes: null } : readTextBytes(full, opts);
       });
       const covered = options.verifyText?.(operation.path, read.bytes, read.size) ?? false;
@@ -363,6 +373,7 @@ export function createInputReader(root: string, record?: InputRecorder, options:
     };
     readerState.set(reader, {
       root,
+      suppliedRoot,
       dependencies: options.dependencies,
       get discovery() { return state.discovery; },
       set discovery(value) { state.discovery = value; },
@@ -395,8 +406,8 @@ export function lastWorkspaceDiscovery(input: InputReader): ManifestDiscovery | 
 }
 
 /** The resolver's older reference receipts also need the original byte digest. */
-export function readResolverSource(input: InputReader, file: string, maxBytes: number): TextRead {
-  return readerState.get(input)!.read(file, { maxBytes });
+export function readResolverSource(input: InputReader, file: string, maxBytes: number, options?: { statBeforeRead: true }): TextRead {
+  return readerState.get(input)!.read(file, { maxBytes, ...options });
 }
 
 /** Keep a literal PHP path anchored to its original checkout when replaying it. */
