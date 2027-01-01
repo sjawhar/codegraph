@@ -261,6 +261,11 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     extensions: ['.pas'],
     ignoreCase: true,
   },
+  {
+    // dart-libraries packagesNamed: every `.dart` file, by its path alone.
+    id: 'dart-files',
+    extensions: ['.dart'],
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [

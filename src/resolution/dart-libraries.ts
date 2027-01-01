@@ -25,6 +25,7 @@
  * narrows where the library is known.
  */
 import * as path from 'path';
+import { contentClassMembers } from './content-classes';
 import type { ResolutionContext } from './types';
 
 /** The names an import's or export's `show` / `hide` combinators let through; `show` null lets every name through. */
@@ -453,13 +454,15 @@ function packageOfDir(dir: string, context: ResolutionContext, memo: Memo): PubP
   });
 }
 
-/** The project's packages named `name`: the packages that hold an indexed .dart file. */
+/**
+ * The project's packages named `name`: the packages that hold an indexed .dart
+ * file, the dart-files class, whose paths alone decide it.
+ */
 function packagesNamed(name: string, context: ResolutionContext, memo: Memo): readonly PubPackage[] {
   const packages = memoizedField(context, memo, 'packages', () => {
     const byName = new Map<string, PubPackage[]>();
     const seen = new Set<PubPackage>();
-    for (const file of context.getAllFiles()) {
-      if (!file.endsWith('.dart')) continue;
+    for (const file of contentClassMembers(context, 'dart-files')) {
       const pkg = packageOfDir(parentDir(file), context, memo);
       if (!pkg || seen.has(pkg)) continue;
       seen.add(pkg);
