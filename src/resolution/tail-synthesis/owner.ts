@@ -14,9 +14,11 @@ import {
   cppOverrideDomain,
   flutterBuildClassEdges,
   flutterBuildDomain,
+  kotlinExpectActualDomain,
+  kotlinExpectActualNameEdges,
 } from '../callback-synthesizer';
 import type { CapturedView, SynthesisChange } from '../synthesis-pass-evaluators';
-import { partitionedEvaluator, type PartitionedEvaluator } from './partitioned';
+import { partitionedEvaluator, prefixedKeys, type PartitionedEvaluator } from './partitioned';
 
 /**
  * The owners of the changed rows: each row `isOwner` accepts, and the owner of
@@ -42,6 +44,26 @@ function changedOwners(
   }
   return owners;
 }
+
+/** The keys `keyOf` gives for the changed rows (old and new). */
+function changedKeys(change: SynthesisChange, keyOf: (node: Node) => string | undefined): Set<string> {
+  const keys = new Set<string>();
+  for (const node of change.changedNodes) {
+    const key = keyOf(node);
+    if (key !== undefined) keys.add(key);
+  }
+  return keys;
+}
+
+/** The raw value of a prefixed key; a partition without the prefix is no key of the pass. */
+function rawKey(pass: string, keys: ReturnType<typeof prefixedKeys>, key: string): string {
+  const raw = keys.raw(key);
+  if (raw === undefined) throw new Error(`${pass}: ${JSON.stringify(key)} is not one of its partitions`);
+  return raw;
+}
+
+/** kotlinExpectActual's keys: `q:` and the qualified name, which can be empty. */
+const KOTLIN_QUALIFIED = prefixedKeys('q:');
 
 /** The owner-keyed evaluators, by pass. */
 export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
@@ -74,5 +96,16 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
     candidates: (change, view) => changedOwners(change, view,
       (node) => node.kind === 'class' && node.language === 'cpp',
       (node) => node.kind === 'method' && node.language === 'cpp'),
+  }),
+  /**
+   * One partition per qualified name of a Kotlin `actual`. A declaration that
+   * joins a name meets the name's stored `qualified` read.
+   */
+  kotlinExpectActual: partitionedEvaluator({
+    pass: 'kotlinExpectActual',
+    domain: (view) => kotlinExpectActualDomain(view.queries).map((name) => KOTLIN_QUALIFIED.key(name)),
+    item: (key, view) => kotlinExpectActualNameEdges(rawKey('kotlinExpectActual', KOTLIN_QUALIFIED, key), view.queries),
+    candidates: (change) => changedKeys(change, (node) =>
+      node.language === 'kotlin' && node.decorators?.includes('actual') ? KOTLIN_QUALIFIED.key(node.qualifiedName) : undefined),
   }),
 };
