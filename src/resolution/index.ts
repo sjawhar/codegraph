@@ -122,9 +122,13 @@ function frameworkNoop(framework: FrameworkResolver, ref: UnresolvedRef, context
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
-import { aliasConfigFields, loadProjectAliases, type AliasConfigReader, type AliasMap } from './path-aliases';
+import { aliasConfigFields, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
+import {
+  declaredClass, declaredPackageKey, DECLARED_PACKAGE_KIND, inventoryKey, inventoryNames, manifestNames, PACKAGE_INVENTORY_KIND,
+  readInputText, SCOPE_MANIFESTS, type ManifestNames,
+} from './manifest-scope';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
 import type { CrossFileNodes, PythonRoots, ReExport, StagedPythonRoots } from './types';
@@ -134,7 +138,6 @@ import { LRUCache } from './lru-cache';
 import { isTestPath } from '../search/query-utils';
 import { JS_BUILT_INS } from './js-builtins';
 import { builtinModules } from 'module';
-import { parse as parseJsonc } from 'jsonc-parser';
 import { nodesNamed } from './nodes-around';
 
 const NODE_BUILTINS = new Set(builtinModules);
@@ -503,24 +506,6 @@ function vbProjectDigestText(abs: string): string {
   if (text === null) return 'unreadable';
   return JSON.stringify(vbProjectSettings(text, path.basename(abs)));
 }
-
-/**
- * A package.json as an object, read past a byte order mark; null when it is
- * missing, not a regular file (a FIFO or a device would block or flood the
- * read), over the source size limit, or not a JSON object.
- */
-function readPackageJson(text: string | null): Record<string, unknown> | null {
-  if (text === null) return null;
-  try {
-    const json = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
-    return json && typeof json === 'object' && !Array.isArray(json) ? json as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
-
-/** A dependency spec that takes the package from the project: a protocol, or npm's bare local path. */
-const LOCAL_DEPENDENCY_SPEC = /^(?:(?:workspace|file|link|portal):|\.{1,2}\/|~\/|\/)/;
 
 /** A folder's `package.json` `main`, which a relative import of the folder loads (see `relativeDirectoryMain`). */
 function packageJsonMainOf(abs: string): string {
@@ -1139,6 +1124,7 @@ export class ReferenceResolver {
     this.contentClassMembers.clear();
     this.contentFamiliesScanned.clear();
     this.manifestScopes.clear();
+    this.manifestFileNames.clear();
     this.installedPackages.clear();
     this.ownPackageNames = null;
     this.phpWebRoots = null;
@@ -1318,24 +1304,21 @@ export class ReferenceResolver {
     return bytes === null ? null : withoutLongRuns(bytes.toString('latin1'));
   }
 
-  private readAliases(directory: string, mode: 'nearest' | ''): AliasMap | null {
-    const root = path.join(this.projectRoot, directory);
-    const reader: AliasConfigReader = {
-      read: file => this.input.readText(file),
-      exists: (file, type) => {
-        const kind = this.input.kind(file);
-        return type === 'entry' ? kind !== 'absent' : kind === 'file';
-      },
-    };
-    if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some(name =>
-      reader.exists(path.join(root, name), 'entry'))) return null;
-    return loadProjectAliases(root, this.moduleConfigFiles, reader);
+  /**
+   * The alias map of one config folder: the project's at the root (`''`), a folder's own
+   * tsconfig.json or jsconfig.json below it. It is the derived `alias-map` input, so a reader
+   * posts the operation and a keyed sync re-runs it only when the map itself changes.
+   */
+  private readAliases(directory: string): AliasMap | null {
+    const { map, files } = this.input.derived('alias-map', directory || '.');
+    for (const file of files) this.moduleConfigFiles.add(path.join(this.projectRoot, file));
+    return map && { ...map, baseUrl: path.join(this.projectRoot, map.baseUrl) };
   }
 
   private nearestAliases(dir: string): AliasMap | null {
     if (!dir || dir === '.' || dir === '/') return null;
     return readInputMemo(this.input, this.dirAliases, dir, () =>
-      this.readAliases(dir, 'nearest') ?? this.nearestAliases(path.posix.dirname(dir)));
+      this.readAliases(dir) ?? this.nearestAliases(path.posix.dirname(dir)));
   }
 
 
@@ -1675,7 +1658,7 @@ export class ReferenceResolver {
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = captureInputMemo(this.input, this, 'projectAliases', () => this.readAliases('', ''));
+          this.projectAliases = captureInputMemo(this.input, this, 'projectAliases', () => this.readAliases(''));
         } else {
           replayInputMemo(this.input, this, 'projectAliases');
         }
@@ -6089,6 +6072,8 @@ export class ReferenceResolver {
   /** The repository's own package name, from its root package.json; null without one. */
   /** Per directory: the package names its package.json and every enclosing one own and depend on. */
   private manifestScopes = new Map<string, { own: Set<string>; deps: Set<string> }>();
+  /** Per scope manifest (package.json, deno.json, deno.jsonc): the names it gives, see manifestNames. */
+  private manifestFileNames = new Map<string, ManifestNames>();
   /** Registry package locations keyed by importing folder and package name. */
   private installedPackages = new Map<string, { location: string | null; from: string }>();
   /** The package names the project's own manifests give (see projectPackageNames). */
@@ -6106,13 +6091,17 @@ export class ReferenceResolver {
     if (/^(?:node|bun|jsr|npm|https?):/.test(source) || source.startsWith('@std/') || NODE_BUILTINS.has(source)) return true;
     const name = source.startsWith('@') ? source.split('/').slice(0, 2).join('/') : source.split('/')[0]!;
     const normalized = fromFile.replace(/\\/g, '/');
-    const scope = this.manifestScope(normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '', observed);
+    const dir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
+    this.observeDeclaredPackage(dir, name, observed);
+    const scope = this.manifestScope(dir);
     if (scope.own.has(name)) return false;
     if (scope.deps.has(name)) return true;
     // SvelteKit's `$app/…` and Astro's `astro:…` belong to the framework —
     // unless this repository is that framework.
     const provider = source.startsWith('astro:') ? 'astro' : /^\$(?:app|env|service-worker)(?:\/|$)/.test(source) ? '@sveltejs/kit' : null;
-    return provider !== null && !scope.own.has(provider) && !(observed ?? this.context).getWorkspacePackages?.()?.byName.has(provider);
+    if (provider === null) return false;
+    this.observeDeclaredPackage(dir, provider, observed);
+    return !scope.own.has(provider) && !(observed ?? this.context).getWorkspacePackages?.()?.byName.has(provider);
   }
 
   /**
@@ -6134,7 +6123,8 @@ export class ReferenceResolver {
     if (!isNpmPackageName(name)) return false;
     const normalized = fromFile.replace(/\\/g, '/');
     const fromDir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
-    const scope = this.manifestScope(fromDir, observed);
+    this.observeDeclaredPackage(fromDir, name, observed);
+    const scope = this.manifestScope(fromDir);
     if (scope.own.has(name) || (observed ?? this.context).getWorkspacePackages?.()?.byName.has(name)) return false;
     const key = `${fromDir}\0${name}`;
     const { location: packageLocation, from } = readInputMemo(this.input, this.installedPackages, key, () => ({
@@ -6146,12 +6136,14 @@ export class ReferenceResolver {
       }), packageLocation === null);
     }
     if (packageLocation === null) return false;
-    // The cached answer also depends on the indexed directory and manifest population. Every
-    // reader of the memoized names posts it, not only the one that fills the memo (ruling 190).
+    // The cached answer also depends on the indexed directory and manifest population: each name
+    // read posts whether the project's own names held it (inventoryKey). Every reader of the
+    // memoized names posts it, not only the one that fills the memo (ruling 190).
     observed?.observeDependency?.('source-order', '');
-    observed?.observeDependency?.('declared-package', '');
-    observed?.observeDependency?.('project-package-inventory', '');
     const own = this.projectPackageNames();
+    for (const owned of packageLocation === '' ? [name] : [name, packageLocation]) {
+      observed?.observeDependency?.(PACKAGE_INVENTORY_KIND, inventoryKey(owned, own.has(owned)), !own.has(owned));
+    }
     return !own.has(name) && (packageLocation === '' || !own.has(packageLocation));
   }
 
@@ -6180,64 +6172,46 @@ export class ReferenceResolver {
     }
     for (const dir of dirs) {
       // Read directly: a sweep of every directory would push source text out of the read cache.
-      const json = readPackageJson(unownedInputReads(this.input, () =>
-        this.input.readText(path.join(dir, 'package.json'), { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES })));
-      if (!json) continue;
-      if (typeof json.name === 'string') names.add(json.name);
-      for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-        const deps = json[field];
-        if (!deps || typeof deps !== 'object') continue;
-        for (const [dep, version] of Object.entries(deps)) {
-          if (typeof version === 'string' && LOCAL_DEPENDENCY_SPEC.test(version)) names.add(dep);
-        }
-      }
+      const text = unownedInputReads(this.input, () => readInputText(this.input, path.join(dir, 'package.json')));
+      for (const name of inventoryNames(text)) names.add(name);
     }
     this.ownPackageNames = names;
     return names;
   }
 
-  private manifestScope(dir: string, observed?: ResolutionContext): { own: Set<string>; deps: Set<string> } {
-    if (observed?.observeDependency) {
-      // Reproduce the address set even when manifestScope answers from its memo.
-      for (let at = dir; ; at = at.includes('/') ? at.slice(0, at.lastIndexOf('/')) : '') {
-        for (const manifest of ['package.json', 'deno.json', 'deno.jsonc']) {
-          observed.observeDependency('source', at ? `${at}/${manifest}` : manifest);
-        }
-        if (!at) break;
+  /**
+   * The names one scope manifest gives (see manifestNames). Read past the observed context:
+   * a reader posts what the manifest says of its name (observeDeclaredPackage), not the text.
+   */
+  private scopeManifestNames(file: string): ManifestNames {
+    return readInputMemo(this.input, this.manifestFileNames, file, () => manifestNames(file, readInputText(this.input, file)));
+  }
+
+  /**
+   * Post what each scope manifest of `dir` and the folders above it says of `name`
+   * (declaredPackageKey): the reader's answer changes only when one of those classes
+   * does. Posted on every call, also when manifestScope answers from its memo.
+   */
+  private observeDeclaredPackage(dir: string, name: string, observed?: ResolutionContext): void {
+    if (!observed?.observeDependency) return;
+    for (let at = dir; ; at = at.includes('/') ? at.slice(0, at.lastIndexOf('/')) : '') {
+      for (const manifest of SCOPE_MANIFESTS) {
+        const file = at ? `${at}/${manifest}` : manifest;
+        const declared = declaredClass(this.scopeManifestNames(file), name);
+        observed.observeDependency(DECLARED_PACKAGE_KIND, declaredPackageKey(file, name, declared), declared === null);
       }
+      if (!at) break;
     }
+  }
+
+  private manifestScope(dir: string): { own: Set<string>; deps: Set<string> } {
     return readInputMemo(this.input, this.manifestScopes, dir, () => {
       const parent = dir === '' ? null : this.manifestScope(dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '');
-      let scope = parent ?? { own: new Set<string>(), deps: new Set<string>() };
-      try {
-        const json = JSON.parse(this.context.readFile(dir ? `${dir}/package.json` : 'package.json') ?? 'null') as Record<string, unknown> | null;
-        if (json && typeof json === 'object') {
-          scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
-          if (typeof json.name === 'string' && json.name.length > 0) scope.own.add(json.name);
-          for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-            const deps = json[field];
-            if (!deps || typeof deps !== 'object') continue;
-            for (const [dep, version] of Object.entries(deps)) {
-              // `workspace:*`, `file:../shared`, `link:…`: a package in this repository.
-              if (typeof version === 'string' && /^(?:workspace|file|link|portal):/.test(version)) scope.own.add(dep);
-              else scope.deps.add(dep);
-            }
-          }
-        }
-      } catch { /* no or unreadable package.json */ }
-      // A Deno import map names packages the same way — an entry that maps to a
-      // registry or a URL, not one that maps to a path in the repository.
-      for (const file of ['deno.json', 'deno.jsonc']) {
-        const raw = this.context.readFile(dir ? `${dir}/${file}` : file);
-        if (!raw) continue;
-        const json = parseJsonc(raw) as { imports?: Record<string, unknown> } | undefined;
-        const imports = json && typeof json === 'object' ? json.imports : undefined;
-        if (!imports || typeof imports !== 'object') continue;
-        for (const [key, target] of Object.entries(imports)) {
-          if (typeof target !== 'string' || !/^(?:jsr|npm|https?):/.test(target)) continue;
-          if (scope === parent) scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
-          scope.deps.add(key.replace(/\/$/, ''));
-        }
+      const scope = { own: new Set(parent?.own), deps: new Set(parent?.deps) };
+      for (const manifest of SCOPE_MANIFESTS) {
+        const names = this.scopeManifestNames(dir ? `${dir}/${manifest}` : manifest);
+        for (const name of names.own) scope.own.add(name);
+        for (const name of names.deps) scope.deps.add(name);
       }
       return scope;
     });

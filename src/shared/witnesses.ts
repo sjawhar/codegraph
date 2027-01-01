@@ -16,6 +16,7 @@ const DERIVED_NAMES = {
   'cargo-aliases': true,
   'package-location': true,
   'cpp-include-dirs': true,
+  'alias-map': true,
 } satisfies Record<DerivedInput, true>;
 
 /** Existing reference receipts use their own encoding and are independent of the input witness format. */

@@ -1250,8 +1250,10 @@ test.runIf(process.platform === 'linux').each([true, false])(
         try {
           const raced = await observeSync(checkout);
           expect(dependencyExecution(raced.runs[0]!.result)).toMatchObject({ route: 'keyed' });
+          // The readers read tsconfig.json through the derived alias map of the root (L9,
+          // INFRA-6812 item 6): late revalidation re-evaluates that operation over the raced file.
           expect(raced.outcome).toMatchObject({ kind: 'refused', error: {
-            state: 'needs-rebase', detail: 'input readText tsconfig.json',
+            state: 'needs-rebase', detail: 'input derived .',
           } });
           const { connection, status } = openSharedIndex(checkout);
           connection?.close();
@@ -1279,7 +1281,8 @@ test.runIf(process.platform === 'linux')('repairs a deleted reader of an ignored
   try {
     const { db } = createDatabase(base);
     try {
-      const key = JSON.stringify(['kind', 'tsconfig.json', 'resolver']);
+      // The root's derived alias map, which reads tsconfig.json (L9, INFRA-6812 item 6).
+      const key = JSON.stringify(['derived', '.', 'resolver', 'alias-map', null]);
       const readers = db.prepare(`SELECT p.producer FROM resolution_dependency_posting p
         JOIN raw_unresolved_refs r ON r.id = p.producer
         WHERE p.kind = 'input-operation' AND p.key = ? AND r.file_path = 'entry.ts' AND r.reference_kind = 'calls'`)

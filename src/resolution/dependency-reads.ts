@@ -7,7 +7,7 @@ import { observeResolutionView, type ResolutionContext } from './types';
 
 /** Context properties the view answers itself; every other method goes through `observe`. */
 type ViewAnswered = 'input' | 'observeDependency' | 'captureDependencyMemo' | 'replayDependencyMemo' |
-  'getPythonModuleLayout' | 'getDeclarationFiles' | 'observePythonLookup' | 'isOutOfRepoImport';
+  'getPythonModuleLayout' | 'getDeclarationFiles' | 'observePythonLookup' | 'isOutOfRepoImport' | 'isDeclaredPackage';
 
 /**
  * Every ResolutionContext method a resolver reads through the observed view.
@@ -35,6 +35,10 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const isOutOfRepoImport = context.isOutOfRepoImport;
   const classifyImport: ResolutionContext['isOutOfRepoImport'] = isOutOfRepoImport &&
     ((source, file, language, view) => isOutOfRepoImport(source, file, language, view ?? observed));
+  // The resolver posts what each scope manifest says of the name (declaredPackageKey) through the view.
+  const isDeclaredPackage = context.isDeclaredPackage;
+  const declaredPackage: ResolutionContext['isDeclaredPackage'] = isDeclaredPackage &&
+    ((source, file, view) => isDeclaredPackage(source, file, view ?? observed));
   const observed: ResolutionContext = observeResolutionView(context, {
     get(target, property) {
       if (property === 'input') return input;
@@ -45,6 +49,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       if (property === 'getDeclarationFiles') return declarationFiles;
       if (property === 'observePythonLookup') return observePythonLookup;
       if (property === 'isOutOfRepoImport') return classifyImport;
+      if (property === 'isDeclaredPackage') return declaredPackage;
       const method = property as ObservedContextMethod;
       const original = target[method];
       if (typeof original !== 'function') return original;
@@ -146,10 +151,14 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
         break;
       }
       case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
-      case 'getWorkspacePackages': capture.read('workspace-set', '', empty); break;
+      // The answers are resolver inputs: the workspace map (the derived `workspace-fingerprint`
+      // input) and the alias map of each config folder (the derived `alias-map` input). Each
+      // reader posts the input operation, also from the memo (captureInputMemo), and the keyed
+      // sync compares the operation's digest: a manifest version or a tsconfig option that moves
+      // neither map re-runs no reader.
+      case 'getWorkspacePackages':
       case 'getProjectAliases':
-      case 'getNearestAliases': capture.read('alias-config', '', empty); break;
-      case 'isDeclaredPackage': capture.read('declared-package', '', empty); break;
+      case 'getNearestAliases': break;
       // The Python root set a keyed sync staged (ruling 202): valid while ('python-root-set','') is
       // untouched, and the selection touches it for every change that can move a root.
       case 'stagedPythonRoots': capture.read('python-root-set', ''); break;

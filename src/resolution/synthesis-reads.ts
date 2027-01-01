@@ -13,6 +13,7 @@ type Read = [kind: string, key: string, empty: boolean];
 const OBSERVER_ANSWERED: Readonly<Record<Exclude<keyof ResolutionContext, ObservedContextMethod>, true>> = {
   input: true, observeDependency: true, captureDependencyMemo: true, replayDependencyMemo: true,
   getPythonModuleLayout: true, getDeclarationFiles: true, observePythonLookup: true, isOutOfRepoImport: true,
+  isDeclaredPackage: true,
 };
 
 /** A lookup made while computing a memo is also a read of every partition that uses it. */

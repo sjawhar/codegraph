@@ -30,6 +30,7 @@ import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
 import { contentClassReader } from '../src/shared/content-class-stage';
 import * as selection from '../src/shared/dependency-selection';
+import { readCheckoutInput } from '../src/resolution/manifest-scope';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { classifyInheritedInputChanges } from '../src/shared/replay-dependency-selection';
@@ -520,7 +521,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T;
     // targetFrameworks are the frameworks a resolver detected over T; changedInputOperations are
     // P's changed resolver operations that P's readers own, every posting a positive producer
-    // (T3 39837f8cf, src/shared/base-resolution-scope.ts).
+    // (T3 39837f8cf, src/shared/base-resolution-scope.ts); readInput reads T's changed manifests.
     const inheritedInputs = readManifest(checkout.repoDir, generation).resolutionInputs;
     // Arm S reads T's Python root-set key from its own resolver; arm U, from a resolver over T (T3 holds one).
     let targetRoots: string | undefined;
@@ -541,6 +542,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
         changedPaths, inputPaths: written, targetFrameworks, changedInputOperations,
         targetPythonRoots: roots === undefined ? undefined : () => roots,
         contentClassesOf: contentClassReader(targetRoot, () => true),
+        readInput: file => readCheckoutInput(targetRoot, file),
       });
       const selectors = new Map<number, string[]>();
       return {
@@ -797,9 +799,10 @@ const kindRows: Record<string, KindRow> = {
     change: { 'types/extmod.d.ts': "declare module 'extmod' {\n  export function f(): void;\n}\n" },
     readers: [{ file: 'use.ts', kind: 'imports', name: 'extmod' }],
   },
-  // A tsconfig.json path alias moves to another directory.
-  'alias-config': {
-    kind: 'alias-config',
+  // A tsconfig.json path alias moves to another directory: the reader's derived alias-map input
+  // operation for the root folder (ReferenceResolver.readAliases) answers another map.
+  'alias-map': {
+    kind: 'input-operation',
     before: {
       'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["one/*"]}}}\n',
       'one/x.ts': 'export function lx() { return 1; }\n', 'two/x.ts': 'export function lx() { return 2; }\n',
@@ -859,16 +862,16 @@ function expectSelectedOnlyThrough(run: CaseRun, kind: string): void {
   }
 }
 
-/** Each named reader posted an address of `kind` in P; a failure names what it posted. */
-function expectNamedPostings(run: CaseRun, kind: string): void {
+/** Each named reader posted an address of `kind` in P (whose key matches `key`); a failure names what it posted. */
+function expectNamedPostings(run: CaseRun, kind: string, key?: RegExp): void {
   for (const [reader, ids] of run.named) {
     if (ids.length === 0) {
       throw new Error(`the fixture names ${reader}, which is not a reference of P: ${JSON.stringify([...run.references.values()])}`);
     }
     for (const id of ids) {
       const posted = run.postings.get(id) ?? [];
-      if (!posted.some(address => address.startsWith(`${kind}|`))) {
-        throw new Error(`${id} ${run.references.get(id)} posts no ${kind} address in P: ${JSON.stringify(posted)}`);
+      if (!posted.some(address => address.startsWith(`${kind}|`) && (!key || key.test(address.slice(kind.length + 1))))) {
+        throw new Error(`${id} ${run.references.get(id)} posts no ${kind} address${key ? ` matching ${key}` : ''} in P: ${JSON.stringify(posted)}`);
       }
     }
   }
@@ -906,13 +909,15 @@ describe.runIf(process.platform === 'linux')('each posting kind selects its read
  * `.json` path touched `alias-config`. The alias loader reads its configuration files through the
  * resolver's input reader, the `extends` chain included, so a configuration file is a JSON file P
  * read. The rows here are controls: an alias configuration edit must still select its importers
- * through `alias-config` alone, as the kind table's `alias-config` row does for tsconfig.json.
+ * through their alias map alone, as the kind table's `alias-map` row does for tsconfig.json. L9
+ * (INFRA-6812 item 6): an alias importer posts the derived `alias-map` input operation of its config
+ * folder, not `alias-config ''`, so the edit selects it only when the map it read changes.
  */
-const aliasRow = kindRows['alias-config']!;
+const aliasRow = kindRows['alias-map']!;
 const aliasConfigRows: Record<string, KindRow> = {
   // tsconfig.json extends a JSON file with another name; the edit moves that file's path alias.
   'extends target': {
-    kind: 'alias-config',
+    kind: 'input-operation',
     before: {
       ...aliasRow.before,
       'tsconfig.json': '{"extends":"./config/paths.json"}\n',
@@ -931,7 +936,7 @@ describe.runIf(process.platform === 'linux')('the alias-config contact needs a J
       readers: aliasRow.readers,
     });
     // The named readers are alias importers: P posted their alias map reads.
-    expectNamedPostings(run, 'alias-config');
+    expectNamedPostings(run, 'input-operation', /"alias-map"/);
     // The edit changes no answer: a fresh index of T has P's graph.
     expect(run.fresh, 'a fresh index of T against P').toEqual(run.parent);
     expectSameSelection(run);
@@ -1230,18 +1235,37 @@ const throughRows: Record<string, KindRow> = {
   },
   // package.json now declares a dependency named like a local directory, so the bare import
   // no longer resolves to it. The readers also read the alias config and package.json's text
-  // (probe b2-iface3-probe3b-1).
-  'workspace-set': {
-    kind: 'workspace-set',
+  // (probe b2-iface3-probe3b-1). L9 (INFRA-6812 item 3): the readers post what the manifest says of
+  // the name (declared-package [manifest, name, class]), not `workspace-set ''`, so the edit selects
+  // them through the class of `utils` in package.json alone. The file's `imports:utils` reference,
+  // named here before, reads no manifest class: its answer stays, and the whole-domain
+  // `workspace-set ''` was all that selected it (the published graph matches a fresh index of T).
+  'declared-package without a config': {
+    kind: 'declared-package',
     before: {
       'package.json': '{"name":"root"}\n', 'utils/index.ts': 'export function u1() { return 1; }\n',
       'use.ts': "import { u1 } from 'utils';\nexport function u() { return u1(); }\n",
     },
     change: { 'package.json': '{"name":"root","dependencies":{"utils":"1.0.0"}}\n' },
     readers: [
-      { file: 'use.ts', kind: 'imports', name: 'utils' }, { file: 'use.ts', kind: 'imports', name: 'u1' },
+      { file: 'use.ts', kind: 'imports', name: 'u1' },
       { file: 'use.ts', kind: 'calls', name: 'u1' },
     ],
+  },
+  // A workspace member's `main` moves to another file: the readers of the member's name post the
+  // derived workspace-fingerprint input operation, whose digest covers the workspace map (the names,
+  // folders and entries) and not a version, so only an edit of the map selects them.
+  'workspace map': {
+    kind: 'input-operation',
+    before: {
+      'package.json': '{"name":"root","private":true,"workspaces":["packages/*"]}\n',
+      'packages/lib/package.json': '{"name":"lib","version":"1.0.0","main":"index.ts"}\n',
+      'packages/lib/index.ts': 'export function lx() { return 1; }\n',
+      'packages/lib/alt.ts': 'export function lx() { return 2; }\n',
+      'use.ts': "import { lx } from 'lib';\nexport function useLx() { return lx(); }\n",
+    },
+    change: { 'packages/lib/package.json': '{"name":"lib","version":"1.0.0","main":"alt.ts"}\n' },
+    readers: [{ file: 'use.ts', kind: 'imports', name: 'lx' }, { file: 'use.ts', kind: 'calls', name: 'lx' }],
   },
   // The default export names a function mod.ts does not declare until the change: the default
   // import reads mod.ts's nodes of that name (statedDefaultExport, nodesInFileNamed).

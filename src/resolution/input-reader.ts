@@ -10,6 +10,7 @@ import { loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic } from './
 import { csharpProjectSettings } from './name-matcher';
 import type { ResolutionContext, VbProjectInfo } from './types';
 import { vbProjectSettings } from './vbnet-receivers';
+import { loadProjectAliases, type AliasConfigReader, type AliasMap } from './path-aliases';
 import { loadWorkspacePackagesAndManifests, workspaceEncoding, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 
 export type ReadProfile = 'resolver' | 'detection';
@@ -26,7 +27,17 @@ export interface DerivedAnswer {
   'cargo-aliases': Map<string, string>;
   'cpp-include-dirs': string[];
   'package-location': string | null;
+  'alias-map': AliasMapInput;
 }
+/**
+ * The tsconfig/jsconfig path aliases of one folder, with paths relative to the
+ * project root so that one answer holds for every checkout of the tree. At the
+ * root (`.`) the project's own config (tsconfig.json, jsconfig.json,
+ * tsconfig.base.json); below it, the folder's tsconfig.json or jsconfig.json,
+ * or null when the folder has neither (the resolver then reads the folder
+ * above). `files` are the configs read, the `extends` chain included.
+ */
+export interface AliasMapInput { map: AliasMap | null; files: string[] }
 export type DerivedInput = keyof DerivedAnswer;
 type ProjectDerivedInput = Exclude<DerivedInput, 'package-location'>;
 export type InputOperation =
@@ -146,6 +157,25 @@ function installedPackageName(reader: InputReader, fromFile: string, name?: stri
   }
 }
 
+function aliasMapInput(reader: InputReader, directory: string): AliasMapInput {
+  const { root } = readerState.get(reader)!;
+  const at = path.resolve(root, directory);
+  const configs: AliasConfigReader = {
+    read: file => reader.readText(file),
+    exists: (file, type) => {
+      const kind = reader.kind(file);
+      return type === 'entry' ? kind !== 'absent' : kind === 'file';
+    },
+  };
+  if (directory !== '.' && !['tsconfig.json', 'jsconfig.json'].some(name => configs.exists(path.join(at, name), 'entry'))) {
+    return { map: null, files: [] };
+  }
+  const read = new Set<string>();
+  const map = loadProjectAliases(at, read, configs);
+  const relative = (file: string) => normalizePath(path.relative(root, file)) || '.';
+  return { map: map && { ...map, baseUrl: relative(map.baseUrl) }, files: [...read].map(relative) };
+}
+
 // Only package-location has an additional operand.
 export const DERIVED_EVALUATORS: { readonly [N in DerivedInput]: (reader: InputReader, relative: string, packageName?: string) => DerivedAnswer[N] } = Object.freeze({
   'csharp-project-usings': csharpProjectUsings,
@@ -167,6 +197,7 @@ export const DERIVED_EVALUATORS: { readonly [N in DerivedInput]: (reader: InputR
     return loadCppIncludeDirsFromCompileDB(root, reader) ?? loadCppIncludeDirsHeuristic(root, reader);
   },
   'package-location': installedPackageName,
+  'alias-map': aliasMapInput,
 });
 
 export function evaluateDerived<N extends DerivedInput>(reader: InputReader, name: N, relative: string, packageName?: string): DerivedAnswer[N] {
