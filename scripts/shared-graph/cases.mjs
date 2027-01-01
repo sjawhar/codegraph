@@ -13,17 +13,25 @@
 //   environment. Ruling 136 (a) needs each shared time under 1.5 times its paired
 //   stock time (UNKNOWN without a stock CLI); the medians and their ratio are
 //   reported beside it, and the ruling 136 (e) estimate is the shared median
-//   against 20 s;
+//   against 20 s. Each run then shows the clause can FAIL (the slice 3
+//   harness's red control): a shared sync delayed to 1.5 times a fresh stock
+//   sync plus 1 s, judged by the same judgeTiming in place of trial 1, must be
+//   FAIL, or the clause is UNKNOWN;
 // - work: one traced companion `sync` with CODEGRAPH_TRACE_REPLAY_WORK=1 and the
 //   case-work.cjs preload. Positive incremental work on the keyed route passes;
 //   a fallback (its reason named) or a whole-population pass fails; no replay
-//   attempt recorded is UNKNOWN;
+//   attempt recorded, work the engine did not measure, or no raw reference
+//   population (absent, not a count, or 0) is UNKNOWN, never PASS;
 // - parity: one companion `sync` and one fresh `init` with phase snapshots, then
 //   rows at raw, post-extract, resolve-and-link and final, the reopened
 //   publication (the overlay attached to its base), and CLI bytes. A mismatch is
 //   FAIL and names its boundary;
-// - the ruling 191a record of each timed sync: UNKNOWN (never PASS) while this
-//   part neither binds nor scores one.
+// - the ruling 191a record of each timed shared sync, bound and scored by b1's
+//   timed-run-gate.mjs where the harness carries it: FAIL on a route or counter
+//   failure, and, as 191a item 2 says, FAIL when a record is missing, partial
+//   or unreadable, or the harness has no scorer to read it; PASS only when the
+//   item 3 controls (a whole-graph evaluation injected, a record removed, a
+//   record corrupted) each fail the run.
 // Every candidate and stock `sync` and `init` runs under sync-memory.mjs: a shared
 // one that ends by a signal or with V8 heap text is FAIL SYNC_ABORTED (C26), and
 // the case stops there. No run sets --max-old-space-size.
@@ -32,13 +40,16 @@
 // takes them: `cases.json` (the overall verdict and one line per case) and
 // `case-<n>.json` (case n's full record). The checkout, stores, seeds, phase
 // snapshots, traces and command streams stay in the private `case-<n>/` folder.
+// Stdout, stderr and those two outputs name a case by its index only: its label,
+// base and merge stay in `case-<n>/identity.json`, and every reason and stack is
+// redacted of them first (rulings 102 and 145; L1).
 // The process exits 0 for PASS, 1 for FAIL and 2 for UNKNOWN.
 import assert from 'node:assert/strict';
 import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
   writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { isCheckFailure } from './check-failure.mjs';
@@ -46,6 +57,7 @@ import { applyMergeEdit, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { fileDifferences, sourcePath } from './fixtures.mjs';
 import { checkOrigins, compareRows, compareStreams } from './rows.mjs';
 import { syncMemory } from './sync-memory.mjs';
+import { runWithDelay } from './timed-control.mjs';
 
 const require = createRequire(import.meta.url);
 export const CASE_WORK_PRELOAD = fileURLToPath(new URL('./case-work.cjs', import.meta.url));
@@ -59,6 +71,9 @@ const commitId = /^[0-9a-f]{40}$/;
 const caseLabel = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const init = ['init', '--yes', '--local-only'];
 const firstLine = value => String(value ?? '').split('\n')[0];
+const isCount = value => Number.isSafeInteger(value) && value >= 0;
+// The counters that tell keyed work from a whole-population pass (H1).
+const POPULATION = ['rawReferencePopulation', 'rawReferencesVisited', 'sealReferencesVisited'];
 
 export function combine(states) {
   if (states.includes('FAIL')) return 'FAIL';
@@ -66,64 +81,215 @@ export function combine(states) {
 }
 
 export function readCaseList(file, repo) {
-  const list = JSON.parse(readFileSync(file, 'utf8'));
+  let list;
+  try {
+    list = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    // The parser's message quotes the file's text.
+    assert.fail('UNKNOWN: the case list is not readable JSON');
+  }
   assert.equal(list?.version, 1, 'UNKNOWN: the case list is not version 1');
   assert.equal(list.repo, repo, `UNKNOWN: the case list names ${list.repo}, not the clone's repository ${repo}`);
   assert(Array.isArray(list.cases), 'UNKNOWN: the case list has no cases array');
-  for (const entry of list.cases) {
-    assert(caseLabel.test(entry?.label ?? ''), 'UNKNOWN: a case label is 1 to 64 letters, digits, dots, underscores or hyphens');
+  for (const [i, entry] of list.cases.entries()) {
+    assert(caseLabel.test(entry?.label ?? ''), `UNKNOWN: case ${i + 1}'s label is not 1 to 64 letters, digits, dots, underscores or hyphens`);
     assert(commitId.test(entry.base ?? '') && commitId.test(entry.merge ?? '') && entry.base !== entry.merge,
-      `UNKNOWN: case ${entry.label} needs distinct full base and merge commit IDs`);
+      `UNKNOWN: case ${i + 1} needs distinct full base and merge commit IDs`);
   }
   assert.equal(new Set(list.cases.map(entry => entry.label)).size, list.cases.length, 'UNKNOWN: duplicate case label');
   return list.cases;
 }
 
-// Judges the companion's replay counters (records written by case-work.cjs).
+// Replaces each case's label, and each run of hex that starts with 7 or more
+// characters of its base or merge, in text bound for stdout, stderr or an
+// observation file (L1).
+export function redactor(entries) {
+  const patterns = entries.flatMap(({ label, base, merge }, i) => [
+    ...[base, merge].filter(commit => typeof commit === 'string' && commit.length >= 7)
+      .map(commit => [new RegExp(`${commit.slice(0, 7).replace(/[^0-9A-Za-z]/g, '')}[0-9a-f]*`, 'gi'), `<case ${i + 1} commit>`]),
+    ...(label ? [[new RegExp(String(label).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), `<case ${i + 1} label>`]] : []),
+  ]);
+  return value => patterns.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), String(value ?? ''));
+}
+
+// What the engine's work records say, field by field. Every field the engine
+// writes into a replay's ReplayWork (src/shared/replay-facts.ts at composition
+// 14dd3352 and at the part branches b1 f397d53a, b2 70d00f18, c2 43fd3200, c3
+// 9f13290f and c4 b81f26f2) and every key settleBundleSynthesis returns
+// (src/shared/replay-bundle-synthesis.ts) is classified here from where the
+// engine sets it. A field, key or value outside these tables is one the check
+// cannot classify, so the work is UNKNOWN naming it (closed world, M1). A field
+// the engine leaves out is not read: b2 deletes the group counters.
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const join2 = (path, key) => path ? `${path}.${key}` : key;
+const unclassified = (out, path, value, what = '') => out.unclassified.push(`${path} ${JSON.stringify(value ?? null)}${what}`);
+const count = (value, path, out) => { if (!isCount(value)) unclassified(out, path, value, ' is not a count'); };
+const flag = (value, path, out) => { if (typeof value !== 'boolean') unclassified(out, path, value, ' is not a boolean'); };
+const text = (value, path, out) => { if (typeof value !== 'string') unclassified(out, path, value, ' is not text'); };
+const word = words => (value, path, out) => { if (!words.includes(value)) unclassified(out, path, value); };
+// Accounting the check keeps but does not judge (lists, sets and names).
+const accounting = () => {};
+// Read by the measured-population check in judgeWork (H1).
+const readBelow = () => {};
+const fields = shape => (value, path, out) => {
+  if (!isObject(value)) return unclassified(out, path, value, ' is not an object');
+  for (const [key, inner] of Object.entries(value)) {
+    if (inner === undefined) continue;
+    if (Object.hasOwn(shape, key)) shape[key](inner, join2(path, key), out);
+    else out.unclassified.push(join2(path, key));
+  }
+};
+// `used` is incremental work; `fallback` left the keyed route (affected: replay-affected-references.ts;
+// transitive: replay.ts and replay-transitive-references.ts).
+const execution = (name, used) => (value, path, out) => {
+  if (value?.result === 'fallback') {
+    out.fallback.push(`${name} fallback (${value.reason ?? 'no reason'})`);
+    return fields({ result: accounting, reason: text })(value, path, out);
+  }
+  if (value?.result === 'used') return fields({ result: accounting, ...used })(value, path, out);
+  unclassified(out, join2(path, 'result'), value?.result);
+};
+const names = (value, path, out) => {
+  if (!Array.isArray(value) || !value.every(name => typeof name === 'string')) unclassified(out, path, value, ' is not a list of names');
+};
+// SynthesisWork (c3, c4): a partition named '' or '#domain' is the pass's whole domain.
+const synthesisWork = (value, path, out) => fields({
+  activitySeeks: count,
+  passes: (passes, passesPath) => {
+    if (!isObject(passes)) return unclassified(out, passesPath, passes, ' is not an object');
+    for (const [name, pass] of Object.entries(passes)) {
+      fields({ active: flag, partitionsSelected: names, partitionsEvaluated: names, evaluatorCalls: count })(pass, join2(passesPath, name), out);
+      const partitions = ['partitionsSelected', 'partitionsEvaluated'].flatMap(key => Array.isArray(pass?.[key]) ? pass[key] : []);
+      for (const partition of new Set(partitions.filter(partition => partition === '' || partition === '#domain'))) {
+        out.wholePopulation.push(`synthesis pass ${name} partition ${JSON.stringify(partition)}`);
+      }
+    }
+  },
+})(value, path, out);
+const REPLAY_WORK = fields({
+  // b2 builds production work with grouped = false: not a forced exact replay.
+  grouped: flag,
+  measured: readBelow,
+  groupsAdmitted: count, groupReferencesAdmitted: count, rawEdgeGroupsAdmitted: count,
+  // References not admitted to group reuse are resolved exactly (replay-reference-groups.ts).
+  groupRejections: fields({ noProof: count, contactChanged: count, batchChanged: count, probeChanged: count }),
+  // A non-null fallback makes planAffectedExecution give up the affected route (replay-affected-references.ts).
+  affectedReferences: fields({ postingsVisited: count, producers: count, fallback: (value, path, out) => {
+    if (typeof value === 'string') out.fallback.push(`affectedReferences fallback (${value})`);
+    else if (value !== null) unclassified(out, path, value);
+  } }),
+  // The overlay seek sets its word on success too (overlay-reference-dependencies.ts); its route is affectedExecution.
+  overlayAffectedReferences: fields({ postingsVisited: count, producers: count, pathsCompared: count, pathsVisited: count,
+    fallback: word(['missing-overlay-proof', 'incomplete-overlay-proof', 'missing-changed-paths']) }),
+  affectedExecution: execution('affectedExecution', { producers: count, retainedProducersCopied: count,
+    retainedPostingsCopied: count, retainedEdgePayloadsCopied: count }),
+  sparsePublicationFallback: (value, path, out) => out.fallback.push(`sparsePublicationFallback (${value})`),
+  transitiveExecution: execution('transitiveExecution', { directProducers: accounting, edgeProducers: accounting,
+    edgeKeysVisited: count, edgePostingsVisited: count, directPostingsVisited: count, producerRowsVisited: count, edgeQueries: count,
+    edgeRowsVisited: count }),
+  dependencyExecution: (value, path, out) => {
+    fields({ route: word(['keyed', 'fallback']), producerVisits: count, postingReads: count, exactAttempts: count, donorBytes: count,
+      reason: text })(value, path, out);
+    if (value?.route === 'fallback' || value?.reason !== undefined) out.fallback.push(`dependencyExecution fallback (${value.reason ?? 'no reason'})`);
+    else if (value?.route === 'keyed') {
+      out.keyedWork += [value.producerVisits, value.postingReads, value.exactAttempts].reduce((sum, n) => sum + (isCount(n) ? n : 0), 0);
+    }
+  },
+  dependencySelection: fields({ keys: count, basePostings: count, overlayPostings: count, producers: accounting, changedNodes: accounting,
+    changedOccurrences: count, changedLookups: accounting, existingFiles: flag, alignedSlots: accounting, candidateRows: count }),
+  // "All eligible paths are affected when the C/C++ language gate flips" (scoped-c-fnptr-synthesis.ts).
+  cFnPtr: fields({ evaluatedFiles: count, evaluationRounds: count, postingRows: count, externalProbeRevalidations: count,
+    proposalsReplaced: count, languageGateMembers: (value, path, out) => {
+      count(value, path, out);
+      if (isCount(value) && value > 0) out.wholePopulation.push(`cFnPtr languageGateMembers ${value}`);
+    } }),
+  synthesis: synthesisWork,
+  rawReferencePopulation: readBelow, rawReferencesVisited: readBelow, sealReferencesVisited: readBelow,
+  tempReferencesWritten: count, mainReferencesWritten: count, edgeInsertAttempts: count, baseEdgesActivated: count,
+  mainEdgesWritten: count, sealEdgesVisited: count,
+  // `unavailable` and `mismatch` run the Go func-field pass's exact evaluator (go-func-field-replay.ts).
+  goFuncField: (value, path, out) => {
+    fields({ result: word(['not-attempted', 'reused', 'unavailable', 'mismatch']), changedInput: text, checks: count, edgeSeeks: count,
+      nodeSeeks: count, proposals: count })(value, path, out);
+    if (value?.result === 'unavailable' || value?.result === 'mismatch') out.fallback.push(`goFuncField ${value.result}`);
+  },
+});
+const passList = label => (value, path, out) => {
+  if (!Array.isArray(value) || !value.every(name => typeof name === 'string')) return unclassified(out, path, value, ' is not a list of names');
+  if (value.length) out.wholePopulation.push(`bundle synthesis ${label} ${JSON.stringify(value)}`);
+};
+const SYNTHESIS_RESULT = {
+  derivedPartitions: (value, path, out) => count(value?.length, `${path}.length`, out),
+  proposalReplacements: (value, path, out) => count(value?.length, `${path}.length`, out),
+  writes: count,
+  // Passes the scoped settlement left unsettled, and passes that read globally.
+  unscopedPasses: passList('left unscoped passes'),
+  globalPasses: passList('ran global passes'),
+  work: fields({ priorProposals: accounting, derivedPostings: accounting, goOwnership: accounting, emitter: accounting,
+    goFuncFieldReuse: word(['not-checked', 'overlay-replaced', 'affected', 'unavailable', 'unaffected']), constAlias: accounting,
+    synthesis: synthesisWork }),
+};
+const RECEIPTS = ['preload', 'missing-export', 'replayOverlay', 'settleBundleSynthesis', 'synthesizeCallbackEdges'];
+
+// Judges the companion's replay work (records written by case-work.cjs).
 export function judgeWork(records, exit) {
   const attempts = records.filter(row => row.type === 'replayOverlay');
   const synthesis = records.filter(row => row.type === 'settleBundleSynthesis' || row.type === 'synthesizeCallbackEdges');
   const fallback = [];
   const wholePopulation = [];
+  const unmeasured = [];
+  const unknownFields = [];
   let keyedWork = 0;
+  const classify = (at, judge, value) => {
+    const out = { fallback: [], wholePopulation: [], unclassified: [], keyedWork: 0 };
+    judge(value, '', out);
+    fallback.push(...out.fallback.map(reason => `${at}: ${reason}`));
+    wholePopulation.push(...out.wholePopulation.map(reason => `${at}: ${reason}`));
+    unknownFields.push(...[...new Set(out.unclassified)].map(field => `${at}: ${field}`));
+    keyedWork += out.keyedWork;
+  };
   for (const [i, { work }] of attempts.entries()) {
     if (!work) continue;
     const at = `attempt ${i + 1}`;
-    const dependency = work.dependencyExecution;
-    if (dependency?.route === 'fallback') fallback.push(`${at}: dependencyExecution fallback (${dependency.reason ?? 'no reason'})`);
-    if (work.sparsePublicationFallback !== undefined) fallback.push(`${at}: sparsePublicationFallback (${work.sparsePublicationFallback})`);
-    if (work.transitiveExecution?.result === 'fallback') {
-      fallback.push(`${at}: transitiveExecution fallback (${work.transitiveExecution.reason ?? 'no reason'})`);
-    }
-    if (work.affectedExecution?.result === 'fallback') {
-      fallback.push(`${at}: affectedExecution fallback (${work.affectedExecution.reason ?? 'no reason'})`);
-    }
+    if (work.measured !== true) unmeasured.push(`${at}: replay work not measured (measured ${JSON.stringify(work.measured ?? null)})`);
+    const notCounts = POPULATION.filter(key => !isCount(work[key]));
+    if (notCounts.length) unmeasured.push(`${at}: ${notCounts.map(key => `${key} ${JSON.stringify(work[key] ?? null)}`).join(', ')} is not a count`);
+    else if (work.rawReferencePopulation === 0) unmeasured.push(`${at}: raw reference population 0`);
+    classify(at, REPLAY_WORK, work);
     const visited = Math.max(work.rawReferencesVisited ?? 0, work.sealReferencesVisited ?? 0);
     if (work.rawReferencePopulation > 0 && visited >= work.rawReferencePopulation) {
       wholePopulation.push(`${at}: visited ${visited} of ${work.rawReferencePopulation} raw references`);
     }
-    if (dependency?.route === 'keyed') keyedWork += (dependency.producerVisits ?? 0) + (dependency.postingReads ?? 0) + (dependency.exactAttempts ?? 0);
   }
-  for (const row of synthesis) {
-    if (row.type === 'synthesizeCallbackEdges') wholePopulation.push('the whole-graph callback synthesis ran');
-    else if (row.globalPasses?.length) wholePopulation.push(`bundle synthesis ran global passes ${JSON.stringify(row.globalPasses)}`);
+  for (const [j, row] of synthesis.entries()) {
+    const at = `synthesis ${j + 1}`;
+    if (row.type === 'synthesizeCallbackEdges') wholePopulation.push(`${at}: the whole-graph callback synthesis ran`);
+    else if (!Array.isArray(row.keys)) unknownFields.push(`${at}: the record lists no result keys`);
+    else {
+      classify(at, (value, path, out) => {
+        for (const key of row.keys) if (!Object.hasOwn(SYNTHESIS_RESULT, key)) out.unclassified.push(key);
+        fields(SYNTHESIS_RESULT)(value, path, out);
+      }, row.result);
+    }
   }
-  const counters = attempts.map(({ work }) => work && {
-    dependencyExecution: work.dependencyExecution ?? null, sparsePublicationFallback: work.sparsePublicationFallback ?? null,
-    transitiveExecution: work.transitiveExecution ?? null, affectedExecution: work.affectedExecution ?? null,
-    rawReferencePopulation: work.rawReferencePopulation, rawReferencesVisited: work.rawReferencesVisited,
-    sealReferencesVisited: work.sealReferencesVisited,
-  });
-  const verdict = (state, reason) => ({ state, reason, attempts: attempts.length, keyedWork, fallback, wholePopulation, counters });
+  for (const row of records) {
+    if (!RECEIPTS.includes(row.type) && !String(row.type).endsWith('-error')) unknownFields.push(`receipt type ${JSON.stringify(row.type ?? null)}`);
+  }
+  // The whole work records stay in the case record (M1).
+  const verdict = (state, reason) => ({ state, reason, attempts: attempts.length, keyedWork, fallback, wholePopulation, unmeasured,
+    unclassified: unknownFields, replayWork: attempts.map(({ work }) => work ?? null),
+    synthesis: synthesis.map(({ pid, ...row }) => row) });
   if (exit !== 0) return verdict('UNKNOWN', `the traced companion sync exited ${exit}`);
   if (!records.some(row => row.type === 'preload')) return verdict('UNKNOWN', 'the replay preload did not run');
   const missing = records.filter(row => row.type === 'missing-export').map(row => `${row.module} ${row.key}`);
   if (missing.length) return verdict('UNKNOWN', `the bundle lacks ${missing.join(', ')}`);
-  const errors = records.filter(row => row.type.endsWith('-error')).map(row => `${row.type}: ${row.message}`);
+  const errors = records.filter(row => String(row.type).endsWith('-error')).map(row => `${row.type}: ${row.message}`);
   if (errors.length) return verdict('UNKNOWN', errors.join('; '));
   if (!attempts.length) return verdict('UNKNOWN', 'no replay attempt recorded');
   if (attempts.some(({ work }) => !work)) return verdict('UNKNOWN', 'a replay attempt recorded no counters');
   if (fallback.length || wholePopulation.length) return verdict('FAIL', [...fallback, ...wholePopulation].join('; '));
+  if (unmeasured.length) return verdict('UNKNOWN', unmeasured.join('; '));
+  if (unknownFields.length) return verdict('UNKNOWN', `the check cannot classify ${unknownFields.join('; ')}`);
   if (keyedWork > 0) return verdict('PASS', `keyed incremental work ${keyedWork}`);
   return verdict('FAIL', 'no positive incremental work on the keyed route');
 }
@@ -160,12 +326,38 @@ export function judgeTiming(samples, stock) {
 
 // Ruling 191a asks for a record of each timed shared sync. The engine names that
 // record's file with CODEGRAPH_SYNC_RECORD; a bundle without the name writes none.
-function syncRecordState(dist) {
+function engineNamesSyncRecord(dist) {
   const files = readdirSync(dist, { recursive: true }).filter(file => file.endsWith('.js'));
-  const named = files.some(file => readFileSync(join(dist, file), 'utf8').includes('CODEGRAPH_SYNC_RECORD'));
-  return { state: 'UNKNOWN', reason: named
-    ? 'the engine can write a CODEGRAPH_SYNC_RECORD record; this part neither binds nor scores it'
-    : 'the engine writes no ruling 191a record (its bundle has no CODEGRAPH_SYNC_RECORD)' };
+  return files.some(file => readFileSync(join(dist, file), 'utf8').includes('CODEGRAPH_SYNC_RECORD'));
+}
+
+// The record scorer is b1's timed-run-gate.mjs (infra-6812/r9-part-b1-refusals);
+// the harness loads it only where it carries the file.
+async function loadSyncRecordGate() {
+  try {
+    return await import('./timed-run-gate.mjs');
+  } catch (error) {
+    if (error?.code === 'ERR_MODULE_NOT_FOUND' && String(error.message).includes('timed-run-gate.mjs')) return null;
+    throw error;
+  }
+}
+
+const RULING_191A = 'ruling 191a item 2: a missing, partial or unreadable record makes the run UNKNOWN, and an UNKNOWN run fails the gate';
+// `verdict` is b1's syncRecordLedger(...).verdict() over the case's timed shared
+// syncs; `controls` the 191a item 3 controls, each `{ name, rejected }`.
+export function judgeSyncRecords({ gate, engineNamesRecord, verdict, controls = [] }) {
+  const engine = engineNamesRecord ? '' : '; the engine writes no record (its bundle has no CODEGRAPH_SYNC_RECORD)';
+  if (!gate) {
+    return { state: 'FAIL', reason: `${RULING_191A}; no timed sync's record was read: the harness has no ruling 191a scorer (timed-run-gate.mjs)${engine}` };
+  }
+  const scored = { failures: verdict.failures, unknowns: verdict.unknowns, syncs: verdict.syncs, controls };
+  if (verdict.state === 'FAIL') return { state: 'FAIL', reason: `ruling 191a: ${verdict.failures.join(', ')}`, ...scored };
+  if (verdict.state !== 'PASS') return { state: 'FAIL', reason: `${RULING_191A}: ${verdict.unknowns.join(', ')}${engine}`, ...scored };
+  const blind = controls.filter(({ rejected }) => rejected !== true).map(({ name }) => name);
+  if (!controls.length || blind.length) {
+    return { state: 'UNKNOWN', reason: `ruling 191a item 3: the record scorer did not reject ${blind.join(', ') || 'a control (none ran)'}`, ...scored };
+  }
+  return { state: 'PASS', reason: `every timed shared sync's record passed; the scorer rejected ${controls.map(({ name }) => name).join(', ')}`, ...scored };
 }
 
 function executable(file) {
@@ -191,11 +383,12 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
   console.log(`Private scratch retained at ${scratch}`);
   process.env.SQLITE_TMPDIR = scratch;
   const write = (name, value) => writeFileSync(join(scratch, name), `${JSON.stringify(value, null, 2)}\n`);
-  const summary = { version: 1, state: 'UNKNOWN', startedAt: new Date().toISOString(), cli, stockCli, cases: [] };
+  const summary = { version: 1, state: 'UNKNOWN', startedAt: new Date().toISOString(), cli, stockCli, cases: [],
+    sealAges: { state: 'UNKNOWN', reason: 'seal ages not defined in the sources' } };
   let stage = null;
   const memory = syncMemory({ run, cli, stockCli, stage: () => stage });
   const ctx = { run, memory, isolatedEnv, configure, branch, cli, dist, stockCli, DatabaseConnection, compareSnapshot,
-    scratch, write, setStage: name => { stage = name; } };
+    scratch, write, setStage: name => { stage = name; }, redact: value => String(value ?? '') };
   try {
     ctx.supplied = realpathSync(options.repo);
     const env = isolatedEnv(scratch, 'git');
@@ -204,20 +397,24 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
     ctx.repo = summary.repo = normalizeOrigin(ctx.origin);
     assert(ctx.repo, 'UNKNOWN: the clone origin names no canonical forge repository');
     const cases = readCaseList(options.cases, ctx.repo);
-    ctx.syncRecord = summary.syncRecord = syncRecordState(dist);
+    ctx.redact = redactor(cases);
+    ctx.syncRecordGate = await loadSyncRecordGate();
+    ctx.engineNamesRecord = engineNamesSyncRecord(dist);
+    summary.syncRecord = ctx.syncRecordGate ? { state: 'SCORED_PER_CASE', scorer: 'timed-run-gate.mjs' }
+      : judgeSyncRecords({ gate: null, engineNamesRecord: ctx.engineNamesRecord });
     if (!cases.length) summary.reason = 'UNKNOWN: the case list holds no cases';
     for (const [i, entry] of cases.entries()) {
       const record = runCase(ctx, entry, i + 1);
-      summary.cases.push({ index: record.index, label: record.label, state: record.state, reasons: record.reasons,
+      summary.cases.push({ index: record.index, state: record.state, reasons: record.reasons,
         file: `case-${record.index}.json`, ratio: record.ratio, estimate: record.estimate });
-      console.log(`Case ${record.index} (${record.label}): ${record.state}${record.reasons.length ? `; ${record.reasons.join('; ')}` : ''}`);
+      console.log(`Case ${record.index}: ${record.state}${record.reasons.length ? `; ${record.reasons.join('; ')}` : ''}`);
       write('cases.json', summary);
     }
     summary.state = combine(summary.cases.map(({ state }) => state));
   } catch (error) {
     summary.state = 'UNKNOWN';
-    summary.reason = firstLine(error.message);
-    console.error(error.stack);
+    summary.reason = ctx.redact(firstLine(error.message));
+    console.error(ctx.redact(error.stack));
   }
   summary.finishedAt = new Date().toISOString();
   write('cases.json', summary);
@@ -228,13 +425,13 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
 
 function runCase(ctx, entry, index) {
   const { run, memory, isolatedEnv, configure, branch, cli, dist, stockCli, DatabaseConnection, compareSnapshot,
-    repo, supplied, origin, scratch, write, setStage } = ctx;
+    repo, supplied, origin, scratch, write, setStage, redact } = ctx;
   const record = {
-    index, label: entry.label, base: entry.base, merge: entry.merge, state: 'UNKNOWN', reasons: [], stage: null,
+    index, identity: `case-${index}/identity.json`, state: 'UNKNOWN', reasons: [], stage: null,
     boundaries: Object.fromEntries(BOUNDARIES.map(name => [name, { state: 'NOT_RUN' }])),
     work: { state: 'NOT_RUN' }, timing: { state: 'NOT_RUN' },
     ratio: { state: 'NOT_RUN', limit: RATIO_LIMIT }, estimate: { state: 'NOT_RUN', limitSeconds: ESTIMATE_SECONDS },
-    syncRecord: ctx.syncRecord,
+    syncRecord: { state: 'NOT_RUN' },
   };
   const save = () => write(`case-${index}.json`, record);
   const stage = name => {
@@ -245,6 +442,7 @@ function runCase(ctx, entry, index) {
   };
   const dir = join(scratch, `case-${index}`);
   mkdirSync(dir);
+  writeFileSync(join(dir, 'identity.json'), `${JSON.stringify({ index, label: entry.label, base: entry.base, merge: entry.merge }, null, 2)}\n`);
   try {
     stage('fixture');
     const env = isolatedEnv(dir, 'builder');
@@ -252,10 +450,10 @@ function runCase(ctx, entry, index) {
     const gitRun = (cwd, ...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env });
     const gitAt = (cwd, ...args) => gitRun(cwd, ...args).stdout.toString().replace(/\r?\n$/, '');
     for (const commit of [entry.base, entry.merge]) {
-      assert.equal(gitAt(supplied, 'rev-parse', '--verify', `${commit}^{commit}`), commit, `UNKNOWN: case ${entry.label} names a commit the clone lacks`);
+      assert.equal(gitAt(supplied, 'rev-parse', '--verify', `${commit}^{commit}`), commit, `UNKNOWN: case ${index} names a commit the clone lacks`);
     }
     const ancestry = run('git', ['merge-base', '--is-ancestor', entry.base, entry.merge], { cwd: supplied, env }, { permitFailure: true });
-    assert.equal(ancestry.status, 0, `UNKNOWN: case ${entry.label}: base is not an ancestor of merge`);
+    assert.equal(ancestry.status, 0, `UNKNOWN: case ${index}: base is not an ancestor of merge`);
     const source = join(dir, 'source');
     gitAt(dir, 'clone', '--shared', '--no-checkout', '--', supplied, source);
     gitAt(source, 'remote', 'set-url', 'origin', origin);
@@ -273,8 +471,8 @@ function runCase(ctx, entry, index) {
     assert.equal(porcelain(), '', 'UNKNOWN: the case checkout has changes before indexing');
     const changed = git('diff', '--no-renames', '--name-only', '-z', entry.base, entry.merge).split('\0');
     assert.equal(changed.pop(), '', 'UNKNOWN: invalid Git changed path list');
-    const edit = { number: entry.label, parent: entry.merge, pullRequestPaths: changed.map(sourcePath).sort() };
-    assert(edit.pullRequestPaths.length > 0, `UNKNOWN: case ${entry.label}: the merge changes no path from its base`);
+    const edit = { number: `case ${index}`, parent: entry.merge, pullRequestPaths: changed.map(sourcePath).sort() };
+    assert(edit.pullRequestPaths.length > 0, `UNKNOWN: case ${index}: the merge changes no path from its base`);
 
     const store = join(dir, 'store');
     const decoy = join(dir, 'config-store-decoy');
@@ -349,7 +547,7 @@ function runCase(ctx, entry, index) {
     const differences = JSON.stringify([...indexedEdit(compareSnapshot, checkout, manifest)]);
     record.paths = edit.pullRequestPaths.length;
     record.indexedDifferences = JSON.parse(differences).length;
-    assert(record.indexedDifferences > 0, `UNKNOWN: case ${entry.label}: the merge changes no indexed file of its base`);
+    assert(record.indexedDifferences > 0, `UNKNOWN: case ${index}: the merge changes no indexed file of its base`);
     const indexed = (db, schema) => JSON.stringify([...fileDifferences(manifest.files, db, schema)]
       .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
     const checkIndexed = () => {
@@ -365,6 +563,17 @@ function runCase(ctx, entry, index) {
     stage('timing');
     const samples = [];
     record.timing = { state: 'UNKNOWN', samples };
+    const gate = ctx.syncRecordGate;
+    // Each timed shared sync gets its own 191a record in case-<n>/sync-records/.
+    const ledger = gate ? gate.syncRecordLedger(dir) : null;
+    const timedSync = (program, target, where, env = {}) => {
+      const options = { ...target, env: { ...target.env, ...env } };
+      assert(!Object.keys(options.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
+        'timed runs export no trace, snapshot or preload');
+      const result = memory.run(program, ['sync'], options, { permitFailure: true, where });
+      // The record names the CLI process the wrapper started, not the wrapper.
+      return { ...result, pid: result.childPid ?? result.pid };
+    };
     for (let trial = 1; trial <= trialsPerEdit; trial++) {
       reset(...seeded);
       const input = apply();
@@ -373,9 +582,10 @@ function runCase(ctx, entry, index) {
       samples.push(pair);
       for (const name of order) {
         const [program, target] = name === 'shared' ? [cli, shared] : [stockCli, stock];
-        assert(!Object.keys(target.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
-          'timed runs export no trace, snapshot or preload');
-        const result = memory.run(program, ['sync'], target, { permitFailure: true, where: `case ${index} timed trial ${trial}` });
+        const where = `case ${index} timed trial ${trial}`;
+        const result = name === 'shared' && ledger
+          ? ledger.sync(`trial-${trial}`, true, env => timedSync(program, target, where, env))
+          : timedSync(program, target, where);
         pair.arms[name] = { seconds: result.seconds, exit: result.status, signal: result.signal, maxRssBytes: result.peakRss.maxRssBytes };
         save();
         assert.equal(porcelain(), input, `UNKNOWN: the ${name} sync changed the case edit`);
@@ -386,11 +596,69 @@ function runCase(ctx, entry, index) {
         pair.checked = true;
       } catch (error) {
         pair.checked = false;
-        pair.error = firstLine(error.message);
+        pair.error = redact(firstLine(error.message));
       }
       save();
     }
     Object.assign(record, judgeTiming(samples, stockCli));
+    save();
+    if (stockCli && ['PASS', 'FAIL'].includes(record.ratio.state)) {
+      // M2 (a): the slice 3 harness's timing red control (case.mjs 231-241).
+      stage('timing-control');
+      reset(...seeded);
+      apply();
+      const stockRun = timedSync(stockCli, stock, `case ${index} timing control stock`);
+      const delay = RATIO_LIMIT * stockRun.seconds + 1;
+      const delayed = env => {
+        const options = { ...shared, env: { ...shared.env, ...env } };
+        assert(!Object.keys(options.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
+          'timed runs export no trace, snapshot or preload');
+        // The shell execs the CLI, so the wrapper's child is the CLI process.
+        const result = runWithDelay((program, args, target) => memory.run(program, args, target,
+          { permitFailure: true, where: `case ${index} timing control shared` }), cli, ['sync'], options, delay);
+        return { ...result, pid: result.childPid ?? result.pid };
+      };
+      const sharedRun = ledger ? ledger.sync('timing-control', true, delayed) : delayed({});
+      const control = samples.map((pair, i) => i > 0 ? pair : { ...pair,
+        arms: { shared: { ...pair.arms.shared, seconds: sharedRun.seconds }, stock: { ...pair.arms.stock, seconds: stockRun.seconds } } });
+      const judged = judgeTiming(control, stockCli).ratio;
+      record.timingControl = { delay, stockSeconds: stockRun.seconds, sharedSeconds: sharedRun.seconds,
+        exits: { stock: stockRun.status, shared: sharedRun.status }, judged: { state: judged.state, pair: judged.pairs?.[0] ?? null },
+        rejected: stockRun.status === 0 && sharedRun.status === 0 && sharedRun.seconds >= delay && judged.state === 'FAIL'
+          && judged.pairs[0].value >= RATIO_LIMIT };
+      if (!record.timingControl.rejected) {
+        record.ratio = { ...record.ratio, state: 'UNKNOWN', reason: `the 1.5x clause did not reject a shared sync delayed to ${delay.toFixed(3)} s `
+          + `against stock ${stockRun.seconds.toFixed(3)} s; ${record.ratio.reason}` };
+      }
+      save();
+    }
+    if (ledger) {
+      const verdict = ledger.verdict();
+      let controls = [];
+      if (verdict.state === 'PASS') {
+        // Ruling 191a item 3: one timed shared sync with a whole-graph evaluation
+        // injected, and the run scored with one record removed and one corrupted,
+        // must each fail while the other records stay clean.
+        stage('record-controls');
+        reset(shared);
+        apply();
+        const injected = gate.syncRecordLedger(dir);
+        injected.sync('record-control', true, env => timedSync(cli, shared, `case ${index} record control`,
+          { ...env, CODEGRAPH_HARNESS_FAULT: JSON.stringify({ wholeGraphSynthesis: 1 }) }));
+        const faulted = injected.verdict();
+        const [first, ...others] = verdict.syncs;
+        const clean = others.every(sync => gate.judgeSync(sync, gate.readRecordText(join(dir, sync.path))).state === 'PASS');
+        controls = [
+          { name: 'a whole-graph evaluation injected', rejected: faulted.state === 'FAIL'
+            && faulted.failures.some(finding => finding.includes('wholeGraphSynthesisCalls')), failures: faulted.failures, unknowns: faulted.unknowns },
+          { name: 'one record removed', rejected: clean && gate.judgeSync(first, null).state !== 'PASS' },
+          { name: 'one record corrupted', rejected: clean && gate.judgeSync(first, '{"complete":tr').state !== 'PASS' },
+        ];
+      }
+      record.syncRecord = judgeSyncRecords({ gate, engineNamesRecord: ctx.engineNamesRecord, verdict, controls });
+    } else {
+      record.syncRecord = judgeSyncRecords({ gate: null, engineNamesRecord: ctx.engineNamesRecord });
+    }
     save();
 
     stage('companion-trace');
@@ -430,7 +698,7 @@ function runCase(ctx, entry, index) {
         record.boundaries[name] = { state: 'PASS', ...check() };
       } catch (error) {
         record.boundaries[name] = { state: isCheckFailure(error) ? 'FAIL' : 'UNKNOWN', code: error.code ?? null,
-          check: error.check ?? null, reason: firstLine(error.message) };
+          check: error.check ?? null, reason: redact(firstLine(error.message)) };
       }
       save();
     };
@@ -440,21 +708,38 @@ function runCase(ctx, entry, index) {
       checkOrigins(actual, schema, `${label} shared`);
       return rows;
     };
-    // The row comparator must reject one changed node before its pass counts.
-    const comparatorControl = path => {
-      const expected = new DatabaseSync(path, { readOnly: true });
-      const mutant = new DatabaseSync(path);
+    // M2 (b): the comparison each boundary makes must reject one changed node of
+    // the shared side before its pass counts: the same compare() with the same
+    // schema and published options.
+    const plant = "UPDATE nodes SET signature = 'cases comparator control' WHERE rowid = (SELECT min(rowid) FROM nodes)";
+    const rejects = (expected, actual, schema, label) => {
+      assert.throws(() => compare(expected, actual, schema, `${label} comparator control`),
+        error => isCheckFailure(error, 'ROW_MISMATCH'), `UNKNOWN: the ${label} comparison accepted a changed node`);
+      return { schema, published: true, rejected: true };
+    };
+    const phaseControl = (expected, actualPath, label) => {
+      const mutant = new DatabaseSync(actualPath);
       try {
         mutant.exec('BEGIN');
-        assert.equal(mutant.prepare("UPDATE nodes SET signature = 'cases comparator control' WHERE rowid = (SELECT min(rowid) FROM nodes)")
-          .run().changes, 1, 'UNKNOWN: the comparator control found no node to change');
-        assert.throws(() => compareRows(expected, mutant, 'main', 'comparator control', { only: ['nodes'] }),
-          error => isCheckFailure(error, 'ROW_MISMATCH') && error.detail?.table === 'nodes', 'UNKNOWN: the row comparator accepted a changed node');
+        assert.equal(mutant.prepare(plant).run().changes, 1, `UNKNOWN: the ${label} comparator control found no node to change`);
+        return rejects(expected, mutant, 'main', label);
       } finally {
         mutant.exec('ROLLBACK');
         mutant.close();
-        expected.close();
       }
+    };
+    // The published overlay is copied into the private case folder, one node
+    // changed in the copy, and the copy attached to its base as the real check does.
+    const reopenedControl = (expected, overlay) => {
+      const copy = join(dir, 'reopened-control', basename(overlay));
+      mkdirSync(dirname(copy));
+      for (const suffix of ['', '-wal']) if (existsSync(`${overlay}${suffix}`)) cpSync(`${overlay}${suffix}`, `${copy}${suffix}`);
+      const mutant = new DatabaseSync(copy);
+      try { assert.equal(mutant.prepare(plant).run().changes, 1, 'UNKNOWN: the reopened comparator control found no overlay node to change'); }
+      finally { mutant.close(); }
+      const attached = DatabaseConnection.openShared(copy, baseDb);
+      try { return rejects(expected, attached.getDb(), 'temp', 'reopened'); }
+      finally { attached.close(); }
     };
     for (const [i, phase] of PHASES.entries()) {
       verdict(phase, () => {
@@ -463,22 +748,26 @@ function runCase(ctx, entry, index) {
         const expectedPath = join(freshPhases, file);
         const actualPath = join(sharedPhases, file);
         assert(existsSync(expectedPath) && existsSync(actualPath), `UNKNOWN: phase snapshot ${file} is missing`);
-        comparatorControl(expectedPath);
         const expected = new DatabaseSync(expectedPath, { readOnly: true });
-        const actual = new DatabaseSync(actualPath, { readOnly: true });
-        try { return { rows: compare(expected, actual, 'main', phase) }; }
-        finally { actual.close(); expected.close(); }
+        try {
+          const control = phaseControl(expected, actualPath, phase);
+          const actual = new DatabaseSync(actualPath, { readOnly: true });
+          try { return { rows: compare(expected, actual, 'main', phase), control }; }
+          finally { actual.close(); }
+        } finally { expected.close(); }
       });
     }
     const freshDb = join(indexDir(fresh), 'codegraph.db');
     verdict('reopened', () => {
       ready();
       const overlay = sharedOverlay();
-      comparatorControl(freshDb);
       const expected = new DatabaseSync(freshDb, { readOnly: true });
-      const attached = DatabaseConnection.openShared(overlay, baseDb);
-      try { return { rows: compare(expected, attached.getDb(), 'temp', 'reopened') }; }
-      finally { attached.close(); expected.close(); }
+      try {
+        const control = reopenedControl(expected, overlay);
+        const attached = DatabaseConnection.openShared(overlay, baseDb);
+        try { return { rows: compare(expected, attached.getDb(), 'temp', 'reopened'), control }; }
+        finally { attached.close(); }
+      } finally { expected.close(); }
     });
     verdict('cli', () => {
       ready();
@@ -528,10 +817,10 @@ function runCase(ctx, entry, index) {
     });
   } catch (error) {
     if (isCheckFailure(error, 'SYNC_ABORTED')) {
-      record.aborted = { stage: record.stage, reason: error.message };
+      record.aborted = { stage: record.stage, reason: redact(error.message) };
     } else {
-      record.error = { stage: record.stage, reason: firstLine(error.message) };
-      console.error(error.stack);
+      record.error = { stage: record.stage, reason: redact(firstLine(error.message)) };
+      console.error(redact(error.stack));
     }
   }
   const reasons = [];

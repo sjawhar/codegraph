@@ -4,10 +4,10 @@
 // CODEGRAPH_TRACE_REPLAY_WORK=1 the engine counts its replay work into the
 // replay result and writes it to no file, so this module wraps the exports that
 // return it and appends one JSON line per call to CODEGRAPH_CASE_WORK:
-// - shared/replay.js replayOverlay: `result.replayWork` (routes, fallback
-//   reasons, reference populations and visits);
-// - shared/replay-bundle-synthesis.js settleBundleSynthesis: scoped synthesis
-//   work and any global pass;
+// - shared/replay.js replayOverlay: the whole `result.replayWork` record
+//   (routes, fallback reasons, reference populations and visits);
+// - shared/replay-bundle-synthesis.js settleBundleSynthesis: every key of its
+//   result (`synthesisRecord`), so cases.mjs can refuse a key it cannot classify;
 // - resolution/callback-synthesizer.js synthesizeCallbackEdges: the whole-graph
 //   synthesis evaluator, which a scoped sync must not call.
 // The first line, `preload`, shows the module ran; a missing export is a line of
@@ -21,6 +21,18 @@ const { isMainThread } = require('node:worker_threads');
 
 const receipts = process.env.CODEGRAPH_CASE_WORK;
 const dist = process.env.CODEGRAPH_CASE_WORK_DIST;
+
+// settleBundleSynthesis's result as one receipt: the list of keys it returned
+// and each value, with the partition and proposal arrays kept as their lengths.
+function synthesisRecord(result) {
+  if (result === null || typeof result !== 'object') return { keys: null, result: result ?? null };
+  const fields = {};
+  for (const [key, value] of Object.entries(result)) {
+    fields[key] = ['derivedPartitions', 'proposalReplacements'].includes(key) && Array.isArray(value) ? { length: value.length } : value;
+  }
+  return { keys: Object.keys(result), result: fields };
+}
+module.exports = { synthesisRecord };
 
 if (receipts && isMainThread) {
   const record = (type, fields = {}) => appendFileSync(receipts, `${JSON.stringify({ type, pid: process.pid, ...fields })}\n`);
@@ -52,9 +64,7 @@ if (receipts && isMainThread) {
   wrap('shared/replay.js', 'replayOverlay', result => ({
     work: result?.replayWork ?? null, publication: result?.publication?.kind ?? null,
   }));
-  wrap('shared/replay-bundle-synthesis.js', 'settleBundleSynthesis', result => ({
-    work: result?.work ?? null, globalPasses: result?.globalPasses ?? null, unscopedPasses: result?.unscopedPasses ?? null,
-  }));
+  wrap('shared/replay-bundle-synthesis.js', 'settleBundleSynthesis', synthesisRecord);
   const callbacks = load('resolution/callback-synthesizer.js', 'synthesizeCallbackEdges');
   if (callbacks) {
     const full = callbacks.synthesizeCallbackEdges;

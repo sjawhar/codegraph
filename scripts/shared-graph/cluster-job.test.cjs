@@ -178,7 +178,7 @@ const allModes = ['graph', 'performance', 'measure-first', ...perCheckModes];
 // Every mode the generator emits a Legion Job for: the modes above and the harness's cases Job.
 const legionModes = [...allModes, 'cases'];
 
-// sha256 of the Job that the harness head c165922bd4eef0fedd72aabdab8362fc05339d93 (the harness merged into the
+// sha256 of the Job that the harness head fb8b64dabf6eef93318f6afb912777fa0e2c2de2 (the harness merged into the
 // private route) emits for Legion with `generate('legion', mode, [], null)` on `template`: the Legion path must not change.
 const legionJobDigestsAtBase = {
   graph: 'e6931adb8c409d99078fcb85e1f8910fdde208089508dd8c81cf1dcf7a3d115f',
@@ -189,7 +189,7 @@ const legionJobDigestsAtBase = {
   'read-timing': '1b52663f16f4ff1bb0ef84a48d7e138e02ce11426ea15a71a104eb28c63e8304',
   seal: 'e8e71535e40423e601ce4b2f454a5972185a943074b19d16cbebda9efd255e91',
   'c-r3': '1c9345431044842021299a275a75ea8d86557899437d07f8f248c64ee649e830',
-  cases: 'd8f799b473042362ba8efe84c9f03d0ceec0aefcd0123382b8299b8003e40c2b',
+  cases: '9a5f54d387cf79ffd50ad7dde0c02f3dd43fcb4cebb82fb2e824e272dd034f00',
 };
 
 test('every Legion Job is byte-identical to the one the base generator emits', () => {

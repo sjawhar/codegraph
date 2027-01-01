@@ -10,6 +10,8 @@
 // Run: node --test scripts/shared-graph/cases.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -131,7 +133,7 @@ const describe = run => `exit ${run.status}\n${JSON.stringify(run.record ?? run.
 
 // The members the cases Job's observation archive takes from `root` when `root`
 // is its harness scratch: cluster-job.cjs's own find and tar, listed instead of uploaded.
-function observationMembers(root) {
+function casesJobScript() {
   const head = 'a'.repeat(40);
   const template = {
     kind: 'Job',
@@ -146,7 +148,11 @@ function observationMembers(root) {
     input: JSON.stringify(template), encoding: 'utf8',
   });
   assert.equal(generated.status, 0, generated.stderr);
-  const script = JSON.parse(generated.stdout).spec.template.spec.containers[0].args[0];
+  return JSON.parse(generated.stdout).spec.template.spec.containers[0].args[0];
+}
+
+function observationMembers(root) {
+  const script = casesJobScript();
   const start = script.indexOf('find /scratch/results');
   const end = script.indexOf('| gcloud storage cp -', start);
   assert(start > 0 && end > start && script.slice(end, script.indexOf('\n', end)).endsWith("/observations.tgz'"), script);
@@ -161,16 +167,31 @@ function observationMembers(root) {
   });
 }
 
+// The planted label, each commit and each commit's 7-character prefix, searched
+// in the part's stdout and stderr and in the bytes of every member of the Job's
+// observation archive (rulings 102 and 145; L1).
+function assertNoCaseIdentity(run, root, members, [label, ...commits]) {
+  const secrets = [label, ...commits, ...commits.map(commit => commit.slice(0, 7))];
+  assert(members.length > 0, 'the observation archive lists no member to search');
+  const found = [['stdout and stderr', run.output], ...members.map(member => [member, readFileSync(join(root, member), 'utf8')])]
+    .flatMap(([where, text]) => secrets.filter(secret => text.includes(secret)).map(secret => `${where}: ${secret}`));
+  assert.deepEqual(found, [], `a case label or commit ID left the private case folder\n${run.output.slice(-3000)}`);
+}
+
 test('a clean merge is parity at every boundary with positive incremental work, and never PASS without a 191a record', t => {
   const clis = releaseClis();
   const root = scratch(t);
   const fx = fixture(root);
-  const run = runCases(root, clis, caseList(root, [{ label: 'fixture-merge', base: fx.base, merge: fx.merge }]), fx.repo);
+  const label = 'Planted-L1-case-label';
+  const run = runCases(root, clis, caseList(root, [{ label, base: fx.base, merge: fx.merge }]), fx.repo);
   const { record, summary } = run;
   assert(record, describe(run));
   for (const name of boundaries) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
   assert.equal(record.work.state, 'PASS', describe(run));
   assert(record.work.keyedWork > 0 && record.work.fallback.length === 0 && record.work.wholePopulation.length === 0, describe(run));
+  // The real engine's records classify, and the case record keeps them whole (M1).
+  assert.deepEqual(record.work.unclassified, [], describe(run));
+  assert(record.work.replayWork.length === record.work.attempts && record.work.replayWork.every(work => work?.measured === true), describe(run));
   assert.equal(record.timing.state, 'MEASURED', describe(run));
   assert.equal(record.timing.samples.length, 5);
   assert.deepEqual(record.timing.samples.map(({ order }) => order[0]), ['shared', 'stock', 'shared', 'stock', 'shared'], 'pairs interleave');
@@ -178,14 +199,25 @@ test('a clean merge is parity at every boundary with positive incremental work, 
   assert(['PASS', 'FAIL'].includes(record.ratio.state) && record.ratio.value > 0 && record.ratio.limit === 1.5, describe(run));
   assert.deepEqual(record.ratio.pairs.map(({ trial }) => trial), [1, 2, 3, 4, 5], describe(run));
   assert(['MET', 'MISSED'].includes(record.estimate.state) && record.estimate.limitSeconds === 20, describe(run));
+  // M2 (a): a shared sync delayed past 1.5 times a fresh stock sync was judged
+  // FAIL by the same 1.5x judgment, so this run shows the clause can fail.
+  const control = record.timingControl;
+  assert(control?.rejected === true && control.sharedSeconds >= control.delay && control.delay > 1.5 * control.stockSeconds
+    && control.judged.state === 'FAIL', describe(run));
+  // M2 (b): each boundary's control went through the check's own comparison.
+  for (const name of boundaries.slice(0, 5)) {
+    assert.deepEqual(record.boundaries[name].control, { schema: name === 'reopened' ? 'temp' : 'main', published: true, rejected: true },
+      `${name}: ${describe(run)}`);
+  }
   assert.equal(record.estimate.sharedMedianSeconds, record.timing.sharedMedianSeconds);
-  assert.equal(record.syncRecord.state, 'UNKNOWN', describe(run));
-  assert.match(record.syncRecord.reason, /CODEGRAPH_SYNC_RECORD/);
-  // Every part passes except the ratio (machine-dependent) and the 191a record.
-  assert.equal(record.state, record.ratio.state === 'FAIL' ? 'FAIL' : 'UNKNOWN', describe(run));
-  assert.equal(summary.state, record.state);
-  assert.equal(run.status, record.state === 'FAIL' ? 1 : 2);
-  t.diagnostic(`work ${JSON.stringify({ state: record.work.state, reason: record.work.reason, counters: record.work.counters })}`);
+  // Ruling 191a item 2: this harness carries no record scorer and the release
+  // writes no record, so each timed run's record is missing: FAIL, never PASS.
+  assert.equal(record.syncRecord.state, 'FAIL', describe(run));
+  assert.match(record.syncRecord.reason, /ruling 191a item 2/);
+  assert.equal(record.state, 'FAIL', describe(run));
+  assert.equal(summary.state, 'FAIL');
+  assert.equal(run.status, 1);
+  t.diagnostic(`work ${JSON.stringify({ state: record.work.state, reason: record.work.reason, replayWork: record.work.replayWork, synthesis: record.work.synthesis })}`);
   t.diagnostic(`timing ${JSON.stringify({ shared: record.timing.sharedMedianSeconds, stock: record.timing.stockMedianSeconds })}`);
   t.diagnostic(`ratio ${record.ratio.state}: ${record.ratio.reason}`);
   t.diagnostic(`estimate ${record.estimate.state}; syncRecord ${record.syncRecord.state}: ${record.syncRecord.reason}`);
@@ -201,6 +233,11 @@ test('a clean merge is parity at every boundary with positive incremental work, 
   assert(existsSync(join(run.retained, 'case-1', 'replay-work.jsonl')) && existsSync(join(run.retained, 'case-1', 'cli')),
     'the private case folder the archive must leave out was not written');
   t.diagnostic(`observation archive ${JSON.stringify(members)}`);
+  // L1: stdout, stderr and every archive member hold no case label or commit ID;
+  // the private case folder keeps them.
+  assertNoCaseIdentity(run, root, members, [label, fx.base, fx.merge]);
+  assert.deepEqual(JSON.parse(readFileSync(join(run.retained, 'case-1', 'identity.json'), 'utf8')),
+    { index: 1, label, base: fx.base, merge: fx.merge });
 });
 
 test('control 1: one changed row at one boundary is FAIL naming that boundary', t => {
@@ -238,6 +275,76 @@ test('control 2: an empty case list is UNKNOWN, never PASS', t => {
   assert.deepEqual(run.summary.cases, []);
   assert.equal(run.record, null);
   assert.equal(run.status, 2);
+});
+
+// L1 on the paths that fail before any sync: an unreadable case list quoting a
+// label, a label whose commits are not full IDs, and a merge commit the clone
+// lacks (Git's own error names it).
+test('a failing case names itself by index only: no label or commit in stdout, stderr or the archive', t => {
+  const clis = releaseClis();
+  const label = 'Planted-L1-error-label';
+  const absent = 'c0ffee1'.padEnd(40, '9');
+  for (const [name, text, reason] of [
+    ['unreadable list', fx => `{"version":1,"repo":"${repository}","cases":[{"label":"${label}","base":"${fx.base}"} oops]}`, /not readable JSON/],
+    ['short commit', fx => JSON.stringify({ version: 1, repo: repository, cases: [{ label, base: fx.base.slice(0, 12), merge: fx.merge }] }),
+      /case 1 needs distinct full base and merge/],
+    ['absent merge', fx => JSON.stringify({ version: 1, repo: repository, cases: [{ label, base: fx.base, merge: absent }] }), /./],
+  ]) {
+    const root = scratch(t);
+    const fx = fixture(root);
+    const file = join(root, 'input', 'cases.json');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text(fx));
+    const run = runCases(root, clis, file, fx.repo);
+    assert.equal(run.summary?.state, 'UNKNOWN', `${name}: ${describe(run)}`);
+    assert.match(run.record?.error?.reason ?? run.summary.reason, reason, `${name}: ${describe(run)}`);
+    if (name === 'absent merge') assert.equal(run.record.error.stage, 'fixture', describe(run));
+    assertNoCaseIdentity(run, root, observationMembers(root), [label, fx.base, fx.merge, absent]);
+  }
+});
+
+// The cases Job reads its commits from the case list: its header names the
+// candidate, and the list it downloaded by digest, not the fixture's pins.
+test('the cases Job prints the case list digest, not the fixture pins', t => {
+  const root = scratch(t);
+  const lines = casesJobScript().split('\n');
+  const header = lines.find(line => line.startsWith("printf 'Candidate "));
+  const download = lines.findIndex(line => line.startsWith('gcloud storage cp ') && line.endsWith(' ./cases.json'));
+  assert(header && download > 0, lines.join('\n'));
+  const list = '{"planted":"case list"}\n';
+  writeFileSync(join(root, 'cases.json'), list);
+  const printed = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${header}\n${lines[download + 1]}`], {
+    cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH },
+  });
+  assert.equal(printed.status, 0, printed.stderr);
+  const digest = createHash('sha256').update(list).digest('hex');
+  assert.deepEqual(printed.stdout.match(/[0-9a-f]{40,}/g), ['a'.repeat(40), digest], printed.stdout);
+});
+
+test('ruling 191a: a missing record or scorer fails the gate, and the record gate passes only after its controls reject', async t => {
+  const { judgeSyncRecords } = await cases();
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root);
+  const run = runCases(root, clis, caseList(root, []), fx.repo);
+  assert.equal(run.summary.syncRecord?.state, 'FAIL', describe(run));
+  assert.match(run.summary.syncRecord.reason, /ruling 191a item 2/);
+  // Verdicts in the shape b1's syncRecordLedger(...).verdict() returns (timed-run-gate.mjs at f397d53a).
+  const verdict = (state, failures = [], unknowns = []) => ({ state, failures, unknowns, syncs: [] });
+  const rejected = ['a whole-graph evaluation injected', 'one record removed', 'one record corrupted'].map(name => ({ name, rejected: true }));
+  for (const [name, input, state, reason] of [
+    ['a missing record', { verdict: verdict('UNKNOWN', [], ['trial-1: missing']) }, 'FAIL', /191a item 2: .*trial-1: missing/],
+    ['a refused route', { verdict: verdict('UNKNOWN', [], ['trial-2: refused:budget']) }, 'FAIL', /refused:budget/],
+    ['a whole-graph evaluation', { verdict: verdict('FAIL', ['trial-3: wholeGraphSynthesisCalls']) }, 'FAIL', /wholeGraphSynthesisCalls/],
+    ['no control ran', { verdict: verdict('PASS'), controls: [] }, 'UNKNOWN', /item 3/],
+    ['a control the scorer did not reject', { verdict: verdict('PASS'), controls: rejected.map((control, i) => ({ ...control, rejected: i !== 1 })) },
+      'UNKNOWN', /did not reject one record removed/],
+    ['every record clean and every control rejected', { verdict: verdict('PASS'), controls: rejected }, 'PASS', /one record corrupted/],
+  ]) {
+    const judged = judgeSyncRecords({ gate: {}, engineNamesRecord: true, controls: rejected, ...input });
+    assert.equal(judged.state, state, `${name}: ${JSON.stringify(judged)}`);
+    assert.match(judged.reason, reason, name);
+  }
 });
 
 test('control 3: a shared sync that dies with V8 heap text is FAIL SYNC_ABORTED', t => {
@@ -299,20 +406,55 @@ test('replay counters that were never recorded are UNKNOWN, not a pass or a fail
   assert.equal(judgeWork([{ type: 'preload' }], 134).state, 'UNKNOWN');
 });
 
-// One attempt in the shape the clean fixture merge recorded (keyed route, part of
-// the raw references visited); each case changes one counter the way an engine
-// fallback or a whole-population pass would.
+// One attempt in the shape the clean fixture merge recorded (measured, keyed
+// route, part of the raw references visited); each case changes one counter the
+// way an engine fallback or a whole-population pass would.
 const keyedAttempt = {
+  measured: true,
   dependencyExecution: { route: 'keyed', producerVisits: 23, postingReads: 29, exactAttempts: 23, donorBytes: 0 },
   rawReferencePopulation: 35, rawReferencesVisited: 23, sealReferencesVisited: 0,
 };
 const attempt = (change = {}, extra = []) => [{ type: 'preload' }, { type: 'replayOverlay', work: { ...keyedAttempt, ...change } }, ...extra];
+// settleBundleSynthesis's result (src/shared/replay-bundle-synthesis.ts at
+// 14dd3352, its return statement), recorded by case-work.cjs's own function.
+const engineSynthesis = {
+  derivedPartitions: [{ boundary: 'b', pass: 'p', partition: 'x', reads: [] }], proposalReplacements: [], writes: 2,
+  unscopedPasses: [], globalPasses: [],
+  work: { priorProposals: {}, derivedPostings: { postingRowsRead: 1, maskReads: 0 }, goOwnership: {}, emitter: {},
+    goFuncFieldReuse: 'not-checked', constAlias: undefined },
+};
+const settled = (change = {}) => ({ type: 'settleBundleSynthesis',
+  ...createRequire(import.meta.url)('./case-work.cjs').synthesisRecord({ ...engineSynthesis, ...change }) });
+
+// The delta review's probe (H1): without a measured population the check cannot
+// tell keyed work from a whole-population pass, so it must not pass.
+test('replay work that was not measured or has no reference population is UNKNOWN, never PASS', async () => {
+  const { judgeWork } = await cases();
+  const { rawReferencePopulation, rawReferencesVisited, sealReferencesVisited, ...countersAbsent } = keyedAttempt;
+  const { measured, ...measuredAbsent } = keyedAttempt;
+  const zero = { rawReferencePopulation: 0, rawReferencesVisited: 0, sealReferencesVisited: 0 };
+  const probes = [
+    ['population counters absent', countersAbsent, /rawReferencePopulation/],
+    ['not measured, counters zero', { ...keyedAttempt, measured: false, ...zero }, /not measured/],
+    ['not measured', { ...keyedAttempt, measured: false }, /not measured/],
+    ['measured absent', measuredAbsent, /not measured/],
+    ['measured, population zero', { ...keyedAttempt, ...zero }, /population 0/],
+    ['a visited counter that is not a count', { ...keyedAttempt, rawReferencesVisited: '23' }, /rawReferencesVisited/],
+  ].map(([name, work, reason]) => ({ name, reason, verdict: judgeWork([{ type: 'preload' }, { type: 'replayOverlay', work }], 0) }));
+  assert.deepEqual(probes.map(({ name, verdict }) => `${name}: ${verdict.state}`), probes.map(({ name }) => `${name}: UNKNOWN`),
+    JSON.stringify(probes.map(({ name, verdict }) => ({ name, state: verdict.state, reason: verdict.reason }))));
+  for (const { name, reason, verdict } of probes) assert.match(verdict.reason, reason, name);
+  // Control: the measured whole-population attempt of the probe stays FAIL.
+  const every = judgeWork(attempt({ rawReferencesVisited: 35 }), 0);
+  assert.equal(every.state, 'FAIL', JSON.stringify(every));
+  assert.match(every.reason, /visited 35 of 35 raw references/);
+});
 
 test('each fallback route and each whole-population pass the engine records is FAIL naming it', async () => {
   const { judgeWork } = await cases();
   assert.equal(judgeWork(attempt(), 0).state, 'PASS');
   assert.equal(judgeWork(attempt({ affectedExecution: { result: 'used', producers: 3 } }), 0).state, 'PASS', 'a used affected route is incremental work');
-  assert.equal(judgeWork(attempt({}, [{ type: 'settleBundleSynthesis', globalPasses: [] }]), 0).state, 'PASS');
+  assert.equal(judgeWork(attempt({}, [settled()]), 0).state, 'PASS');
   for (const [name, records, reason] of [
     ['dependency fallback', attempt({ dependencyExecution: { ...keyedAttempt.dependencyExecution, route: 'fallback', reason: 'changed-dependency-slot-shape' } }),
       /dependencyExecution fallback \(changed-dependency-slot-shape\)/],
@@ -324,7 +466,7 @@ test('each fallback route and each whole-population pass the engine records is F
     ['every raw reference visited', attempt({ rawReferencesVisited: 35 }), /visited 35 of 35 raw references/],
     ['every raw reference sealed', attempt({ sealReferencesVisited: 35 }), /visited 35 of 35 raw references/],
     ['whole-graph callback synthesis', attempt({}, [{ type: 'synthesizeCallbackEdges', wholeGraphEvaluator: true }]), /whole-graph callback synthesis/],
-    ['global synthesis pass', attempt({}, [{ type: 'settleBundleSynthesis', globalPasses: ['callbacks'] }]), /global passes \["callbacks"\]/],
+    ['global synthesis pass', attempt({}, [settled({ globalPasses: ['callbacks'] })]), /global passes \["callbacks"\]/],
     ['no keyed work', attempt({ dependencyExecution: { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 } }),
       /no positive incremental work/],
   ]) {
@@ -332,6 +474,85 @@ test('each fallback route and each whole-population pass the engine records is F
     assert.equal(verdict.state, 'FAIL', `${name}: ${JSON.stringify(verdict)}`);
     assert.match(verdict.reason, reason, name);
   }
+});
+
+// The engine's ReplayWork record (src/shared/replay-facts.ts createReplayWork at
+// composition 14dd3352) with the keyed route the clean fixture merge takes. The
+// check reads every field the engine writes: a field or value it cannot
+// classify is UNKNOWN (M1), and each field that can carry a fallback or a
+// whole-population pass, planted in the engine's own shape, is FAIL naming it.
+test('an unclassified replay work field or value is UNKNOWN, and each engine fallback field is FAIL naming it', async () => {
+  const { judgeWork } = await cases();
+  const engineWork = {
+    grouped: true, measured: true, groupsAdmitted: 0, groupReferencesAdmitted: 0, rawEdgeGroupsAdmitted: 0,
+    rawReferencePopulation: 35, rawReferencesVisited: 23, tempReferencesWritten: 0, mainReferencesWritten: 0,
+    edgeInsertAttempts: 0, baseEdgesActivated: 0, mainEdgesWritten: 0, sealReferencesVisited: 0, sealEdgesVisited: 0,
+    groupRejections: { noProof: 0, contactChanged: 0, batchChanged: 0, probeChanged: 0 },
+    goFuncField: { result: 'not-attempted', checks: 0, edgeSeeks: 0, nodeSeeks: 0, proposals: 0 },
+    dependencyExecution: keyedAttempt.dependencyExecution,
+  };
+  const { groupsAdmitted, groupReferencesAdmitted, groupRejections, ...withoutGroups } = engineWork;
+  const judged = work => judgeWork([{ type: 'preload' }, { type: 'replayOverlay', work }], 0);
+  const probes = [
+    // Fields that classify as route accounting, not a fallback.
+    ['the engine record on the keyed route', engineWork, 'PASS', /keyed incremental work 75/],
+    ['no group counters (b2 deletes them)', withoutGroups, 'PASS', /keyed incremental work/],
+    ['references rejected from group reuse', { ...engineWork, groupRejections: { ...groupRejections, contactChanged: 2 } }, 'PASS', /keyed/],
+    ['a successful overlay producer seek', { ...engineWork, overlayAffectedReferences: { postingsVisited: 4, producers: 2,
+      pathsCompared: 1, pathsVisited: 1, fallback: 'incomplete-overlay-proof' } }, 'PASS', /keyed/],
+    ['Go func-field reuse', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'reused', checks: 3 } }, 'PASS', /keyed/],
+    // A field or value the check cannot classify.
+    ['a planted field', { ...engineWork, plantedField: 1 }, 'UNKNOWN', /plantedField/],
+    ['a planted dependency route', { ...engineWork, dependencyExecution: { ...engineWork.dependencyExecution, route: 'planted' } },
+      'UNKNOWN', /dependencyExecution\.route "planted"/],
+    ['a planted dependency field', { ...engineWork, dependencyExecution: { ...engineWork.dependencyExecution, plantedCount: 1 } },
+      'UNKNOWN', /dependencyExecution\.plantedCount/],
+    ['a planted Go func-field result', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'planted' } },
+      'UNKNOWN', /goFuncField\.result "planted"/],
+    ['a planted overlay seek word', { ...engineWork, overlayAffectedReferences: { postingsVisited: 0, producers: 0, fallback: 'planted' } },
+      'UNKNOWN', /overlayAffectedReferences\.fallback "planted"/],
+    ['a counter that is not a count', { ...engineWork, mainEdgesWritten: -1 }, 'UNKNOWN', /mainEdgesWritten/],
+    // Each engine field that carries a fallback or a whole-population pass.
+    ['affected references without a proof (replay-reference-groups.ts AffectedReferenceFallback)',
+      { ...engineWork, affectedReferences: { postingsVisited: 4, producers: 0, fallback: 'missing-base-proof' } },
+      'FAIL', /affectedReferences fallback \(missing-base-proof\)/],
+    ['Go func-field pass unavailable (go-func-field-replay.ts)', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'unavailable' } },
+      'FAIL', /goFuncField unavailable/],
+    ['Go func-field pass mismatch', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'mismatch', changedInput: 'method' } },
+      'FAIL', /goFuncField mismatch/],
+    ['C/C++ language gate flip (scoped-c-fnptr-synthesis.ts CFnPtrReplayWork)', { ...engineWork, cFnPtr: { evaluatedFiles: 3,
+      evaluationRounds: 1, postingRows: 0, externalProbeRevalidations: 0, languageGateMembers: 12, proposalsReplaced: 0 } },
+      'FAIL', /cFnPtr languageGateMembers 12/],
+    ['a whole-domain synthesis partition (c4 replay-facts.ts SynthesisWork)', { ...engineWork, synthesis: { activitySeeks: 2,
+      passes: { cFnPtr: { active: true, partitionsSelected: ['#domain'], partitionsEvaluated: ['#domain'], evaluatorCalls: 1 } } } },
+      'FAIL', /synthesis pass cFnPtr partition "#domain"/],
+  ].map(([name, work, state, reason]) => ({ name, state, reason, verdict: judged(work) }));
+  assert.deepEqual(probes.map(({ name, verdict }) => `${name}: ${verdict.state}`), probes.map(({ name, state }) => `${name}: ${state}`),
+    JSON.stringify(probes.map(({ name, verdict }) => ({ name, state: verdict.state, reason: verdict.reason }))));
+  for (const { name, reason, verdict } of probes) assert.match(verdict.reason, reason, name);
+  // The case record keeps each attempt's whole work record, planted field included.
+  assert.deepEqual(probes[5].verdict.replayWork, [{ ...engineWork, plantedField: 1 }]);
+});
+
+test('a bundle synthesis that leaves a pass unscoped or returns a key the check does not know is not PASS', async () => {
+  const { judgeWork } = await cases();
+  const result = engineSynthesis;
+  const judged = change => judgeWork(attempt({}, [settled(change)]), 0);
+  const probes = [
+    ['the engine result, every pass scoped', {}, 'PASS', /keyed/],
+    ['an unscoped pass', { unscopedPasses: ['goFuncField'] }, 'FAIL', /unscoped passes \["goFuncField"\]/],
+    ['a global pass', { globalPasses: ['emitterEdges'] }, 'FAIL', /global passes \["emitterEdges"\]/],
+    ['a whole-domain partition (c4 work.synthesis)', { work: { ...result.work, synthesis: { activitySeeks: 0,
+      passes: { callbacks: { active: true, partitionsSelected: [''], partitionsEvaluated: [], evaluatorCalls: 1 } } } } },
+      'FAIL', /synthesis pass callbacks partition ""/],
+    ['a planted result key', { plantedResult: true }, 'UNKNOWN', /plantedResult/],
+    ['a planted work key', { work: { ...result.work, plantedWork: 1 } }, 'UNKNOWN', /work\.plantedWork/],
+  ].map(([name, change, state, reason]) => ({ name, state, reason, verdict: judged(change) }));
+  assert.deepEqual(probes.map(({ name, verdict }) => `${name}: ${verdict.state}`), probes.map(({ name, state }) => `${name}: ${state}`),
+    JSON.stringify(probes.map(({ name, verdict }) => ({ name, state: verdict.state, reason: verdict.reason }))));
+  for (const { name, reason, verdict } of probes) assert.match(verdict.reason, reason, name);
+  assert.equal(judgeWork(attempt({}, [{ type: 'settleBundleSynthesis', work: result.work, globalPasses: [], unscopedPasses: [] }]), 0).state,
+    'UNKNOWN', 'a synthesis record without its result keys cannot be read closed-world');
 });
 
 const pairs = (shared, stock) => shared.map((seconds, i) => ({ trial: i + 1, checked: true,

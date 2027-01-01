@@ -596,13 +596,16 @@ let caseBoundaries;
 let combineCase;
 let judgeTiming;
 let judgeWork;
+let judgeSyncRecords;
+let ratioLimit;
 let trialsPerEdit;
 test.before(async () => {
   const { pathToFileURL } = require('node:url');
   ({ declaredStages: harnessStages, stageLedger: harnessStageLedger } = await import(pathToFileURL(join(__dirname, 'stages.mjs')).href));
   ({ syncBudget } = await import(pathToFileURL(join(__dirname, 'performance.mjs')).href));
   ({ scoreReadTiming, nearestRankP95 } = await import(pathToFileURL(join(__dirname, 'read-timing.mjs')).href));
-  ({ BOUNDARIES: caseBoundaries, combine: combineCase, judgeTiming, judgeWork } = await import(pathToFileURL(join(__dirname, 'cases.mjs')).href));
+  ({ BOUNDARIES: caseBoundaries, combine: combineCase, judgeTiming, judgeWork, judgeSyncRecords, RATIO_LIMIT: ratioLimit } =
+    await import(pathToFileURL(join(__dirname, 'cases.mjs')).href));
   ({ trialsPerEdit } = await import(pathToFileURL(join(__dirname, 'edit-sample.mjs')).href));
   assert(caseBoundaries.length > 0, 'the harness declares no case boundaries');
 });
@@ -668,26 +671,42 @@ const measureFirstRecords = () => [ageWitness,
     stockSeconds: 9.25, effectiveDifferenceCount: 1, referenceReuse: null, slowerThanStock: false }];
 
 // cases.mjs --part cases output for one case whose every part passed, built with its own judges: the case record
-// (cases.mjs:232-238, a timing from judgeTiming :393, the work from judgeWork :407, each boundary's verdict :430,
-// the state :540-548) and cases.json (:194, :207, :211-212, :216, :222). At the harness head the ruling 191a
-// record is always UNKNOWN (cases.mjs:163-169), so a passed case needs a synthetic passed record here.
-function casesOutput({ label = 'fixture-merge' } = {}) {
+// (cases.mjs:429-435; the timing from judgeTiming :302, :603; the 1.5x red control :622-628; the ruling 191a record
+// from judgeSyncRecords :348, :658; the work from judgeWork :235, :675; each boundary's verdict; the state :826-838)
+// and cases.json (:386-387, :403, :408-409, :413). The label and the commits stay in case-1/identity.json (:445),
+// which is not a result file. This harness has no ruling 191a scorer (timed-run-gate.mjs), so the passed 191a
+// record is the judge's verdict on a synthetic passed scorer verdict with its three controls rejected.
+function casesOutput() {
   const stockCli = '/work/stock-1.6.7/bin/codegraph';
   const samples = Array.from({ length: trialsPerEdit }, (_, index) => ({ trial: index + 1, order: ['shared', 'stock'],
     checked: true, arms: { shared: { seconds: 2 + index / 8, exit: 0 }, stock: { seconds: 3 + index / 4, exit: 0 } } }));
-  const keyed = [{ type: 'preload' }, { type: 'replayOverlay', work: { dependencyExecution: { route: 'keyed', producerVisits: 3 },
-    rawReferencePopulation: 40, rawReferencesVisited: 6 } }];
-  const syncRecord = { state: 'PASS', reason: 'synthetic ruling 191a record' };
-  const record = { index: 1, label, base: 'e'.repeat(40), merge: 'f'.repeat(40), state: 'UNKNOWN', reasons: [],
+  // A measured keyed replay that visits 6 of 40 raw references (judgeWork's H1 and closed-world M1 checks).
+  const keyed = [{ type: 'preload' }, { type: 'replayOverlay', work: { measured: true,
+    dependencyExecution: { route: 'keyed', producerVisits: 3 }, rawReferencePopulation: 40, rawReferencesVisited: 6,
+    sealReferencesVisited: 6 } }];
+  // The red control of the 1.5x clause: the first pair's shared sync delayed past 1.5 times its stock.
+  const stockSeconds = 3;
+  const delay = ratioLimit * stockSeconds + 1;
+  const judged = judgeTiming(samples.map((pair, i) => i > 0 ? pair : { ...pair, arms: { shared: { ...pair.arms.shared, seconds: delay },
+    stock: { ...pair.arms.stock, seconds: stockSeconds } } }), stockCli).ratio;
+  const timingControl = { delay, stockSeconds, sharedSeconds: delay, exits: { stock: 0, shared: 0 },
+    judged: { state: judged.state, pair: judged.pairs[0] }, rejected: judged.state === 'FAIL' && judged.pairs[0].value >= ratioLimit };
+  const syncRecord = judgeSyncRecords({ gate: {}, engineNamesRecord: true,
+    verdict: { state: 'PASS', failures: [], unknowns: [], syncs: [] },
+    controls: ['a whole-graph evaluation injected', 'one record removed', 'one record corrupted'].map(name => ({ name, rejected: true })) });
+  const record = { index: 1, identity: 'case-1/identity.json', state: 'UNKNOWN', reasons: [],
     stage: 'companion-parity', boundaries: Object.fromEntries(caseBoundaries.map(name => [name, { state: 'PASS', rows: { nodes: 12 } }])),
     syncRecord, baseBuildSeconds: 30.5, baseFiles: 14, paths: 1, indexedDifferences: 1,
-    work: { seconds: 4.5, ...judgeWork(keyed, 0) }, ...judgeTiming(samples, stockCli) };
-  record.state = combineCase([...caseBoundaries.map(name => record.boundaries[name].state), record.work.state, record.ratio.state,
-    record.syncRecord.state]);
+    work: { seconds: 4.5, ...judgeWork(keyed, 0) }, ...judgeTiming(samples, stockCli), timingControl };
+  const parts = [...caseBoundaries.map(name => record.boundaries[name]), record.work, record.ratio, record.syncRecord];
+  record.state = combineCase(parts.map(({ state }) => state));
+  assert(timingControl.rejected && record.state === 'PASS', `UNKNOWN: the synthetic passed case is not passed by the harness's judges: ${
+    JSON.stringify({ timingControl: judged.state, work: record.work.reason, ratio: record.ratio.reason, syncRecord: syncRecord.reason })}`);
   const list = { version: 1, state: combineCase([record.state]), startedAt: '2027-01-01T00:00:00.000Z',
-    cli: '/work/candidate/bin/codegraph', stockCli, cases: [{ index: 1, label, state: record.state, reasons: record.reasons,
-      file: 'case-1.json', ratio: record.ratio, estimate: record.estimate }], repo: 'github.com/sjawhar/legion', syncRecord,
-    finishedAt: '2027-01-01T01:00:00.000Z' };
+    cli: '/work/candidate/bin/codegraph', stockCli, cases: [{ index: 1, state: record.state, reasons: record.reasons,
+      file: 'case-1.json', ratio: record.ratio, estimate: record.estimate }],
+    sealAges: { state: 'UNKNOWN', reason: 'seal ages not defined in the sources' }, repo: 'github.com/sjawhar/legion',
+    syncRecord: { state: 'SCORED_PER_CASE', scorer: 'timed-run-gate.mjs' }, finishedAt: '2027-01-01T01:00:00.000Z' };
   return { 'cases.json': list, 'case-1.json': record };
 }
 
@@ -909,9 +928,9 @@ const casesMode = async () => [...await routeModes()].find(([, job]) => job.part
 
 // cases.mjs run through the harness's own entry point (test-shared-graph.mjs --part cases, with its own run,
 // isolatedEnv and configure) on a clone whose case list names a base that is not an ancestor of its merge. The
-// harness writes the case label into cases.json and case-1.json (the label, the reasons and the error:
-// cases.mjs:211-213, :233, :258, :533-539) and stops the case before either CLI runs, so the dist (the three
-// modules runCases loads, :185-188) and the two CLIs are stand-ins.
+// harness writes the case label and commits only into case-1/identity.json (cases.mjs:43-45, :445), names the case
+// by its index in cases.json and case-1.json, and stops the case before either CLI runs, so the dist (the three
+// modules runCases loads, :377-379) and the two CLIs are stand-ins.
 function casesRunWithLabel(t, label) {
   const root = realpathSync(scratch(t));
   const repo = join(root, 'repo');
@@ -955,7 +974,8 @@ function casesRunWithLabel(t, label) {
   const retained = /Private scratch retained at (\S+)/.exec(output)?.[1];
   assert(retained, output);
   const read = name => readFileSync(join(retained, name), 'utf8');
-  return { status: result.status, output, root, base, merge, casesText: read('cases.json'), recordText: read('case-1.json') };
+  return { status: result.status, output, root, base, merge, casesText: read('cases.json'), recordText: read('case-1.json'),
+    identityText: read(join('case-1', 'identity.json')) };
 }
 
 test('a cases run whose case label is a canary: the written summary never carries it', async (t) => {
@@ -967,13 +987,22 @@ test('a cases run whose case label is a canary: the written summary never carrie
   assert.equal(run.status, 2, run.output);
   const list = JSON.parse(run.casesText);
   const record = JSON.parse(run.recordText);
-  // Control: the harness wrote the label (as the label and in the reasons) and the commits.
-  assert.equal(list.cases[0].label, planted);
-  assert(list.cases[0].reasons.some(reason => reason.includes(planted)), run.casesText);
-  for (const value of [planted, run.base, run.merge]) assert(run.recordText.includes(value), 'the case record lacks a planted value');
+  // Control: the harness wrote the label and the commits, into case-1/identity.json only.
+  const identity = JSON.parse(run.identityText);
+  assert.deepEqual([identity.label, identity.base, identity.merge], [planted, run.base, run.merge]);
+  for (const value of [planted, run.base, run.merge]) {
+    assert(!run.casesText.includes(value) && !run.recordText.includes(value), 'cases.json or case-1.json carries a planted value');
+  }
+  // The two result files with the label, a reason that names it, and the commits put back where the harness wrote
+  // them before it kept them in identity.json (harness c165922b cases.mjs:211-212, :233): the summary must drop them.
+  const labelled = {
+    'cases.json': JSON.stringify({ ...list, cases: [{ ...list.cases[0], label: planted,
+      reasons: [...list.cases[0].reasons, `case ${planted}: base ${run.base} is not an ancestor of merge ${run.merge}`] }] }),
+    'case-1.json': JSON.stringify({ ...record, label: planted, base: run.base, merge: run.merge }),
+  };
+  for (const text of Object.values(labelled)) assert(text.includes(planted), 'a labelled result file lacks the label');
 
-  const written = summarize(mode, resultsDir(t, { top: { 'receipt.json': receipt(mode, run.status) },
-    packed: { 'cases.json': run.casesText, 'case-1.json': run.recordText } }));
+  const written = summarize(mode, resultsDir(t, { top: { 'receipt.json': receipt(mode, run.status) }, packed: labelled }));
   assert.equal(written.status, 0, written.stderr);
   const { summary, text } = written;
   t.diagnostic(`written summary: ${text.trim()}`);
@@ -988,17 +1017,18 @@ test('a cases run whose case label is a canary: the written summary never carrie
   for (const name of caseBoundaries) assert.equal(summary.cases[`case-1.boundaries.${name}.state`], record.boundaries[name].state, name);
   assert.equal(summary.timings['cases.caseCount'], list.cases.length);
   for (const key of ['label', 'reasons']) assert(droppedKeys(summary, 'cases.json').includes(key), key);
-  for (const key of ['label', 'base', 'merge', 'error']) assert(droppedKeys(summary, 'case-1.json').includes(key), key);
+  for (const key of ['label', 'base', 'merge', 'error', 'identity']) assert(droppedKeys(summary, 'case-1.json').includes(key), key);
 
-  // canary-check passes the written summary. Controls: it fails the summary with the label put in, and the
-  // harness's own cases.json.
+  // canary-check passes the written summary. Controls: it fails the summary with the label put in, the labelled
+  // cases.json, and the harness's own case-1/identity.json.
   const clean = checkSummary(t, planted, text);
   assert.equal(clean.status, 0, clean.stdout);
   assert.equal(clean.verdict.verdict, 'PASS');
   const carried = JSON.parse(text);
   carried.cases['cases.cases[0].label'] = planted;
   assert.equal(checkSummary(t, planted, JSON.stringify(carried)).status, 1);
-  assert.equal(checkSummary(t, planted, run.casesText).status, 1);
+  assert.equal(checkSummary(t, planted, labelled['cases.json']).status, 1);
+  assert.equal(checkSummary(t, planted, run.identityText).status, 1);
 });
 
 test('a cases summary keeps declared words and boundaries only, and each case the list names needs its record', async (t) => {

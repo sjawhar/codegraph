@@ -570,16 +570,16 @@ const READ_TIMING_RESULT = fields({
   nativePooled: { items: fields({ action: label, p95: num }) },
 });
 const CR9_LINE = fields({ stockMedian: num, sharedMedian: num });
-// cases.mjs runCases: cases.json's overall state and its line per case (state, ratio, estimate), and
-// case-<n>.json's record of case n (its state, each boundary's, the work, timing, ratio, estimate and
-// 191a record states). Words, `*Seconds` timings and ratio values stay; a label, reason, commit, file,
-// CLI, repository or path never does.
+// cases.mjs runCases: cases.json's overall state, its seal-ages state and its line per case (state, ratio,
+// estimate), and case-<n>.json's record of case n (its state, each boundary's, the work, timing, ratio,
+// estimate and 191a record states, and the 1.5x red control's judged state and timings). Words, `*Seconds`
+// timings and ratio values stay; a label, reason, commit, file, CLI, repository or path never does.
 const CASE_PART = withSeconds({ state: word });
 const CASE_RATIO = withSeconds({ state: word, value: num, pairs: { items: fields({ value: num }) } });
 const CASE_LINE = { state: word, ratio: CASE_RATIO, estimate: CASE_PART };
-const CASES_SUMMARY = fields({ state: word, syncRecord: CASE_PART, cases: { items: withSeconds(CASE_LINE) } });
+const CASES_SUMMARY = fields({ state: word, syncRecord: CASE_PART, sealAges: CASE_PART, cases: { items: withSeconds(CASE_LINE) } });
 const CASE_RECORD = withSeconds({
-  ...CASE_LINE, work: CASE_PART, timing: CASE_PART, syncRecord: CASE_PART,
+  ...CASE_LINE, work: CASE_PART, timing: CASE_PART, syncRecord: CASE_PART, timingControl: withSeconds({ judged: CASE_PART }),
   boundaries: { keys: (name, { cases }) => cases.boundaries.includes(name), value: fields({ state: word }),
     undeclared: 'case-boundary-undeclared' },
 });
