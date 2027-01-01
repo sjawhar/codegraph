@@ -9,7 +9,7 @@ import { CodeGraph } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { scanDirectory } from '../src/extraction';
 import { detectLanguage } from '../src/extraction/grammars';
-import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { NODE_RUNTIME_FLAGS, WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { verifyOverlayContent } from '../src/shared/content-check';
@@ -1743,7 +1743,11 @@ fs.renameSync = (from, to) => {
   it('matches the graph and R2 CLI reads from an independent fresh index', async () => {
     await initShared(checkout);
     const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
-    const run = (standalone: boolean, args: string[]) => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, cli, ...args], {
+    // Both runs start as the launcher starts the CLI, so Node 22's per-process
+    // SQLite warning, which carries the PID, is not in either stderr.
+    const run = (standalone: boolean, args: string[]) => spawnSync(process.execPath, [
+      ...WASM_RUNTIME_FLAGS, ...NODE_RUNTIME_FLAGS, cli, ...args,
+    ], {
       cwd: root, timeout: 20_000, env: {
         ...process.env, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1',
         CODEGRAPH_SHARED_CONFIG: standalone ? '' : process.env.CODEGRAPH_SHARED_CONFIG,
