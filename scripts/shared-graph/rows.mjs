@@ -337,11 +337,14 @@ function compareReaderAnswers(expected, actual, schema, label, readers) {
 
 /**
  * project_metadata keys that no read of a shared checkout reads, so the rows
- * check compares them on neither side. Each entry says why it is unread, and
- * __tests__/shared-rows-unread-metadata.test.ts is the proof: on a shared
+ * check compares them on neither side. Each entry says why it is unread.
+ * __tests__/shared-rows-unread-metadata.test.ts checks the reads: on a shared
  * checkout it removes each entry from the overlay, or gives it another value,
- * and every CLI read, `status` and this rows check must answer as before. If
- * an entry becomes read in shared mode, that test fails.
+ * and every CLI read the CLI comparator runs, `status` and this rows check
+ * must answer as before. If one of those reads starts to read an entry, that
+ * test fails. It runs no shared `sync` after a plant, so it cannot see an
+ * entry that only a shared sync reads; that no shared sync reads an entry
+ * rests on the reasons given here.
  *
  * - parameter_flow_record_ruby: read only by ParameterFlowQueries.getRecord
  *   (src/db/parameter-flow-queries.ts), for the FlowChange that

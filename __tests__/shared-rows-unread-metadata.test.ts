@@ -11,8 +11,11 @@
  * and requires every read to answer byte for byte as before: the CLI reads of
  * each command the CLI comparator runs (`CODEGRAPH_TREE_READS`), named for
  * this tree, `status` in both formats, and the rows check itself (its
- * vocabulary readers and every key it compares). If a listed key becomes read
- * in shared mode, a plant changes an answer and this test fails.
+ * vocabulary readers and every key it compares). If one of these reads starts
+ * to read a listed key, a plant changes an answer and this test fails. The
+ * test runs no shared `sync` after a plant, so it cannot see a key that only a
+ * shared sync reads from the overlay: that no shared sync reads a listed key
+ * rests on the reasons rows.mjs gives for each entry of the list.
  *
  * The same plant on `index_state`, which `status` reads, must change a read:
  * without that the reads could be blind to every metadata key.
