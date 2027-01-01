@@ -1,7 +1,6 @@
 import { FLOW_MARK } from '../db/parameter-flow-queries';
 import type { QueryBuilder } from '../db/queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { detectLanguage } from '../extraction/grammars';
 import type { ResolutionContext } from '../resolution/types';
 import type { Edge } from '../types';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -228,17 +227,31 @@ function openOrdinaryEdgeOwners(db: SqliteDatabase, scope: ReplayParameterFlowSc
   };
 }
 
+/**
+ * The files of `files` that the index holds as Ruby in this stage or in the predecessor. A file's language is
+ * the index's (`files.language`, which honours codegraph.json's extension overrides), never its path's; a
+ * removed file keeps the predecessor's.
+ */
+export function rubyFlowFiles(db: SqliteDatabase, files: readonly string[]): string[] {
+  if (!files.length) return [];
+  const current = db.prepare('SELECT language FROM temp.files WHERE path = ?');
+  const previous = db.prepare(`SELECT language FROM prior_overlay.files WHERE path = @path
+    UNION ALL SELECT language FROM base.files WHERE path = @path
+      AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
+  return files.filter(path => current.get(path)?.language === 'ruby' || previous.get({ path })?.language === 'ruby');
+}
+
 /** Called after ordinary resolution and both deferred passes, before final publication. */
 export async function settleReplayParameterFlow(
   db: SqliteDatabase, queries: QueryBuilder, context: ResolutionContext, scope: ReplayParameterFlowScope,
 ): Promise<void> {
-  const rubyFiles = scope.replacedFiles.filter(file => detectLanguage(file) === 'ruby');
+  const rubyFiles = rubyFlowFiles(db, scope.replacedFiles);
   if (!rubyFiles.length && !queries.parameterFlows.hasFlowFiles('ruby')) return;
   withdrawReplacedFlowOutputs(db, scope, rubyFiles);
   const changedCalls = changedRubyCalls(db, scope);
   if (!rubyFiles.length && !changedCalls.length) return;
   const result = await planSharedParameterFlows(queries, context, db, {
-    prior: priorDerivedReads(db), changedFiles: scope.replacedFiles, changedCalls,
+    prior: priorDerivedReads(db), changedFiles: rubyFiles, changedCalls,
     rawOrdinal: id => scope.rawOrdinal(id), ordinaryEdgeOwner: openOrdinaryEdgeOwners(db, scope),
   });
   scope.apply(result.application);
