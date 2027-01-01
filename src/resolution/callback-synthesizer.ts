@@ -26,9 +26,7 @@ import type { Edge, Language, Node, NodeKind } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
-import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
-import { compareSynthesisProposalOrders, synthesisProposalKey, type OrderedSynthesisPass,
-  type SynthesisProposal } from '../shared/synthesis-proposals';
+import { synthesisProposalKey } from '../shared/synthesis-proposals';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { stripCommentsForRegex } from './strip-comments';
 import { escapeRegExp, maxOf } from '../utils';
@@ -38,12 +36,12 @@ import { goframeRouteEdges } from './goframe-synthesizer';
 import { GO_FUNC_FIELD_PASS, goFuncFieldEdges } from './go-func-field-synthesizer';
 import { FIELD_CHANNEL_PASS, fieldChannelEdges, isFieldChannelName, MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
-import { goCrossFileMethodContainsEdges } from './go-method-contains-synthesizer';
+import { goCrossFileMethodContainsEdges, type OwnershipPartition } from './go-method-contains-synthesizer';
 import type { GoImplementsPartition } from './go-implements-synthesis';
 import type { DerivedRead } from '../shared/resolution-dependencies';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
 import { nextLinkEdges, nextProxyEdges } from './next-router-synthesizer';
-import { CONST_ALIAS_PASS, constAliasEdges, constAliasReady, hasConstAliasShape } from './const-alias-synthesizer';
+import { CONST_ALIAS_PASS, constAliasEdges, hasConstAliasShape } from './const-alias-synthesizer';
 import { nextRouteForFile } from './frameworks/nextjs';
 import { NEXT_PROXY_FILE } from './frameworks/next-proxy';
 import { REACT_ROUTER_LINK_PASS, reactRouterLinkEdges } from './react-router-synthesizer';
@@ -55,13 +53,9 @@ import { angularTemplateEdges } from './angular-template-synthesizer';
 import { svelteKitLinkEdges, svelteKitPageComponentEdges } from './sveltekit-synthesizer';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges, TIER_PASS } from './tier-synthesizer';
-import { captureCFnPtrSynthesis } from '../shared/scoped-c-fnptr-synthesis';
-import { captureTierSynthesis, type TierSynthesisSeal } from '../shared/scoped-tier-synthesis';
 import {
   createSynthesisAdmissionCapture, GIN_DISPATCH_RE, LARAVEL_EVENT_DISPATCH, LARAVEL_PHP_EXT,
 } from '../shared/scoped-synthesis-admission';
-import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
-import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import {
   createJsxSynthesisReads, JSX_SYNTHESIS_BOUNDARY, JSX_SYNTHESIS_CANDIDATE, JSX_SYNTHESIS_PAIR,
   JSX_SYNTHESIS_PASS, JSX_SYNTHESIS_RECEIPT, type JsxSynthesisScope,
@@ -70,7 +64,11 @@ import { SYNTHESIS_MEMBER, SYNTHESIS_MEMBERSHIP, type SynthesisInputFile } from 
 import type { SynthesisReads } from './synthesis-reads';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
 import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
-import { compareSynthesisPaths, EMITTER_PASS, eventEmitterEdges, type EventEmitterPartition } from './event-emitter-synthesizer';
+import { compareSynthesisPaths, EMITTER_PASS, eventEmitterEdges } from './event-emitter-synthesizer';
+import {
+  recordSynthPassGate, runSynthPassEvaluator, synthPassEvaluators,
+  type SynthPassCapture, type SynthPassEnvironment, type SynthPassRun,
+} from './synthesis-pass-evaluators';
 import { resolveImportPath } from './import-resolver';
 import { cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
@@ -4843,7 +4841,10 @@ export async function synthesizeCallbackEdges(
   // A live resolver pool to fan the independent passes across (structural type
   // so this file never imports the pool — resolver-worker imports THIS file).
   // Null/omitted → the sequential path, byte-identical to the pool path.
-  pool?: { runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>; readonly size?: number } | null,
+  pool?: {
+    runSynthPass(name: string, options?: { capture: boolean; goProof: boolean }): Promise<SynthPassRun & { ms: number }>;
+    readonly size?: number;
+  } | null,
   // WAL-valve writer backstop (WalCheckpointValve.backpressure), called at
   // pool-idle points in the edge-insert loops below — the passes themselves
   // only read; every write in this function happens with the pool idle.
@@ -4925,9 +4926,10 @@ export async function synthesizeCallbackEdges(
   };
 
   const completeEdgeSpan = goSynthesis?.captureEdgeSpan?.();
-  const goOwnershipReads: DerivedRead[][] | undefined = goSynthesis?.sealProposals ? [] : undefined;
+  // Each partition's reads and its proposals with the order keyed replay keys them by.
+  const goOwnership: OwnershipPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
   const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop,
-    goOwnershipReads && (result => goOwnershipReads.push(result.reads))) : NONE;
+    goOwnership && (partition => goOwnership.push(partition))) : NONE;
   for (let i = 0; i < goMethodContains.length; i += 2000) {
     queries.insertEdges(goMethodContains.slice(i, i + 2000));
     await yieldToLoop();
@@ -4967,93 +4969,39 @@ export async function synthesizeCallbackEdges(
     emit(passesDone);
   };
   let goFuncFieldProof: GoFuncFieldProof | undefined;
-  const emitterPartitions: EventEmitterPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
-  let tier: TierSynthesisSeal | undefined;
-  const orderedPasses = new Map<string, OrderedSynthesisPass>();
-  async function captureOrderedPass(name: string, evaluate: (
-    capture: (partition: DerivedPartitionUpdate & { proposals: readonly SynthesisProposal[] }) => void,
-  ) => Promise<Edge[]>): Promise<Edge[]> {
-    const attempts: SynthesisProposal[] = [];
-    const derivedPartitions: DerivedPartitionUpdate[] = [];
-    const edges = await evaluate(partition => {
-      derivedPartitions.push(partition);
-      for (const proposal of partition.proposals) attempts.push(proposal);
-    });
-    if (name === FIELD_CHANNEL_PASS) attempts.sort((a, b) => compareSynthesisProposalOrders(a.order!, b.order!));
-    orderedPasses.set(name, { attempts, derivedPartitions });
-    return edges;
-  }
-  const ifaceActive = interfaceOverrideGate(has);
-  const ifaceSeal = goSynthesis?.sealProposals ? createInterfaceOverrideCapture(ifaceActive) : undefined;
-  if (ifaceSeal) {
-    if (!ifaceActive) await interfaceOverrideEdges(queries, ctx, yieldToLoop, ifaceSeal.capture, false);
-    orderedPasses.set(IFACE_OVERRIDE_PASS, ifaceSeal);
-  }
-  if (goSynthesis?.sealProposals && !has('go')) {
-    const sealed = await sealGoFuncFieldSynthesis(queries, ctx, yieldToLoop, MAX_CALLBACKS_PER_CHANNEL);
-    orderedPasses.set(GO_FUNC_FIELD_PASS, sealed);
-  }
-  if (goSynthesis?.sealProposals && !has(...JS_FAMILY)) {
-    tier = await captureTierSynthesis(ctx, yieldToLoop, false);
-    await captureOrderedPass(JSX_SYNTHESIS_PASS, capture => reactJsxChildEdges(ctx, yieldToLoop, { active: false, capture }));
-    orderedPasses.set(CONST_ALIAS_PASS, { attempts: [], derivedPartitions: [constAliasReady()] });
-  }
-  if (goSynthesis?.sealProposals && !has('vue', ...JS_FAMILY)) {
-    await captureOrderedPass(VUEX_DISPATCH_PASS, capture => vuexDispatchEdges(ctx, yieldToLoop, { active: false, capture }));
-  }
-  if (goSynthesis?.sealProposals && !has('c', 'cpp')) {
-    orderedPasses.set(C_FN_PTR_PASS, await captureCFnPtrSynthesis(queries, ctx, yieldToLoop, undefined, false));
-  }
+  // A base build that seals synthesis captures every pass's reads and proposals
+  // through its evaluator (synthesis-pass-evaluators.ts), gated-out passes included.
+  const capture = goSynthesis?.sealProposals !== undefined;
+  const evaluators = synthPassEvaluators();
+  const gates = SYNTH_PASSES.map(pass => recordSynthPassGate(pass, langs));
+  const passCaptures: (SynthPassCapture | undefined)[] = new Array<SynthPassCapture | undefined>(SYNTH_PASSES.length);
+  const environment: SynthPassEnvironment = {
+    queries, ctx, onYield: yieldToLoop, capture, goProof: capture, progress: subProgress,
+  };
+  const settlePass = (i: number, run: SynthPassRun): void => {
+    passEdges[i] = run.edges;
+    if (run.capture) {
+      passCaptures[i] = { pass: evaluators[i]!.pass, version: evaluators[i]!.version, gate: gates[i]!.asked, ...run.capture };
+    }
+    if (run.proof) goFuncFieldProof = run.proof;
+  };
   let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
     const t0 = Date.now();
-    const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.sealProposals ? new GoFuncFieldCapture() : undefined;
-    let edges: Edge[];
-    if (pass.name === EMITTER_PASS && emitterPartitions) {
-      edges = await eventEmitterEdges(queries, ctx, yieldToLoop, partition => emitterPartitions.push(partition));
-    } else if (pass.name === TIER_PASS && goSynthesis?.sealProposals) {
-      tier = await captureTierSynthesis(ctx, yieldToLoop, true);
-      edges = tier.edges;
-    } else if (pass.name === IFACE_OVERRIDE_PASS && ifaceSeal) {
-      edges = await interfaceOverrideEdges(queries, ctx, yieldToLoop, ifaceSeal.capture, true);
-    } else if (pass.name === OBJECT_REGISTRY_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => objectRegistryEdges(ctx, yieldToLoop, capture));
-    } else if (pass.name === FIELD_CHANNEL_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => fieldChannelEdges(queries, ctx, yieldToLoop, capture));
-    } else if (pass.name === JSX_SYNTHESIS_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => reactJsxChildEdges(ctx, yieldToLoop, { capture }));
-    } else if (pass.name === VUEX_DISPATCH_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => vuexDispatchEdges(ctx, yieldToLoop, { capture }));
-    } else if (pass.name === REACT_ROUTER_LINK_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => reactRouterLinkEdges(ctx, yieldToLoop, capture));
-    } else if (pass.name === CONST_ALIAS_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => constAliasEdges(queries, ctx, yieldToLoop, capture));
-    } else if (pass.name === REACT_RENDER_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture =>
-        reactRenderEdges(queries, ctx, yieldToLoop, MAX_CALLBACKS_PER_CHANNEL, capture));
-    } else if (pass.name === C_FN_PTR_PASS && goSynthesis?.sealProposals) {
-      const sealed = await captureCFnPtrSynthesis(queries, ctx, yieldToLoop, subProgress);
-      orderedPasses.set(C_FN_PTR_PASS, sealed);
-      edges = sealed.edges;
-    } else if (pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.sealProposals) {
-      const sealed = await sealGoFuncFieldSynthesis(queries, ctx, yieldToLoop, MAX_CALLBACKS_PER_CHANNEL, capture);
-      orderedPasses.set(GO_FUNC_FIELD_PASS, sealed);
-      edges = sealed.edges;
-    } else {
-      edges = await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
-    }
-    passEdges[i] = edges;
-    const proof = capture?.proof();
-    if (proof) goFuncFieldProof = proof;
+    settlePass(i, await runSynthPassEvaluator(evaluators[i]!, environment, true));
     await yieldToLoop();
     markPass(pass.name, Date.now() - t0);
   };
 
   const gatedIn: number[] = [];
   for (let i = 0; i < SYNTH_PASSES.length; i++) {
-    if (SYNTH_PASSES[i]!.gate(has)) gatedIn.push(i);
-    else markPass(SYNTH_PASSES[i]!.name, 0);
+    if (gates[i]!.open) {
+      gatedIn.push(i);
+      continue;
+    }
+    if (capture) settlePass(i, await runSynthPassEvaluator(evaluators[i]!, environment, false));
+    markPass(SYNTH_PASSES[i]!.name, 0);
   }
 
   // Above this node count, a pass that OOM-killed its worker must NOT be
@@ -5096,18 +5044,12 @@ export async function synthesizeCallbackEdges(
   if (pool && gatedIn.length > 1) {
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
-      // The sealed base needs the same partition reads as scoped replay, even
-      // for channels that produce no edges. Workers currently return edges only.
-      if (goSynthesis?.sealProposals &&
-          [EMITTER_PASS, TIER_PASS, IFACE_OVERRIDE_PASS, OBJECT_REGISTRY_PASS,
-            GO_FUNC_FIELD_PASS, JSX_SYNTHESIS_PASS, CONST_ALIAS_PASS, FIELD_CHANNEL_PASS,
-            REACT_RENDER_PASS, C_FN_PTR_PASS, VUEX_DISPATCH_PASS, REACT_ROUTER_LINK_PASS].includes(pass.name)) {
-        await runPassOnMain(i);
-        return;
-      }
       try {
-        const out = await pool.runSynthPass(pass.name);
-        passEdges[i] = out.edges;
+        // A worker evaluates the pass as the main thread would, and returns its
+        // captured reads, proposals and Go proof with its edges.
+        const out = await pool.runSynthPass(pass.name, { capture, goProof: environment.goProof === true });
+        if (capture && !out.capture) throw new Error(`resolver-worker: synth pass '${pass.name}' returned no capture`);
+        settlePass(i, out);
         markPass(pass.name, out.ms);
       } catch (err) {
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
@@ -5186,17 +5128,17 @@ export async function synthesizeCallbackEdges(
   // failure cannot certify that its slot would have been empty.
   if (goSynthesis?.sealProposals && allPassesCompleted) {
     await goSynthesis.sealProposals({
-      passes: SYNTH_PASSES.map(({ name }, i) => ({ name, edges: passEdges[i]! })),
+      passes: passCaptures.map((passCapture, i) => {
+        if (!passCapture) throw new Error(`synthesis capture: pass '${SYNTH_PASSES[i]!.name}' left no capture`);
+        return passCapture;
+      }),
       goMethodContains,
       goImplements: goImpl,
       goFuncFieldProof,
-      emitterPartitions,
-      tier,
-      goOwnershipReads,
+      goOwnership,
       goImplementsPartitions,
       admissionReads: admission?.reads(),
       inputMembershipReads,
-      orderedPasses,
     }, async () => {
       await yieldToLoop();
       await foldIfOver();

@@ -71,13 +71,12 @@ type RowKind = keyof typeof ROWS;
 // Rows green at this head, each with its reason:
 // - the registry row: C3_PASS_FIXTURES and TAIL_PASS_FIXTURES cover the split;
 // - every emits row: each fixture emits its named edge in a fresh index;
-// - base capture for the passes a scoped writer of the c3 base already captures
-//   (fieldEdges, tierEdges, emitterEdges, renderEdges, jsxEdges, ifaceEdges,
-//   constAliasEdges, registryEdges, vuexEdges, cFnPtrEdges, goFuncFieldEdges and
-//   reactRouterLinkEdges): they write derived reads under the pass's name at base
-//   build. Both arms of those passes (arm (i) only for reactRouterLinkEdges) turned
-//   green with ReplayWork.synthesis.passes (C3Activity, Job c3-act-table-1).
-/** c3 passes with no partitioner at this head: no derived read of their own at base build, and every sync refuses them by name. */
+// - every base capture row: each pass's evaluator (synthesis-pass-evaluators.ts)
+//   writes derived reads under the pass's name at base build (C3Driver4, Job
+//   c3-drv4-i7-m2h). Both arms of the passes a scoped writer of the c3 base
+//   already captured (arm (i) only for reactRouterLinkEdges) turned green with
+//   ReplayWork.synthesis.passes (C3Activity, Job c3-act-table-1).
+/** c3 passes with no partitioner at this head: every sync refuses them by name. */
 const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'ginEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'celeryEdges', 'goframeEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'tanstackLinkEdges', 'angularTemplateEdges'];
 
 const EXPECTED_RED: ExpectedRedTable = {
@@ -89,27 +88,24 @@ expectedRedTableTest(EXPECTED_RED);
 
 function c3Entries(): ExpectedRedTable {
   const c3 = (reason: RegExp): ExpectedRed => ({ pr: 'c3', reason });
-  const noBaseRead = c3(/^base capture: \w+ has no derived read at base build outside /);
   const refusedI = c3(/^arm \(i\) not keyed: routes \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; /);
   const refusedII = c3(/^unproved-synthesis-passes: [^;]+; arm \(ii\) routes /);
   return {
-    ...Object.fromEntries(UNPROVED.flatMap(pass => [[ROWS.base(pass), noBaseRead], [ROWS.armI(pass), refusedI], [ROWS.armII(pass), refusedII]])),
+    ...Object.fromEntries(UNPROVED.flatMap(pass => [[ROWS.armI(pass), refusedI], [ROWS.armII(pass), refusedII]])),
     // A scoped writer keeps its base reads and arm (i), but the meeting edit (a new
     // <Link to>) asks for the pass's proof, which has no partitioner yet.
     [ROWS.armII('reactRouterLinkEdges')]: refusedII,
     // No partitioner: an unrelated edit refuses it by name; the meeting edit fails
     // in derived-edge synthesis before the refusal.
-    [ROWS.base('vueRouterLinkEdges')]: noBaseRead,
     [ROWS.armI('vueRouterLinkEdges')]: refusedI,
     [ROWS.armII('vueRouterLinkEdges')]: c3(/^failed-derived-edge-synthesis; arm \(ii\) routes /),
   };
 }
 
-/** Every c4 pass (the split's c4 side, at run time) has no partitioner until c4 lands: no base read, and both arms refuse it. */
+/** Every c4 pass (the split's c4 side, at run time) has no partitioner until c4 lands: both arms refuse it. */
 function c4Entries(): ExpectedRedTable {
   const c4 = (reason: RegExp): ExpectedRed => ({ pr: 'c4', reason });
   return Object.fromEntries(SPLIT.c4.flatMap(pass => [
-    [ROWS.base(pass), c4(/^base capture: \w+ has no derived read at base build outside /)],
     [ROWS.armI(pass), c4(/^arm \(i\) not keyed: routes \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; /)],
     [ROWS.armII(pass), c4(/^unproved-synthesis-passes: /)],
   ]));
