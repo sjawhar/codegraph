@@ -121,6 +121,8 @@ const CPP_FILE = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const IDENTIFIER = /^[A-Za-z_]\w*$/;
 /** A call on a variable, as a reference spells it: `shard.Clear`, for `shard->Clear()` too. */
 const VALUE_CALL = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/;
+/** A name written before a `(`: a call, for the templates a template's code calls (reachedThrough). */
+const CALLED_NAME = /\b([A-Za-z_]\w*)\s*\(/g;
 /** What a declaration may write around its type and between it and the name. */
 const CV_QUALIFIER = /\b(?:const|volatile|typename|mutable|static)\b/g;
 /** A declaration of a value: the type's first name, then the variable's: `Shard& shard`, `Shard::Part* part`, `T* NONNULL p`. */
@@ -549,6 +551,97 @@ class TemplateInstantiations {
     const typed = this.typedTestTemplate(node);
     if (typed) out.push(typed);
     if (around) out.push(...this.templatesAround(around));
+    return out;
+  }
+
+  /**
+   * The templates whose parameters reach a parameter of `start` (cppTemplateCandidates):
+   * the templates the code of each writes before a `<` or calls by name, then
+   * the ones their code writes or calls, up to MAX_TEMPLATE_HOPS hops, which is
+   * how far classesOf walks out from them. A new site of a template in `start`
+   * can change what those reach, and no other template's. `extra` is more code
+   * to read at the first hop. Keyed reads only: each declaration's lines, the
+   * members a class defines outside its own lines (by qualified name), and the
+   * declarations of each name.
+   */
+  reachedThrough(start: readonly Template[], extra: readonly Node[] = []): Template[] {
+    const walked = new Set(start.map((template) => template.key));
+    const found: Template[] = [];
+    let frontier = [...start.flatMap((template) => this.codeOf(template)), ...extra];
+    for (let hop = 1; hop <= MAX_TEMPLATE_HOPS && frontier.length > 0; hop++) {
+      const next: Node[] = [];
+      for (const decl of frontier) {
+        for (const template of this.templatesNamedIn(decl)) {
+          if (walked.has(template.key)) continue;
+          walked.add(template.key);
+          found.push(template);
+          next.push(...this.codeOf(template));
+        }
+      }
+      frontier = next;
+    }
+    return found;
+  }
+
+  /** The declarations that hold a template's code: its own, and for a class each member or nested class it defines outside its lines. */
+  private codeOf(template: Template): Node[] {
+    const { node } = template;
+    const out = [node];
+    if (template.kind !== 'class') return out;
+    const end = node.endLine ?? node.startLine;
+    const inside = (n: Node): boolean => n.filePath === node.filePath && n.startLine >= node.startLine && n.startLine <= end;
+    const seen = new Set([node.id]);
+    for (const member of this.ctx.getNodesInFile(node.filePath)) {
+      if (member.id === node.id || !inside(member) || !(FUNCTION_KINDS.has(member.kind) || CLASS_KINDS.has(member.kind))) continue;
+      for (const definition of this.ctx.getNodesByQualifiedName(member.qualifiedName)) {
+        if (seen.has(definition.id) || inside(definition) || !(FUNCTION_KINDS.has(definition.kind) || CLASS_KINDS.has(definition.kind))) continue;
+        seen.add(definition.id);
+        out.push(definition);
+      }
+    }
+    return out;
+  }
+
+  /** The templates a declaration's lines write before a `<` or call, by name. */
+  private templatesNamedIn(decl: Node): Template[] {
+    const text = this.lines(decl.filePath).slice(decl.startLine - 1, decl.endLine ?? decl.startLine).join('\n');
+    const names = new Set<string>();
+    addNamesBeforeAngle(text, names);
+    for (const m of text.matchAll(CALLED_NAME)) names.add(m[1]!);
+    const out: Template[] = [];
+    for (const name of [...names].sort()) {
+      for (const node of this.ctx.getNodesByName(name)) {
+        if ((node.language !== 'cpp' && node.language !== 'c') ||
+          !(CLASS_KINDS.has(node.kind) || FUNCTION_KINDS.has(node.kind) || node.kind === 'type_alias')) continue;
+        for (const template of this.templatesAround(node)) if (template.node.id === node.id) out.push(template);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The gtest typed test bodies of `fixtures` in `file` and in the files it
+   * includes directly (a `TYPED_TEST_P` body sits in a header the file that
+   * instantiates its suite includes): the code that reaches a fixture's
+   * `TypeParam`.
+   */
+  typedTestsNear(file: string, fixtures: ReadonlySet<string>): Node[] {
+    if (fixtures.size === 0) return [];
+    const files = [file];
+    const node = this.ctx.getNodesInFile(file).find((n) => n.kind === 'file');
+    if (node) {
+      for (const edge of this.queries.getOutgoingEdges(node.id, ['imports'])) {
+        const target = this.ctx.getNodeById?.(edge.target);
+        if (target?.kind === 'file' && (target.language === 'c' || target.language === 'cpp')) files.push(target.filePath);
+      }
+    }
+    const out: Node[] = [];
+    for (const one of [...new Set(files)].sort()) {
+      for (const test of this.ctx.getNodesInFile(one)) {
+        const typed = this.typedTestTemplate(test);
+        if (typed && fixtures.has(typed.name)) out.push(test);
+      }
+    }
     return out;
   }
 
@@ -1378,8 +1471,12 @@ export async function cppTemplateArgumentEdges(
  * The templates a change can create or join (design rule 4, with the structural
  * exception): the templates the changed C and C++ rows declare or sit in; for
  * each changed C or C++ file, the class templates it writes before a `<` or names
- * in a typed suite (a new instantiation site), looked up by name, and the
- * templates its failed references go through.
+ * in a typed suite (a new instantiation site), looked up by name, the templates
+ * whose parameters reach theirs (TemplateInstantiations.reachedThrough: a new
+ * `Outer<Foo>` gives Foo to each template Outer's code passes its parameter
+ * to), and the templates its failed references go through. A change to a site
+ * a partition already read, or to an include edge or a call edge a partition
+ * walked, meets that partition through its stored reads instead.
  */
 export function cppTemplateCandidates(changedFiles: readonly string[], changedNodes: readonly Node[], queries: QueryBuilder, ctx: ResolutionContext): string[] {
   const reader = new TemplateInstantiations(queries, ctx);
@@ -1397,12 +1494,21 @@ export function cppTemplateCandidates(changedFiles: readonly string[], changedNo
     const naming = new Map<string, string[]>();
     const typed = new Map<string, string[]>();
     indexTemplateFile(file, text, naming, typed);
+    const written: Template[] = [];
     for (const name of new Set([...naming.keys(), ...typed.keys()])) {
       for (const node of ctx.getNodesByName(name)) {
         if (!cpp(node) || !(CLASS_KINDS.has(node.kind) || node.kind === 'type_alias')) continue;
-        for (const template of reader.templatesAround(node)) if (template.node.id === node.id) keys.add(template.key);
+        for (const template of reader.templatesAround(node)) {
+          if (template.node.id !== node.id) continue;
+          keys.add(template.key);
+          written.push(template);
+        }
       }
     }
+    // A new site of a template also reaches each template whose parameter is
+    // passed on to it (classesOf's hops), whose partition read that template's
+    // sites through the domain's index, not through this file.
+    for (const template of reader.reachedThrough(written, reader.typedTestsNear(file, new Set(typed.keys())))) keys.add(template.key);
     const types = declaredTypes(text);
     if (types) for (const group of templateGroups(null, reader, queries, ctx, new Map([[file, types]]))) keys.add(group.slot.template.key);
   }
