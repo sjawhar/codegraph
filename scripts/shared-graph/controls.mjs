@@ -294,7 +294,12 @@ export async function runPublicControls(ctx) {
   git('worktree', 'add', '--detach', linked, commit);
   const linkedArm = { ...arm('linked-control', true), cwd: linked };
   run(cli, initArgs, linkedArm);
-  compareStreams(run(cli, queries('oldMarker'), cloneArm), run(cli, queries('oldMarker'), linkedArm), 'clone and worktree queries differ');
+  // Two identical empty answers would compare equal, so each arm must first
+  // find the marker its checkout holds at the fixture commit.
+  const [cloneOld, linkedOld] = [cloneArm, linkedArm].map(target => run(cli, queries('oldMarker'), target));
+  assert(hit(cloneOld, 'oldMarker', 'src/marker.ts') && hit(linkedOld, 'oldMarker', 'src/marker.ts'),
+    'clone or linked worktree did not find oldMarker at the fixture commit');
+  compareStreams(cloneOld, linkedOld, 'clone and worktree queries differ');
   const withoutBase = join(scratch, 'missing-base-commit-clone');
   const shallow = { ...arm('shallow-control', true), cwd: withoutBase };
   const donor = { ...linkedArm, cwd: linked };
