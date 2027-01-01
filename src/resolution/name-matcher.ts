@@ -32676,21 +32676,29 @@ function goUnreadPackageFiles(dir: string, context: ResolutionContext): string[]
   let memo = GO_UNREAD_FILES.get(context);
   if (!memo) GO_UNREAD_FILES.set(context, (memo = new Map()));
   return readDependencyMemo(context, memo, dir, () => {
-    let packages = GO_PACKAGE_FILES.get(context);
-    if (!packages) GO_PACKAGE_FILES.set(context, (packages = new Map()));
-    const files = readDependencyMemo(context, packages, '', () => {
-      const byDir = new Map<string, string[]>();
-      for (const f of context.getAllFiles()) {
-        if (!f.endsWith('.go') || f.endsWith('_test.go')) continue;
-        const d = goPackageDir(f);
-        const list = byDir.get(d);
-        if (list) list.push(f);
-        else byDir.set(d, [f]);
-      }
-      return byDir;
-    });
+    let listed: readonly string[];
+    if (context.getFilesInDirectory) {
+      // The package directory's own entries ('' is the root), as rustFilesIn reads them: a file added or
+      // deleted in another directory does not select this reader (ruling 206 `directory-files`, ruling 214 item 6).
+      listed = context.getFilesInDirectory(dir === '.' ? '' : dir).filter((f) => f.endsWith('.go') && !f.endsWith('_test.go'));
+    } else {
+      let packages = GO_PACKAGE_FILES.get(context);
+      if (!packages) GO_PACKAGE_FILES.set(context, (packages = new Map()));
+      const files = readDependencyMemo(context, packages, '', () => {
+        const byDir = new Map<string, string[]>();
+        for (const f of context.getAllFiles()) {
+          if (!f.endsWith('.go') || f.endsWith('_test.go')) continue;
+          const d = goPackageDir(f);
+          const list = byDir.get(d);
+          if (list) list.push(f);
+          else byDir.set(d, [f]);
+        }
+        return byDir;
+      });
+      listed = files.get(dir) ?? [];
+    }
     // A file the index read has a node of its own, named after it.
-    return (files.get(dir) ?? []).filter((f) =>
+    return listed.filter((f) =>
       (context.getNodesInFileNamed?.(f, path.posix.basename(f)) ?? context.getNodesInFile(f)).length === 0);
   });
 }
