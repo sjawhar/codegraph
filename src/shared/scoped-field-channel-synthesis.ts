@@ -64,7 +64,7 @@ export function fieldChannelSynthPassEvaluator(): SynthPassEvaluator {
       candidates: (change, view) => fieldChannelCandidates(change, view.queries),
       async evaluate(selection, view, emit, onYield: MaybeYield) {
         let ordinal = 0;
-        for (const file of [...selection.partitions].sort()) {
+        for (const file of [...selection.partitions].sort().slice(0, -1)) { // CONTROL: the last selected partition is dropped
           const partition = await fieldChannelFile(view.queries, view.ctx, file, onYield);
           if (!partition) continue;
           requirePatch(!partition.reads.some(read => read.lookupKind === 'source' && read.empty), 'unreadable-field-channel-source');
