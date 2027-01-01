@@ -1,4 +1,5 @@
 import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
+import { SYNTHESIZED_EDGE } from '../db/synthesis-stage';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { OVERLAY_EDGE_ORDINAL } from './attachment';
 import { ANSWER_FACT_FIELDS, answerFactsEqual, type LookupAddress } from './dependency-selection';
@@ -354,17 +355,6 @@ type CarriedEdge = { edge: Row; owner: { phase: string; raw_id: number; attempt:
  * through it, and its edge is then withdrawn, not carried. Any other incident
  * edge is the selection's miss, an invariant failure, never an edit-shape route.
  */
-/** An edge a synthesis pass wrote: its metadata names the pass (SYNTHESIZED_EDGE in src/db/synthesis-stage.ts). */
-function synthesizedEdge(edge: Row): boolean {
-  if (typeof edge.metadata !== 'string') return false;
-  try {
-    return (JSON.parse(edge.metadata) as { synthesizedBy?: unknown } | null)?.synthesizedBy != null;
-  } catch (error) {
-    if (error instanceof SyntaxError) return false;
-    throw error;
-  }
-}
-
 function carryIncidentEdges(
   stage: SqliteDatabase, oldNodes: readonly string[], withdrawn: ReadonlySet<number>, touchedKeys: readonly LookupAddress[],
 ): CarriedEdge[] {
@@ -395,6 +385,8 @@ function carryIncidentEdges(
   const localAttempt = stage.prepare(`SELECT count(*) AS n
     FROM base.resolution_edge_admission INDEXED BY resolution_admission_reference
     WHERE raw_id = ? AND phase = ? AND batch = ? AND attempt < ?`);
+  // An edge a synthesis pass wrote: its metadata names the pass. Read only for an edge that leaves.
+  const synthesized = stage.prepare(`SELECT ${SYNTHESIZED_EDGE} AS synthesized FROM temp.dependency_old_edges WHERE id = ?`);
   const carried: CarriedEdge[] = [];
   const seen = new Set<number>();
   for (const field of ['source', 'target']) {
@@ -410,8 +402,10 @@ function carryIncidentEdges(
           const winners = baseWinner.all(-id);
           // An edge no reference produced: a synthesis pass's, which that pass's scoped settlement keeps or
           // replaces (repair plan section 3 step 3, PR c3), or a post-extract framework's (D5, PR b3).
-          requirePatch(winners.length === 1,
-            synthesizedEdge(edge) ? 'unselected-synthesis-incident-edge' : 'unselected-post-extract-incident-edge');
+          if (winners.length !== 1) {
+            requirePatch(false, synthesized.get(id)?.synthesized === 1
+              ? 'unselected-synthesis-incident-edge' : 'unselected-post-extract-incident-edge');
+          }
           const winner = winners[0]!;
           const { id: _baseId, ...payload } = edge;
           carried.push({ edge: payload, owner: { phase: String(winner.phase), raw_id: Number(winner.raw_id),
