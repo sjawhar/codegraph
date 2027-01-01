@@ -20,8 +20,12 @@ export const engine = {
   extraction: EXTRACTION_VERSION,
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
-  resolutionInputs: 7,
-  overlay: 3,
+  // 8 and 4 (L9Probe3 P1): the L9 wide lines change posting key meanings (python-root-set keyed by
+  // the roots fingerprint; declared-package, project-package-inventory and go-module-layout keyed by
+  // their answer) and add the kinds go-header and alias-map, which an older engine never posts or
+  // touches, so a base or overlay of resolutionInputs 7 / overlay 3 must not be reused.
+  resolutionInputs: 8,
+  overlay: 4,
   baseFormat: 3,
   // These knobs can change indexed records even when source bytes match.
   ambiguousNameCeiling: AMBIGUOUS_NAME_CEILING,
