@@ -6,34 +6,46 @@
     "closedBy": "c4"
   },
   {
-    "reason": "unproved-post-extract-reference-delta",
+    "reason": "unsealed-exact-appended-references",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: a changed React route table",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unsealed-exact-appended-references",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: a React route table that loses a route",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
     "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
     "testName": "4.3 exact rebuild seals keyed receipts: React route table",
-    "closedBy": "b3"
+    "closedBy": "c3"
   },
   {
-    "reason": "unproved-post-extract-reference-delta",
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
     "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
     "testName": "4.3 exact rebuild seals keyed receipts: a changed React route table",
-    "closedBy": "b3"
+    "closedBy": "c3"
   },
   {
-    "reason": "unsealed-exact-appended-references",
-    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
-    "testName": "4.3 exact rebuild seals keyed receipts: a changed React route table",
-    "closedBy": "b3"
-  },
-  {
-    "reason": "unproved-post-extract-reference-delta",
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
     "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
     "testName": "4.3 exact rebuild seals keyed receipts: a React route table that loses a route",
-    "closedBy": "b3"
+    "closedBy": "c3"
   },
   {
-    "reason": "unsealed-exact-appended-references",
-    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
-    "testName": "4.3 exact rebuild seals keyed receipts: a React route table that loses a route",
-    "closedBy": "b3"
+    "reason": "unproved-synthesis-passes: nextProxyEdges",
+    "testFile": "__tests__/shared-framework-replay.test.ts",
+    "testName": "4.3: an exact rebuild of 'a new extraction signature (Next.js)' seals keyed receipts with ordered parity",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: nextProxyEdges",
+    "testFile": "__tests__/shared-framework-replay.test.ts",
+    "testName": "4.3: an exact rebuild of 'a new signature, manifest only' seals keyed receipts with ordered parity",
+    "closedBy": "c3"
   },
   {
     "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
@@ -106,11 +118,5 @@
     "testFile": "__tests__/shared-react-router-synthesis.test.ts",
     "testName": "publishes ordered React Router links through keyed sync after an unrelated Go edit",
     "closedBy": "c3"
-  },
-  {
-    "reason": "unsealed-exact-framework-change",
-    "testFile": "__tests__/shared-selection-sources.test.ts",
-    "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
-    "closedBy": "b3"
   }
 ]

@@ -33,6 +33,24 @@ const EXPECTED_RED: ExpectedRedTable = {
   "B1 siblings: stays keyed when 'an edit adds a React route table'": {
     pr: 'c3', reason: /^unproved-synthesis-passes: reactRouterLinkEdges: expected \{/,
   },
+  // Cause c's Next.js arms: the exact rebuild seals, and the next edit leaves the keyed route at c3's
+  // scoped-synthesis admission gate for the Next.js proxy pass (the rebuilt overlay holds the docs route
+  // node that witnesses it). edit-shape-pending.json lists the same exit for both tests, closed by c3.
+  "4.3: an exact rebuild of 'a new extraction signature (Next.js)' seals keyed receipts with ordered parity": {
+    pr: 'c3',
+    reason: /^the next edit after the exact rebuild is not keyed: \{[\s\S]*"nextStep":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":"fallback","reason":"unproved-synthesis-passes: nextProxyEdges"/,
+  },
+  "4.3: an exact rebuild of 'a new signature, manifest only' seals keyed receipts with ordered parity": {
+    pr: 'c3',
+    reason: /^the next edit after the exact rebuild is not keyed: \{[\s\S]*"nextStep":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":"fallback","reason":"unproved-synthesis-passes: nextProxyEdges"/,
+  },
+  // P-S (the reviewer's const-alias probe): the rebuild seals and the next edit is keyed, but the next
+  // edit's physical edge order differs from a fresh index's: the seed's edge-order seal does not own a
+  // synthesized edge. b2 seals the edge order of every exact seed, synthesized edges included
+  // (`sealInitialEdgeOrder` in replay-initial-reference-order.ts, agreed with b2 on 2027-01-01).
+  "4.3: an exact rebuild of 'a const-alias synthesized base edge' seals keyed receipts with ordered parity": {
+    pr: 'b2', reason: /^next: edges against a fresh index \{"published":/,
+  },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

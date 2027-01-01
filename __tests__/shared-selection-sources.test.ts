@@ -250,31 +250,22 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
   },
   // Section 6 rows for kinds outside the kind table. Django's detection reads manage.py, a base
-  // resolver input (R2 `:124` baseInputsMatch, B6), so the keyed patch leaves before selection and
-  // b1's strict mode throws; after b3's resolver-inputs port the frameworks check
-  // (`changed-post-extract-scope`) is the next exit, which b3's framework-suffix port closes.
+  // detection input, so the resolver-inputs port's `changed-inherited-detection-input` exit leaves
+  // before selection and b1's strict mode throws (review H1 of that port; b3 closes it).
   // Each reason also requires the named reader's posting of `framework-set|python` in P.
   'posted framework-set alone': {
     pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*manage\.py[^\]]*\]; postings of the named readers in P \{.*"framework-set\|python"/,
+    reason: /^EditShapeFallback: changed-inherited-detection-input at src\/shared\/init\.ts:\d+ .*; postings of the named readers in P \{.*"framework-set\|python"/,
   },
   'posted framework-set alone control: selected through no posting, a fresh index rejects the sync': {
     pr: 'b3',
-    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*manage\.py[^\]]*\]; postings of the named readers in P \{.*"framework-set\|python"/,
+    reason: /^EditShapeFallback: changed-inherited-detection-input at src\/shared\/init\.ts:\d+ .*; postings of the named readers in P \{.*"framework-set\|python"/,
   },
   // c2 deletes the ('scope', 'deferred') posting (R9 D4; its coverage moves to
   // __tests__/shared-deferred-reach.test.ts). Until then no selection code touches it.
   'posted scope|deferred alone': {
     pr: 'c2',
     reason: /named readers missing from producers: \[[^\]]*c\.ts:\d+:function_ref:this\.handle/,
-  },
-  // D2's exact-rebuild seal, family 3: an exact rebuild whose framework set differs from the base's stays
-  // unsealed (`unsealed-exact-framework-change`): keyed replay takes the base's set as its predecessor's
-  // (replay-dependency-patch.ts previousFrameworks) and would keep the Django extraction of unchanged
-  // files. b3's framework-suffix port reads the predecessor's set; then the seed can seal this case.
-  'the next sync selects over the overlay that recorded it': {
-    pr: 'b3',
-    reason: /^the second sync did not select over the first overlay: \{"routes":\[[\s\S]*"reason":"unsealed-exact-framework-change"/,
   },
   // A Java call inherited through a changed base, written bare or on `this`: javaSupertypesOf's
   // JAVA_SUPERS memo returns a hit without replaying its reads, so the reader posts no address the

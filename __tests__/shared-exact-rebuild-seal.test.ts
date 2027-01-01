@@ -35,12 +35,15 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // Families the exact replay seed does not seal yet (planner's eighteenth change log; B2Lead4, 2027-01-01:
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
-  // The exact rebuild seals; the keyed route refuses a base with a framework suffix until b3's port.
-  '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"/ },
-  // b2's seed seals an inherited framework suffix only; b3 seals a changed one (B3Lead2, 2027-01-01).
-  '4.3 exact rebuild seals keyed receipts: a changed React route table': { pr: 'b3',
+  // The exact rebuild seals, and b3's framework-suffix port keeps the post-extract suffix keyed; each keyed
+  // edit of a checkout with a React route table then leaves at c3's scoped-synthesis admission gate for the
+  // React Router link pass (edit-shape-pending.json lists it for these three tests, closed by c3).
+  '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'c3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-synthesis-passes: reactRouterLinkEdges"/ },
+  // b2's seed seals an inherited framework suffix only; b3 seals a changed one (B3Lead2, 2027-01-01), and
+  // then the next edit meets the same React Router link gate, which c3 closes.
+  '4.3 exact rebuild seals keyed receipts: a changed React route table': { pr: 'c3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
-  '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'b3',
+  '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'c3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
