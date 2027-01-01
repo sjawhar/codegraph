@@ -406,6 +406,11 @@ test.runIf(process.platform === 'linux')('forced exact replay shows every counte
   expect(exact.counters.resolveOneCalls).toBeGreaterThan(0);
   expect(exact.counters.wholeGraphSynthesisCalls).toBeGreaterThan(0);
   expect(exact.counters.wholeProjectPythonFingerprints).toBeGreaterThan(0);
+  // F3: the whole scans of F3's census that the oracle path reaches here (seen in
+  // the b1f5-f3-green Job's record) each count.
+  for (const scan of ['iterateNodesByKind', 'getDistinctFileLanguages', 'getNodeAndEdgeCount'] as const) {
+    expect(exact.counters.wholeScansDuringResolve[scan], scan).toBeGreaterThan(0);
+  }
 }, 120_000);
 
 test.runIf(process.platform === 'linux')('the harness knob runs one whole-graph synthesis inside a keyed sync', async () => {
@@ -418,6 +423,10 @@ test.runIf(process.platform === 'linux')('the harness knob runs one whole-graph 
   expect(synthesize).toHaveBeenCalledTimes(1);
   expect(knob.counters.wholeGraphSynthesisCalls).toBe(1);
   expect(knob.route).toBe('keyed');
+  // F3: the whole synthesis pass reads whole kind populations inside the resolve window.
+  for (const scan of ['iterateNodesByKind', 'iterateNodesByKindIn'] as const) {
+    expect(knob.counters.wholeScansDuringResolve[scan], scan).toBeGreaterThan(0);
+  }
 }, 120_000);
 
 test.runIf(process.platform === 'linux')('the record takes the route of a noted exit and is written when the sync fails', async () => {
