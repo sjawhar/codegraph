@@ -30,9 +30,8 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // Families the exact replay seed does not seal yet (planner's eighteenth change log; B2Lead4, 2027-01-01:
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
-  '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: a mount prefix (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  // The exact rebuild seals; the keyed route refuses a base with a framework suffix until b3's port.
+  '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

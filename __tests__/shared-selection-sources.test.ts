@@ -263,13 +263,13 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'c2',
     reason: /named readers missing from producers: \[[^\]]*c\.ts:\d+:function_ref:this\.handle/,
   },
-  // D2's exact-rebuild seal (b2's seal work, family 3): the exact fallback after a framework change
-  // captures no keyed receipts (replay.ts: only with the base's framework set), so the next sync
-  // rebuilds from the base (`missing-prior-dependency-coverage`, or the recorded edit-shape cause
-  // `unsealed-exact-framework-change` once the rebuild records why it did not seal).
+  // D2's exact-rebuild seal, family 3: an exact rebuild whose framework set differs from the base's stays
+  // unsealed (`unsealed-exact-framework-change`): keyed replay takes the base's set as its predecessor's
+  // (replay-dependency-patch.ts previousFrameworks) and would keep the Django extraction of unchanged
+  // files. b3's framework-suffix port reads the predecessor's set; then the seed can seal this case.
   'the next sync selects over the overlay that recorded it': {
-    pr: 'b2-seal-pending',
-    reason: /^(the second sync did not select over the first overlay: \{"routes":\[.*\{"route":"fallback","reason":"missing-prior-dependency-coverage"\}\]|EditShapeFallback: unsealed-exact-framework-change at )/,
+    pr: 'b3',
+    reason: /^the second sync did not select over the first overlay: \{"routes":\[[\s\S]*"reason":"unsealed-exact-framework-change"/,
   },
   // A Java call inherited through a changed base, written bare or on `this`: javaSupertypesOf's
   // JAVA_SUPERS memo returns a hit without replaying its reads, so the reader posts no address the

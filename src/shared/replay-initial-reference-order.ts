@@ -3,6 +3,7 @@ import { BUNDLE_REFERENCE_ORDER_TABLES, publishBundleOrder, seedBundleOrder } fr
 import { DEPENDENCY_COVERAGE, DEPENDENCY_FILES, readBaseDependencySchedule,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
+import { INITIAL_REFERENCE_INPUT, INITIAL_REFERENCE_ORDER, installInitialReferenceOrder } from './replay-initial-post-extract';
 import { columns } from './replay-facts';
 import { contributionKeys } from './replay-hierarchy-visibility';
 import { requirePatch, UnprovedOverlayPatch } from './replay-patch-proof';
@@ -18,7 +19,7 @@ import { DEFERRED_PRODUCERS } from './resolution-producers';
 
 const PRODUCERS = 'resolution_reference_producers';
 const ATTEMPTS = 'resolution_edge_attempts';
-const REPLAY_ORDER = 'temp.replay_ref_order';
+const REPLAY_ORDER = INITIAL_REFERENCE_ORDER;
 const FAILURES = 'temp.initial_reference_failures';
 
 function seedHierarchyContributions(db: SqliteDatabase): void {
@@ -78,6 +79,7 @@ export function prepareInitialReferenceOrder(
     throw new Error('The initial reference order needs a version 1 or 2 base schedule and the raw reference bundle index');
   }
   if (hasRubyFile(db)) return undefined;
+  installInitialReferenceOrder(db);
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
       WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) {
     return { unsealed: 'unproved-initial-hierarchy-phase' };
@@ -101,7 +103,7 @@ export function prepareInitialReferenceOrder(
     const deferred = db.prepare(`SELECT 1 FROM main.${PRODUCERS} WHERE outcome = 'deferred' LIMIT 1`).get();
     return { unsealed: deferred ? 'unsealed-exact-deferred-producers' : 'unproved-initial-reference-population' };
   }
-  if (db.prepare(`SELECT 1 FROM temp.replay_ref_input r WHERE NOT EXISTS (
+  if (db.prepare(`SELECT 1 FROM ${INITIAL_REFERENCE_INPUT} r WHERE NOT EXISTS (
       SELECT 1 FROM main.${DEPENDENCY_POSTINGS} p
       WHERE p.kind = 'node' AND p.key = r.from_node_id AND p.producer = r.id
     ) LIMIT 1`).get()) return { unsealed: 'missing-initial-node-posting' };
@@ -109,7 +111,7 @@ export function prepareInitialReferenceOrder(
   if (db.prepare(`SELECT 1 FROM temp.replay_visible_refs f
       LEFT JOIN main.${PRODUCERS} p ON p.raw_id = f.id
       LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = f.id
-      LEFT JOIN temp.replay_ref_input r ON r.id = f.id
+      LEFT JOIN ${INITIAL_REFERENCE_INPUT} r ON r.id = f.id
       WHERE f.status <> 'failed' OR coalesce(d.outcome, p.outcome) IS NOT 'failed' OR NOT (${sameRaw}) LIMIT 1`).get() || proof.failed !==
       db.prepare('SELECT count(*) AS n FROM temp.replay_visible_refs').get().n) return { unsealed: 'unproved-initial-visible-references' };
 

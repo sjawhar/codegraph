@@ -142,5 +142,11 @@
     "testFile": "__tests__/shared-selection-sources.test.ts",
     "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
     "closedBy": "b3"
+  },
+  {
+    "reason": "unsealed-exact-framework-change",
+    "testFile": "__tests__/shared-selection-sources.test.ts",
+    "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
+    "closedBy": "b3"
   }
 ]
