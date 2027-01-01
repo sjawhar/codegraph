@@ -22,6 +22,9 @@ import CodeGraph from '../src/index';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { ExtractionOrchestrator } from '../src/extraction';
 
+// Spying on `fs.openSync` needs a module object whose members can be replaced.
+vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
+
 type Files = Record<string, string>;
 
 let roots: string[] = [];
@@ -429,20 +432,31 @@ describe('a sync follows a module-config change (#2977)', () => {
   it('a compile database whose stamp has not moved is not read again', async () => {
     const root = tempRoot();
     write(root, { ...C_BEFORE, 'compile_commands.json': compileDb(root, 'third') });
+    const graph = await index(root);
+    const open = vi.spyOn(fs, 'openSync');
+    try {
+      await graph.sync();
+      expect(open.mock.calls.map(([file]) => String(file)).filter((file) => path.basename(file) === 'compile_commands.json')).toEqual([]);
+    } finally {
+      open.mockRestore();
+    }
+  }, 120_000);
+
+  it('a compile database rewritten with the same size and times is read again', async () => {
+    const root = tempRoot();
+    write(root, { ...C_BEFORE, 'compile_commands.json': compileDb(root, 'third') });
     const file = path.join(root, 'compile_commands.json');
     const when = new Date(1_700_000_000_000);
     fs.utimesSync(file, when, when);
     const graph = await index(root);
-    // Unreadable as JSON, and the same size and time: reading it would drop the directory.
-    fs.writeFileSync(file, 'x'.repeat(fs.statSync(file).size));
+    // Unreadable as JSON, and the same size and time: only the change time moves, and reading it drops the directory.
+    const unreadable = 'x'.repeat(fs.statSync(file).size);
+    fs.writeFileSync(file, unreadable);
     fs.utimesSync(file, when, when);
-    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
-    try {
-      await graph.sync();
-      expect(reopen).not.toHaveBeenCalled();
-    } finally {
-      reopen.mockRestore();
-    }
+    await graph.sync();
+    const fullRoot = tempRoot();
+    write(fullRoot, { ...C_BEFORE, 'compile_commands.json': unreadable });
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
   }, 120_000);
 
   it('an index from before manifests counted re-opens nothing on its first sync', async () => {
@@ -491,6 +505,68 @@ describe('a sync follows a module-config change (#2977)', () => {
     }
     expect(stateOf(tsRoot, ts)).toEqual(tsBefore);
     expect(stateOf(goRoot, go)).toEqual(goBefore);
+  }, 120_000);
+
+  it.runIf(process.platform === 'linux')("a tsconfig's extended file that comes to be another file with the same times, size and mode", async () => {
+    const tracked: Files = { ...TS_BEFORE, 'tsconfig.json': JSON.stringify({ extends: './ts-base.json' }) };
+    const configs: Files = { 'cfg/a.json': tsconfig('lib1'), 'cfg/b.json': tsconfig('lib2') };
+    const root = tempRoot();
+    ignoredProject(root, tracked, configs, ['ts-base.json']);
+    const [a, b] = ['cfg/a.json', 'cfg/b.json'].map((file) => path.join(root, file));
+    // Two files alike in all but identity: the change time follows the clock, so set both times until it matches too.
+    let alike = false;
+    for (let attempt = 0; attempt < 100 && !alike; attempt++) {
+      fs.utimesSync(a, 1_000_000_000, 1_000_000_000);
+      fs.utimesSync(b, 1_000_000_000, 1_000_000_000);
+      const [sa, sb] = [a, b].map((file) => fs.statSync(file, { bigint: true }));
+      alike = sa.mtimeNs === sb.mtimeNs && sa.ctimeNs === sb.ctimeNs && sa.size === sb.size && sa.mode === sb.mode && sa.ino !== sb.ino;
+    }
+    expect(alike).toBe(true);
+    const extended = path.join(root, 'ts-base.json');
+    fs.symlinkSync('cfg/a.json', extended);
+    const graph = await index(root);
+    expect(callTargets(graph, 'bar')).toEqual(['lib1/u.ts::foo']);
+    fs.rmSync(extended);
+    fs.symlinkSync('cfg/b.json', extended);
+    expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    await graph.sync();
+    expect(callTargets(graph, 'bar')).toEqual(['lib2/u.ts::foo']);
+    const fullRoot = tempRoot();
+    ignoredProject(fullRoot, tracked, configs, ['ts-base.json']);
+    fs.symlinkSync('cfg/b.json', path.join(fullRoot, 'ts-base.json'));
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
+  }, 120_000);
+
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)("a tsconfig's extended file that becomes unreadable, then readable again", async () => {
+    const tracked: Files = { ...TS_BEFORE, 'tsconfig.json': JSON.stringify({ extends: './ts-base.json' }) };
+    const root = tempRoot();
+    ignoredProject(root, tracked, { 'ts-base.json': tsconfig('lib1') });
+    const graph = await index(root);
+    expect(callTargets(graph, 'bar')).toEqual(['lib1/u.ts::foo']);
+    // A full index of the same tree, with the extended file readable or not.
+    const fresh = async (readable: boolean): Promise<string[]> => {
+      const fullRoot = tempRoot();
+      ignoredProject(fullRoot, tracked, { 'ts-base.json': tsconfig('lib1') });
+      const file = path.join(fullRoot, 'ts-base.json');
+      if (!readable) fs.chmodSync(file, 0);
+      try {
+        return stateOf(fullRoot, await index(fullRoot));
+      } finally {
+        fs.chmodSync(file, 0o644);
+      }
+    };
+    const extended = path.join(root, 'ts-base.json');
+    const mode = fs.statSync(extended).mode & 0o777;
+    fs.chmodSync(extended, 0);
+    try {
+      expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      await graph.sync();
+      expect(stateOf(root, graph)).toEqual(await fresh(false));
+    } finally {
+      fs.chmodSync(extended, mode);
+    }
+    await graph.sync();
+    expect(stateOf(root, graph)).toEqual(await fresh(true));
   }, 120_000);
 });
 
@@ -763,6 +839,14 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     fs.symlinkSync('../inputs/link.txt', props);
     const graph = await index(root);
     expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+    // A full index of the same files, with the props link and the far link pointing where `links` says.
+    const fresh = async (links: Files): Promise<string[]> => {
+      const fullRoot = tempRoot();
+      ignoredProject(fullRoot, CS_SOURCES, { 'src/Fixture.csproj': csproj(), 'inputs/a.txt': STATIC_USING_PROPS, 'inputs/b.txt': other },
+        ['src/Directory.Build.props', 'inputs/link.txt']);
+      for (const [file, target] of Object.entries(links)) fs.symlinkSync(target, path.join(fullRoot, file));
+      return stateOf(fullRoot, await index(fullRoot));
+    };
 
     // The far end of the chain moves; src/ and the props link stay as they were.
     fs.rmSync(link);
@@ -770,12 +854,14 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
     await graph.sync();
     expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(await fresh({ 'inputs/link.txt': 'b.txt', 'src/Directory.Build.props': '../inputs/link.txt' }));
 
     // The props link itself is replaced by one to the first file.
     fs.rmSync(props);
     fs.symlinkSync('../inputs/a.txt', props);
     await graph.sync();
     expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+    expect(stateOf(root, graph)).toEqual(await fresh({ 'inputs/link.txt': 'b.txt', 'src/Directory.Build.props': '../inputs/a.txt' }));
   }, 120_000);
 
   it('a VB.NET project file no longer first in its folder re-opens nothing when edited', async () => {
@@ -784,15 +870,26 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     const graph = await index(root);
     expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual(['lib/Worker.vb::DoWork']);
     // A new project file listed first in directory order, as this filesystem lists them, displaces Lib.vbproj.
-    const firstListed = () => fs.readdirSync(path.join(root, 'lib')).find((name) => name.endsWith('.vbproj'));
+    const firstListed = (dir: string) => fs.readdirSync(path.join(dir, 'lib')).find((name) => name.endsWith('.vbproj'));
+    // A filesystem that lists files in the order they were made lists Lib.vbproj after one made before it.
+    const remakeLib = (dir: string) => {
+      fs.rmSync(path.join(dir, 'lib/Lib.vbproj'));
+      write(dir, { 'lib/Lib.vbproj': vbproj('WorkerRoot') });
+    };
     let first: string | undefined;
-    for (const name of [...'ABCDEFGHIJKLMNOP'].map((letter) => `${letter}.vbproj`)) {
+    for (const name of [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((letter) => `${letter}.vbproj`)) {
       write(root, { [`lib/${name}`]: vbproj('NewRoot') });
-      if (firstListed() === name) {
+      if (firstListed(root) === name) {
         first = name;
         break;
       }
       fs.rmSync(path.join(root, 'lib', name));
+    }
+    const remade = first === undefined;
+    if (remade) {
+      write(root, { 'lib/A.vbproj': vbproj('NewRoot') });
+      remakeLib(root);
+      if (firstListed(root) === 'A.vbproj') first = 'A.vbproj';
     }
     expect(first).toBeDefined();
     await graph.sync();
@@ -806,5 +903,41 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
       reopen.mockRestore();
     }
     expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual([]);
+    // A full index of the same files, made in the same order so this filesystem lists them the same way.
+    const fullRoot = tempRoot();
+    ignoredProject(fullRoot, VB_SOURCES, VB_PROJECTS, ['lib/*.vbproj']);
+    write(fullRoot, { [`lib/${first}`]: vbproj('NewRoot') });
+    if (remade) remakeLib(fullRoot);
+    write(fullRoot, { 'lib/Lib.vbproj': vbproj('UnusedRoot') });
+    expect(firstListed(fullRoot)).toBe(first);
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
+  }, 120_000);
+
+  it('an edit to one C# project file reads that file again, not the unchanged project files beside it', async () => {
+    const root = tempRoot();
+    const siblings = Object.fromEntries([0, 1, 2].map((i) => [`src/Generated${i}.props`, '<Project></Project>\n']));
+    ignoredProject(root, CS_SOURCES, { ...CS_PROJECT, ...siblings });
+    const graph = await index(root);
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    const open = vi.spyOn(fs, 'openSync');
+    // The project files of src/ opened for reading, by name.
+    const opened = () => [...new Set(open.mock.calls.flatMap(([file, flags]) =>
+      typeof file === 'string' && path.dirname(file) === path.join(root, 'src') && /\.(?:csproj|props)$/.test(file) &&
+      typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0 ? [path.basename(file)] : []))];
+    try {
+      await graph.sync();
+      expect(opened()).toEqual([]);
+      write(root, { 'src/Directory.Build.props': STATIC_USING_PROPS + '<!-- a comment moves no using -->\n' });
+      expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      open.mockClear();
+      await graph.sync();
+      expect(opened()).toEqual(['Directory.Build.props']);
+      expect(reopen).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+      reopen.mockRestore();
+    }
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
   }, 120_000);
 });

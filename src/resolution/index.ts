@@ -383,7 +383,6 @@ const VB_PROJECT_LISTING = '*.{vbproj}';
 /** A folder's listing of its C# or VB.NET project files. */
 const PROJECT_LISTING = /(?:^|\/)\*\.\{(?:csproj,props|vbproj)\}$/;
 
-
 /** A stored snapshot's files (see `getModuleConfigSnapshot`); an index without one, or one an older engine wrote, has none. */
 export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSnapshot {
   if (!stored) return {};
@@ -415,56 +414,72 @@ function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, prev
 }
 
 /**
- * A project folder's or file's stamp, 'absent' for none. A permission change
- * leaves the modified time and size alone but can make a file unreadable, and
- * a symlink pointed at another file can keep every time, size and mode, so the
- * change time, mode and file identity count too.
+ * A config file's, project folder's or project file's stamp, 'absent' for
+ * none. A permission change leaves the modified time and size alone but can
+ * make a file unreadable, and a symlink pointed at another file can keep every
+ * time, size and mode, so the change time, mode and file identity count too.
  */
-function projectInputStamp(stat: ReturnType<typeof inputStat>): string {
+function inputStamp(stat: ReturnType<typeof inputStat>): string {
   return stat ? `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}:${stat.dev}:${stat.ino}` : 'absent';
 }
 
 /**
  * One folder's listing entry, 'absent' for no folder: a digest of what
  * resolution reads from the folder's project files (C#: every `.csproj` and
- * `.props`, as a set; VB.NET: the first `.vbproj` in directory order), and a
- * stamp of the folder and of each of those files by name. Adding, removing or
- * renaming a file moves the folder's stamp, so a folder whose stamp hasn't
- * moved isn't listed again; when no stamp moved, the digest carries on
- * unread. A file resolution doesn't read, such as a `.vbproj` after the first,
+ * `.props`, as a set; VB.NET: the first `.vbproj` in directory order), then
+ * the folder's stamp and, for each of those files by name, its stamp and a
+ * digest of what resolution reads from it. Adding, removing or renaming a
+ * file moves the folder's stamp, so a folder whose stamp hasn't moved isn't
+ * listed again, and a file whose stamp hasn't moved keeps its digest unread:
+ * an edit to one project file reads that file, not every project file beside
+ * it. A file resolution doesn't read, such as a `.vbproj` after the first,
  * counts for nothing.
  */
 function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): string {
   const stat = inputStat(dir);
   if (!stat?.isDirectory()) return 'absent';
-  const folder = projectInputStamp(stat);
-  let listed: string[] | undefined;
+  const folder = inputStamp(stat);
+  let was: unknown;
   try {
-    const was: unknown = previous ? JSON.parse(previous.slice(previous.indexOf('@') + 1)) : undefined;
-    if (Array.isArray(was) && was[0] === folder) listed = was.slice(1).map((file: unknown) => (file as [string])[0]);
+    was = previous ? JSON.parse(previous.slice(previous.indexOf('@') + 1)) : undefined;
   } catch { /* an entry an older engine wrote lists the folder again */ }
+  // Each file the entry before listed, by name: its stamp and digest then.
+  const known = new Map<string, readonly [string, string]>();
+  if (Array.isArray(was)) {
+    for (const file of was.slice(1)) {
+      if (!Array.isArray(file) || file.length !== 3) continue;
+      const [name, stamp, digest] = file as unknown[];
+      if (typeof name === 'string' && typeof stamp === 'string' && typeof digest === 'string') known.set(name, [stamp, digest]);
+    }
+  }
   const input = () => createInputReader(dir, undefined, { trace: false });
-  const names = listed?.every((name) => typeof name === 'string') ? listed
+  const names = Array.isArray(was) && was[0] === folder && known.size === was.length - 1 ? [...known.keys()]
     : csharp ? csharpProjectFileNames(input(), '.').sort()
     : [firstVbProjectFile(input(), '.')].filter((name): name is string => name !== null);
-  const stamp = JSON.stringify([folder, ...names.map((name) => [name, projectInputStamp(inputStat(path.join(dir, name)))])]);
-  if (previous?.endsWith(`@${stamp}`)) return previous;
-  const read = names.map((name) => [name, (csharp ? csharpProjectDigestText : vbProjectDigestText)(path.join(dir, name))]);
-  const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(read)).digest('hex').slice(0, 16);
-  return `${digest}@${stamp}`;
+  const files = names.map((name) => {
+    const abs = path.join(dir, name);
+    const stamp = inputStamp(inputStat(abs));
+    const kept = known.get(name);
+    const read = kept?.[0] === stamp ? kept[1]
+      : createHash('sha256').update((csharp ? csharpProjectDigestText : vbProjectDigestText)(abs)).digest('hex').slice(0, 16);
+    return [name, stamp, read] as const;
+  });
+  const digest = names.length === 0 ? 'absent'
+    : createHash('sha256').update(JSON.stringify(files.map(([name, , read]) => [name, read]))).digest('hex').slice(0, 16);
+  return `${digest}@${JSON.stringify([folder, ...files])}`;
 }
 
 /**
  * One file's snapshot entry. Every sync looks at these files, so one whose
- * modified time and size haven't moved keeps the digest it has and isn't read:
- * a compile database runs to megabytes, and a Cargo workspace to a manifest per
- * crate.
+ * stamp (see `inputStamp`) hasn't moved keeps the digest it has and isn't
+ * read: a compile database runs to megabytes, and a Cargo workspace to a
+ * manifest per crate.
  */
 function moduleConfigEntry(abs: string, previous: string | undefined, projectRoot: string): string {
   const stat = inputStat(abs);
   // (A FIFO under one of these names would park the read.)
   if (!stat?.isFile()) return 'absent';
-  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  const stamp = inputStamp(stat);
   return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, projectRoot)}@${stamp}`;
 }
 
