@@ -152,7 +152,10 @@ export async function planScopedEmitterSynthesis(
   }
   work.partitions = selected.size;
   work.files += files.size;
-  await eventEmitterEdges(queries, ctx, onYield, partition => evaluated.set(partition.partition, partition), files);
+  // No selected channel and no file with a channel literal: nothing to re-run (design 3.5, "Refusal").
+  if (selected.size > 0 || files.size > 0) {
+    await eventEmitterEdges(queries, ctx, onYield, partition => evaluated.set(partition.partition, partition), files);
+  }
 
   const updates: ScopedEmitterSynthesis['updates'] = [];
   const proposals: ScopedEmitterSynthesis['proposals'] = [];
