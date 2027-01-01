@@ -120,12 +120,15 @@ mkdir tracer
 tar --no-same-owner -xzf strace-debian-amd64.tar.gz -C tracer
 ./tracer/bin/strace -V
 python3 -V`;
+  // The c-r3 init deadline counts from the pod's start. The Legion Job reads the clock just before its commands;
+  // the private envelope reads it into route_started before keygen, so its input wait counts as spent.
+  const cR3Start = route.profile ? '$route_started' : '$(date +%s)';
   const perCheckCommand = {
     'c-r2': `${pair} --part c-r2 --scenario ./scenario.json --stock-cli ./stock-1.6.7/bin/codegraph \\\n  ${harnessOutput} || status=$?`,
     allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
     'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
     seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
-    'c-r3': `c_r3_end=$(( $(date +%s) + ${perCheckDeadlines['c-r3'] - cR3CollectionMargin} ))
+    'c-r3': `c_r3_end=$(( ${cR3Start} + ${perCheckDeadlines['c-r3'] - cR3CollectionMargin} ))
 { ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
   && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path} --init-deadline "$(( c_r3_end - $(date +%s) ))"; \\
   } ${harnessOutput} || status=$?`,
@@ -206,6 +209,8 @@ exit "$status"
 function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile }) {
   const quoted = names => names.map(name => `'${name}'`).join(' ');
   return `set -euo pipefail
+# The pod's clock at script start, before keygen and the input wait (the c-r3 init deadline counts from it).
+route_started=$(date +%s)
 umask 077
 mkdir -m 700 /scratch/private
 route_files=(${quoted(files)})

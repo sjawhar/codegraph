@@ -527,7 +527,9 @@ verified, `--strace /scratch/work/tracer/bin/strace`, and `--init-deadline`: the
 seconds left until the Job deadline less 1,800 s for pod start, setup, the
 checks after the 30-difference init and the upload. The base build took 6,553 s
 in Job `b70530d1-031e-4643-abaf-2d871cebfea3`, whose 30-difference init passed
-the former fixed 1,800 s meter deadline. The Job image has
+the former fixed 1,800 s meter deadline. The private `c-r3` Job counts those
+seconds from the start of its pod script, before `keygen` and the input wait.
+The Job image has
 python3 but no strace. Before any harness command, the Legion `c-r3` Job copies the
 portable strace that the native c-r3 run used (Debian trixie strace 6.13+ds-1
 with its libraries) from

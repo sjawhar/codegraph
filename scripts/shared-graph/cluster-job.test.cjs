@@ -817,6 +817,7 @@ while [ "$#" -gt 0 ]; do
     --old-edit-sample) old=$2; shift ;;
     --cli|--stock-cli|--legacy-cli) [ -f "$2" ] || exit 91; shift ;;
     --strace) [ -x "$2" ] || exit 94; strace=$2; shift ;;
+    --init-deadline) deadline=$2; shift ;;
   esac
   shift
 done
@@ -824,6 +825,7 @@ done
 for file in "$scenario" "$edits" "$old"; do [ -z "$file" ] || [ -f "$file" ] || exit 93; done
 [ -z "\${CODEGRAPH_PRIVATE_PINS:-}" ] || [ -f "$CODEGRAPH_PRIVATE_PINS" ] || exit 96
 printf 'harness pins %s %s %s\\n' "\${CODEGRAPH_PRIVATE_PINS:--}" "\${from:--}" "\${to:--}"
+[ -z "\${deadline:-}" ] || printf 'harness init-deadline %s\\n' "$deadline"
 : > harness-ran
 mkdir -p "$scratch/a-phases"
 printf '{"part":"%s"}\\n' "$part" > "$scratch/observation-$part.json"
@@ -1124,6 +1126,30 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     ]);
     assert(!existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')), 'the harness ran with an unpinned tracer');
     assert(!existsSync(join(pod.work, 'scratch', 'work', 'tracer')), 'an unpinned tracer was extracted');
+  });
+
+  // The c-r3 init part may use the time left until the Job deadline less 1,800 s (README, "Per-check Jobs"). The
+  // private pod waits for its input first (up to 1,800 s): that wait is Job time already spent, so the deadline
+  // must count from the pod's start, not from the harness step. A fake clock makes the input arrive 1,000 s late.
+  test('the private c-r3 init deadline counts the input wait against the Job deadline', async t => {
+    const clockBin = mkdtempSync(join(tmpdir(), 'codegraph-pod-clock-'));
+    t.after(() => rmSync(clockBin, { recursive: true, force: true }));
+    const clock = join(clockBin, 'now');
+    const start = 1_800_000_000;
+    const wait = 1_000;
+    writeFileSync(clock, `${start}\n`);
+    writeFileSync(join(clockBin, 'date'), '#!/bin/sh\n[ "$*" = +%s ] || exit 97\nread -r now < "$FAKE_CLOCK"\nprintf \'%s\\n\' "$now"\n',
+      { mode: 0o755 });
+    // The session stages the inputs `wait` seconds after the pod started.
+    const pod = await runPod(t, { mode: 'c-r3', env: { PATH: `${clockBin}:${podBin}`, FAKE_CLOCK: clock },
+      tamper: { files: () => writeFileSync(clock, `${start + wait}\n`) } });
+    assert.equal(pod.stderr, '');
+    assert.equal(pod.status, 0, pod.stdout);
+    const results = collect(pod);
+    const given = results.read('run.log').split('\n').filter(line => line.startsWith('harness init-deadline '))
+      .map(line => Number(line.slice('harness init-deadline '.length)));
+    const jobDeadline = emitted('agent-infra', 'c-r3', route, repository).spec.activeDeadlineSeconds;
+    assert.deepEqual(given, [jobDeadline - 1_800 - wait], `Job deadline ${jobDeadline} s, input wait ${wait} s`);
   });
 
   test('the private c-r3 script names no Build I/O object: the tracer comes only through the encrypted inputs', () => {
