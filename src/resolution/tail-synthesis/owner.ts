@@ -12,6 +12,9 @@ import {
   arkuiStateBuildStructEdges,
   cppOverrideClassEdges,
   cppOverrideDomain,
+  expoCrossPlatformDomain,
+  expoCrossPlatformMethodEdges,
+  expoModuleMethodKey,
   flutterBuildClassEdges,
   flutterBuildDomain,
   kotlinExpectActualDomain,
@@ -65,6 +68,9 @@ function rawKey(pass: string, keys: ReturnType<typeof prefixedKeys>, key: string
 /** kotlinExpectActual's keys: `q:` and the qualified name, which can be empty. */
 const KOTLIN_QUALIFIED = prefixedKeys('q:');
 
+/** expoXPlatEdges's keys: `m:` and the `<module>.<method>`, which comes from source text. */
+const EXPO_METHOD = prefixedKeys('m:');
+
 /** The owner-keyed evaluators, by pass. */
 export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
   /** One partition per Dart class, by id. */
@@ -107,5 +113,20 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
     item: (key, view) => kotlinExpectActualNameEdges(rawKey('kotlinExpectActual', KOTLIN_QUALIFIED, key), view.queries),
     candidates: (change) => changedKeys(change, (node) =>
       node.language === 'kotlin' && node.decorators?.includes('actual') ? KOTLIN_QUALIFIED.key(node.qualifiedName) : undefined),
+  }),
+  /**
+   * One partition per Expo `<module>.<method>`. A platform's method that joins a
+   * key meets the key's stored `name` read.
+   */
+  expoXPlatEdges: partitionedEvaluator({
+    pass: 'expoXPlatEdges',
+    domain: (view) => expoCrossPlatformDomain(view.queries).map((key) => EXPO_METHOD.key(key)),
+    item: (key, view) => expoCrossPlatformMethodEdges(rawKey('expoXPlatEdges', EXPO_METHOD, key), view.queries),
+    candidates: (change) => changedKeys(change, (node) => {
+      if (node.kind !== 'method' || (node.language !== 'swift' && node.language !== 'kotlin')) return undefined;
+      if (!node.id.startsWith('expo-module:')) return undefined;
+      const key = expoModuleMethodKey(node);
+      return key ? EXPO_METHOD.key(key) : undefined;
+    }),
   }),
 };

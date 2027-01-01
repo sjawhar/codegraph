@@ -66,3 +66,5 @@ describeTailPassCapture('kotlinExpectActual', {
     'shared/src/jvmMain/kotlin/Clock.jvm.kt': lines('package com.example.shared', '', 'actual fun nowMillis(): Long = 0L'),
   },
 });
+
+describeTailPassCapture('expoXPlatEdges');
