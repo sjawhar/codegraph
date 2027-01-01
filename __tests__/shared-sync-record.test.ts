@@ -362,7 +362,8 @@ test.runIf(process.platform === 'linux')('the record takes the route of a noted 
   fs.writeFileSync(path.join(root, 'dispatch.go'), `${goFiles['dispatch.go']}func later() {}\n`);
   await expect(recordedSync(checkout, directory, 'failed')).rejects.toThrow('injected replay failure');
   const failed = readRecord(path.join(directory, 'record-failed.json'));
-  expect(failed).toMatchObject({ invocation: 'failed', pid: process.pid, route: null, reason: null, complete: true });
+  // INFRA-6812 F2: a failure no sink typed records `failed` with a typed code, never a null route and reason.
+  expect(failed).toMatchObject({ invocation: 'failed', pid: process.pid, route: 'failed', reason: 'defect-Error', complete: true });
 }, 120_000);
 
 test.runIf(process.platform === 'linux')('the sync never overwrites a file that already holds the record path', async () => {
