@@ -16,7 +16,6 @@
  */
 
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
 
 export interface GoModule {
   /** The module path declared in `go.mod`, e.g. `github.com/example/myproject` */
@@ -26,14 +25,15 @@ export interface GoModule {
 }
 
 /**
- * Read the `go.mod` file in `moduleDir` and extract the module path.
- * Returns `null` if no `go.mod` exists there or it has no `module` directive.
+ * Read the `go.mod` file in `moduleDir` through `readConfig` (the resolver's
+ * input reader) and extract the module path. Returns `null` if no `go.mod`
+ * exists there or it has no `module` directive.
  */
-export function loadGoModule(moduleDir: string, readConfig?: (absolutePath: string) => string | null): GoModule | null {
+export function loadGoModule(moduleDir: string, readConfig: (absolutePath: string) => string | null): GoModule | null {
   const goModPath = path.join(moduleDir, 'go.mod');
   let content: string | null;
   try {
-    content = readConfig ? readConfig(goModPath) : readRegularFileSync(goModPath, 'utf-8');
+    content = readConfig(goModPath);
   } catch {
     return null;
   }

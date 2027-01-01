@@ -75,7 +75,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
 import {
-  captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile,
+  captureInputMemo, contextReads, createInputReader, createStampReader, csharpProjectFileNames, firstVbProjectFile,
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
@@ -704,6 +704,10 @@ export class ReferenceResolver {
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
   private readonly input: InputReader;
+  // Standalone sync stamps (the module-config snapshot and the PHP
+  // configuration stamp) read through their own reader, so a stamp never
+  // becomes a recorded resolver input or a dependency read.
+  private readonly stampInput: InputReader;
   private readonly diskReads: ContextReads;
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
@@ -731,6 +735,7 @@ export class ReferenceResolver {
       probe: replayChecks?.probe, verifyText: replayChecks?.verifyText ?? recording?.verifyText,
       dependencies: () => this.resolutionProducers?.dependencies ?? this.referenceDependencies?.capture,
     });
+    this.stampInput = createStampReader(projectRoot);
     this.diskReads = contextReads(this.input);
 
     const limit = resolveCacheLimit();
@@ -4344,7 +4349,7 @@ export class ReferenceResolver {
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
     for (const listing of this.projectFileListings()) files.add(listing);
-    return moduleConfigSnapshot(this.input, this.projectRoot, files, was);
+    return moduleConfigSnapshot(this.stampInput, this.projectRoot, files, was);
   }
 
   /**
@@ -4435,7 +4440,7 @@ export class ReferenceResolver {
    * for a sync to compare with the index's (#3298; see phpWebRootSnapshot).
    */
   getPhpWebRootSnapshot(): string {
-    return phpWebRootSnapshot(loadWebRoot(this.projectRoot, this.input), this.inferredPhpWebRoots());
+    return phpWebRootSnapshot(loadWebRoot(this.projectRoot, this.stampInput), this.inferredPhpWebRoots());
   }
 
   /** Whether files a sync never touched must take another web root (see phpWebRootsMoved). */

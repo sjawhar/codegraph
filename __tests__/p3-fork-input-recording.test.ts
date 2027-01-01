@@ -25,25 +25,35 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-it('observes real module config reads through the resolver and reuses unchanged digests', () => {
+it('keeps module config and PHP stamp reads out of the recorded resolver inputs and reuses unchanged digests', () => {
   fs.writeFileSync(path.join(root, 'go.mod'), 'module example.test/probe\n');
-  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{"compilerOptions":{"baseUrl":"src"}}');
+  const tsconfig = path.join(root, 'tsconfig.json');
+  fs.writeFileSync(tsconfig, '{"compilerOptions":{"baseUrl":"src"}}');
+  fs.writeFileSync(path.join(root, 'codegraph.json'), '{"webRoot":"public"}');
   const checks = new ReplayInputChecks(root, () => false);
   const resolver = new ReferenceResolver(root, graph.queries, checks);
   const observed = () => checks.observed().map(({ op }) => `${op.op}:${op.path}`);
   expect(resolver.getResolutionContext().input.readText('go.mod')).toContain('example.test/probe');
-  expect(observed()).toContain('readText:go.mod');
+  expect(observed()).toEqual(['readText:go.mod']);
+  const tracePath = path.join(root, '.codegraph', 'input-trace.jsonl');
+  vi.stubEnv('CODEGRAPH_INPUT_TRACE', tracePath);
   const first = resolver.getModuleConfigSnapshot(null);
   expect(first['go.mod']).toContain('@');
   expect(first['tsconfig.json']).toContain('@');
-  expect(observed()).toEqual(expect.arrayContaining(['kind:go.mod', 'kind:tsconfig.json', 'readText:tsconfig.json']));
-  const tracePath = path.join(root, '.codegraph', 'input-trace.jsonl');
-  vi.stubEnv('CODEGRAPH_INPUT_TRACE', tracePath);
-  const fresh = new ReferenceResolver(root, graph.queries, new ReplayInputChecks(root, () => false));
+  expect(first['codegraph.json']).toContain('@');
+  expect(resolver.getPhpWebRootSnapshot()).toContain('public');
+  // The Cargo crate map is a resolver answer; the stamps add no witness.
+  expect(observed()).toEqual(['readText:go.mod', 'derived:.']);
+  expect(fs.existsSync(tracePath) ? readTrace(tracePath).filter(op => op.op !== 'derived') : []).toEqual([]);
+
+  // Same size and time, other bytes: an unchanged stamp keeps its digest unread.
+  const { atime, mtime } = fs.statSync(tsconfig);
+  fs.writeFileSync(tsconfig, '{"compilerOptions":{"baseUrl":"lib"}}');
+  fs.utimesSync(tsconfig, atime, mtime);
+  const freshChecks = new ReplayInputChecks(root, () => false);
+  const fresh = new ReferenceResolver(root, graph.queries, freshChecks);
   expect(fresh.getModuleConfigSnapshot(JSON.stringify(first))).toEqual(first);
-  const trace = readTrace(tracePath);
-  expect(trace).toContainEqual(expect.objectContaining({ op: 'kind', path: 'go.mod' }));
-  expect(trace.filter(op => op.op === 'readText')).toEqual([]);
+  expect(freshChecks.observed()).toEqual([]);
 });
 
 it('reports a resolver directory failure without changing the empty result', () => {
@@ -91,18 +101,16 @@ it('keeps default witness keys and separates optional read semantics during repl
   expect(reader.listOrNull?.('empty', { entries: 'directory' })).toBeNull();
   fs.writeFileSync(path.join(root, 'readme'), 'text');
   expect(reader.readText('readme')).toBe('text');
-  const rawOptions = { allowSpecialFile: true, maxBytes: 64 };
   expect(reader.readText('readme', { maxBytes: 64 })).toBe('text');
-  expect(reader.readText('readme', rawOptions)).toBe('text');
-  expect(observations).toHaveLength(5);
+  expect(observations).toHaveLength(4);
   expect(observations.every(isInputWitness)).toBe(true);
   const keys = observations.map(witness => inputOperationKey(witness.op));
   expect(keys[0]).toBe('["list","empty","resolver","directory",null,null]');
   expect(keys[2]).toBe('["readText","readme","resolver",null]');
-  expect(new Set(keys).size).toBe(5);
-  expect(observations.map(witness => replayInput(root, witness))).toEqual([true, true, true, true, true]);
+  expect(new Set(keys).size).toBe(4);
+  expect(observations.map(witness => replayInput(root, witness))).toEqual([true, true, true, true]);
   fs.mkdirSync(path.join(root, 'empty'));
-  expect(observations.map(witness => replayInput(root, witness))).toEqual([true, false, true, true, true]);
+  expect(observations.map(witness => replayInput(root, witness))).toEqual([true, false, true, true]);
 });
 
 it('uses reader metadata to cache a virtual PHP web root independently of the disk config', () => {

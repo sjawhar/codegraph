@@ -124,6 +124,12 @@ const cache = new Map<string, CacheEntry>();
 const sealedConfigs = new Map<string, ParsedConfig>();
 type ConfigInput = Pick<InputReader, 'stat' | 'readText'>;
 let webRootCaches = new WeakMap<ConfigInput, Map<string, { mtimeMs: number; webRoot: string | null }>>();
+/**
+ * The invalid `webRoot` each config file was last warned about, by absolute
+ * path. The scan's config load, the PHP stamp and every PHP include resolved
+ * read the same setting; the warning comes once per value, not once per read.
+ */
+const warnedWebRoots = new Map<string, string>();
 
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
@@ -227,22 +233,26 @@ function parseConfigText(raw: string, file: string): ParsedConfig {
  */
 function extractWebRoot(parsed: object, file: string): string | null {
   const raw = (parsed as ProjectConfig).webRoot;
-  if (raw === undefined) return null;
+  const key = path.resolve(file);
+  if (raw === undefined) {
+    warnedWebRoots.delete(key);
+    return null;
+  }
   const hint = 'must be a folder relative to the project root, like "public", or "." for the root itself';
-  if (typeof raw !== 'string' || !raw.trim()) {
-    logWarn(`Ignoring "webRoot" in ${PROJECT_CONFIG_FILENAME}: it ${hint}`, { file });
+  const ignore = (reason: string): null => {
+    const value = JSON.stringify(raw);
+    if (warnedWebRoots.get(key) !== value) {
+      warnedWebRoots.set(key, value);
+      logWarn(`Ignoring "webRoot" in ${PROJECT_CONFIG_FILENAME}: ${reason}${hint}`, { file });
+    }
     return null;
-  }
+  };
+  if (typeof raw !== 'string' || !raw.trim()) return ignore('it ');
   const slashed = raw.trim().replace(/\\/g, '/');
-  if (slashed.startsWith('/') || /^[A-Za-z]:/.test(slashed)) {
-    logWarn(`Ignoring "webRoot" in ${PROJECT_CONFIG_FILENAME}: "${raw}" is an absolute path; it ${hint}`, { file });
-    return null;
-  }
+  if (slashed.startsWith('/') || /^[A-Za-z]:/.test(slashed)) return ignore(`"${raw}" is an absolute path; it `);
   const normalized = path.posix.normalize(slashed).replace(/\/+$/, '');
-  if (normalized === '..' || normalized.startsWith('../')) {
-    logWarn(`Ignoring "webRoot" in ${PROJECT_CONFIG_FILENAME}: "${raw}" is outside the project; it ${hint}`, { file });
-    return null;
-  }
+  if (normalized === '..' || normalized.startsWith('../')) return ignore(`"${raw}" is outside the project; it `);
+  warnedWebRoots.delete(key);
   return normalized === '.' ? '' : normalized;
 }
 
@@ -501,6 +511,7 @@ export function webRootFromText(text: string | null, file: string): string | nul
 export function clearProjectConfigCache(): void {
   cache.clear();
   webRootCaches = new WeakMap();
+  warnedWebRoots.clear();
 }
 
 /**

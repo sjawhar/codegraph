@@ -31,7 +31,7 @@ export interface DerivedAnswer {
 export type DerivedInput = keyof DerivedAnswer;
 type ProjectDerivedInput = Exclude<DerivedInput, 'package-location'>;
 export type InputOperation =
-  | { op: 'readText'; path: string; profile: ReadProfile; maxBytes?: number; allowSpecialFile?: true }
+  | { op: 'readText'; path: string; profile: ReadProfile; maxBytes?: number }
   | { op: 'kind'; path: string; profile: ReadProfile }
   | { op: 'list'; path: string; profile: ReadProfile; entries: 'directory' | 'file' | 'any'; skip?: readonly string[]; dot?: boolean; nullOnError?: true }
   | { op: 'derived'; name: ProjectDerivedInput; path: string; profile: ReadProfile }
@@ -41,7 +41,7 @@ interface ReadOptions {
   profile?: ReadProfile;
   onError?: (error: unknown) => void;
 }
-type TextOptions = ReadOptions & { maxBytes?: number; allowSpecialFile?: boolean; fromCwd?: true; statBeforeRead?: true };
+type TextOptions = ReadOptions & { maxBytes?: number; fromCwd?: true; statBeforeRead?: true };
 type ListOptions = ReadOptions & Pick<Extract<InputOperation, { op: 'list' }>, 'entries' | 'skip' | 'dot'>;
 
 export interface InputReader {
@@ -200,14 +200,8 @@ function answerDigest(operation: InputOperation, answer: unknown): string {
 }
 
 /** A single open provides the bytes delivered to both the consumer and the snapshot verifier. */
-function readTextBytes(file: string, { maxBytes: limit, allowSpecialFile, onError, statBeforeRead }: TextOptions): TextRead {
+function readTextBytes(file: string, { maxBytes: limit, onError, statBeforeRead }: TextOptions): TextRead {
   try {
-    if (allowSpecialFile) {
-      const size = limit === undefined ? undefined : fs.statSync(file).size;
-      if (limit !== undefined && size !== undefined && size > limit) return { bytes: null, size };
-      const bytes = fs.readFileSync(file);
-      return { bytes, size: bytes.length };
-    }
     if (statBeforeRead) {
       const info = fs.statSync(file);
       if (!info.isFile()) return { bytes: null };
@@ -289,7 +283,6 @@ export function createInputReader(suppliedRoot: string, record?: InputRecorder, 
         profile: opts.profile ?? profile,
       };
       if (opts.maxBytes !== undefined) operation.maxBytes = opts.maxBytes;
-      if (opts.allowSpecialFile) operation.allowSpecialFile = true;
       const seq = trace ? ++sequence : 0;
       const read = probeRead(operation, seq, () => {
         // A resolver's supplied compile database path uses cwd semantics.
@@ -398,6 +391,19 @@ export function createInputReader(suppliedRoot: string, record?: InputRecorder, 
     return reader;
   }
   return makeReader(options.profile ?? 'resolver', null);
+}
+
+/**
+ * A reader for standalone sync stamps: the module-config snapshot and the PHP
+ * configuration stamp, which only notice that a file changed. Stamp reads are
+ * not resolver answers, so nothing here is recorded, traced or posted as a
+ * dependency read; each stat carries the stamp scope the read audit allows.
+ */
+export function createStampReader(root: string): InputReader {
+  return createInputReader(root, undefined, {
+    trace: false,
+    probe: (operation, read) => operation.op === 'kind' ? withInputOperation('standalone-config-stamp', read) : read(),
+  });
 }
 
 /** Standalone sync uses the walk for its discovery cache, outside the sealed answer. */
