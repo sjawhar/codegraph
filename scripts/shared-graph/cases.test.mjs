@@ -321,6 +321,32 @@ fi`);
   assert(record.reasons.some(reason => reason.startsWith('cli: UNKNOWN')), describe(run));
 });
 
+test('control 6: a JSON query for the case\'s fresh symbol that answers without it leaves the cli boundary UNKNOWN, even alike on both arms', t => {
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root);
+  const cli = wrapper(root, 'empty-query', clis.cli, `if [ "$1" = query ] && [ "$3" = --json ]; then printf '[]\n'; exit 0; fi`);
+  const run = runCases(root, { ...clis, cli, stockCli: null }, caseList(root, [{ label: 'empty-query', base: fx.base, merge: fx.merge }]), fx.repo);
+  const { record } = run;
+  assert(record, describe(run));
+  const boundary = record.boundaries.cli;
+  assert.equal(boundary.state, 'UNKNOWN', describe(run));
+  assert.notEqual(boundary.code, 'BYTE_MISMATCH', describe(run));
+  assert.match(boundary.reason, /\(query\)/, describe(run));
+  for (const name of boundaries.filter(name => name !== 'cli')) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
+  // Control: the JSON query printed an empty list on both arms, for the symbol the case read from the fresh index.
+  const streams = join(run.retained, 'case-1', 'cli');
+  const saved = (i, side, stream) => readFileSync(join(streams, `${i}-${side}.${stream}`), 'utf8');
+  const query = readdirSync(streams).map(file => /^([0-9]+)-fresh\.argv$/.exec(file)?.[1]).filter(Boolean).map(Number)
+    .find(i => { const args = JSON.parse(saved(i, 'fresh', 'argv')); return args[0] === 'query' && args.includes('--json'); });
+  assert.notEqual(query, undefined, `the cli streams lack a JSON query\n${describe(run)}`);
+  for (const side of ['fresh', 'shared']) {
+    assert.equal(saved(query, side, 'stdout'), '[]\n');
+    assert.equal(saved(query, side, 'status'), '0');
+  }
+  assert(record.reasons.some(reason => reason.startsWith('cli: UNKNOWN')), describe(run));
+});
+
 test('control 2: an empty case list is UNKNOWN, never PASS', t => {
   const clis = releaseClis();
   const root = scratch(t);
@@ -700,6 +726,35 @@ test('a CLI command counts only when the fresh arm answered it: exit 0 with outp
     ['cycles exit 2 with two cycles', cycles, result(2, cyclesJson(2))],
     ['cycles exit 0 with JSON that has no count', cycles, result(0, JSON.stringify({ error: 'no index' }))],
     ['cycles exit 1 with a count its cycles do not hold', cycles, result(1, JSON.stringify({ count: 2, cycles: [] }))],
+  ];
+  const problems = [
+    ...answered.filter(([, args, value]) => cliUnanswered(args, value) !== null).map(([what]) => `${what}: not an answer`),
+    ...unanswered.filter(([, args, value]) => typeof cliUnanswered(args, value) !== 'string').map(([what]) => `${what}: an answer`),
+  ];
+  assert.deepEqual(problems, []);
+});
+
+// The case reads its symbol from the fresh index, so `query <symbol> --json` must name it. Its answer is a JSON array
+// of matches, each `{ node, ...match }` with the node's `name` (src/bin/codegraph.ts query), and `[]` when nothing
+// matches. Other commands keep their empty answers: no callers, no cycles.
+test('a JSON query counts only when its answer names the symbol it looked up', async () => {
+  const { cliUnanswered } = await cases();
+  const result = (status, stdout = '') => ({ status, signal: null, stdout: Buffer.from(stdout), stderr: Buffer.from('') });
+  const match = name => ({ node: { id: `function:src/core.ts:${name}:3`, kind: 'function', name, filePath: 'src/core.ts', startLine: 3 },
+    score: 12.5 });
+  const query = ['query', 'anchor', '--json'];
+  const answered = [
+    ['a JSON query that names the symbol', query, result(0, JSON.stringify([match('anchor')], null, 2))],
+    ['a JSON query that names the symbol among others', query, result(0, JSON.stringify([match('anchorage'), match('anchor')]))],
+    ['a text query with no match', ['query', 'anchor'], result(0, 'No results found for "anchor"\n')],
+    ['callers with no caller', ['callers', 'anchor', '--file', 'src/core.ts'], result(0, 'No callers found for "anchor"\n')],
+  ];
+  const unanswered = [
+    ['a JSON query with no match', query, result(0, '[]\n')],
+    ['a JSON query that names another symbol', query, result(0, JSON.stringify([match('anchorage')]))],
+    ['a JSON query whose matches have no node', query, result(0, JSON.stringify([{ name: 'anchor' }]))],
+    ['a JSON query that is not a list', query, result(0, JSON.stringify(match('anchor')))],
+    ['a JSON query that is not JSON', query, result(0, 'anchor\n')],
   ];
   const problems = [
     ...answered.filter(([, args, value]) => cliUnanswered(args, value) !== null).map(([what]) => `${what}: not an answer`),

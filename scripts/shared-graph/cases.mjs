@@ -385,8 +385,11 @@ export function judgeSyncRecords({ gate, engineNamesRecord, verdict, controls = 
 // included, on stdout; an error goes to stderr with exit 1 (src/bin/codegraph.ts
 // success, info, warn, error). One command's nonzero exit is its answer:
 // `cycles` "exits 1 when there are any" circular imports, and with --json its
-// stdout is then { count, cycles } with count > 0. Returns null for an answer,
-// else why the result is not one.
+// stdout is then { count, cycles } with count > 0. The case reads the symbol it
+// queries from the fresh index, so `query <symbol> --json` answers only when its
+// list of matches (each { node, ...match }) names that symbol: `[]` is no answer
+// there. Other empty answers stand (no callers, no cycles). Returns null for an
+// answer, else why the result is not one.
 export function cliUnanswered(args, result) {
   const exit = `exit ${result.status ?? result.signal}`;
   if (args[0] === 'cycles' && args.includes('--json')) {
@@ -402,7 +405,19 @@ export function cliUnanswered(args, result) {
     return result.status === (answer.count > 0 ? 1 : 0) ? null : `${exit} with ${answer.count} cycles`;
   }
   if (result.status !== 0) return exit;
-  return result.stdout.length > 0 ? null : `${exit} with no output`;
+  if (result.stdout.length === 0) return `${exit} with no output`;
+  if (args[0] === 'query' && args.includes('--json')) {
+    let matches;
+    try {
+      matches = JSON.parse(result.stdout.toString());
+    } catch {
+      return `${exit} without its JSON`;
+    }
+    if (!Array.isArray(matches) || !matches.some(match => match?.node?.name === args[1])) {
+      return `${exit} without the symbol it looked up`;
+    }
+  }
+  return null;
 }
 
 function executable(file) {
