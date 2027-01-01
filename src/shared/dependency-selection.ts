@@ -84,6 +84,8 @@ export interface SelectionView {
   fileIndexed(path: string): boolean;
   anyFileUnder(directory: string, filter: 'any' | 'python'): boolean;
   classExpressionNamed(name: string): boolean;
+  /** Whether a manual mock (isManualMockPath) holds an effective node that is no object data member: manualMockNames is then not null. */
+  anyManualMock(): boolean;
   /** Added for today's derivation: the name of every effective node in `path`, in any order (the folded-name and lower-name probes). */
   namesInFile(path: string): Iterable<string>;
 }
@@ -193,6 +195,11 @@ export function hasClassExpression(nodes: Iterable<Readonly<Record<string, unkno
   return false;
 }
 
+/** Whether a mock file's nodes give manualMockNames a name: it reads every node but an object data member. */
+function declaresManualMockName(nodes: readonly NodeFacts[]): boolean {
+  return nodes.some(node => !isObjectDataMember(node as unknown as Parameters<typeof isObjectDataMember>[0]));
+}
+
 /**
  * Select the readers whose answers the change can alter: the touched lookup
  * addresses (ruling 136 item 2), less those whose ordered candidate answers
@@ -257,7 +264,6 @@ function deriveChangedReaders(
     if (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg') {
       add('python-root-set', '');
     }
-    if (isManualMockPath(file)) add('manual-mocks', '');
     if (/(?:^|\/)package\.json$/.test(file)) {
       add('workspace-set', '');
       add('declared-package', '');
@@ -269,6 +275,7 @@ function deriveChangedReaders(
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
   }
   const inputs = new Set(change.inputPaths);
+  let mockSetMayEmpty = false;
   for (const file of change.changedPaths) {
     const old = before.bundle(file);
     const current = after.bundle(file);
@@ -281,6 +288,15 @@ function deriveChangedReaders(
       add('project-package-inventory', '');
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
+    // manualMockNames (resolution/index.ts) answers null when no manual mock declares a
+    // name, else which names. The mock-free view it gates differs from the whole graph
+    // only by mock nodes, and a changed mock node touches its own name, lower-name,
+    // qualified and kind keys below. So only a mock file that comes, goes, or starts or
+    // stops declaring a name can move the answer to null or from it.
+    if (isManualMockPath(file) &&
+      (old.exists !== current.exists || declaresManualMockName(old.nodes) !== declaresManualMockName(current.nodes))) {
+      mockSetMayEmpty = true;
+    }
     if (!inputs.has(file)) {
       add('source', file);
       if (isDeclarationFile(file)) add('ambient', 'declaration-files');
@@ -308,6 +324,7 @@ function deriveChangedReaders(
       changedOccurrences++;
     }
   }
+  if (mockSetMayEmpty && before.anyManualMock() !== after.anyManualMock()) add('manual-mocks', '');
   const comparedPaths = new Set(change.changedPaths);
   for (const { before: old, after: current } of change.postExtractChanges) {
     if (old && current && fields.every(field => (old as Record<string, unknown>)[field] === (current as Record<string, unknown>)[field])) continue;
@@ -642,6 +659,15 @@ export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fie
       side.files(filter === 'python' ? `${range} AND substr(path, -3) = '.py'` : range))
       .get({ start: `${directory}/`, end: `${directory}0` }) !== undefined,
     classExpressionNamed: name => hasClassExpression(prepared('class-expression', () => side.classRows).all({ name })),
+    anyManualMock() {
+      // A scan of the side's nodes, made only when a mock file comes, goes, or starts or stops
+      // declaring a name. SQL narrows to paths with a `__` directory; isManualMockPath decides.
+      for (const { file_path: file } of nodes('manual-mock', 'file_path',
+        `(instr(file_path, '__/') > 0 OR instr(file_path, '__' || char(92)) > 0) AND NOT ${OBJECT_DATA_MEMBER_SQL}`).iterate()) {
+        if (isManualMockPath(file as string)) return true;
+      }
+      return false;
+    },
     *namesInFile(path) {
       for (const { name } of nodes('names', 'name', 'file_path = @file').iterate({ file: path })) yield name as string;
     },
@@ -655,6 +681,7 @@ const UNREAD_VIEW: SelectionView = {
   fileIndexed: () => { throw new Error('Selection view read after a refusal'); },
   anyFileUnder: () => { throw new Error('Selection view read after a refusal'); },
   classExpressionNamed: () => { throw new Error('Selection view read after a refusal'); },
+  anyManualMock: () => { throw new Error('Selection view read after a refusal'); },
   namesInFile: () => { throw new Error('Selection view read after a refusal'); },
 };
 
