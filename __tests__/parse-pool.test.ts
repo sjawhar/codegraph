@@ -11,6 +11,7 @@
  * parallelism safe.
  */
 import { describe, it, expect } from 'vitest';
+import { Worker } from 'worker_threads';
 import { ParseWorkerPool, parseWindowSize, resolveParseBudgetMs, resolveParsePoolSize, resolveParseTimeoutMs, workersWorthStarting, type ParsePoolWorker, type ParseTask } from '../src/extraction/parse-pool';
 import type { Language, ExtractionResult } from '../src/types';
 
@@ -59,6 +60,25 @@ class FakeWorker implements ParsePoolWorker {
   }
   terminate(): Promise<number> { this.alive = false; this.onTerminate?.(); return Promise.resolve(0); }
 }
+
+/**
+ * Source of a real worker that speaks the parse worker's protocol. It posts
+ * 'grammars-loaded' only once the main thread has set `workerData[0]`, then
+ * sets `workerData[1]`; it answers every parse with an empty result tagged 7.
+ */
+const READY_DURING_STALL = `
+const { parentPort, workerData: flags } = require('worker_threads');
+parentPort.on('message', (m) => {
+  if (m.type === 'load-grammars') {
+    Atomics.wait(flags, 0, 0, 10000);
+    parentPort.postMessage({ type: 'grammars-loaded' });
+    Atomics.store(flags, 1, 1);
+    Atomics.notify(flags, 1);
+  } else if (m.type === 'parse') {
+    parentPort.postMessage({ type: 'parse-result', id: m.id, result: { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 7 } });
+  }
+});
+`;
 
 const task = (filePath: string, content = 'code'): ParseTask => ({ filePath, content, language: 'typescript' as Language });
 const result = (tag = 0): ExtractionResult => ({ nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: tag });
@@ -415,7 +435,8 @@ class IsolateLedger {
  * `finishExit(0)` without terminate() is a worker that ended by itself.
  * With `failTerminate` set, terminate() throws or returns a rejected promise
  * and the worker stays alive until `finishExit()`. With `silentStart` set, it
- * never reports its grammars loaded, as a worker whose start is wedged.
+ * does not report its grammars loaded, as a worker whose start is wedged, until
+ * `finishStart()`.
  */
 class SlowExitWorker implements ParsePoolWorker {
   private msgCb?: (m: unknown) => void;
@@ -457,6 +478,7 @@ class SlowExitWorker implements ParsePoolWorker {
     if (this.exitMs !== null) setTimeout(() => this.finishExit(), this.exitMs);
     return this.stopping;
   }
+  finishStart(): void { this.msgCb?.({ type: 'grammars-loaded' }); }
   finishExit(code = 1): void { // a terminated worker exits with code 1
     if (this.exited) return;
     this.exited = true;
@@ -524,18 +546,21 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     const size = 1;
     const exitSettleMs = 120;
     const logs: string[] = [];
+    let killingAt = 0;
     const ledger = new IsolateLedger();
     const pool = new ParseWorkerPool({
       languages: ['typescript'] as Language[],
       size,
       parseTimeoutMs: 10,
       exitSettleMs,
-      log: (msg) => logs.push(msg),
+      log: (msg) => {
+        logs.push(msg);
+        if (msg.includes('killing worker')) killingAt = performance.now();
+      },
       // The first worker does not exit once terminated (until the test lets it); later ones exit at once.
       createWorker: () => new SlowExitWorker(ledger, hangOrParse, ledger.all.length === 0 ? null : 0),
     });
     let queuedSettledAt = 0;
-    const requestedAt = performance.now();
     const outcomes = await Promise.allSettled([
       pool.requestParse(task('hang0.ts')),
       pool.requestParse(task('7.ts')).finally(() => { queuedSettledAt = performance.now(); }),
@@ -551,11 +576,12 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     expect(outcome(outcomes[0])).toBe('Error: Parse timed out after 30ms');
     // The queued parse waited out the cap (the worker could still have exited), then failed with a clear error.
     expect(outcome(outcomes[1])).toMatch(`did not exit within ${exitSettleMs}ms`);
-    // Measured from the request, which comes before the pool arms the cap; the
-    // worker records terminatedAt only after, so a stall in between would make
-    // the cap look early from there.
-    const waited = queuedSettledAt - requestedAt;
-    expect(waited).toBeGreaterThanOrEqual(exitSettleMs);
+    // Measured from the pool's "killing worker" line, which it logs before it
+    // arms the cap: a stall after that line can make the wait look longer,
+    // never shorter. The worker records terminatedAt only after the arming.
+    expect(killingAt).toBeGreaterThan(0);
+    const waited = queuedSettledAt - killingAt;
+    expect(waited).toBeGreaterThanOrEqual(exitSettleMs - 5);
     expect(waited).toBeLessThan(10_000); // not the 15s default
     expect(logs.some((l) => l.includes(`did not exit within ${exitSettleMs}ms`))).toBe(true);
 
@@ -723,12 +749,14 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
   describe('a worker that does not finish starting', () => {
     const loadSettleMs = 80;
     /**
-     * A pool whose worker number `stall` (0 is the first) never reports its
+     * A pool whose worker number `stall` (0 is the first) does not report its
      * grammars loaded and does not exit until the test lets it. Worker number
      * `stuck`, when given, does not exit once terminated either. Every other
-     * worker exits 20ms after its termination.
+     * worker exits 20ms after its termination. `platform` picks the pool's
+     * rule for a worker still starting at the cap: on Windows the pool does
+     * not terminate it (see worker-teardown.ts).
      */
-    const poolWithStalledStart = (size: number, stall: number, opts: { stuck?: number; exitSettleMs?: number; loadSettleMs?: number; logs?: string[] } = {}) => {
+    const poolWithStalledStart = (size: number, stall: number, opts: { stuck?: number; exitSettleMs?: number; loadSettleMs?: number; logs?: string[]; platform?: NodeJS.Platform } = {}) => {
       const ledger = new IsolateLedger();
       const pool = new ParseWorkerPool({
         languages: ['typescript'] as Language[],
@@ -736,6 +764,7 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
         parseTimeoutMs: 10,
         loadSettleMs: opts.loadSettleMs ?? loadSettleMs,
         exitSettleMs: opts.exitSettleMs,
+        platform: opts.platform,
         log: (msg) => opts.logs?.push(msg),
         createWorker: () => {
           const n = ledger.all.length;
@@ -754,13 +783,24 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       await Promise.resolve();
       return state;
     };
+    const platforms = ['linux', 'win32'] as const;
+    /**
+     * What the pool does at the cap with a worker that has not started. On
+     * Linux it terminates it, at the cap and not before it. On Windows it does
+     * not terminate it while it may still be loading its modules, which can
+     * take the process down there: the worker runs on, holding its place.
+     */
+    const expectTerminationRuleAtCap = (starter: SlowExitWorker, platform: NodeJS.Platform) => {
+      if (platform === 'win32') expect(starter.terminatedAt).toBeNull();
+      else expect(starter.terminatedAt! - starter.createdAt).toBeGreaterThanOrEqual(loadSettleMs - 5);
+    };
 
-    it.each([
-      { stalls: 'the first worker', stall: 0, files: ['7.ts'] },
-      { stalls: 'the replacement after a hard timeout', stall: 1, files: ['hang0.ts', '7.ts'] },
-    ])('fails queued and new parses once $stalls of a pool of 1 has not started within the cap', async ({ stall, files }) => {
+    it.each(platforms.flatMap((platform) => [
+      { stalls: 'the first worker', stall: 0, files: ['7.ts'], platform },
+      { stalls: 'the replacement after a hard timeout', stall: 1, files: ['hang0.ts', '7.ts'], platform },
+    ]))('on $platform, fails queued and new parses once $stalls of a pool of 1 has not started within the cap', async ({ stall, files, platform }) => {
       const size = 1;
-      const { pool, ledger } = poolWithStalledStart(size, stall);
+      const { pool, ledger } = poolWithStalledStart(size, stall, { platform });
       let queuedSettledAt = 0;
       const outcomes = files.map((f) => outcome(pool.requestParse(task(f))));
       void outcomes[outcomes.length - 1].then(() => { queuedSettledAt = performance.now(); });
@@ -772,9 +812,7 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       ]);
       const starter = ledger.all[stall];
       expect(starter.silentStart).toBe(true);
-      // Terminated at the cap and not before it: a worker terminated while it
-      // is still starting can take the process down on Windows.
-      expect(starter.terminatedAt! - starter.createdAt).toBeGreaterThanOrEqual(loadSettleMs - 5);
+      expectTerminationRuleAtCap(starter, platform);
       expect(queuedSettledAt - starter.createdAt).toBeGreaterThanOrEqual(loadSettleMs - 5);
       expect(queuedSettledAt - starter.createdAt).toBeLessThan(10_000); // not the 15s default
       // It keeps its place until it exits: no replacement started.
@@ -794,22 +832,21 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       expect([...ledger.live]).toEqual([]);
     });
 
-    it.each([
-      { stalls: 'the first worker', stall: 0, files: ['0.ts', '1.ts', '2.ts'], workers: 2 },
-      { stalls: 'the replacement after a hard timeout', stall: 2, files: ['hang0.ts', '0.ts', '1.ts', '2.ts'], workers: 3 },
-    ])('runs parses on the other place while $stalls of a pool of 2 has not started', async ({ stall, files, workers }) => {
+    it.each(platforms.flatMap((platform) => [
+      { stalls: 'the first worker', stall: 0, files: ['0.ts', '1.ts', '2.ts'], workers: 2, platform },
+      { stalls: 'the replacement after a hard timeout', stall: 2, files: ['hang0.ts', '0.ts', '1.ts', '2.ts'], workers: 3, platform },
+    ]))('on $platform, runs parses on the other place while $stalls of a pool of 2 has not started', async ({ stall, files, workers, platform }) => {
       const size = 2;
       const logs: string[] = [];
-      const { pool, ledger } = poolWithStalledStart(size, stall, { logs });
+      const { pool, ledger } = poolWithStalledStart(size, stall, { logs, platform });
       const before = await Promise.all(files.map((f) => outcome(pool.requestParse(task(f)))));
       expect(before).toEqual([...files.slice(0, -3).map(() => 'Error: Parse timed out after 30ms'), 'parsed 0', 'parsed 1', 'parsed 2']);
-      for (let waited = 0; ledger.all[stall]?.terminatedAt == null && waited < 3_000; waited += 10) await sleep(10);
+      for (let waited = 0; !logs.some((l) => l.includes(`did not start within ${loadSettleMs}ms`)) && waited < 3_000; waited += 10) await sleep(10);
       const starter = ledger.all[stall];
       expect(starter.silentStart).toBe(true);
-      // Past the cap the pool stops it, and it keeps its place until it exits.
-      expect(starter.terminatedAt).not.toBeNull();
-      expect(starter.terminatedAt! - starter.createdAt).toBeGreaterThanOrEqual(loadSettleMs - 5);
+      // Past the cap it keeps its place until it exits.
       expect(logs.some((l) => l.includes(`did not start within ${loadSettleMs}ms`))).toBe(true);
+      expectTerminationRuleAtCap(starter, platform);
 
       const after = await Promise.all(['10.ts', '11.ts', '12.ts', '13.ts'].map((f) => outcome(pool.requestParse(task(f)))));
       expect(after).toEqual(['parsed 10', 'parsed 11', 'parsed 12', 'parsed 13']);
@@ -823,6 +860,86 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       expect(ledger.all).toHaveLength(workers + 1);
       expect(ledger.peak).toBeLessThanOrEqual(size);
       await pool.destroy();
+      expect([...ledger.live]).toEqual([]);
+    });
+
+    it('counts a start the worker reported before a main-thread stall that outlasts the cap (real worker_threads)', async () => {
+      const capMs = 100;
+      // [0]: the main thread has begun its stall. [1]: the worker has posted 'grammars-loaded'.
+      const flags = new Int32Array(new SharedArrayBuffer(8));
+      const exits: number[] = [];
+      const logs: string[] = [];
+      let created = 0;
+      const pool = new ParseWorkerPool({
+        languages: ['typescript'] as Language[],
+        size: 1,
+        loadSettleMs: capMs,
+        log: (msg) => logs.push(msg),
+        createWorker: () => {
+          created++;
+          const w = new Worker(READY_DURING_STALL, { eval: true, workerData: flags });
+          w.on('exit', (code) => exits.push(code));
+          return w;
+        },
+      });
+      const armedBy = performance.now(); // the constructor has started the worker and armed its startup cap
+      const parsed = outcome(pool.requestParse(task('7.ts')));
+      // Stall in the check phase: the next turn of the event loop runs the
+      // expired cap's timer before its poll phase reads the worker's message.
+      let posted = '';
+      await new Promise<void>((resolve) => setImmediate(() => {
+        Atomics.store(flags, 0, 1);
+        Atomics.notify(flags, 0);
+        posted = Atomics.wait(flags, 1, 0, 10_000);
+        while (performance.now() - armedBy < capMs + 50) { /* the main thread stays busy past the cap */ }
+        resolve();
+      }));
+      expect(posted).not.toBe('timed-out');
+      expect(await Promise.race([parsed, sleep(3_000).then(() => 'still waiting')])).toBe('parsed 7');
+      expect(created).toBe(1);
+      expect(exits).toEqual([]);
+      expect(logs.filter((l) => l.includes('did not start'))).toEqual([]);
+      await pool.destroy();
+      expect(exits).toHaveLength(1);
+    });
+
+    it('on Windows, terminates a worker left running past the cap once it reports ready, and its exit frees the place', async () => {
+      const size = 1;
+      const { pool, ledger } = poolWithStalledStart(size, 0, { platform: 'win32' });
+      const settled = await Promise.race([outcome(pool.requestParse(task('7.ts'))), sleep(3_000).then(() => null)]);
+      expect(settled).toContain(`did not start within ${loadSettleMs}ms`);
+      const [starter] = ledger.all;
+      expect(starter.terminatedAt).toBeNull();
+
+      // Once it reports ready it has started, so it may be terminated; it keeps its place until it exits.
+      starter.finishStart();
+      expect(starter.terminatedAt).not.toBeNull();
+      const held = pool.requestParse(task('8.ts'));
+      expect(await rejectsAtOnce(held)).toBe('rejected');
+      expect(ledger.all).toHaveLength(1);
+
+      starter.finishExit();
+      expect((await pool.requestParse(task('9.ts'))).durationMs).toBe(9);
+      expect(ledger.all).toHaveLength(2);
+      expect(ledger.peak).toBeLessThanOrEqual(size);
+      await pool.destroy();
+      expect([...ledger.live]).toEqual([]);
+    });
+
+    it('on Windows, destroy() terminates a worker left running past the cap and waits for it up to the exit cap', async () => {
+      const logs: string[] = [];
+      const exitSettleMs = 50;
+      const { pool, ledger } = poolWithStalledStart(1, 0, { platform: 'win32', exitSettleMs, logs });
+      for (let waited = 0; !logs.some((l) => l.includes('did not start within')) && waited < 3_000; waited += 10) await sleep(10);
+      const [starter] = ledger.all;
+      expect(starter.terminatedAt).toBeNull();
+
+      // Teardown waits at most the startup cap for a start, and that has passed.
+      const teardown = await Promise.race([pool.destroy().then(() => 'done'), sleep(3_000).then(() => 'still waiting')]);
+      expect(teardown).toBe('done');
+      expect(starter.terminatedAt).not.toBeNull();
+      expect([...ledger.live]).toEqual([starter]);
+      starter.finishExit();
       expect([...ledger.live]).toEqual([]);
     });
 
@@ -845,11 +962,11 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       expect([...ledger.live]).toEqual([]);
     });
 
-    it('fails parses once a worker that did not start and one that did not exit hold every place', async () => {
+    it.each(platforms)('on %s, fails parses once a worker that did not start and one that did not exit hold every place', async (platform) => {
       const size = 2;
       const exitSettleMs = 120;
       // Worker 0 times out and never exits; worker 1 times out and exits, and its replacement (worker 2) never starts.
-      const { pool, ledger } = poolWithStalledStart(size, 2, { stuck: 0, exitSettleMs });
+      const { pool, ledger } = poolWithStalledStart(size, 2, { stuck: 0, exitSettleMs, platform });
       const outcomes = ['hang0.ts', 'hang1.ts', '7.ts'].map((f) => outcome(pool.requestParse(task(f))));
       const settled = await Promise.race([Promise.all(outcomes), sleep(3_000).then(() => null)]);
       expect(settled).toEqual([
@@ -859,6 +976,7 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       ]);
       expect(ledger.all).toHaveLength(3);
       expect(ledger.peak).toBeLessThanOrEqual(size);
+      expectTerminationRuleAtCap(ledger.all[2], platform);
       const late = pool.requestParse(task('8.ts'));
       expect(await rejectsAtOnce(late)).toBe('rejected');
       await expect(late).rejects.toThrow('Parse pool has no worker to run on');
@@ -873,15 +991,18 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       expect([...ledger.live]).toEqual([]);
     });
 
-    it('stops starting workers once workers that never start have used up the crash budget', async () => {
+    it.each(platforms)('on %s, stops starting workers once workers that never start have used up the crash budget', async (platform) => {
       const ledger = new IsolateLedger();
       const pool = new ParseWorkerPool({
         languages: ['typescript'] as Language[],
         size: 1,
         loadSettleMs: 5,
+        platform,
         createWorker: () => {
           const w = new SlowExitWorker(ledger, hangOrParse, 0);
           w.silentStart = true;
+          // On Windows the pool leaves it running, so it ends by itself, after the cap.
+          if (platform === 'win32') setTimeout(() => w.finishExit(), 15);
           return w;
         },
       });
