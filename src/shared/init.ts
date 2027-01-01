@@ -231,6 +231,9 @@ function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean
     return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
   } catch (error) {
+    // An input the proof cannot read refuses the sync and publishes nothing
+    // (ruling 136 §5), as it does on every other route.
+    if (error instanceof RetryOrRefuse) throw error;
     // Older or damaged overlays take the replay path, which rebuilds from the
     // base and reports the reason. Any other error is a defect (M5).
     if (isRefusal(error)) return false;
