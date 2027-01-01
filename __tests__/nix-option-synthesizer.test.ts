@@ -16,6 +16,14 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { CodeGraph } from '../src';
+import type { QueryBuilder } from '../src/db/queries';
+import {
+  nixOptionPathChannelEdges,
+  nixOptionPathDomain,
+  nixOptionPathFileSites,
+  SYNTH_PASSES,
+} from '../src/resolution/callback-synthesizer';
+import type { ResolutionContext } from '../src/resolution/types';
 
 describe('nix-option-path synthesizer', () => {
   let dir: string;
@@ -265,5 +273,64 @@ describe('nix-option-path synthesizer', () => {
     const hit = edges.find((e) => e.source === 'launchd.agents.myapp');
     expect(hit).toBeDefined();
     expect(hit.optionPath).toBe('launchd.agents');
+  });
+
+  it('emits each pair from one channel only, and its run is the union of its channels', async () => {
+    // The pass's run is its channels in order (the first two segments of an option
+    // path), so its edges come grouped by channel, not in the writes' order. That
+    // order decides nothing only when no two channels emit the same pair: each
+    // edge's source is a write of its own channel. The writes here interleave.
+    fs.writeFileSync(
+      path.join(dir, 'options.nix'),
+      `{ lib, ... }:
+{
+  options.launchd.user.agents = lib.mkOption {
+    default = {};
+  };
+  options.programs.git.enable = lib.mkOption {
+    default = false;
+  };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'user.nix'),
+      `{ ... }:
+{
+  launchd.user.agents.yabai = { command = "yabai"; };
+  programs.git.enable = true;
+  launchd.user.agents.skhd = { command = "skhd"; };
+}
+`
+    );
+    const cg = await CodeGraph.init(dir, { silent: true });
+    try {
+      await cg.indexAll();
+      const queries = (cg as unknown as { queries: QueryBuilder }).queries;
+      const sites = nixOptionPathDomain(queries).flatMap((file) => nixOptionPathFileSites(file, queries));
+      const owner = new Map<string, string>();
+      for (const channel of new Set(sites.map((site) => site.channel))) {
+        for (const edge of nixOptionPathChannelEdges(channel, sites)) {
+          const pair = `${edge.source}>${edge.target}`;
+          expect(owner.get(pair), `${pair} from two channels`).toBeUndefined();
+          owner.set(pair, channel);
+        }
+      }
+      const pass = SYNTH_PASSES.find((p) => p.name === 'nixOptionEdges');
+      if (!pass) throw new Error('no nixOptionEdges in SYNTH_PASSES');
+      const run = await pass.run(queries, undefined as unknown as ResolutionContext, () => undefined);
+      expect(run.map((e) => `${e.source}>${e.target}`).sort()).toEqual([...owner.keys()].sort());
+
+      // The fixture interleaves: in the writes' line order, a channel comes back after another.
+      const byLine = run
+        .map((e) => ({ line: e.line ?? 0, channel: owner.get(`${e.source}>${e.target}`)! }))
+        .sort((a, b) => a.line - b.line)
+        .map((row) => row.channel);
+      const runs = byLine.filter((channel, i) => i === 0 || byLine[i - 1] !== channel);
+      expect(new Set(byLine).size).toBe(2);
+      expect(runs.length, JSON.stringify(byLine)).toBeGreaterThan(2);
+    } finally {
+      cg.destroy();
+    }
   });
 });
