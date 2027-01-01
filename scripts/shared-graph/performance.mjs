@@ -243,12 +243,14 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
     assert(witnessedAge, 'UNKNOWN: the newest base gives none of the old-pinned edits more effective indexed differences');
   }
   const combine = (timings, name) => timings.flatMap(edit => edit[name]);
-  const count = editSizes.length * editsPerSize * trialsPerEdit;
+  // Self-tests time a smaller sample; acceptance uses the pinned shape.
+  const { sizes = editSizes, perSize = editsPerSize } = ctx.sampleShape ?? {};
+  const count = sizes.length * perSize * trialsPerEdit;
   const stockMedian = median(combine(measured, 'stock'), count);
   const sharedMedian = median(combine(measured, 'shared'), count);
-  const bySize = Object.fromEntries(editSizes.map(size => {
+  const bySize = Object.fromEntries(sizes.map(size => {
     const group = measured.filter(edit => edit.size === size);
-    const n = editsPerSize * trialsPerEdit;
+    const n = perSize * trialsPerEdit;
     return [size, { stockMedian: median(combine(group, 'stock'), n), sharedMedian: median(combine(group, 'shared'), n) }];
   }));
   record({ kind, trialsPerArm: count, stockMedian, sharedMedian, bySize });
