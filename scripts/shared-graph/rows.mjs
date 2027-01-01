@@ -331,23 +331,27 @@ function compareReaderAnswers(expected, actual, schema, label, readers) {
     same(vocabulary, 'getExploreMissDiagnostics', query, reader => reader.getExploreMissDiagnostics(query));
   }
   const answers = { segments: words.length };
-  // A shared overlay also carries its own bookkeeping keys; every key a fresh
-  // index writes must read the same through the published reader.
-  if (schema === 'temp') {
-    const want = fresh.getAllMetadata();
-    const got = published.getAllMetadata();
-    const keys = sortedBytes(Object.keys(want));
-    if (keys.length === 0) {
-      throw new CheckUnknown(readerAnswers.check, 'no-metadata', { table: 'project_metadata' },
-        `${label}: the fresh index has no project_metadata`);
-    }
-    for (const key of keys) {
-      readerAnswers.assert(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key]), { table: 'project_metadata', subject: key },
-        `${label}: project_metadata ${key} reads ${shown(got[key] ?? null)}; a fresh index reads ${shown(want[key])}`);
-    }
-    answers.projectMetadata = keys.length;
-  }
+  if (schema === 'temp') answers.projectMetadata = compareProjectMetadata(fresh.getAllMetadata(), published.getAllMetadata(), label);
   return answers;
+}
+
+/**
+ * Compare what `getAllMetadata` answers on a shared overlay (`got`) with what
+ * it answers on a fresh index of the same tree (`want`). A shared overlay also
+ * carries its own bookkeeping keys; every key a fresh index writes must read
+ * the same through the published reader. Returns the number of keys compared.
+ */
+export function compareProjectMetadata(want, got, label) {
+  const keys = sortedBytes(Object.keys(want));
+  if (keys.length === 0) {
+    throw new CheckUnknown(readerAnswers.check, 'no-metadata', { table: 'project_metadata' },
+      `${label}: the fresh index has no project_metadata`);
+  }
+  for (const key of keys) {
+    readerAnswers.assert(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key]), { table: 'project_metadata', subject: key },
+      `${label}: project_metadata ${key} reads ${shown(got[key] ?? null)}; a fresh index reads ${shown(want[key])}`);
+  }
+  return keys.length;
 }
 
 // A module-config snapshot (src/resolution/index.ts, `ModuleConfigSnapshot`)
