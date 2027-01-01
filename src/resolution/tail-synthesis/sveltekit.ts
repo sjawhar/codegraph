@@ -120,7 +120,7 @@ export const SVELTEKIT_EVALUATORS: Record<string, PartitionedEvaluator> = {
   svelteKitEdges: partitionedEvaluator({
     pass: 'svelteKitEdges',
     domain: (view) => svelteKitLoadDomain(view.ctx),
-    item: (file, view) => svelteKitLoadPageEdges(file, view.ctx),
+    item: (file, view) => { view.ctx.getAllFiles(); return svelteKitLoadPageEdges(file, view.ctx); },
     candidates: (change) => svelteKitLoadCandidates(change),
   }),
   /**
@@ -131,7 +131,7 @@ export const SVELTEKIT_EVALUATORS: Record<string, PartitionedEvaluator> = {
     pass: 'svelteKitPageEdges',
     table: (view) => svelteKitTable(view.ctx),
     domain: (view, table = svelteKitTable(view.ctx)) => svelteKitPageDomain(table),
-    item: (file, table, view) => svelteKitPageItem(file, table, view),
+    item: (file, table, view) => { view.ctx.getAllFiles(); return svelteKitPageItem(file, table, view); },
     candidates: (change) => svelteKitPageCandidates(change),
   }),
   /**
@@ -143,7 +143,10 @@ export const SVELTEKIT_EVALUATORS: Record<string, PartitionedEvaluator> = {
     pass: 'svelteKitLinkEdges',
     table: (view) => svelteKitTable(view.ctx),
     domain: (view, table = svelteKitTable(view.ctx)) => svelteKitLinkDomain(table, view.ctx),
-    item: (file, table, view) => svelteKitLinkItem(file, table, view),
+    item: (file, table, view) => { view.ctx.getAllFiles(); return svelteKitLinkItem(file, table, view); },
     candidates: (change) => svelteKitLinkCandidates(change),
   }),
 };
+
+// CONTROL (ii): no candidates.
+for (const e of Object.values(SVELTEKIT_EVALUATORS)) Object.assign(e.partitioner, { candidates: () => [] });
