@@ -36,6 +36,12 @@
     "closedBy": "b3"
   },
   {
+    "reason": "unsupported-ruby-reference-order",
+    "testFile": "__tests__/shared-dependency-execution.test.ts",
+    "testName": "does not publish a stage that could not retarget a parameter flow",
+    "closedBy": "b3"
+  },
+  {
     "reason": "changed-inherited-resolver-input",
     "testFile": "__tests__/shared-dependency-execution.test.ts",
     "testName": "rechecks inherited resolver inputs before reusing a clean base",
