@@ -40,8 +40,8 @@ import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
+import * as replay from '../src/shared/replay';
 import * as bundleCoordinates from '../src/shared/replay-bundle-coordinates';
-import * as dependencyPatch from '../src/shared/replay-dependency-patch';
 import * as referenceOrder from '../src/shared/replay-reference-order';
 import { IncompatibleOrDamaged, RetryOrRefuse } from '../src/shared/replay-refusals';
 import { BASE_SOURCE_PATHS } from '../src/shared/replay-source-order';
@@ -216,12 +216,13 @@ function injectReturn<T extends object>(owner: T, name: string, value: unknown,
   return state;
 }
 
-/** The keyed route returns without a patch once, as an edit-shape exit does, so the sync takes exact replay from the base. */
+/** The sync's replay skips the keyed route, so it takes exact replay from the base. */
 function skipKeyedRoute(): { fired: number } {
   const state = { fired: 0 };
-  vi.spyOn(dependencyPatch, 'tryDependencyPatch').mockImplementation(async () => {
+  const original = replay.replayOverlay;
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
     state.fired++;
-    return undefined;
+    return original({ ...options, forceExactReplay: true });
   });
   return state;
 }
