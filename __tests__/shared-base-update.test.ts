@@ -293,15 +293,18 @@ function overlayFile(checkout: string): string {
   return path.join(checkout, '.codegraph', `overlay-${engineHash}.db`);
 }
 
+/** A digest of every row of the ordinary tables of the main database of `db`, as its snapshot shows them. */
+function tableRows(db: { prepare(sql: string): { all(): unknown[] } }): string {
+  const tables = db.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+    AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name`).all() as { name: string }[];
+  return sha256(JSON.stringify(tables.map(({ name }) =>
+    [name, db.prepare(`SELECT * FROM main."${name}"`).all().map((row: unknown) => JSON.stringify(row)).sort()])));
+}
+
 /** A digest of every row of the overlay's ordinary tables, whatever journal or sidecar holds them. */
 function overlayRows(overlay: string): string {
   const db = new DatabaseSync(overlay);
-  try {
-    const tables = db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-      AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name`).all() as { name: string }[];
-    return sha256(JSON.stringify(tables.map(({ name }) =>
-      [name, db.prepare(`SELECT * FROM "${name}"`).all().map((row: unknown) => JSON.stringify(row)).sort()])));
-  } finally { db.close(); }
+  try { return tableRows(db); } finally { db.close(); }
 }
 
 function stagingDirectories(directory: string, prefix: string): string[] {
@@ -332,7 +335,7 @@ function readerCase(f: Fixture, reader: typeof readers[number]) {
 }
 
 const overlayRoutes = [
-  'private-swap rename', 'WAL commit', 'private-swap backup', 'verification-only readiness', 'no-change init',
+  'private-swap rename', 'WAL commit', 'WAL overlay replacement', 'verification-only readiness', 'no-change init',
 ] as const;
 
 /**
@@ -349,7 +352,8 @@ function routeCase(f: Fixture, route: typeof overlayRoutes[number]) {
     if (route !== 'private-swap rename') succeeded(f.run(['sync'], {}, f.source));
   }
   if (route === 'WAL commit') write('caller.ts', "import { run } from './barrel';\nexport function caller() { return run() + 5; }\n");
-  if (route === 'private-swap backup') write('package.json', '{"name": "fixture", "type": "module"}\n');
+  // A change of module configuration makes the next sync replace the whole live WAL overlay.
+  if (route === 'WAL overlay replacement') write('package.json', '{"name": "fixture", "type": "module"}\n');
   if (route === 'no-change init') {
     const db = new DatabaseSync(overlay);
     try {
@@ -362,7 +366,7 @@ function routeCase(f: Fixture, route: typeof overlayRoutes[number]) {
   const routes = {
     'private-swap rename': ['publication:private-swap:start:rename', { type: 'rename', path: overlay }],
     'WAL commit': ['late-revalidation:wal:end:commit', { type: 'commit', path: overlay }],
-    'private-swap backup': ['publication:private-swap:start:backup', { type: 'backup', path: overlay }],
+    'WAL overlay replacement': ['publication:private-swap:start:rename', { type: 'rename', path: overlay }],
     'verification-only readiness': ['initial-verification::end:', marker],
     'no-change init': ['initial-verification::end:', marker],
   } as const;
@@ -1652,19 +1656,135 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(observed).toEqual(observed.map(({ step }) => ({ step, leaseHeld: true, fetchLockFree: false })));
   }, CHAINED_COMMANDS_MS);
 
-  test('a failed overlay replacement releases the withdrawal writers\' repository fetch lock', () => {
-    const f = fixture();
-    const { args } = routeCase(f, 'private-swap rename');
+  test.each(['private-swap rename', 'WAL overlay replacement'] as const)(
+    'a failed %s keeps the old overlay and releases the withdrawal writers\' repository fetch lock', route => {
+      const f = fixture();
+      const { args } = routeCase(f, route);
+      const overlay = overlayFile(f.source);
+      const rows = overlayRows(overlay);
+      const sidecars = () => ['-wal', '-shm'].map(suffix => fs.statSync(overlay + suffix, { throwIfNoEntry: false })?.ino ?? null);
+      // A reader that holds a snapshot of the live WAL overlay keeps its log and index beside it through the command.
+      const reader = route === 'WAL overlay replacement' ? new DatabaseSync(overlay, { readOnly: true }) : undefined;
+      try {
+        reader?.exec('BEGIN');
+        if (reader) expect(tableRows(reader)).toBe(rows);
+        const kept = sidecars();
+        if (reader) expect(kept).toEqual([expect.any(Number), expect.any(Number)]);
+        const receipt = path.join(f.tmp, 'failure-receipt.json');
+        const failed = f.run(args, faults({
+          BASE_TEST_FAIL_AT: { at: { type: 'rename', path: overlay }, fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt },
+        }), f.source);
+        expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+        expect(failed.stdout + failed.stderr).toContain('EIO: injected failure');
+        // At exit, before the process closes its descriptors, an independent writer can take the lock.
+        expect(readJson(receipt)).toEqual({ failed: true, fetchLockFree: true });
+        // The old overlay keeps its own log and index at their paths, and the reader its snapshot.
+        expect(sidecars()).toEqual(kept);
+        if (reader) expect(tableRows(reader)).toBe(rows);
+      } finally { reader?.close(); }
+      expect(overlayRows(overlay)).toBe(rows);
+      expect(stagingDirectories(path.dirname(overlay), '.overlay-')).toEqual([]);
+      succeeded(f.run(args, {}, f.source));
+    }, CHAINED_COMMANDS_MS);
+
+  /** A full replacement of the live WAL overlay, with the observations of the fixture's replacement probe. */
+  function probedWalReplacement(f: Fixture) {
+    const { generation, args } = routeCase(f, 'WAL overlay replacement');
     const overlay = overlayFile(f.source);
-    const receipt = path.join(f.tmp, 'failure-receipt.json');
-    const failed = f.run(args, faults({
-      BASE_TEST_FAIL_AT: { at: { type: 'rename', path: overlay }, fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt },
+    const reader = new DatabaseSync(overlay, { readOnly: true });
+    try { expect(reader.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' }); } finally { reader.close(); }
+    const before = overlayRows(overlay);
+    const receipt = path.join(f.tmp, 'replacement-probe.json');
+    succeeded(f.run(args, faults({
+      BASE_TEST_REPLACEMENT_PROBE: {
+        overlay, opening: `${overlay}.opening`, lease: path.join(f.bases, generation, 'lease'),
+        fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt,
+      },
+    }), f.source));
+    type Observation = { step: string; leaseHeld: boolean; fetchLockFree: boolean; openingHeld?: boolean; read?: unknown };
+    return { overlay, before, observed: readJson(receipt) as Observation[] };
+  }
+
+  test('a full replacement of a live WAL overlay leaves the repository fetch lock free until it renames', () => {
+    const { observed } = probedWalReplacement(fixture());
+    const steps = observed.map(({ step, leaseHeld, fetchLockFree }) => ({ step, leaseHeld, fetchLockFree }));
+    // Whatever the command writes into the published file before it renames the replacement over it, an independent
+    // withdrawal writer takes the fetch lock without waiting, while the command holds the generation lease.
+    const writes = steps.filter(({ step }) => step !== 'publication' && step !== 'published');
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes).toEqual(writes.map(({ step }) => ({ step, leaseHeld: true, fetchLockFree: true })));
+    // The same writer finds the lock held at the rename that publishes the replacement, and just after it.
+    expect(steps).toEqual([
+      { step: 'checkpoint', leaseHeld: true, fetchLockFree: true },
+      { step: 'publication', leaseHeld: true, fetchLockFree: false },
+      { step: 'published', leaseHeld: true, fetchLockFree: false },
+    ]);
+  }, CHAINED_COMMANDS_MS);
+
+  test('a full replacement of a live WAL overlay shows a fresh reader the whole old overlay or the whole new one', () => {
+    const { overlay, before, observed } = probedWalReplacement(fixture());
+    const after = overlayRows(overlay);
+    expect(after).not.toBe(before);
+    expect(observed).toEqual([
+      // Before the swap, a fresh reader opens the whole old overlay through its log, and nothing keeps it from opening.
+      expect.objectContaining({ step: 'checkpoint', openingHeld: false, read: { quickCheck: 'ok', rows: before } }),
+      // While the old log leaves the path with the old file, no reader can be between opening the file and its log.
+      expect.objectContaining({ step: 'publication', openingHeld: true }),
+      expect.objectContaining({ step: 'published', openingHeld: true, read: { quickCheck: 'ok', rows: after } }),
+    ]);
+    expect(stagingDirectories(path.dirname(overlay), '.overlay-')).toEqual([]);
+  }, CHAINED_COMMANDS_MS);
+
+  test('a reader that opened the live WAL overlay keeps its snapshot across a full replacement', () => {
+    const f = fixture();
+    const { args } = routeCase(f, 'WAL overlay replacement');
+    const overlay = overlayFile(f.source);
+    const checkout = { root: f.source, store: f.store, repoDir: f.repoDir, repository: { repo, defaultBranch: 'main', sourceClone: f.source } };
+    const before = overlayRows(overlay);
+    const inode = fs.statSync(overlay).ino;
+    const held = openSharedIndex(checkout);
+    expect(held.status).toMatchObject({ state: 'ready' });
+    try {
+      const db = held.connection!.getDb();
+      expect(tableRows(db)).toBe(before);
+      succeeded(f.run(args, {}, f.source));
+      // The path names the replacement. The reader keeps the old file, its log and its index, and reads them whole.
+      expect(fs.statSync(overlay).ino).not.toBe(inode);
+      expect(tableRows(db)).toBe(before);
+      expect(db.prepare('PRAGMA main.quick_check').get()).toEqual({ quick_check: 'ok' });
+      const fresh = openSharedIndex(checkout);
+      try {
+        expect(fresh.status).toMatchObject({ state: 'ready' });
+        expect(tableRows(fresh.connection!.getDb())).not.toBe(before);
+      } finally { fresh.connection?.close(); }
+    } finally { held.connection?.close(); }
+    // Closing the old reader leaves the replacement and its own log whole.
+    const reader = new DatabaseSync(overlay, { readOnly: true });
+    try {
+      expect(reader.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+      expect(tableRows(reader)).not.toBe(before);
+    } finally { reader.close(); }
+  }, CHAINED_COMMANDS_MS);
+
+  test('a reader holds the overlay\'s opening lock while it opens the overlay, and not while it waits for the repository fetch lock', () => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    fs.writeFileSync(path.join(f.source, 'first.ts'), 'export function run() { return 11; }\n');
+    succeeded(f.run(['sync'], {}, f.source));
+    const overlay = overlayFile(f.source);
+    const receipt = path.join(f.tmp, 'opening-probe.json');
+    const status = f.run(['status', '--json'], faults({
+      BASE_TEST_OPENING_PROBE: { overlay, opening: `${overlay}.opening`, baseDir: path.join(f.bases, generation), receipt },
     }), f.source);
-    expect(failed.status, failed.stdout + failed.stderr).toBe(1);
-    expect(failed.stdout + failed.stderr).toContain('EIO: injected failure');
-    // At exit, before the process closes its descriptors, an independent writer can take the lock.
-    expect(readJson(receipt)).toEqual({ failed: true, fetchLockFree: true });
-    succeeded(f.run(args, {}, f.source));
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'ready', generation });
+    // Each connection to the overlay opens under the lock and pins its first snapshot under it. The lock is free again
+    // when the base is attached, where the reader may wait for the repository fetch lock.
+    expect(readJson(receipt)).toEqual([
+      { step: 'open', openingHeld: true }, { step: 'open', openingHeld: true }, { step: 'begin', openingHeld: true },
+      { step: 'attach', openingHeld: false },
+    ]);
   }, CHAINED_COMMANDS_MS);
 
   test('a managed store orders init and status with withdrawal writers on the repository fetch lock beside its configuration', () => {

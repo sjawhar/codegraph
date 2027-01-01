@@ -338,7 +338,7 @@ error. A log with no line for the intended control proves nothing.
 The product reports each verification window only while `CODEGRAPH_HARNESS_FAULT`
 is set (`reportVerificationWindow` in `src/shared/phases.ts`):
 `initial-verification` (route `null`), `late-revalidation` and `publication` on
-route `wal` (publish `commit`) or `private-swap` (publish `backup` or `rename`).
+route `wal` (publish `commit`) or `private-swap` (publish `rename`).
 `{"receipts":"<file>"}` in that variable appends one JSON line per edge. These
 are product receipts. They are not harness records.
 
@@ -385,7 +385,7 @@ case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
   inventories verification calls for the sweep. Use
   `fault-sweep-<route>-<error>` for an entire error and route, or append
   `-<first>-<last>` for an inclusive ordinal range. Routes are `initial`,
-  `late-wal`, `late-private-swap` and `late-backup`. Errors are `EACCES`,
+  `late-wal`, `late-private-swap` and `late-fallback`. Errors are `EACCES`,
   `ELOOP`, `EIO`, `EMFILE` and `Error`. Use `fault-sweep-<route>-census`
   to obtain the expected population for each route.
 - C `order`: runs `order-baseline.cjs` (Task 3's fixture and reads) on

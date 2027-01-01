@@ -17,6 +17,7 @@ const {
   BASE_TEST_WITHDRAWAL: withdrawalJson, BASE_TEST_SLOW_QUICK_CHECK: slowQuickCheckMs,
   BASE_TEST_COLLECT_AFTER_PROBE: collectAfterProbeJson, BASE_TEST_MARK_AT: markAtJson,
   BASE_TEST_FETCH_LOCK_PROBE: fetchLockProbeJson, BASE_TEST_FAIL_AT: failAtJson,
+  BASE_TEST_REPLACEMENT_PROBE: replacementProbeJson, BASE_TEST_OPENING_PROBE: openingProbeJson,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
 } = process.env;
 
@@ -283,6 +284,107 @@ if (isMainThread && fetchLockProbeJson) {
   onEvent(event => {
     for (const { step, at } of probe.steps) if (matches(at, event)) observed.push({ step, ...tryFetchLock(probe) });
   });
+  process.once('exit', () => fs.writeFileSync(probe.receipt, JSON.stringify(observed), { flag: 'wx' }));
+}
+
+// Whether another process holds the overlay's opening lock, tried without waiting; undefined before a writer installs it.
+function openingHeld(opening) {
+  if (!fs.existsSync(opening)) return undefined;
+  const fd = fs.openSync(opening, 'r');
+  try {
+    const locked = spawnSync('flock', ['-xn', '-E', '73', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] }).status;
+    assert(locked === 0 || locked === 73, `flock exited ${locked}`);
+    return locked === 73;
+  } finally { fs.closeSync(fd); }
+}
+
+// What a fresh reader finds at `filename`: SQLite's quick check and a digest of every row of the ordinary tables, read
+// by a separate process that opens the path read-only.
+function readOverlay(filename) {
+  const script = `const { createHash } = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1], { readOnly: true });
+try {
+  const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' " +
+    "AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name").all();
+  const rows = createHash('sha256').update(JSON.stringify(tables.map(({ name }) =>
+    [name, db.prepare('SELECT * FROM "' + name + '"').all().map(row => JSON.stringify(row)).sort()]))).digest('hex');
+  process.stdout.write(JSON.stringify({ quickCheck: db.prepare('PRAGMA quick_check').get().quick_check, rows }));
+} finally { db.close(); }`;
+  const read = spawnSync(process.execPath, ['-e', script, filename], { env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8' });
+  assert.equal(read.status, 0, read.stderr);
+  return JSON.parse(read.stdout);
+}
+
+if (isMainThread && replacementProbeJson) {
+  // While the command replaces the whole overlay, an independent withdrawal writer tries the repository fetch lock
+  // without waiting. It tries inside a SQLite backup into the overlay (at its first progress step), at a checkpoint of
+  // the overlay, at the rename that publishes the replacement and just after it. Each step also records whether another
+  // process holds the overlay's opening lock, and the backup, the checkpoint and the published step what a fresh
+  // reader in a separate process finds at the path.
+  const probe = JSON.parse(replacementProbeJson);
+  const observed = [];
+  const observe = (step, read) => {
+    const result = { step, ...tryFetchLock(probe) };
+    const opening = openingHeld(probe.opening);
+    if (opening !== undefined) result.openingHeld = opening;
+    if (read) result.read = readOverlay(probe.overlay);
+    observed.push(result);
+  };
+  const sqlite = require('node:sqlite');
+  const backup = sqlite.backup;
+  if (typeof backup === 'function') {
+    sqlite.backup = function (source, destination, options) {
+      if (String(destination) !== probe.overlay) return backup.call(this, source, destination, options);
+      let probed = false;
+      return backup.call(this, source, destination, { ...options, rate: 1, progress: progress => {
+        if (!probed) {
+          probed = true;
+          observe('backup', true);
+        }
+        return options?.progress?.(progress);
+      } });
+    };
+  }
+  const prepare = sqlite.DatabaseSync.prototype.prepare;
+  sqlite.DatabaseSync.prototype.prepare = function (sql, ...args) {
+    if (typeof sql === 'string' && /^\s*PRAGMA\s+(?:main\.)?wal_checkpoint\b/i.test(sql) && this.location() === probe.overlay) {
+      observe('checkpoint', true);
+    }
+    return prepare.call(this, sql, ...args);
+  };
+  const rename = fs.renameSync;
+  fs.renameSync = function (from, to, ...args) {
+    if (String(to) !== probe.overlay) return rename.call(this, from, to, ...args);
+    observe('publication', false);
+    const result = rename.call(this, from, to, ...args);
+    observe('published', true);
+    return result;
+  };
+  process.once('exit', () => fs.writeFileSync(probe.receipt, JSON.stringify(observed), { flag: 'wx' }));
+}
+
+if (isMainThread && openingProbeJson) {
+  // Whether another process holds the overlay's opening lock as this command opens a SQLite connection to the overlay,
+  // as it begins the read transaction that pins that connection's snapshot, and as it attaches the base, where it may
+  // wait for the repository fetch lock.
+  const probe = JSON.parse(openingProbeJson);
+  const observed = [];
+  const observe = step => observed.push({ step, openingHeld: openingHeld(probe.opening) ?? null });
+  const sqlite = require('node:sqlite');
+  const DatabaseSync = sqlite.DatabaseSync;
+  sqlite.DatabaseSync = class extends DatabaseSync {
+    constructor(filename, ...args) {
+      if (String(filename) === probe.overlay) observe('open');
+      super(filename, ...args);
+    }
+  };
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql, ...args) {
+    if (typeof sql === 'string' && /^\s*BEGIN\b/i.test(sql) && this.location() === probe.overlay) observe('begin');
+    return exec.call(this, sql, ...args);
+  };
+  onEvent(event => { if (matches({ type: 'attach', path: probe.baseDir }, event)) observe('attach'); });
   process.once('exit', () => fs.writeFileSync(probe.receipt, JSON.stringify(observed), { flag: 'wx' }));
 }
 

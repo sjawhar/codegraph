@@ -10,7 +10,7 @@
  * wasm fallback. When run from source instead, it requires Node >= 22.5.
  */
 
-import { loadNodeSqlite, type NodeSqliteModule } from './node-sqlite';
+import { loadNodeSqlite } from './node-sqlite';
 import { loadFtsScorer } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
@@ -64,7 +64,6 @@ export interface SqliteDatabase {
 }
 
 type ReplayFunction<Args extends (number | string | null)[]> = (...args: Args) => number | string;
-type NativeBackup = (source: unknown, destination: string) => Promise<number>;
 
 /**
  * The active SQLite backend. Only one now (`node:sqlite`); kept as a named type
@@ -240,10 +239,6 @@ class NodeSqliteAdapter implements SqliteDatabase {
     };
   }
 
-  async backupTo(backup: NativeBackup, destination: string): Promise<void> {
-    await backup(this._db, destination);
-  }
-
   close(): void {
     // node:sqlite's DatabaseSync.close() throws if already closed; make it
     // idempotent to match better-sqlite3 (callers may close more than once).
@@ -256,22 +251,6 @@ export function registerReplayFunction<Args extends (number | string | null)[]>(
 ): void {
   if (!(db instanceof NodeSqliteAdapter)) throw new Error('Replay functions require a physical SQLite connection');
   db.registerReplayFunction(name, fn);
-}
-
-function nativeBackup(): NativeBackup | undefined {
-  const sqlite: NodeSqliteModule & { backup?: NativeBackup } = loadNodeSqlite();
-  return sqlite.backup;
-}
-
-export function canBackupDatabase(): boolean {
-  return typeof nativeBackup() === 'function';
-}
-
-export async function backupDatabase(source: string, destination: string): Promise<void> {
-  const backup = nativeBackup();
-  if (!backup) throw new Error('This SQLite runtime cannot replace a WAL overlay. Use a bundled CodeGraph release.');
-  const db = new NodeSqliteAdapter(source, { readOnly: true });
-  try { await db.backupTo(backup, destination); } finally { db.close(); }
 }
 
 /**

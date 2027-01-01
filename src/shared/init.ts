@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
-import { backupDatabase, canBackupDatabase, createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
+import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
 import { replayInput } from '../resolution/input-reader';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences, type BaseAttachGuard } from './attachment';
@@ -18,7 +18,7 @@ import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
 import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalMark,
-  holdUnlessWithdrawn, missingOrWithdrawn, openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure,
+  missingOrWithdrawn, openSharedIndex, META, newest, overlayLeasePath, overlayOpeningPath, overlayPath, overlaySidecars, readFailure,
   readManifest, readRefusalMarker, refusalMarkerPath, SharedIndexError, whileNotWithdrawn, type BaseManifest } from './store';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 
@@ -90,8 +90,6 @@ interface PublicationGuard {
   attach: BaseAttachGuard;
   /** Runs one synchronous step that publishes the overlay or makes it readable, then registers it. */
   publish(step: () => void): void;
-  /** The same for a step that replaces a live overlay asynchronously: the lock is held throughout. */
-  publishAsync(step: () => Promise<void>): Promise<void>;
 }
 
 function publicationGuard(checkout: SharedCheckout, generation: string): PublicationGuard {
@@ -102,13 +100,6 @@ function publicationGuard(checkout: SharedCheckout, generation: string): Publica
       step();
       register();
     }),
-    publishAsync: async step => {
-      const release = holdUnlessWithdrawn(checkout, generation);
-      try {
-        await step();
-        register();
-      } finally { release(); }
-    },
   };
 }
 
@@ -363,7 +354,8 @@ async function publishOverlay(
       return;
     }
 
-    let publishWal = false;
+    // A live WAL overlay stays WAL; a sealed one becomes WAL once it has a dependency schedule.
+    let publishWal = prior?.walPageSize !== undefined;
     const connection = replay ? null : DatabaseConnection.initialize(stagedDb, { pageSize: prior?.walPageSize });
     const db = connection?.getDb() ?? createDatabase(stagedDb).db;
     try {
@@ -376,22 +368,15 @@ async function publishOverlay(
       if (checkpoint?.busy !== 0) throw new Error('Could not checkpoint the private overlay');
       const journal = db.prepare('PRAGMA journal_mode = DELETE').get();
       if (journal?.journal_mode !== 'delete') throw new Error('Could not seal the private overlay');
-      if (prior?.walPageSize !== undefined) {
-        if (db.pragma('main.page_size', { simple: true }) !== prior.walPageSize) {
-          throw new Error('The private overlay page size differs from the live WAL database');
-        }
-      } else if (canBackupDatabase()) {
-        publishWal = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?")
-          .get(DEPENDENCY_COVERAGE) !== undefined;
-      }
+      publishWal ||= db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?")
+        .get(DEPENDENCY_COVERAGE) !== undefined;
       stop({ peakStagingBytes: fs.statSync(stagedDb).size, peakWalBytes: walBytes });
     } finally {
       if (connection) connection.close();
       else db.close();
     }
 
-    const publishStep = prior?.walPageSize !== undefined ? 'backup' : 'rename';
-    reportVerificationWindow('late-revalidation', 'private-swap', 'start', publishStep);
+    reportVerificationWindow('late-revalidation', 'private-swap', 'start', 'rename');
     verifyPublicationInputs(checkout.root, delta, replayPaths);
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
@@ -403,7 +388,7 @@ async function publishOverlay(
     } else {
       verifyInputs(checkout.root, manifest);
     }
-    reportVerificationWindow('late-revalidation', 'private-swap', 'end', publishStep);
+    reportVerificationWindow('late-revalidation', 'private-swap', 'end', 'rename');
     // Every input check has passed: fresh readers may read the previous
     // generation until the verified staged database is published. On a first
     // init this removes a record left beside an overlay that no longer exists.
@@ -417,18 +402,10 @@ async function publishOverlay(
       } finally { db.close(); }
     }
     fsyncPath(stagedDb);
-    if (prior?.walPageSize !== undefined) {
-      reportVerificationWindow('publication', 'private-swap', 'start', 'backup');
-      prior.db.close();
-      ownedEntry(overlay);
-      overlaySidecars(overlay);
-      // SQLite commits the replacement when the backup completes, so the lock spans all of it.
-      await guard.publishAsync(() => backupDatabase(stagedDb, overlay));
-    } else {
-      reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
-      guard.publish(() => publishPrivateOverlay(stagedDb, overlay, publishWal));
-    }
-    reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
+    reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
+    if (prior?.walPageSize !== undefined) replaceLiveOverlay(stagedDb, overlay, staged, publishWal, guard);
+    else guard.publish(() => publishPrivateOverlay(stagedDb, overlay, publishWal));
+    reportVerificationWindow('publication', 'private-swap', 'end', 'rename');
     return;
   } catch (error) {
     publication?.discardSnapshots();
@@ -441,16 +418,22 @@ async function publishOverlay(
   return publishOverlay(checkout, overlay, base, prepared, guard, prior, failedPatch);
 }
 
+/**
+ * Creates a reader lock file of the overlay. Only a writer under the checkout lock creates these files, so a missing
+ * one cannot be busy; do not wait for it.
+ */
+function installLockFile(filename: string): void {
+  try { ownedEntry(filename); }
+  catch (error) { if (!missing(error)) throw error; holdLock(filename, 'try-exclusive')(); }
+}
+
 function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean): void {
   if (overlaySidecars(stagedDb).length) throw new Error('Private overlay still has SQLite sidecars');
+  // Readers of a WAL overlay find its opening lock before the database is at the path.
+  if (wal) installLockFile(overlayOpeningPath(overlay));
   if (hasOverlay(overlay)) {
     if (overlaySidecars(overlay).length) throw new Error('Cannot replace a sealed overlay with live SQLite sidecars');
-    if (wal) {
-      const lease = overlayLeasePath(overlay);
-      // Only a writer under the checkout lock creates the lease, so it cannot be busy; do not wait for it.
-      try { ownedEntry(lease); }
-      catch (error) { if (!missing(error)) throw error; holdLock(lease, 'try-exclusive')(); }
-    }
+    if (wal) installLockFile(overlayLeasePath(overlay));
     fs.renameSync(stagedDb, overlay);
     fsyncPath(path.dirname(overlay));
     return;
@@ -464,6 +447,54 @@ function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean):
     fs.renameSync(stagedDb, overlay);
     fsyncPath(path.dirname(overlay));
   } finally { release(); }
+}
+
+/**
+ * Replaces the live WAL overlay by renaming the sealed private one over it. SQLite finds a database's log and index
+ * by the database's path, so the old file's `-wal` and `-shm` leave the path in the same step as the rename: a new
+ * connection to the replacement would otherwise apply the old file's log to it. A reader that opened the old file
+ * keeps its descriptors, so it keeps reading its own snapshot, and SQLite does not delete or checkpoint the files at
+ * the path when it closes a database that has moved.
+ */
+function replaceLiveOverlay(stagedDb: string, overlay: string, staged: string, wal: boolean, guard: PublicationGuard): void {
+  // Before the opening lock and the fetch lock: copy the commits in the old log into the old file, as far as the open
+  // readers' snapshots allow. A crash after the old log has left the path then leaves the old file with those commits.
+  ownedEntry(overlay);
+  const { db } = createDatabase(overlay);
+  try {
+    db.pragma('busy_timeout = 5000');
+    db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get();
+  } finally { db.close(); }
+  // No reader may be between opening the old file and opening its log while the log leaves the path. Readers hold
+  // this lock only for their open, and never while they wait for the fetch lock, so this wait is short.
+  const releaseOpening = holdLock(overlayOpeningPath(overlay), 'exclusive');
+  try { guard.publish(() => swapLiveOverlay(stagedDb, overlay, staged, wal)); } finally { releaseOpening(); }
+}
+
+/** Under the fetch lock: moves the old file's log and index into the staging directory, then renames. */
+function swapLiveOverlay(stagedDb: string, overlay: string, staged: string, wal: boolean): void {
+  if (overlaySidecars(stagedDb).length) throw new Error('Private overlay still has SQLite sidecars');
+  const sidecars = overlaySidecars(overlay);
+  if (sidecars.includes(`${overlay}-journal`)) throw new Error('Cannot replace a WAL overlay that has a rollback journal');
+  if (wal) installLockFile(overlayLeasePath(overlay));
+  const moved: [aside: string, sidecar: string][] = [];
+  try {
+    for (const sidecar of sidecars) {
+      const aside = path.join(staged, `retired${sidecar.slice(overlay.length)}`);
+      fs.renameSync(sidecar, aside);
+      moved.push([aside, sidecar]);
+    }
+    fs.renameSync(stagedDb, overlay);
+  } catch (error) {
+    // Put the old file's log and index back beside it. No reader has opened the path since they left it.
+    try {
+      for (const [aside, sidecar] of moved.reverse()) fs.renameSync(aside, sidecar);
+    } catch (restore) {
+      throw new AggregateError([error, restore], 'Could not restore the live overlay after a failed replacement');
+    }
+    throw error;
+  }
+  fsyncPath(path.dirname(overlay));
 }
 
 export async function syncShared(checkout: SharedCheckout): Promise<string> {

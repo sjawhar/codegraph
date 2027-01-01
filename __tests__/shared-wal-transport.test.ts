@@ -181,7 +181,7 @@ test.runIf(process.platform === 'linux')('publishes a patch without a stage data
   try { expect(providerNames(reopened)).toEqual(['newProvider']); } finally { reopened.close(); }
 });
 
-test.runIf(process.platform === 'linux')('rolls back the rows and receipt before exact replay on the same WAL database', async () => {
+test.runIf(process.platform === 'linux')('rolls back the rows and receipt before exact replay, then renames the WAL replacement into place', async () => {
   const { checkout, generation, overlay, before, patch, putSource, stage } = await fixture();
   const inode = fs.statSync(overlay).ino;
   const { graph: held } = openGraph(checkout);
@@ -205,7 +205,8 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
     });
     expect(await syncShared(checkout)).toBe(generation);
     expect(restarted).toBe(true);
-    expect(fs.statSync(overlay).ino).toBe(inode);
+    // The held reader keeps the old file and its snapshot; the path names the replacement.
+    expect(fs.statSync(overlay).ino).not.toBe(inode);
     expect(providerNames(held)).toEqual(['oldProvider']);
     expect(readPublication(checkout)).toMatchObject({ journal: 'wal', pageSize: 8192, differences: 2,
       names: ['exactProvider'], searchable: ['exactProvider'], sentinel: undefined });

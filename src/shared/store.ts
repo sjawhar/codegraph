@@ -219,6 +219,23 @@ export function overlayLeasePath(overlay: string): string {
   return `${overlay}.lease`;
 }
 
+/**
+ * The lock a reader holds shared from opening the overlay until SQLite has opened the log and index that go with it
+ * and read its first snapshot, and a writer that replaces a live WAL overlay holds exclusively while the old file's
+ * log and index leave the path. SQLite opens those files by the database's path, so a reader that opened the old
+ * file and then the replacement's log would read one over the other. A writer creates the file before it publishes a
+ * WAL overlay.
+ */
+export function overlayOpeningPath(overlay: string): string {
+  return `${overlay}.opening`;
+}
+
+/** Holds the overlay's opening lock shared, if a writer has installed it; returns its release. */
+function holdOverlayOpening(overlay: string): (() => void) | undefined {
+  try { return holdLock(overlayOpeningPath(overlay), 'shared'); }
+  catch (error) { if (missing(error)) return undefined; throw error; }
+}
+
 export function overlaySidecars(overlay: string): string[] {
   return ['-wal', '-shm', '-journal'].map(suffix => overlay + suffix).filter(filename => {
     try { ownedEntry(filename); return true; }
@@ -352,8 +369,11 @@ function inspectSharedIndex(
       }
       return { status, connection: null };
     }
-    const db = DatabaseConnection.open(overlay, { readOnly: true });
-    try { saved = metadata(db, 'main'); } finally { db.close(); }
+    const opening = holdOverlayOpening(overlay);
+    try {
+      const db = DatabaseConnection.open(overlay, { readOnly: true });
+      try { saved = metadata(db, 'main'); } finally { db.close(); }
+    } finally { opening?.(); }
   } catch (error) {
     if (!missing(error)) throw error;
     status.generation ??= newest(repoDir);
@@ -398,7 +418,7 @@ function inspectSharedIndex(
     // The lease excludes collection. The SQLite attachment runs under the withdrawal writers' lock
     // after a final check of the marks.
     connection = DatabaseConnection.openShared(overlay, base, purpose, unlock,
-      attach => whileNotWithdrawn(checkout, generation, attach));
+      attach => whileNotWithdrawn(checkout, generation, attach), () => holdOverlayOpening(overlay));
   } catch (error) {
     const withdrawn = error instanceof SharedIndexError && error.state === 'base-withdrawn';
     if (!withdrawn && !missing(error)) throw error;

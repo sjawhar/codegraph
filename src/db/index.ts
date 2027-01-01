@@ -212,15 +212,27 @@ export class DatabaseConnection {
     return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
   }
 
+  /**
+   * `holdOpening` takes the overlay's opening lock and returns its release. It is held from opening the overlay
+   * until SQLite has read its first snapshot, with the log and index that go with the file, and released before the
+   * attachment waits for the withdrawal writers' lock.
+   */
   static openShared(
     overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read', releaseOverlay?: () => void,
-    guardAttach?: BaseAttachGuard,
+    guardAttach?: BaseAttachGuard, holdOpening?: () => (() => void) | undefined,
   ): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
+    let opening: (() => void) | undefined;
+    const opened = () => {
+      const held = opening;
+      opening = undefined;
+      held?.();
+    };
     try {
       ownedEntry(basePath);
       ownedEntry(overlayPath);
       const options = { readOnly: true, trustedFtsScorer: purpose === 'read' };
+      opening = holdOpening?.();
       const { db, backend } = createDatabase(overlayPath, options);
       return withOpenFailures(db, overlayPath, () => {
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
@@ -230,6 +242,7 @@ export class DatabaseConnection {
           db.exec('BEGIN');
           db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
         }
+        opened();
         connection.differenceCount = attachBase(db, basePath, guardAttach);
         connection.releaseSharedLocks = () => {
           try { release(); } finally { releaseOverlay?.(); }
@@ -239,7 +252,7 @@ export class DatabaseConnection {
     } catch (error) {
       release();
       throw error;
-    }
+    } finally { opened(); }
   }
 
   /** The rest of {@link open}: configure the connection, then migrate and repair a writable one. */
