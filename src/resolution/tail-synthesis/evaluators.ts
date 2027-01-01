@@ -5,5 +5,8 @@
  * evaluators is a load-time error.
  */
 import type { SynthPassEvaluator } from '../synthesis-pass-evaluators';
+import { OWNER_EVALUATORS } from './owner';
 
-export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = {};
+export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = {
+  ...OWNER_EVALUATORS,
+};
