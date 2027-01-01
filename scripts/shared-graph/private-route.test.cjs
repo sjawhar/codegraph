@@ -1682,6 +1682,13 @@ async function sealObservations() {
 // object shows it (by default the real server's exit), and collectSeen how many collect manager Job reads, after the
 // collect server exited, MultiKueue takes to copy the end and remove the worker Job and pod (0: the first read), so
 // the session's reads in between see the ended worker Job and pod.
+// Review 3 finding C: late[role] ('harness' or 'collect') has MultiKueue copy that Job's end to its manager Job but leave
+// its worker Job and pod in place, so the canary check reads them again at the end: 'clean' changes nothing else;
+// 'worker' makes the worker Job end Failed, and 'pod' the pod's build container exit 137, after the candidate summary's
+// canary check (so only the canary check's own reads can see it). phaseOnly ('harness' or 'collect') makes that pod end
+// in phase Failed with reason Evicted and no container status, so no read shows a container exit. collectFlap.worker or
+// collectFlap.pod is the status that the first read of the ended collect worker Job or pod shows in place of the
+// world's own; each later read shows the world's own.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
@@ -1689,7 +1696,7 @@ async function runWorld(storage, {
   managerCondition = 'Complete', workerCondition = 'Complete', podExit = null, streamExit = 0, streamStepFailed = null,
   observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {}, outputGone = false, collectPortTaken = false,
   collectPrints = null, deadline = 10_800, harnessRunsAtSeconds = 0, collectEnd = null, collectCondition = 'Complete',
-  collectWorkerCondition = collectCondition, collectPodExit = null, collectSeen = 0,
+  collectWorkerCondition = collectCondition, collectPodExit = null, collectSeen = 0, late = {}, phaseOnly = null, collectFlap = {},
 } = {}) {
   const holder = collectPortTaken ? await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -1704,7 +1711,7 @@ async function runWorld(storage, {
   const world = {
     calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null,
     streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0, pauses: 0, loggingReads: {}, holder,
-    clock: 0, stagedClock: null, stopClock: null, collectEndReads: 0,
+    clock: 0, stagedClock: null, stopClock: null, collectEndReads: 0, summaryChecked: false, flapped: {},
     observations: observations ? await sealObservations() : randomBytes(3000),
   };
   const terminate = (pod, exitCode) => {
@@ -1713,15 +1720,20 @@ async function runWorld(storage, {
       containerStatuses: [{ name: 'build', restartCount: 0, state: { terminated: { exitCode } } }],
     };
   };
+  const evict = (pod) => {
+    pod.status = { phase: 'Failed', reason: 'Evicted', conditions: [{ type: 'Ready', status: 'False' }] };
+  };
   // The collect pod's log as kubectl shows it: the real server's stdout, with its final line replaced by collectEnd.
   const collectLog = () => {
     const text = world.server?.run.stdout;
     return collectEnd !== null && text?.endsWith('COLLECT_EXIT 0\n') ? `${text.slice(0, -'COLLECT_EXIT 0\n'.length)}${collectEnd}\n` : text;
   };
   const podLog = (name) => (world.removed.includes(name) ? undefined : name === podName ? west.logs[podName] : name === collectPodName ? collectLog() : undefined);
-  // MultiKueue: the manager Job turns Complete (or the condition given); the worker Job, its pod and the pod's log go away.
-  const complete = (managerJob, workerJobUid, name, condition = 'Complete') => {
+  // MultiKueue: the manager Job turns Complete (or the condition given); the worker Job, its pod and the pod's log go away
+  // (with keep, they stay).
+  const complete = (managerJob, workerJobUid, name, condition = 'Complete', keep = false) => {
     managerJob.status = { conditions: [{ type: condition, status: 'True' }] };
+    if (keep) return;
     world.finalLogs[name] = podLog(name) ?? '';
     west.jobs = west.jobs.filter((job) => job.metadata.uid !== workerJobUid);
     west.pods = west.pods.filter((pod) => pod.metadata.name !== name);
@@ -1799,9 +1811,10 @@ async function runWorld(storage, {
     const workerJob = west.jobs.find((job) => job.metadata.uid === workerUid);
     if (workerJob) workerJob.status = { conditions: [{ type: workerCondition, status: 'True' }] };
     terminate(pod, harnessPrints === 'no-exit' ? 137 : podExit ?? 0);
+    if (phaseOnly === 'harness') evict(pod);
   };
   const completeHarness = () => {
-    complete(harnessJob, workerUid, podName, managerCondition);
+    complete(harnessJob, workerUid, podName, managerCondition, late.harness !== undefined);
     if (stranger) {
       const strangerJobUid = '99999999-7777-4888-9999-000000000001';
       west.jobs.push({ kind: 'Job', metadata: { name: jobName, namespace: 'builds', uid: strangerJobUid, labels: { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } }, spec: { template: { spec: { containers: [buildContainer] } } } });
@@ -1846,12 +1859,30 @@ async function runWorld(storage, {
     const collectPod = west.pods.find((p) => p.metadata.name === collectPodName);
     if (collectPod && world.server?.run.status !== undefined && !collectPod.status.containerStatuses) {
       terminate(collectPod, collectPodExit ?? world.server.run.status);
+      if (phaseOnly === 'collect') evict(collectPod);
       const worker = west.jobs.find((job) => job.metadata.uid === collectWorkerUid);
       if (worker) worker.status = { conditions: [{ type: collectWorkerCondition, status: 'True' }] };
     }
+    if (world.summaryChecked) {
+      for (const [role, failure] of Object.entries(late)) {
+        const [name, jobUid] = role === 'harness' ? [podName, workerUid] : [collectPodName, collectWorkerUid];
+        const pod = west.pods.find((p) => p.metadata.name === name);
+        const worker = west.jobs.find((job) => job.metadata.uid === jobUid);
+        if (failure === 'pod' && pod) terminate(pod, 137);
+        if (failure === 'worker' && worker) worker.status = { conditions: [{ type: 'Failed', status: 'True' }] };
+      }
+    }
     const answer = reply(command, args, options);
     world.flush();
-    return answer;
+    return flapped(command, args, answer);
+  };
+  // collectFlap: the first read of the ended collect worker Job or pod, by the session, shows the status given.
+  const flapped = (command, args, answer) => {
+    if (command !== 'kubectl' || answer.status !== 0 || world.server?.run.status === undefined || state.contexts[args[1]] === 'manager') return answer;
+    const name = { [`get job ${collectName} -o json`]: 'worker', [`get pod ${collectPodName} -o json`]: 'pod' }[args.slice(4).join(' ')];
+    if (name === undefined || collectFlap[name] === undefined || world.flapped[name]) return answer;
+    world.flapped[name] = true;
+    return ok({ ...JSON.parse(answer.stdout), status: collectFlap[name] });
   };
   const reply = (command, args, { input } = {}) => {
     const call = { command, args, input };
@@ -1867,7 +1898,10 @@ async function runWorld(storage, {
       call.kind = args[1];
       // The canary check of the candidate summary (review 7) reads a manifest outside <private>/canary.
       const sources = args[1] === 'canary-check' ? args[args.indexOf('--sources') + 1] : null;
-      if (sources && path.basename(path.dirname(sources)) !== 'canary') call.kind = 'summary-check';
+      if (sources && path.basename(path.dirname(sources)) !== 'canary') {
+        call.kind = 'summary-check';
+        world.summaryChecked = true;
+      }
       if (call.kind === 'canary-check') world.manifest = JSON.parse(fs.readFileSync(sources, 'utf8'));
       if (call.kind === 'canary-check' && canaryAnswer) {
         fs.writeFileSync(args[args.indexOf('--out') + 1], '{}\n');
@@ -1941,7 +1975,7 @@ async function runWorld(storage, {
     // The collect Job completes on the first manager read after its server exited (with collectSeen, that many reads later).
     if (args[1] === 'theorem-multikueue' && rest === `get job ${collectName} -o json` && world.server?.run.status !== undefined && !world.removed.includes(collectPodName)) {
       world.collectEndReads += 1;
-      if (world.collectEndReads > collectSeen) complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition);
+      if (world.collectEndReads > collectSeen) complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition, late.collect !== undefined);
     }
     const logs = /^logs (\S+) (?:-c build|--all-containers=true)$/.exec(rest);
     if (logs && [podName, collectPodName].includes(logs[1])) {
@@ -2263,7 +2297,7 @@ test('the run CLI refuses --control for the private profile before it reads GitH
 test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect-job, collect, delete, summary, outcome, canary-check, in that order', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage);
   assert.deepEqual(record.steps.map((s) => [s.step, s.status]), [
-    'keygen', 'generate', 'dry-run', 'create', 'pod-cert', 'stage', 'wait', 'collect-job', 'collect', 'delete', 'summary', 'outcome', 'canary-check',
+    'keygen', 'generate', 'dry-run', 'create', 'pod-cert', 'stage', 'wait', 'collect-job', 'collect', 'delete', 'summary', 'outcome', 'canary-check', 'ends',
   ].map((step) => [step, 'ok']));
   assert.equal(record.status, 'PASS');
   // The real canary check read every source and found no canary form.
@@ -2533,9 +2567,9 @@ test('a harness that failed (exit 1 in its log and its authenticated receipt) is
   const { world, record, session } = await runCase(storage, { deleteJobs: true, world: {
     managerCondition: 'Failed', workerCondition: 'Failed', podExit: 1, streamExit: 1, harnessReceipt: { harnessExit: 1 } } });
   assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6), [
-    ['wait', 'ok'], ['collect-job', 'ok'], ['collect', 'ok'], ['delete', 'ok'], ['summary', 'ok'], ['outcome', 'failed'], ['canary-check', 'ok']]);
+    ['wait', 'ok'], ['collect-job', 'ok'], ['collect', 'ok'], ['delete', 'ok'], ['summary', 'ok'], ['outcome', 'failed'], ['canary-check', 'ok'], ['ends', 'failed']]);
   assert.deepEqual([record.status, record.summary], ['FAIL', 'FAIL']);
-  assert.deepEqual(record.outcome.failed, ['manager', 'worker', 'pod-exit', 'stream-exit', 'summary']);
+  assert.deepEqual(record.outcome.failed, ['manager', 'worker', 'pod-exit', 'pod-phase', 'stream-exit', 'summary']);
   assert.equal(record.jobsKept, true);
   assert.equal(world.calls.some((c) => c.kind === 'delete-job'), false);
   assert.equal(storage.objects.size, 0);
@@ -2545,15 +2579,18 @@ test('a harness that failed (exit 1 in its log and its authenticated receipt) is
 
 // Review 3: each signal alone makes the run FAIL; the healthy run shows every signal and passes. summaryAnswer
 // 'PASS' keeps the summary's own verdict out of the cases that change the receipt, so each case fails one signal.
+// Review 3 finding C: the pod's phase is a signal of its own; a build container that exits non-zero fails its pod too
+// (the Job's pod does not restart), so that case fails both, and a pod evicted with no container exit fails pod-phase alone.
 test('RUN PASS needs every outcome signal: manager and worker Job Complete, pod exit 0, Harness exit 0 with no PRIVATE_STEP_FAILED, the receipt\'s exit equal to it with no failed step, and summary PASS (review 3)', () => withStorage(async (storage) => {
   const healthy = await runCase(storage);
   assert.equal(healthy.record.status, 'PASS', stepsOf(healthy.record));
-  assert.deepEqual(healthy.record.outcome, { manager: 'Complete', worker: 'Complete', podExit: 0, streamExit: 0, stepFailed: 0,
+  assert.deepEqual(healthy.record.outcome, { manager: 'Complete', worker: 'Complete', podExit: 0, podPhase: 'Succeeded', streamExit: 0, stepFailed: 0,
     readback: 'OK', receiptExit: 0, receiptStep: null, summary: 'PASS', failed: [] });
-  for (const [signal, options] of [
+  for (const [signal, options, failed = [signal]] of [
     ['manager', { managerCondition: 'Failed' }],
     ['worker', { workerCondition: 'Failed' }],
-    ['pod-exit', { podExit: 2 }],
+    ['pod-exit', { podExit: 2 }, ['pod-exit', 'pod-phase']],
+    ['pod-phase', { phaseOnly: 'harness' }],
     ['stream-exit', { streamExit: 1, harnessReceipt: { harnessExit: 1 }, summaryAnswer: 'PASS' }],
     ['step-failed', { streamStepFailed: 'harness' }],
     ['receipt-exit', { harnessReceipt: { harnessExit: 1 }, summaryAnswer: 'PASS' }],
@@ -2561,14 +2598,16 @@ test('RUN PASS needs every outcome signal: manager and worker Job Complete, pod 
     ['summary', { observations: false }],
   ]) {
     const { record } = await runCase(storage, { world: options });
-    assert.deepEqual([record.status, record.outcome?.failed, record.steps.find((s) => s.step === 'outcome')?.status], ['FAIL', [signal], 'failed'], `${signal}: ${stepsOf(record)}`);
+    assert.deepEqual([record.status, record.outcome?.failed, record.steps.find((s) => s.step === 'outcome')?.status], ['FAIL', failed, 'failed'], `${signal}: ${stepsOf(record)}`);
   }
   // The rule itself, for what a run cannot reach past its collect step (a readback that is not OK) and for what
-  // was not read: no worker Job condition and no terminated pod are not signals against PASS; no manager condition is.
+  // was not read: no worker Job condition, no terminated pod and no pod phase are not signals against PASS; no manager
+  // condition is; a pod phase Failed is, whatever the exit.
   const { failed, ...signals } = healthy.record.outcome;
   assert.deepEqual(failed, []);
   assert.deepEqual(lib().runOutcome({ ...signals, readback: 'REFUSED' }), ['readback']);
-  assert.deepEqual(lib().runOutcome({ ...signals, worker: null, podExit: null }), []);
+  assert.deepEqual(lib().runOutcome({ ...signals, worker: null, podExit: null, podPhase: null }), []);
+  assert.deepEqual(lib().runOutcome({ ...signals, podPhase: 'Failed' }), ['pod-phase']);
   assert.deepEqual(lib().runOutcome({ ...signals, manager: null }), ['manager']);
 }));
 
@@ -2631,7 +2670,8 @@ test('collect stops waiting once the collect pod stream holds COLLECT_FAILED or 
 test('run still deletes the input copy and runs the canary check when the harness pod gives no result', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage, { world: { harnessPrints: 'failed' } });
   // No output object was made or proven absent: its empty listing is not a read (D3), so the check is UNKNOWN.
-  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6), [['wait', 'failed'], ['delete', 'ok'], ['canary-check', 'failed']]);
+  // The pod exited 1, so the ends step fails too (review 3 finding C).
+  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6), [['wait', 'failed'], ['delete', 'ok'], ['canary-check', 'failed'], ['ends', 'failed']]);
   assert.equal(record.status, 'FAIL');
   assert.deepEqual([record.canaryCheck.verdict, record.canaryCheck.unknown], ['UNKNOWN', [{ source: 'object-names-output', reason: 'no-entries' }]]);
   const sources = Object.fromEntries(world.manifest.sources.map((s) => [s.id, s]));
@@ -2667,7 +2707,7 @@ test('run writes result.json with typed fields only, and records the RESULT_OBJE
 
 test('run deletes the output generation after a refused readback, writes no summary, and fails (D2)', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage, { world: { harnessReceipt: { podUid: otherUid } } });
-  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(8), [['collect', 'failed'], ['delete', 'ok'], ['canary-check', 'ok']]);
+  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(8), [['collect', 'failed'], ['delete', 'ok'], ['canary-check', 'ok'], ['ends', 'ok']]);
   assert.equal(record.status, 'FAIL');
   const collected = JSON.parse(fs.readFileSync(path.join(session, 'collect.json'), 'utf8'));
   assert.deepEqual([collected.readback, collected.refusal, collected.output.status, collected.output.http], ['REFUSED', 'receipt-identity', 'ABSENT', 404]);
@@ -2845,6 +2885,119 @@ test('collect fails, and the run keeps its Jobs, when the session saw the collec
   // The step names the signal in fixed words and the exit number alone.
   assert.match(details['worker-failed'], /worker Job .*ended Failed/);
   assert.match(details['pod-exit-137'], /pod\b.*exited 137/);
+}));
+
+// Review 3 finding C (D4): the canary check makes the session's last reads of each route pod's worker Job and pod. A
+// failure that only those reads see fails the run and keeps its Jobs, although the collect and outcome steps, the
+// readback, the 404 proof and the canary check's own verdict are all good. late keeps both worker Jobs and pods until the
+// canary check, and the failure comes after the candidate summary's canary check; 'clean' is the same world with no
+// failure, and its Jobs are deleted.
+test('a worker Job that ended Failed or a build container that exited non-zero, first seen by the canary check\'s final reads, is RUN FAIL and keeps the Jobs; the same run with no failure deletes them (review 3 finding C, D4)', () => withStorage(async (storage) => {
+  const endOf = (job) => (job?.status?.conditions ?? []).find((c) => ['Complete', 'Failed'].includes(c.type) && c.status === 'True')?.type ?? null;
+  const exitOf = (pod) => (pod?.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state?.terminated?.exitCode ?? null;
+  const outcomes = {};
+  for (const [label, late] of [
+    ['clean', { harness: 'clean', collect: 'clean' }],
+    ['collect-worker', { harness: 'clean', collect: 'worker' }],
+    ['collect-pod', { harness: 'clean', collect: 'pod' }],
+    ['harness-worker', { harness: 'worker', collect: 'clean' }],
+    ['harness-pod', { harness: 'pod', collect: 'clean' }],
+  ]) {
+    const { world, record, session } = await runCase(storage, { world: { late }, deleteJobs: true });
+    const final = (id) => JSON.parse(fs.readFileSync(path.join(world.privateDir, 'canary', `${id}.txt`), 'utf8'));
+    const collected = JSON.parse(fs.readFileSync(path.join(session, 'collect.json'), 'utf8'));
+    const status = (name) => record.steps.find((s) => s.step === name)?.status ?? null;
+    outcomes[label] = {
+      // What the canary check's final reads saw of each worker Job and pod: the failure under test (or none).
+      final: ['harness', 'collect'].map((role) => [endOf(final(`${role}-worker-job`)), exitOf(final(`${role}-pod`))]),
+      // Controls: every check before the final reads passed.
+      readback: collected.readback, output: collected.output.status, collect: status('collect'), outcome: status('outcome'),
+      check: record.canaryCheck.verdict, ends: status('ends'),
+      detail: record.steps.find((s) => s.step === 'ends')?.detail ?? null,
+      run: record.status, jobsKept: lib().runLines(record).includes('JOBS KEPT'), deleteJobs: world.calls.some((c) => c.kind === 'delete-job'),
+    };
+  }
+  const good = { readback: 'OK', output: 'ABSENT', collect: 'ok', outcome: 'ok', check: 'PASS' };
+  const kept = { ...good, ends: 'failed', run: 'FAIL', jobsKept: true, deleteJobs: false };
+  assert.deepEqual(outcomes, {
+    clean: { ...good, final: [['Complete', 0], ['Complete', 0]], ends: 'ok', detail: null, run: 'PASS', jobsKept: false, deleteJobs: true },
+    // The ends step names the role and the signal in fixed words, and the exit number alone.
+    'collect-worker': { ...kept, final: [['Complete', 0], ['Failed', 0]], detail: 'ends: the collect worker Job ended Failed' },
+    'collect-pod': { ...kept, final: [['Complete', 0], ['Complete', 137]], detail: 'ends: the collect pod\'s build container exited 137; the collect pod\'s phase is Failed' },
+    'harness-worker': { ...kept, final: [['Failed', 0], ['Complete', 0]], detail: 'ends: the harness worker Job ended Failed' },
+    'harness-pod': { ...kept, final: [['Complete', 137], ['Complete', 0]], detail: 'ends: the harness pod\'s build container exited 137; the harness pod\'s phase is Failed' },
+  });
+}));
+
+// Review 3 finding C (D4): a pod's phase is read apart from its build container's exit. A pod the session saw in phase
+// Failed with no container status (an eviction) fails its step: the collect step for the collect pod, the outcome step
+// (signal pod-phase) for the harness pod. The worker and manager Jobs, the readback, the 404 proof and COLLECT_EXIT 0 are
+// all good; 'clean' is the same run, and its Jobs are deleted.
+test('a route pod the session saw in phase Failed with no container exit is RUN FAIL and keeps the Jobs (review 3 finding C, D4)', () => withStorage(async (storage) => {
+  const endOf = (job) => (job?.status?.conditions ?? []).find((c) => ['Complete', 'Failed'].includes(c.type) && c.status === 'True')?.type ?? null;
+  const outcomes = {};
+  for (const [label, options] of [
+    ['clean', { collectSeen: 1 }],
+    ['collect', { collectSeen: 1, phaseOnly: 'collect' }],
+    ['harness', { collectSeen: 1, phaseOnly: 'harness' }],
+  ]) {
+    const { world, record, session } = await runCase(storage, { world: options, deleteJobs: true });
+    const kept = (role, name) => JSON.parse(fs.readFileSync(path.join(world.privateDir, 'logs', `${role}-${name}.json`), 'utf8'));
+    const collected = JSON.parse(fs.readFileSync(path.join(session, 'collect.json'), 'utf8'));
+    const stream = world.calls.filter((c) => c.kind === 'follow' && c.pod === collectPodName).at(-1);
+    const status = (name) => record.steps.find((s) => s.step === name)?.status ?? null;
+    outcomes[label] = {
+      // What the session kept of each pod (its phase, and whether it had any container status) and of each worker Job.
+      pods: ['harness', 'collect'].map((role) => [kept(role, 'pod').status.phase, kept(role, 'pod').status.containerStatuses !== undefined]),
+      workers: ['harness', 'collect'].map((role) => endOf(kept(role, 'worker-job'))),
+      managers: [endOf(kept('harness', 'job')), endOf(world.collectManager)],
+      readback: collected.readback, output: collected.output.status, end: fs.readFileSync(stream.file, 'utf8').endsWith('\nCOLLECT_EXIT 0\n'),
+      collect: status('collect'), outcome: status('outcome'), failed: record.outcome?.failed ?? null,
+      run: record.status, jobsKept: lib().runLines(record).includes('JOBS KEPT'), deleteJobs: world.calls.some((c) => c.kind === 'delete-job'),
+    };
+  }
+  const good = { workers: ['Complete', 'Complete'], managers: ['Complete', 'Complete'], readback: 'OK', output: 'ABSENT', end: true };
+  const kept = { run: 'FAIL', jobsKept: true, deleteJobs: false };
+  assert.deepEqual(outcomes, {
+    clean: { ...good, pods: [['Succeeded', true], ['Succeeded', true]], collect: 'ok', outcome: 'ok', failed: [], run: 'PASS', jobsKept: false, deleteJobs: true },
+    collect: { ...good, ...kept, pods: [['Succeeded', true], ['Failed', false]], collect: 'failed', outcome: 'ok', failed: [] },
+    harness: { ...good, ...kept, pods: [['Failed', false], ['Succeeded', true]], collect: 'ok', outcome: 'failed', failed: ['pod-phase'] },
+  });
+}));
+
+// Review 3 finding C (D4): a failure one read showed stays seen. collectFlap gives the first read of the ended collect
+// worker Job or pod a failure: the worker Job Failed; the build container terminated with exit 137 while the pod is still
+// Running (as before a restart); the pod in phase Failed with no container status. Each later read of the same UID, the
+// last one the session kept among them, shows the good end. The failure still fails the collect step and keeps the Jobs;
+// 'steady' is the same run with no flap, and its Jobs are deleted.
+test('a failure that one read of the collect worker Job or pod showed stays a failure when a later read of the same UID shows a good end (review 3 finding C, D4)', () => withStorage(async (storage) => {
+  const endOf = (job) => (job?.status?.conditions ?? []).find((c) => ['Complete', 'Failed'].includes(c.type) && c.status === 'True')?.type ?? null;
+  const exitOf = (pod) => (pod?.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state?.terminated?.exitCode ?? null;
+  const outcomes = {};
+  for (const [label, collectFlap] of [
+    ['steady', {}],
+    ['worker', { worker: { conditions: [{ type: 'Failed', status: 'True' }] } }],
+    ['pod-exit', { pod: { phase: 'Running', containerStatuses: [{ name: 'build', restartCount: 0, state: { terminated: { exitCode: 137 } } }] } }],
+    ['pod-phase', { pod: { phase: 'Failed', reason: 'Evicted' } }],
+  ]) {
+    const { world, record } = await runCase(storage, { world: { collectSeen: 2, collectFlap }, deleteJobs: true });
+    const kept = (name) => JSON.parse(fs.readFileSync(path.join(world.privateDir, 'logs', `collect-${name}.json`), 'utf8'));
+    outcomes[label] = {
+      flapped: Object.keys(world.flapped),
+      // The last read the session kept of the worker Job and of the pod shows the good end.
+      last: [endOf(kept('worker-job')), exitOf(kept('pod')), kept('pod').status.phase],
+      collect: record.steps.find((s) => s.step === 'collect')?.status ?? null,
+      run: record.status, jobsKept: lib().runLines(record).includes('JOBS KEPT'), deleteJobs: world.calls.some((c) => c.kind === 'delete-job'),
+    };
+  }
+  const last = ['Complete', 0, 'Succeeded'];
+  const kept = { last, collect: 'failed', run: 'FAIL', jobsKept: true, deleteJobs: false };
+  assert.deepEqual(outcomes, {
+    steady: { flapped: [], last, collect: 'ok', run: 'PASS', jobsKept: false, deleteJobs: true },
+    worker: { ...kept, flapped: ['worker'] },
+    'pod-exit': { ...kept, flapped: ['pod'] },
+    'pod-phase': { ...kept, flapped: ['pod'] },
+  });
 }));
 
 // D11 (review 10): a run whose wait ended (polls: one round) while the harness pod may still read its input. `job` is
