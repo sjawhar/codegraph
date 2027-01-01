@@ -1794,9 +1794,12 @@ test.runIf(process.platform === 'linux')('detinput: a package.json that starts d
 const detVuePage = '<template>\n  <div />\n</template>\n';
 // Removing that manifest again takes Nuxt out of the gate: the next sync reads the gate the prior
 // overlay recorded (app_gated_frameworks_at_index), and the root page gets its route back. The Vue
-// synthesis passes are off (c3's exits, before the selection at b3).
+// synthesis passes are off (c3's exits, before the selection at b3). So is angularTemplateEdges: its
+// gate (dependsOn, package-deps.ts) reads apps/site/package.json's existence through the memo that
+// detection warms, with no producer, so the base posts that read unowned (review M-a) until c3's
+// pass capture (D6) gives the pass an owner.
 test.runIf(process.platform === 'linux')('detinput: a manifest that gates nuxt, then stops, re-extracts pages outside its directory and stays keyed', async () => {
-  const restore = detPassesOff(['vueEdges', 'vueRouterLinkEdges']);
+  const restore = detPassesOff(['vueEdges', 'vueRouterLinkEdges', 'angularTemplateEdges']);
   onTestFinished(restore);
   const { checkout, generation, directory } = await fixture(0, false, {
     'nuxt.config.ts': 'export default {};\n',
