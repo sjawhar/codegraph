@@ -36,7 +36,7 @@ import { goframeRouteEdges } from './goframe-synthesizer';
 import { GO_FUNC_FIELD_PASS, goFuncFieldEdges } from './go-func-field-synthesizer';
 import { FIELD_CHANNEL_PASS, fieldChannelEdges, isFieldChannelName, MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
-import { goCrossFileMethodContainsEdges } from './go-method-contains-synthesizer';
+import { goCrossFileMethodContainsEdges, type OwnershipPartition } from './go-method-contains-synthesizer';
 import type { GoImplementsPartition } from './go-implements-synthesis';
 import type { DerivedRead } from '../shared/resolution-dependencies';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
@@ -4924,9 +4924,10 @@ export async function synthesizeCallbackEdges(
   };
 
   const completeEdgeSpan = goSynthesis?.captureEdgeSpan?.();
-  const goOwnershipReads: DerivedRead[][] | undefined = goSynthesis?.sealProposals ? [] : undefined;
+  // Each partition's reads and its proposals with the order keyed replay keys them by.
+  const goOwnership: OwnershipPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
   const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop,
-    goOwnershipReads && (result => goOwnershipReads.push(result.reads))) : NONE;
+    goOwnership && (partition => goOwnership.push(partition))) : NONE;
   for (let i = 0; i < goMethodContains.length; i += 2000) {
     queries.insertEdges(goMethodContains.slice(i, i + 2000));
     await yieldToLoop();
@@ -5148,7 +5149,7 @@ export async function synthesizeCallbackEdges(
       goMethodContains,
       goImplements: goImpl,
       goFuncFieldProof,
-      goOwnershipReads,
+      goOwnership,
       goImplementsPartitions,
       admissionReads: admission?.reads(),
       inputMembershipReads,
