@@ -34,15 +34,27 @@ after(() => {
 const lines = (file) => existsSync(file)
   ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
 
+// The harness sources a planned code must be raised in: every module here but
+// the tests and check-failure.mjs, and the harness entry point.
+const harnessSources = () => [...readdirSync(here).filter((name) => /\.(?:mjs|cjs)$/.test(name) && !/\.test\./.test(name) &&
+  name !== 'check-failure.mjs').map((name) => join(here, name)), join(here, '..', 'test-shared-graph.mjs')]
+  .map((file) => readFileSync(file, 'utf8')).join('\n');
+// A source raises a code where it builds the failure by name: a CheckFailure,
+// a failWith or `.fail` call, or a defineCheck declaration.
+const raiseSite = /(?:new CheckFailure|failWith|\.fail)\(\s*'([A-Z][A-Z_]+)'|defineCheck\(\s*'[^']+',\s*'([A-Z][A-Z_]+)'/g;
+const raisedCodes = (text) => [...text.matchAll(raiseSite)].map(([, first, second]) => first ?? second);
+// The planned codes that no source raises.
+const unraisedCodes = (text) => {
+  const raised = new Set(raisedCodes(text));
+  return CHECK_CODES.filter((code) => !raised.has(code));
+};
+
 test('CheckFailure accepts only the planned codes and detail keys', () => {
   // Each planned code is raised by a harness source, and each code a source
   // raises by name is planned: read from the sources, not copied from the list.
-  const sources = [...readdirSync(here).filter((name) => /\.(?:mjs|cjs)$/.test(name) && !/\.test\./.test(name) &&
-    name !== 'check-failure.mjs').map((name) => join(here, name)), join(here, '..', 'test-shared-graph.mjs')]
-    .map((file) => readFileSync(file, 'utf8')).join('\n');
-  assert.deepEqual(CHECK_CODES.filter((code) => !sources.includes(`'${code}'`)), [], 'planned codes that no harness source raises');
-  const raised = [...sources.matchAll(/(?:new CheckFailure|failWith|\.fail)\(\s*'([A-Z][A-Z_]+)'|defineCheck\(\s*'[^']+',\s*'([A-Z][A-Z_]+)'/g)]
-    .map(([, first, second]) => first ?? second);
+  const sources = harnessSources();
+  assert.deepEqual(unraisedCodes(sources), [], 'planned codes that no harness source raises');
+  const raised = raisedCodes(sources);
   assert(raised.length > 10, `read only ${raised.length} raised codes`);
   assert.deepEqual([...new Set(raised)].filter((code) => !CHECK_CODES.includes(code)), [], 'raised codes that are not planned');
   const failure = new CheckFailure('ROW_MISMATCH', { table: 'nodes' }, 'rows differ');
@@ -56,6 +68,27 @@ test('CheckFailure accepts only the planned codes and detail keys', () => {
   assert(isCheckFailure(failure, 'ROW_MISMATCH'));
   assert(!isCheckFailure(failure, 'BYTE_MISMATCH'));
   assert(!isCheckFailure(Object.assign(new Error('x'), { code: 'ROW_MISMATCH' })));
+});
+
+// A code that a source only consumes (`isCheckFailure(error, 'X')`, a table
+// of expected codes such as check-repair.mjs's) is not raised. Each code the
+// real sources raise and also name elsewhere has its raise sites removed, and
+// the usage check must then name it.
+test('a planned code that the harness sources only consume is not raised', () => {
+  const sources = harnessSources();
+  const raised = raisedCodes(sources);
+  const consumedToo = [...new Set(raised)].filter((code) =>
+    sources.split(`'${code}'`).length - 1 > raised.filter((other) => other === code).length);
+  assert(consumedToo.length > 0, 'no planned code is both raised and consumed in the sources, so nothing was planted');
+  const missed = consumedToo.filter((code) => {
+    const consumedOnly = sources.replace(raiseSite, (site, first, second) =>
+      ((first ?? second) === code ? site.replace(`'${code}'`, 'code') : site));
+    assert.deepEqual(raisedCodes(consumedOnly).filter((other) => other === code), [], `${code} still has a raise site`);
+    assert(consumedOnly.includes(`'${code}'`), `${code} is not consumed once its raise sites are gone`);
+    const unraised = unraisedCodes(consumedOnly);
+    return unraised.length !== 1 || unraised[0] !== code;
+  });
+  assert.deepEqual(missed, [], `codes counted as raised where the sources only consume them (planted: ${consumedToo.join(' ')})`);
 });
 
 test('defineCheck names one check with one code', () => {
