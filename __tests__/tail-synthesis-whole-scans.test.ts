@@ -67,8 +67,11 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'c4',
     reason: /^whole-population scans in arkuiEmitter's scoped run: \{"candidates getAllFiles source-order \[\]":1\}$/,
   },
-  // No evaluator yet: its worker replaces the entry when it adds the evaluator.
-  'whole scans: tauriEdges': { pr: 'c4', reason: /^no TAIL_EVALUATORS entry for tauriEdges$/ },
+  // The activation gate still checks Rust decorators across the language's functions.
+  'whole scans: tauriEdges': {
+    pr: 'c4',
+    reason: /^whole-population scans in tauriEdges's scoped run: \{"candidates hasDecoratedFunction language-kind \[\[\\"rust\\",\\"function\\"\]\]":1,"evaluate hasDecoratedFunction language-kind \[\[\\"rust\\",\\"function\\"\]\]":1\}$/,
+  },
 };
 
 const test = expectedRedTest(EXPECTED_RED);
