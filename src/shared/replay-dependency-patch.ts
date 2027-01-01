@@ -8,6 +8,7 @@ import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { isStoredOverSourceLimit } from '../file-limits';
+import { PROJECT_CONFIG_FILENAME } from '../project-config';
 import { ReferenceResolver } from '../resolution';
 import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import { createYielder } from '../resolution/cooperative-yield';
@@ -67,7 +68,7 @@ import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesi
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
 import { asUnreadableInput, EditShapeRefusal } from './edit-shape-exit';
-import { ReplayInputChecks } from './witnesses';
+import { inputOperationKey, ReplayInputChecks } from './witnesses';
 
 const BATCH_SIZE = 5000;
 
@@ -211,6 +212,24 @@ function appGatingChangeFiles(db: SqliteDatabase, orchestrator: ExtractionOrches
     return directory === undefined ? [] : [directory];
   }))];
   if (!flipped.length && !directories.length) return [];
+  const stored = storedExtraction(db);
+  return paths.filter(file => {
+    if (candidates.has(file)) return false;
+    const fileLanguage = stored.language(file);
+    if (fileLanguage === undefined) return false;
+    const reached = directories.some(directory => directory === '' || file.startsWith(`${directory}/`)) ||
+      getApplicableFrameworks(flipped, fileLanguage).length > 0;
+    return reached && stored.signature(file) !== orchestrator.extractionSignature(file, fileLanguage);
+  });
+}
+
+/**
+ * The language and the extraction signature the predecessor stored for a file: a prior overlay's
+ * row and receipt, else the base's row and extraction context (undefined for a file it did not index).
+ */
+function storedExtraction(db: SqliteDatabase): {
+  language(file: string): Language | undefined; signature(file: string): string | undefined;
+} {
   const language = db.prepare(`SELECT language FROM prior_overlay.files WHERE path = @path
     UNION ALL SELECT language FROM base.files WHERE path = @path
       AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
@@ -220,25 +239,43 @@ function appGatingChangeFiles(db: SqliteDatabase, orchestrator: ExtractionOrches
     ? db.prepare(`SELECT signature FROM prior_overlay.${EXTRACTION_RECEIPT} WHERE path = ?`) : undefined;
   const baseSignature = hasTable('base', EXTRACTION_CONTEXT) ? db.prepare(`SELECT signature FROM base.${EXTRACTION_CONTEXT}
     WHERE path = @path AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path)`) : undefined;
-  const stored = (file: string): string | undefined => {
-    const receipt = priorSignature?.get(file)?.signature;
-    if (typeof receipt === 'string') {
-      // A receipt holds [language, signature, kernel routes, kernel path] (replayExtractionSelection).
-      try {
-        const parsed: unknown = JSON.parse(receipt);
-        return Array.isArray(parsed) && typeof parsed[1] === 'string' ? parsed[1] : undefined;
-      } catch { return undefined; }
-    }
-    const context = baseSignature?.get({ path: file })?.signature;
-    return typeof context === 'string' ? context : undefined;
+  return {
+    language(file) {
+      const stored = language.get({ path: file })?.language;
+      return typeof stored === 'string' ? stored as Language : undefined;
+    },
+    signature(file) {
+      const receipt = priorSignature?.get(file)?.signature;
+      if (typeof receipt === 'string') {
+        // A receipt holds [language, signature, kernel routes, kernel path] (replayExtractionSelection).
+        try {
+          const parsed: unknown = JSON.parse(receipt);
+          return Array.isArray(parsed) && typeof parsed[1] === 'string' ? parsed[1] : undefined;
+        } catch { return undefined; }
+      }
+      const context = baseSignature?.get({ path: file })?.signature;
+      return typeof context === 'string' ? context : undefined;
+    },
   };
+}
+
+/** The base build's read of the project configuration (build.ts, PROJECT_CONFIG_PRODUCER). */
+const PROJECT_CONFIG_READ = inputOperationKey({ op: 'readText', path: PROJECT_CONFIG_FILENAME, profile: 'resolver' });
+
+/**
+ * The unchanged files whose extraction a changed project configuration (`codegraph.json`) alters
+ * with the same bytes: its extension mapping can give an indexed file another language. A file that
+ * joins or leaves the index is a changed path of the source scan, which reads the checkout's
+ * configuration. Each indexed file is re-extracted only when its extraction signature (which holds
+ * the mapped and the detected language) differs from the predecessor's; one with no stored signature is.
+ */
+function configChangeFiles(db: SqliteDatabase, orchestrator: ExtractionOrchestrator, paths: readonly string[],
+  candidates: ReadonlySet<string>): string[] {
+  const stored = storedExtraction(db);
   return paths.filter(file => {
     if (candidates.has(file)) return false;
-    const fileLanguage = language.get({ path: file })?.language;
-    if (typeof fileLanguage !== 'string') return false;
-    const reached = directories.some(directory => directory === '' || file.startsWith(`${directory}/`)) ||
-      getApplicableFrameworks(flipped, fileLanguage as Language).length > 0;
-    return reached && stored(file) !== orchestrator.extractionSignature(file, fileLanguage as Language);
+    const language = stored.language(file);
+    return language !== undefined && stored.signature(file) !== orchestrator.extractionSignature(file, language);
   });
 }
 
@@ -358,8 +395,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       // A manifest edit can also move a file into or out of a gated framework's app (same framework set).
       const manifestInputs = [...inputPaths, ...options.inheritedInputChanges?.currentOperations
         .filter(({ op }) => op.profile === 'detection').map(({ op }) => op.path) ?? []];
+      // A changed project configuration is proved here (PROJECT_CONFIG_PRODUCER, F2-M2).
+      const configChanged = changedInputOperations.includes(PROJECT_CONFIG_READ) || inputPaths.includes(PROJECT_CONFIG_FILENAME);
       const reextracted = [...new Set([...frameworkChangeFiles(db, detected, scan.paths, candidates),
-        ...appGatingChangeFiles(db, orchestrator, detected, manifestInputs, scan.paths, candidates)])];
+        ...appGatingChangeFiles(db, orchestrator, detected, manifestInputs, scan.paths, candidates),
+        ...(configChanged ? configChangeFiles(db, orchestrator, scan.paths, candidates) : [])])];
       if (reextracted.length) {
         for (const file of reextracted) candidates.add(file);
         ({ extractedFiles, indexedReplacements, changed, moved } = selectChanged());

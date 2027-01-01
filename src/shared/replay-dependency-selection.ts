@@ -13,7 +13,9 @@ import { columns } from './replay-facts';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS } from './replay-references';
-import { DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import {
+  DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND, PROJECT_CONFIG_PRODUCER,
+} from './resolution-dependencies';
 import { inputOperationKey } from './witnesses';
 
 export type { LookupAddress } from './dependency-selection';
@@ -317,7 +319,8 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   for (const file of paths) existingFiles &&= detail.before(file).exists && detail.after(file).exists;
   // Every changed input operation needs an owned reader in the predecessor, and no
   // unowned one. Framework detection's read is proved by this sync's own detection
-  // (FRAMEWORK_DETECTION_PRODUCER). With bundles, a base posting whose raw reference is
+  // (FRAMEWORK_DETECTION_PRODUCER), and the base build's read of the project configuration
+  // by this sync's own scan and signature check (PROJECT_CONFIG_PRODUCER). With bundles, a base posting whose raw reference is
   // gone is unowned; one the prior overlay masks or re-ran is not the predecessor's
   // reader (the prior overlay's own posting is, if it still reads the operation), so it
   // leaves nothing to re-run. A prior overlay posting needs its producer's record.
@@ -337,7 +340,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
       for (const operation of operationReaders.keys()) {
         for (const { producer } of read.iterate(INPUT_OPERATION_POSTING_KIND, operation)) {
-          if (producer === FRAMEWORK_DETECTION_PRODUCER) {
+          if (producer === FRAMEWORK_DETECTION_PRODUCER || producer === PROJECT_CONFIG_PRODUCER) {
             if (operationReaders.get(operation) === 'missing-input-operation-reader') operationReaders.set(operation, null);
             continue;
           }

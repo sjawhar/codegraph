@@ -26,6 +26,15 @@ export const INPUT_OPERATION_OWNERSHIP_KEY = 'resolution_input_operation_ownersh
  * detector partition re-runs on its own recorded reads. Producer 0 stays an unowned read.
  */
 export const FRAMEWORK_DETECTION_PRODUCER = -1;
+/**
+ * The producer of the base build's own read of the project configuration (`codegraph.json`, build.ts),
+ * which the scan and the language mapping consume. No reference occurrence owns it, and the keyed route
+ * proves it itself: its source scan reads the checkout's configuration (a file that joins or leaves
+ * the index is a changed path), and it re-extracts each indexed file whose extraction signature (the
+ * mapped and detected language) the change moves (configChangeFiles). A resolver that reads the same
+ * file (PHP's `webRoot`) posts its own producer.
+ */
+export const PROJECT_CONFIG_PRODUCER = -2;
 export const DERIVED_LOOKUP_POSTING_KIND = 'derived-lookup';
 export const DERIVED_PARTITION_POSTING_KIND = 'derived-partition';
 export const HIERARCHY_VISIBILITY_KIND = 'hierarchy-visibility';
@@ -67,19 +76,24 @@ export function dependencySealTriggers(tables: readonly string[]): DependencySea
     ({ name: `dependency_${table}_${operation.toLowerCase()}`, table, operation })));
 }
 
-/** Add witnesses recorded outside the resolver before publishing the private base. */
+/**
+ * Add witnesses recorded outside the resolver before publishing the private base: the build's own
+ * project configuration reads under PROJECT_CONFIG_PRODUCER, and any other witness no producer posted
+ * with producer 0 (unowned).
+ */
 export function sealBaseUnownedInputOperations(
-  db: SqliteDatabase, witnesses: readonly InputWitness[], unowned: readonly InputWitness[],
+  db: SqliteDatabase, witnesses: readonly InputWitness[], projectConfig: readonly InputWitness[],
 ): void {
-  const unownedKeys = new Set(unowned.map(({ op }) => inputOperationKey(op)));
   db.transaction(() => {
     if (dependencyReceipt(db, 'main') !== 'sealed') throw new Error('Missing base dependency seal for resolver inputs');
+    const config = db.prepare(`INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS} (kind, key, producer, empty)
+      VALUES (?, ?, ${PROJECT_CONFIG_PRODUCER}, 0)`);
+    for (const { op } of projectConfig) config.run(INPUT_OPERATION_POSTING_KIND, inputOperationKey(op));
     const put = db.prepare(`INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS} (kind, key, producer, empty)
       SELECT @kind, @key, 0, 0
       WHERE @unowned OR NOT EXISTS (SELECT 1 FROM main.${DEPENDENCY_POSTINGS} WHERE kind = @kind AND key = @key)`);
     for (const { op } of witnesses) {
-      const key = inputOperationKey(op);
-      put.run({ kind: INPUT_OPERATION_POSTING_KIND, key, unowned: Number(op.profile === 'detection' || unownedKeys.has(key)) });
+      put.run({ kind: INPUT_OPERATION_POSTING_KIND, key: inputOperationKey(op), unowned: Number(op.profile === 'detection') });
     }
     // Inserting a posting invalidates the existing seal through its trigger.
     db.exec(`INSERT OR IGNORE INTO main.${DEPENDENCY_SEAL} VALUES (1)`);
