@@ -152,7 +152,9 @@ export function recordDetection(context: ResolutionContext, reads: DetectionRead
           else if (method === 'getAllFiles') reads.files = true;
           else if (method === 'listDirectories') reads.directory(args[0]);
           else if (method === 'getNodesByKind' || method === 'iterateNodesByKind') reads.kind(args[0]);
-          else if (method === 'filesInContentClass') reads.contentClass(args[0]);
+          // The candidates of filesInContentClassAmong come from the detector's own recorded reads
+          // (the file list): the class key covers a file that joins, its source a member that leaves.
+          else if (method === 'filesInContentClass' || method === 'filesInContentClassAmong') reads.contentClass(args[0]);
           else reads.opaque = true;
           return Reflect.apply(value, target, args);
         };

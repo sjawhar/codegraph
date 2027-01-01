@@ -565,19 +565,17 @@ export const reactNativeBridgeResolver: FrameworkResolver = {
     if (pkg && /["']react-native["']\s*:/.test(pkg)) return true;
     // Fallback: scan a small number of files for the macro markers — only
     // looking at the first ones returned by getAllFiles to keep detect()
-    // fast on huge repos.
-    const files = context.getAllFiles();
-    for (let i = 0; i < Math.min(files.length, 200); i++) {
-      const f = files[i];
-      if (!f) continue;
+    // fast on huge repos. A file with a marker is a member of the
+    // react-native-bridge content class (its pattern is wider than these), so
+    // only the members among them are read: an edit to any other file of the
+    // window does not detect again, and a file that gains a marker joins the class.
+    const firstFiles = context.getAllFiles().slice(0, 200).filter((f) => /\.(?:mm?|tsx?)$/.test(f));
+    for (const f of context.filesInContentClassAmong?.('react-native-bridge', firstFiles) ?? firstFiles) {
+      const src = context.readFile(f);
+      if (!src) continue;
       if (f.endsWith('.mm') || f.endsWith('.m')) {
-        const src = context.readFile(f);
-        if (src && /RCT_EXPORT_MODULE\b|RCT_EXTERN_(?:REMAP_)?MODULE\b/.test(src)) return true;
-      }
-      if (f.endsWith('.ts') || f.endsWith('.tsx')) {
-        const src = context.readFile(f);
-        if (src && /TurboModuleRegistry\.(?:get|getEnforcing)\s*</.test(src)) return true;
-      }
+        if (/RCT_EXPORT_MODULE\b|RCT_EXTERN_(?:REMAP_)?MODULE\b/.test(src)) return true;
+      } else if (/TurboModuleRegistry\.(?:get|getEnforcing)\s*</.test(src)) return true;
     }
     return false;
   },
