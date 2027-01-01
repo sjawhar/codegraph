@@ -7,8 +7,12 @@ import {
   createGoFuncFieldEvaluator, evaluateGoFuncFieldChannel, firstGoFuncFieldAttempts, GO_FUNC_FIELD_PASS,
   type GoFuncFieldAttempt, type GoFuncFieldEvaluator, type GoFuncFieldFact, type GoFuncFieldFile,
 } from '../resolution/go-func-field-synthesizer';
+import type {
+  SynthesisChange, SynthesisSettlement, SynthesisSettlerInput, SynthPassSettler,
+} from '../resolution/synthesis-pass-evaluators';
 import type { ResolutionContext } from '../resolution/types';
 import type { Edge, Node } from '../types';
+import { requirePatch } from './replay-patch-proof';
 import type { DerivedRead } from './resolution-dependencies';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import type { ScopedSynthesisInput } from './scoped-synthesis';
@@ -56,22 +60,11 @@ export interface GoFuncFieldSynthesisSeal {
   derivedPartitions: DerivedPartitionUpdate[];
 }
 
-export interface GoFuncFieldSynthesisInput {
-  queries: QueryBuilder;
-  context: ResolutionContext;
-  prior: { seek: ScopedSynthesisInput['seekProposals'] };
-  priorReads: PriorReads;
-  changedFiles: Iterable<string>;
-  changedLookups: ScopedSynthesisInput['changedLookups'];
-  activePasses: ReadonlySet<string>;
-  maxPerChannel: number;
-  onYield: MaybeYield;
-}
-
 /** File and producer receipts, with this run's replacements shadowing inherited postings. */
 class GoFuncFieldPartitions {
   readonly updates: DerivedPartitionUpdate[] = [];
-  readonly work = { files: 0, types: 0, literals: 0, selectors: 0, channels: 0, packageReads: 0, postingRows: 0 };
+  /** Package directories this run asked the resolver for (a cache miss may read the whole Go module inventory). */
+  packageReads = 0;
   private readonly replacements = new Map<string, readonly DerivedRead[]>();
   private readonly additions = new Map<string, DerivedRead[]>();
   private readonly fileStates = new Map<string, { indexed: boolean; generated: boolean }>();
@@ -81,22 +74,16 @@ class GoFuncFieldPartitions {
     private readonly prior?: PriorReads, private readonly capture?: GoFuncFieldCapture,
     private readonly coldState?: (file: string) => { indexed: boolean; generated: boolean }) {}
 
-  *priorPartition(boundary: string, partition: string): IterableIterator<DerivedRead> {
-    for (const read of this.prior?.byPartition(boundary, PASS, partition) ?? []) {
-      this.work.postingRows++;
-      yield read;
-    }
+  priorPartition(boundary: string, partition: string): Iterable<DerivedRead> {
+    return this.prior?.byPartition(boundary, PASS, partition) ?? [];
   }
 
   partition(boundary: string, partition: string): Iterable<DerivedRead> {
     return this.replacements.get(JSON.stringify([boundary, partition])) ?? this.priorPartition(boundary, partition);
   }
 
-  *priorMembership(boundary: string, kind: string, key: string): IterableIterator<DerivedRead> {
-    for (const read of this.prior?.byLookup(boundary, PASS, kind, key) ?? []) {
-      this.work.postingRows++;
-      yield read;
-    }
+  priorMembership(boundary: string, kind: string, key: string): Iterable<DerivedRead> {
+    return this.prior?.byLookup(boundary, PASS, kind, key) ?? [];
   }
 
   *membership(boundary: string, kind: string, key: string): IterableIterator<DerivedRead> {
@@ -172,7 +159,7 @@ class GoFuncFieldPartitions {
     const answer = retained === undefined ? this.context.getGoPackageDir?.(path, file) ?? null : retained;
     this.packages.set(key, answer);
     if (retained === undefined) {
-      this.work.packageReads++;
+      this.packageReads++;
       this.replace(PACKAGE, key, [{ boundary: PACKAGE, pass: PASS, partition: key, lookupKind: DATA,
         lookupKey: JSON.stringify(answer), empty: answer === null }]);
     }
@@ -180,7 +167,6 @@ class GoFuncFieldPartitions {
   }
 
   async discover(file: string, declarations?: readonly Node[]): Promise<IndexedFile> {
-    this.work.files++;
     return this.produce(FILE, file, (evaluator, post) => {
       const input = evaluator.discover(file, declarations);
       for (const name of input.selectors) post(SELECTOR_NAME, name);
@@ -218,7 +204,6 @@ class GoFuncFieldPartitions {
   }
 
   async classify(owner: string): Promise<string[]> {
-    this.work.types++;
     return this.produce(TYPE, owner, (evaluator, post) => {
       const fields = [...evaluator.fieldNames(owner)];
       for (const field of fields) post(FIELD_NAME, field);
@@ -239,17 +224,14 @@ class GoFuncFieldPartitions {
   }
 
   collectLiterals(owner: string, onYield: MaybeYield): Promise<GoFuncFieldFact[]> {
-    this.work.literals++;
     return this.collect(LITERAL, owner, evaluator => evaluator.literals(owner, onYield));
   }
 
   collectSelectors(file: string, gate: readonly string[], hasField: (field: string) => boolean): Promise<GoFuncFieldFact[]> {
-    this.work.selectors++;
     return this.collect(SELECTOR, file, evaluator => evaluator.selectors(file, gate, hasField));
   }
 
   settle(channel: string, facts: (channel: string) => readonly GoFuncFieldFact[], limit: number): GoFuncFieldAttempt[] {
-    this.work.channels++;
     const attempts = evaluateGoFuncFieldChannel(channel, facts, limit);
     const pairs = new Set(attempts.map(({ edge }) => JSON.stringify([edge.source, edge.target])));
     const reads: DerivedRead[] = [{ boundary: CHANNEL, pass: PASS, partition: channel,
@@ -351,29 +333,48 @@ export async function sealGoFuncFieldSynthesis(queries: QueryBuilder, context: R
   return { edges, attempts: attempts.map((attempt, ordinal) => ({ ...attempt, pass: PASS, ordinal })), derivedPartitions: index.updates };
 }
 
-export async function planScopedGoFuncFieldSynthesis(input: GoFuncFieldSynthesisInput) {
-  const { queries, context, priorReads, onYield, maxPerChannel } = input;
+/** The Go files a change can give a first discovery that no stored read meets: a changed Go file. */
+function goFuncFieldCandidates(change: SynthesisChange): Set<string> {
+  const files = new Set(change.changedFiles.filter(file => file.endsWith('.go')));
+  for (const { kind, key } of change.touched) if ((kind === 'graph-file' || kind === 'source') && key.endsWith('.go')) files.add(key);
+  return files;
+}
+
+/**
+ * The goFuncFieldEdges settler adapter (C3Lead4's decision): re-discover the met
+ * file partitions and the candidates, re-classify and re-collect the met type and
+ * site partitions and what the changed files and fields reach, then re-settle
+ * every channel whose facts changed, from the facts other partitions stored. The
+ * base capture stays the pass's own (`sealGoFuncFieldSynthesis`), and a pass the
+ * exact-replay reuse route settled (`goFuncFieldReuse` 'unaffected') is not
+ * settled again. A resolver package lookup is a whole-project read (`globalRead`).
+ */
+export function goFuncFieldSettler(maxPerChannel: number): SynthPassSettler {
+  return {
+    candidates: change => goFuncFieldCandidates(change),
+    settle: input => settleGoFuncField(input, maxPerChannel),
+  };
+}
+
+async function settleGoFuncField(input: SynthesisSettlerInput, maxPerChannel: number): Promise<SynthesisSettlement> {
+  const { queries, context, prior: priorReads, onYield } = input;
   const index = new GoFuncFieldPartitions(queries, context, priorReads);
-  const derivedPartitions = index.updates;
-  const settledPasses: string[] = [];
-  const globalPasses: string[] = [];
   const proposalReplacements: SynthesisProposalReplacement[] = [];
   const registryUpdates: RegistryUpdates = [];
-  const result = { derivedPartitions, settledPasses, globalPasses, proposalReplacements, registryUpdates, work: index.work };
-  if (!input.activePasses.has(PASS)) return result;
+  // The scope partition carries the package generation the stored package answers are keyed by.
   const format = dataAt<[number, number, number]>(index.priorPartition(RECEIPT, ''));
-  if (!format || format[0] !== SCOPE_VERSION || format[1] !== maxPerChannel || !Number.isSafeInteger(format[2])) return result;
+  requirePatch(format !== undefined && format[0] === SCOPE_VERSION && format[1] === maxPerChannel && Number.isSafeInteger(format[2]),
+    'unreadable-go-func-field-scope');
   index.packageGeneration = format[2];
 
-  const files = new Set([...input.changedFiles].filter(file => file.endsWith('.go')));
-  const owners = new Set<string>();
-  const literals = new Set<string>();
-  const selectors = new Set<string>();
+  const files = new Set([...input.met.get(FILE) ?? [], ...input.candidates]);
+  const owners = new Set<string>(input.met.get(TYPE));
+  const literals = new Set<string>(input.met.get(LITERAL));
+  const selectors = new Set<string>(input.met.get(SELECTOR));
   const selected = [owners, literals, selectors];
   const addresses = new Map<string, { kind: string; key: string }>();
   let packageTopologyChanged = false;
-  for (const lookup of input.changedLookups) {
-    if ((lookup.kind === 'graph-file' || lookup.kind === 'source') && lookup.key.endsWith('.go')) files.add(lookup.key);
+  for (const lookup of input.change.touched) {
     if (lookup.kind === 'source' && /(?:^|\/)go\.mod$/.test(lookup.key)) packageTopologyChanged = true;
     addresses.set(JSON.stringify([lookup.kind, lookup.key]), lookup);
   }
@@ -516,7 +517,7 @@ export async function planScopedGoFuncFieldSynthesis(input: GoFuncFieldSynthesis
   for (const [pair, proposals] of touched) {
     await onYield();
     const [source, target] = JSON.parse(pair) as [string, string];
-    const previous = input.prior.seek(source, target);
+    const previous = input.seekProposals(source, target);
     if (!previous) throw new Error('Unreadable Go function-field proposal receipt');
     for (const contender of previous) if (contender.pass === PASS) {
       if (!contender.order) throw new Error('Missing Go function-field proposal order');
@@ -527,7 +528,5 @@ export async function planScopedGoFuncFieldSynthesis(input: GoFuncFieldSynthesis
   }
   // A cache miss may invoke the resolver's Go module inventory. Keep that
   // visible to the R9 caller until module discovery itself is keyed.
-  if (index.work.packageReads) globalPasses.push(PASS);
-  settledPasses.push(PASS);
-  return result;
+  return { derivedPartitions: index.updates, proposalReplacements, registryUpdates, ...(index.packageReads ? { globalRead: true } : {}) };
 }

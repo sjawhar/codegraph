@@ -222,7 +222,7 @@ export async function settleBundleSynthesis(
   // D6 step 3: an active pass with a partitioner re-runs only its selected partitions;
   // a settler adapter replaces at least its met partitions.
   const partitioned = await settleSynthesisPartitioners({
-    queries, context, prior: priorReads, seekProposals: prior.seek, change, activity, languages, onYield: input.onYield,
+    queries, context, prior: priorReads, seekProposals: prior.seek, change, activity, languages, settled, onYield: input.onYield,
   });
   for (const pass of partitioned.globalPasses) globalPasses.add(pass);
   for (const update of partitioned.derivedPartitions) derivedPartitions.push(update);

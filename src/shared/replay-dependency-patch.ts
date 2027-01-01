@@ -9,7 +9,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import { getAllFrameworkResolvers } from '../resolution/frameworks';
-import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
+import { createSynthesisInputEvaluator, reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
@@ -56,7 +56,6 @@ import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dep
 import { readSharedFlowOutputOrders } from './scoped-parameter-flow';
 import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
 import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
-import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis';
 import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
 import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
 import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
@@ -371,7 +370,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 isIndexedFile: file => queries.getFileByPath(file) !== null,
               });
               const registry = await planScopedObjectRegistrySynthesis(provider);
-              const goFuncField = await planScopedGoFuncFieldSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
               const jsx = await planScopedJsxSynthesis({
                 ...provider, previousJsxActive: hasJsFamily(inputs.previousLanguages), jsxActive,
               }, reactJsxChildEdges);
@@ -387,7 +385,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 changedSourcePaths: changed,
               });
               work.cFnPtr = cFnPtr.work;
-              const writers = [registry, goFuncField, jsx, constAlias, vuex, cFnPtr];
+              const writers = [registry, jsx, constAlias, vuex, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
                   await canRetainReactRouterSynthesis(provider)) {
@@ -398,7 +396,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions],
                 proposalReplacements: writers.flatMap(writer => writer.proposalReplacements),
                 registryUpdates: writers.flatMap(writer => [...writer.registryUpdates]),
-                globalPasses: [...goFuncField.globalPasses, ...jsx.globalPasses,
+                globalPasses: [...jsx.globalPasses,
                   ...constAlias.globalPasses, ...vuex.globalPasses],
                 constAliasWork: constAlias.work,
               };

@@ -19,7 +19,7 @@ import type { DerivedRead } from '../shared/resolution-dependencies';
 import { captureCFnPtrSynthesis } from '../shared/scoped-c-fnptr-synthesis';
 import { fieldChannelSynthPassEvaluator } from '../shared/scoped-field-channel-synthesis';
 import { reactRenderSettler } from '../shared/scoped-react-render-synthesis';
-import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
+import { goFuncFieldSettler, sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import { createInterfaceOverrideCapture, interfaceOverrideSettler } from '../shared/scoped-interface-override';
 import { JSX_SYNTHESIS_PASS } from '../shared/scoped-jsx-synthesis';
 import { captureTierSynthesis, tierSettler } from '../shared/scoped-tier-synthesis';
@@ -440,6 +440,7 @@ export function ownSynthPassSettlers(): Readonly<Record<string, SynthPassSettler
     [REACT_RENDER_PASS]: reactRenderSettler(MAX_CALLBACKS_PER_CHANNEL),
     [IFACE_OVERRIDE_PASS]: interfaceOverrideSettler(),
     [TIER_PASS]: tierSettler(),
+    [GO_FUNC_FIELD_PASS]: goFuncFieldSettler(MAX_CALLBACKS_PER_CHANNEL),
   });
 }
 

@@ -308,6 +308,8 @@ export interface PartitionedSynthesisInput {
   activity: ReadonlyMap<string, SynthesisPassActivity>;
   /** The graph's languages before and after the edit (a settler adapter's gate). */
   languages: SynthesisSettlerInput['languages'];
+  /** Passes an earlier provider already settled (the Go function-field reuse route): the driver leaves them. */
+  settled?: ReadonlySet<string>;
   onYield: MaybeYield;
 }
 
@@ -368,6 +370,7 @@ export async function settleSynthesisPartitioners(
     settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [], work: {}, globalPasses: [],
   };
   for (const { pass, boundary, partitioner, settler } of evaluators) {
+    if (input.settled?.has(pass)) continue;
     const activity = input.activity.get(pass);
     if (settler && activity && !activity.unproved) {
       await settleByAdapter(input, pass, settler, activity, result);
