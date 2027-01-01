@@ -79,7 +79,8 @@ import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '.
 import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, frameworkDetectionReads,
-  inputStat, isNpmPackageName, lastWorkspaceDiscovery, pythonRootSetReads, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
+  goModuleReads, inputStat, isNpmPackageName, lastWorkspaceDiscovery, pythonRootSetReads, readInputMemo, readResolverSource, replayInputMemo,
+  unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
 import { harnessWholeGraphSynthesis, type SharedPhaseObserver } from '../shared/phases';
@@ -123,7 +124,9 @@ function frameworkNoop(framework: FrameworkResolver, ref: UnresolvedRef, context
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
 import { aliasConfigFields, type AliasMap } from './path-aliases';
-import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
+import {
+  findGoModuleForImport, goModuleLayoutKeys, goModulePackageDir, isIgnoredGoModuleDir, loadGoModule, type GoModule,
+} from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import {
   declaredClass, declaredPackageKey, DECLARED_PACKAGE_KIND, inventoryKey, inventoryNames, manifestNames, PACKAGE_INVENTORY_KIND,
@@ -704,9 +707,9 @@ export class ReferenceResolver {
   // indexed .go file. Depends on the file set, like knownFiles, so
   // clearCaches drops it.
   private goModules: GoModule[] | null = null;
-  // getGoPackageDir answers, keyed by import path and the importing file's
-  // module. Derived from goModules, so dropped with it.
-  private goPackageDirs = new Map<string, string | null>();
+  // getGoPackageDir answers and the go-module-layout keys each posts, keyed by
+  // import path and the importing file's module. Derived from goModules, so dropped with it.
+  private goPackageDirs = new Map<string, { dir: string | null; layout: readonly string[] }>();
   // Monorepo workspace member packages. Same lazy/immutable convention.
   private workspacePackages: WorkspacePackages | null | undefined = undefined;
   // The walk that found the manifests the map above was read from, or null
@@ -1176,7 +1179,7 @@ export class ReferenceResolver {
       found = this.goModuleByDir.get(dir);
       if (found !== undefined) break;
       walked.push(dir);
-      found = unownedInputReads(this.input, () =>
+      found = goModuleReads(this.input, () =>
         loadGoModule(path.join(this.projectRoot, dir), absolute => this.input.readText(absolute)));
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
@@ -1184,6 +1187,15 @@ export class ReferenceResolver {
     }
     for (const d of walked) this.goModuleByDir.set(d, found);
     return found;
+  }
+
+  /**
+   * The module path the `go.mod` in project-relative `dir` ('' = the root) declares, null when it
+   * has none: loadGoModule over this resolver's input, for the keyed selection's go.mod changes.
+   */
+  goModulePathAt(dir: string): string | null {
+    return goModuleReads(this.input, () =>
+      loadGoModule(path.join(this.projectRoot, dir), absolute => this.input.readText(absolute)))?.modulePath ?? null;
   }
 
   /**
@@ -1203,7 +1215,7 @@ export class ReferenceResolver {
     for (const dir of dirs) {
       const mod = this.nearestGoModule(dir);
       const modDir = mod ? path.relative(this.projectRoot, mod.rootDir).split(path.sep).join('/') : '';
-      if (mod && !/(?:^|\/)(?:testdata|[_.][^/]*)(?:\/|$)/.test(modDir)) modules.add(mod);
+      if (mod && !isIgnoredGoModuleDir(modDir)) modules.add(mod);
     }
     this.goModules = [...modules];
     return this.goModules;
@@ -1672,12 +1684,19 @@ export class ReferenceResolver {
       getGoPackageDir: (importPath: string, fromFile?: string) => {
         const own = fromFile === undefined ? null : this.nearestGoModule(goDirOf(fromFile));
         const key = `${importPath}\0${own?.rootDir ?? ''}`;
-        const hit = this.goPackageDirs.get(key);
-        if (hit !== undefined) return hit;
-        const mod = findGoModuleForImport(importPath, this.getGoModules(), own);
-        const dir = mod ? goModulePackageDir(importPath, mod, this.projectRoot) : null;
-        this.goPackageDirs.set(key, dir);
-        return dir;
+        let hit = this.goPackageDirs.get(key);
+        if (!hit) {
+          const modules = this.getGoModules();
+          const mod = findGoModuleForImport(importPath, modules, own);
+          hit = {
+            dir: mod ? goModulePackageDir(importPath, mod, this.projectRoot) : null,
+            layout: goModuleLayoutKeys(importPath, mod, own, modules, this.projectRoot),
+          };
+          this.goPackageDirs.set(key, hit);
+        }
+        // Every reader posts the keys, the one that filled the memo or not (ruling 190).
+        for (const layout of hit.layout) this.activeDependencyCapture?.read('go-module-layout', layout, hit.dir === null);
+        return hit.dir;
       },
 
       getWorkspacePackages: observe => {

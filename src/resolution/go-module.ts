@@ -80,3 +80,43 @@ export function goModulePackageDir(importPath: string, mod: GoModule, projectRoo
   const rest = importPath === mod.modulePath ? '' : importPath.slice(mod.modulePath.length + 1);
   return path.posix.join(modDir, rest);
 }
+
+/**
+ * Whether the go tool ignores project-relative module directory `dir`: a module under
+ * `testdata/` or a `_`/`.`-prefixed directory serves only its own files (#2322).
+ */
+export function isIgnoredGoModuleDir(dir: string): boolean {
+  return /(?:^|\/)(?:testdata|[_.][^/]*)(?:\/|$)/.test(dir);
+}
+
+/**
+ * The `go-module-layout` keys (JSON) an import lookup's answer depends on, given the module
+ * `best` it matched among `modules` and the importing file's module `own` (findGoModuleForImport):
+ * - `["path", P]` for each `/`-bounded prefix P of the import path no shorter than best's
+ *   module path: a module that comes to declare P would match as well or better;
+ * - `["dir", D]` for best's directory: its module path can change or it can leave `modules`;
+ * - `["module", D, path]` for best and own: what the selection probes to see that a changed
+ *   go.mod kept its module path;
+ * - `["tie", path]` when another module declares best's path: which one wins follows the
+ *   order of `modules`, which an added or removed Go package directory can change.
+ */
+export function goModuleLayoutKeys(
+  importPath: string,
+  best: GoModule | null,
+  own: GoModule | null,
+  modules: readonly GoModule[],
+  projectRoot: string
+): string[] {
+  const dirOf = (mod: GoModule) => path.relative(projectRoot, mod.rootDir).split(path.sep).join('/');
+  const keys: string[] = [];
+  const shortest = best ? best.modulePath.length : 0;
+  for (let end = importPath.length; end >= shortest && end > 0; end = importPath.lastIndexOf('/', end - 1)) {
+    keys.push(JSON.stringify(['path', importPath.slice(0, end)]));
+  }
+  if (best) {
+    keys.push(JSON.stringify(['dir', dirOf(best)]), JSON.stringify(['module', dirOf(best), best.modulePath]));
+    if (modules.some(mod => mod !== best && mod.modulePath === best.modulePath)) keys.push(JSON.stringify(['tie', best.modulePath]));
+  }
+  if (own && own !== best) keys.push(JSON.stringify(['module', dirOf(own), own.modulePath]));
+  return keys;
+}

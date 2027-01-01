@@ -22,6 +22,7 @@ import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
+import { loadGoModule } from '../src/resolution/go-module';
 import * as inputReader from '../src/resolution/input-reader';
 import { clearNameMatcherMemos } from '../src/resolution/name-matcher';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
@@ -543,6 +544,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
         targetPythonRoots: roots === undefined ? undefined : () => roots,
         contentClassesOf: contentClassReader(targetRoot, () => true),
         readInput: file => readCheckoutInput(targetRoot, file),
+        goModulePath: dir => loadGoModule(path.join(targetRoot, dir))?.modulePath ?? null,
       });
       const selectors = new Map<number, string[]>();
       return {

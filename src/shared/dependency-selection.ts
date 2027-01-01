@@ -1,6 +1,7 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
 import { contentClassesNamed, mayBeInContentClass } from '../resolution/content-classes';
+import { isIgnoredGoModuleDir } from '../resolution/go-module';
 import { getFrameworkResolver } from '../resolution/frameworks';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import type { InputOperation } from '../resolution/input-reader';
@@ -91,6 +92,10 @@ export interface SelectionView {
   fileIndexed(path: string): boolean;
   anyFileUnder(directory: string, filter: 'any' | 'python'): boolean;
   classExpressionNamed(name: string): boolean;
+  /** Whether a manual mock (isManualMockPath) holds an effective node that is no object data member: manualMockNames is then not null. */
+  anyManualMock(): boolean;
+  /** Whether an effective file directly in project-relative `directory` ('' = the root) is a `.go` file. */
+  goFileIn(directory: string): boolean;
   /** Added for today's derivation: the name of every effective node in `path`, in any order (the folded-name and lower-name probes). */
   namesInFile(path: string): Iterable<string>;
 }
@@ -164,6 +169,12 @@ export interface ChangeSet {
    * absent. Without it a manifest's edit re-runs every reader of the manifest's names.
    */
   readonly readInput?: (path: string) => string | null;
+  /**
+   * Added: the module path the target's go.mod in a project-relative directory ('' = the root)
+   * declares, null for none (ReferenceResolver.goModulePathAt). Read only when a go.mod or a Go
+   * package directory changes, and required then.
+   */
+  readonly goModulePath?: (directory: string) => string | null;
 }
 
 export type SelectionResult =
@@ -193,6 +204,8 @@ export interface ParentBaseInput {
   readonly contentClassesOf: (file: string) => readonly string[];
   /** As ChangeSet.readInput, over T. */
   readonly readInput?: (path: string) => string | null;
+  /** As ChangeSet.goModulePath: ReferenceResolver.goModulePathAt of a resolver over T. */
+  readonly goModulePath?: (directory: string) => string | null;
 }
 
 /** The resolving frameworks that `schema` recorded (CodeGraph.stampIndexedFrameworks), or null when it recorded none. */
@@ -247,6 +260,75 @@ function isPythonRootConfig(file: string): boolean {
 function inputOperationPath(operation: string): string {
   const identity: unknown = JSON.parse(operation);
   return Array.isArray(identity) && typeof identity[1] === 'string' ? identity[1] : '';
+}
+
+/** Whether a mock file's nodes give manualMockNames a name: it reads every node but an object data member. */
+function declaresManualMockName(nodes: readonly NodeFacts[]): boolean {
+  return nodes.some(node => !isObjectDataMember(node as unknown as Parameters<typeof isObjectDataMember>[0]));
+}
+
+const isGoModPath = (file: string) => /(?:^|\/)go\.mod$/.test(file);
+
+/** The project-relative directory of `file`, '' for the root (ReferenceResolver's goDirOf). */
+function parentDir(file: string): string {
+  const slash = file.lastIndexOf('/');
+  return slash < 0 ? '' : file.slice(0, slash);
+}
+
+/**
+ * Touch the `go-module-layout` keys (goModuleLayoutKeys, resolution/go-module.ts) whose
+ * answer the change can move. getGoPackageDir's answer follows the module path of each
+ * go.mod and which modules getGoModules lists: the root's, and the nearest of each directory
+ * holding an indexed Go file. loadGoModule reads only the `module` directive, so a go.mod
+ * whose path a predecessor reader saw (a `module` key) and the target keeps moves nothing.
+ */
+function addGoModuleLayoutContacts(
+  { before, after }: { before: SelectionView; after: SelectionView }, postings: PostingLookup, change: ChangeSet,
+  goModDirs: ReadonlySet<string>, goFileDirs: { added: ReadonlySet<string>; deleted: ReadonlySet<string> },
+  add: (kind: string, key: string) => void,
+): void {
+  const modulePath = change.goModulePath;
+  if (!modulePath) throw new Error('A Go module layout change needs the target module paths (ChangeSet.goModulePath)');
+  const touch = (...key: string[]) => add('go-module-layout', JSON.stringify(key));
+  const read = (...key: string[]) => !postings.readers(['go-module-layout', JSON.stringify(key)])[Symbol.iterator]().next().done;
+  // The nearest go.mod at or above `dir` that declares a module, in the target (nearestGoModule).
+  const nearest = (dir: string) => {
+    for (let at = dir; ; at = parentDir(at)) {
+      const found = modulePath(at);
+      if (found !== null) return { dir: at, path: found };
+      if (at === '') return null;
+    }
+  };
+  for (const dir of goModDirs) {
+    const target = modulePath(dir);
+    if (target !== null && read('module', dir, target)) continue;
+    touch('dir', dir);
+    if (target !== null) touch('path', target);
+    // Without a module here the directories below fall to the module above, and with a new
+    // one they leave it; the importing files' own module changes. A module path change leaves
+    // both as they were, but a go.mod whose module no reader matched may be new. The root's
+    // module is always listed, so of it only a tie can turn on an own module.
+    if (dir === '' || (target !== null && read('dir', dir))) continue;
+    const above = nearest(parentDir(dir));
+    if (!above) continue;
+    touch('tie', above.path);
+    if (above.dir !== '') {
+      touch('dir', above.dir);
+      touch('path', above.path);
+    }
+  }
+  for (const [dirs, added] of [[goFileDirs.added, true], [goFileDirs.deleted, false]] as const) {
+    for (const dir of dirs) {
+      // The directory still, or already, holds a Go file: getGoModules lists the same modules.
+      if ((added ? before : after).goFileIn(dir)) continue;
+      const module = nearest(dir);
+      if (!module || module.dir === '' || isIgnoredGoModuleDir(module.dir)) continue;
+      // The module can enter or leave the list, which also moves its place among modules of one path.
+      touch('tie', module.path);
+      if (!added) touch('dir', module.dir);
+      else if (!read('module', module.dir, module.path)) touch('path', module.path);
+    }
+  }
 }
 
 /**
@@ -312,11 +394,17 @@ function deriveChangedReaders(
   // addPythonMembershipContacts) a package top, a setup.py or a Python directory.
   const rootInputs = { changed: false };
   if (change.sourceOrderChanged) add('source-order', '');
+  // The directories of changed go.mod files, and of Go files added and deleted: addGoModuleLayoutContacts.
+  const goModDirs = new Set<string>();
+  const goFileDirs = { added: new Set<string>(), deleted: new Set<string>() };
   for (const operation of change.changedInputOperations) {
     add(INPUT_OPERATION_POSTING_KIND, operation);
     // The Python root discovery reads build and tool configs (PYTHON_ROOT_SET_PRODUCER): a
     // changed answer for one, a config added, deleted or edited, can move the root set.
     if (isPythonRootConfig(inputOperationPath(operation))) rootInputs.changed = true;
+    // A go.mod that appears where the resolver read none is a changed inherited operation.
+    const file = inputOperationPath(operation);
+    if (isGoModPath(file)) goModDirs.add(parentDir(file));
   }
   // The resolver posts ('framework-set', language) for the frameworks that resolve a reference
   // written in that language (frameworksFor, src/resolution/index.ts).
@@ -326,7 +414,6 @@ function deriveChangedReaders(
     if (isDeclarationFile(file)) add('ambient', 'declaration-files');
     add('path-exists', file);
     if (isPythonRootConfig(file)) rootInputs.changed = true;
-    if (isManualMockPath(file)) add('manual-mocks', '');
     // No reference reader posts `workspace-set`, `declared-package` or `alias-config` at the key ''
     // (L9): a reader posts the derived workspace map and alias map inputs, and what each scope
     // manifest says of its name (below). The keys stay for the synthesis passes, which still post
@@ -339,7 +426,11 @@ function deriveChangedReaders(
     }
     // A JSON file no resolver read cannot change an alias map (T3's Medium 11).
     if (/\.jsonc?$/i.test(file) && postings.inputRead(file)) add('alias-config', '');
-    if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
+    if (isGoModPath(file)) {
+      // Bases from before the keyed go-module-layout reads posted ('go-module-layout', '').
+      add('go-module-layout', '');
+      goModDirs.add(parentDir(file));
+    }
   }
   // A scope manifest's edit re-runs the readers whose name it now classes otherwise
   // (declaredPackageKey): each posted class against the one the target's text gives. A version
@@ -356,6 +447,7 @@ function deriveChangedReaders(
   }
   const inputs = new Set(change.inputPaths);
   const membership: string[] = [];
+  let mockSetMayEmpty = false;
   for (const file of change.changedPaths) {
     const old = before.bundle(file);
     const current = after.bundle(file);
@@ -367,7 +459,9 @@ function deriveChangedReaders(
       add('source-order', '');
       // An indexed directory can come or go, and with it the package.json files projectPackageNames reads.
       add('project-package-inventory', '');
+      if (file.endsWith('.go')) goFileDirs[current.exists ? 'added' : 'deleted'].add(parentDir(file));
     }
+    if (isGoModPath(file)) goModDirs.add(parentDir(file));
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
     // Ruling 199: a file that is indexed now (edited, new, renamed in, or newly
     // indexed) and is in a content class may have joined it; one that left it
@@ -377,6 +471,15 @@ function deriveChangedReaders(
       for (const id of change.contentClassesOf ? change.contentClassesOf(file) : contentClassesNamed(file).map(({ id }) => id)) {
         add('content-class', id);
       }
+    }
+    // manualMockNames (resolution/index.ts) answers null when no manual mock declares a
+    // name, else which names. The mock-free view it gates differs from the whole graph
+    // only by mock nodes, and a changed mock node touches its own name, lower-name,
+    // qualified and kind keys below. So only a mock file that comes, goes, or starts or
+    // stops declaring a name can move the answer to null or from it.
+    if (isManualMockPath(file) &&
+      (old.exists !== current.exists || declaresManualMockName(old.nodes) !== declaresManualMockName(current.nodes))) {
+      mockSetMayEmpty = true;
     }
     if (!inputs.has(file)) {
       add('source', file);
@@ -406,6 +509,10 @@ function deriveChangedReaders(
     }
   }
   addInventoryContacts({ before, after }, postings, change, membership, add);
+  if (mockSetMayEmpty && before.anyManualMock() !== after.anyManualMock()) add('manual-mocks', '');
+  if (goModDirs.size || goFileDirs.added.size || goFileDirs.deleted.size) {
+    addGoModuleLayoutContacts({ before, after }, postings, change, goModDirs, goFileDirs, add);
+  }
   const comparedPaths = new Set(change.changedPaths);
   for (const { before: old, after: current } of change.postExtractChanges) {
     if (old && current && fields.every(field => (old as Record<string, unknown>)[field] === (current as Record<string, unknown>)[field])) continue;
@@ -845,6 +952,19 @@ export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fie
       side.files(filter === 'python' ? `${range} AND substr(path, -3) = '.py'` : range))
       .get({ start: `${directory}/`, end: `${directory}0` }) !== undefined,
     classExpressionNamed: name => hasClassExpression(prepared('class-expression', () => side.classRows).all({ name })),
+    goFileIn: directory => (directory === ''
+      ? prepared('go-root', () => side.files("instr(path, '/') = 0 AND substr(path, -3) = '.go'")).get()
+      : prepared('go-dir', () => side.files(`${range} AND substr(path, -3) = '.go' AND instr(substr(path, @skip), '/') = 0`))
+        .get({ start: `${directory}/`, end: `${directory}0`, skip: directory.length + 2 })) !== undefined,
+    anyManualMock() {
+      // A scan of the side's nodes, made only when a mock file comes, goes, or starts or stops
+      // declaring a name. SQL narrows to paths with a `__` directory; isManualMockPath decides.
+      for (const { file_path: file } of nodes('manual-mock', 'file_path',
+        `(instr(file_path, '__/') > 0 OR instr(file_path, '__' || char(92)) > 0) AND NOT ${OBJECT_DATA_MEMBER_SQL}`).iterate()) {
+        if (isManualMockPath(file as string)) return true;
+      }
+      return false;
+    },
     *namesInFile(path) {
       for (const { name } of nodes('names', 'name', 'file_path = @file').iterate({ file: path })) yield name as string;
     },
@@ -858,6 +978,8 @@ const UNREAD_VIEW: SelectionView = {
   fileIndexed: () => { throw new Error('Selection view read after a refusal'); },
   anyFileUnder: () => { throw new Error('Selection view read after a refusal'); },
   classExpressionNamed: () => { throw new Error('Selection view read after a refusal'); },
+  anyManualMock: () => { throw new Error('Selection view read after a refusal'); },
+  goFileIn: () => { throw new Error('Selection view read after a refusal'); },
   namesInFile: () => { throw new Error('Selection view read after a refusal'); },
 };
 
@@ -1096,6 +1218,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       targetPythonRoots: input.targetPythonRoots,
       contentClassesOf: input.contentClassesOf,
       readInput: input.readInput,
+      goModulePath: input.goModulePath,
     },
   };
 }

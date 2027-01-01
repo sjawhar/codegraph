@@ -542,6 +542,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           liveBaseFrameworkReference: stage.liveBaseFrameworkReference,
           contentClassesOf,
           readInput: file => readCheckoutInput(checkoutRoot, file),
+          goModulePath: dir => resolver.goModulePathAt(dir),
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, unprovedInputOperation ?? 'missing-touched-dependency-reads');
       work.dependencySelection = selection;

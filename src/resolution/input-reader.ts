@@ -441,6 +441,12 @@ export function pythonRootSetReads<T>(input: InputReader, read: () => T): T {
   return capture ? capture.pythonRootSetReads(read) : read();
 }
 
+/** The resolver's go.mod reads, which the keyed route proves through `go-module-layout` (GO_MODULE_LAYOUT_PRODUCER). */
+export function goModuleReads<T>(input: InputReader, read: () => T): T {
+  const capture = readerState.get(input)?.dependencies?.();
+  return capture ? capture.goModuleReads(read) : read();
+}
+
 export function observeInputText(input: InputReader, observe: (file: string, answer: string | null) => void): InputReader {
   const reader: InputReader = {
     ...input,

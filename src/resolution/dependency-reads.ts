@@ -101,6 +101,8 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'getPhpWebRoot': break;
       // Only the witness view supplies it, and its closure posts the files it read (resolution/index.ts).
       case 'goUnreadMethod': break;
+      // Posts its own go-module-layout keys on every call (ReferenceResolver createContext).
+      case 'getGoPackageDir': break;
       case 'getNodesByName': capture.read('name', first, empty); break;
       case 'isAbsentName': capture.read('name', first, answer === true); break;
       case 'getNodesByLowerName': capture.read('lower-name', lowerAsciiLetters(first), empty); break;
@@ -150,7 +152,6 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
         }
         break;
       }
-      case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
       // The answers are resolver inputs: the workspace map (the derived `workspace-fingerprint`
       // input) and the alias map of each config folder (the derived `alias-map` input). Each
       // reader posts the input operation, also from the memo (captureInputMemo), and the keyed

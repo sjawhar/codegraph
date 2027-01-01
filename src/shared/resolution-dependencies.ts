@@ -43,6 +43,13 @@ export const PYTHON_ROOT_SET_PRODUCER = -4;
  * whether the pass re-runs.
  */
 export const SYNTHESIS_INPUT_PRODUCER = -3;
+/**
+ * The producer of the resolver's go.mod reads (`goModuleReads`, ReferenceResolver.nearestGoModule).
+ * They are memoized per directory, so no reference occurrence owns them. The keyed route proves
+ * them itself: each getGoPackageDir read posts `go-module-layout` keys for the modules its answer
+ * came from, and the selection touches those keys for each changed go.mod (deriveChangedReaders).
+ */
+export const GO_MODULE_LAYOUT_PRODUCER = -2;
 export const DERIVED_LOOKUP_POSTING_KIND = 'derived-lookup';
 export const DERIVED_PARTITION_POSTING_KIND = 'derived-partition';
 export const HIERARCHY_VISIBILITY_KIND = 'hierarchy-visibility';
@@ -357,7 +364,7 @@ export class ResolutionDependencyCapture {
   private inputMemo?: { keys: Set<string>; complete: boolean };
   private unownedInputDepth = 0;
   private readonly unownedInputOperations = new Set<string>();
-  /** Set inside frameworkDetectionReads or pythonRootSetReads: the producer their input reads are posted under. */
+  /** Set inside frameworkDetectionReads, goModuleReads or pythonRootSetReads: the producer their input reads are posted under. */
   private provenProducer: number | undefined;
   private readonly provenOperations = new Map<number, Set<string>>();
   private synthesisInputDepth = 0;
@@ -442,6 +449,11 @@ export class ResolutionDependencyCapture {
   /** Post the Python root discovery's input reads under PYTHON_ROOT_SET_PRODUCER. An unowned read stays unowned. */
   pythonRootSetReads<T>(read: () => T): T {
     return this.provenReads(PYTHON_ROOT_SET_PRODUCER, read);
+  }
+
+  /** Post the resolver's go.mod reads under GO_MODULE_LAYOUT_PRODUCER. An unowned read stays unowned. */
+  goModuleReads<T>(read: () => T): T {
+    return this.provenReads(GO_MODULE_LAYOUT_PRODUCER, read);
   }
 
   private provenReads<T>(producer: number, read: () => T): T {
