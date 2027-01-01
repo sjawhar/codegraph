@@ -275,8 +275,15 @@ export function installDependencyStage(
     readRawNodes(file) { return rawNodesInFile.all(file).map(row => rowToNode(row as Parameters<typeof rowToNode>[0])); },
     renamePostExtractNode(node) {
       const prior = currentNode.get(node.id);
-      requirePatch(prior && JSON.stringify(comparableNode(rowToNode(prior as Parameters<typeof rowToNode>[0]))) ===
-        JSON.stringify(comparableNode(node)), 'unsupported-post-extract-node-replacement');
+      // Every writer that reaches here is a rename pass (scoped-post-extract.ts: RENAME_BY_PARTITION and
+      // evaluateCohortRename). Each returns a node it read from this graph, with another name or qualified
+      // name, so a node with no current row or with another field changed is a defect of that writer, not
+      // an edit shape (review M4; repair plan 2.1 gave this site, `unsupported-post-extract-node-replacement`, to D5).
+      if (!prior || JSON.stringify(comparableNode(rowToNode(prior as Parameters<typeof rowToNode>[0]))) !==
+        JSON.stringify(comparableNode(node))) {
+        throw new Error(`Post-extract rename of node ${node.id} changed more than its name`);
+      }
+
       if (prior.name === node.name && prior.qualified_name === node.qualifiedName) return;
       saveNode.run(node.id);
       recordRename.run(node.id);
