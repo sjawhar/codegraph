@@ -7,7 +7,8 @@ import { observeResolutionView, type ResolutionContext } from './types';
 
 /** Context properties the view answers itself; every other method goes through `observe`. */
 type ViewAnswered = 'input' | 'observeDependency' | 'captureDependencyMemo' | 'replayDependencyMemo' |
-  'getPythonModuleLayout' | 'getDeclarationFiles' | 'observePythonLookup' | 'isOutOfRepoImport' | 'isDeclaredPackage';
+  'getPythonModuleLayout' | 'getDeclarationFiles' | 'observePythonLookup' | 'isOutOfRepoImport' | 'isDeclaredPackage' |
+  'narrowSourceRead';
 
 /**
  * Every ResolutionContext method a resolver reads through the observed view.
@@ -16,8 +17,13 @@ type ViewAnswered = 'input' | 'observeDependency' | 'captureDependencyMemo' | 'r
  */
 export type ObservedContextMethod = Exclude<keyof ResolutionContext, ViewAnswered>;
 
-/** The capture members the observer posts through; the resolver's capture and `SynthesisReads` both have them. */
-export type ResolutionReadCapture = Pick<ResolutionDependencyCapture, 'read' | 'captureMemo' | 'replayMemo' | 'readHierarchy'>;
+/**
+ * The capture members the observer posts through; the resolver's capture and `SynthesisReads` both have them.
+ * `narrowSourceRead` (L9 go-header) only the resolver's capture has: without it the view answers none, and a
+ * header reader reads and posts the whole source as before.
+ */
+export type ResolutionReadCapture = Pick<ResolutionDependencyCapture, 'read' | 'captureMemo' | 'replayMemo' | 'readHierarchy'> &
+  Partial<Pick<ResolutionDependencyCapture, 'narrowSourceRead'>>;
 
 /** Observe capability answers after the capability's cache, not just its SQL. */
 export function observeResolutionContext(context: ResolutionContext, capture: ResolutionReadCapture): ResolutionContext {
@@ -25,6 +31,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const observeDependency = capture.read.bind(capture);
   const captureMemo = capture.captureMemo.bind(capture);
   const replayMemo = capture.replayMemo.bind(capture);
+  const narrowSourceRead = capture.narrowSourceRead?.bind(capture);
   const pythonLayout = () => getPythonModuleLayout(context);
   const declarationFiles = () => {
     const files = context.getDeclarationFiles?.() ?? context.getAllFiles().filter(isDeclarationFile);
@@ -45,6 +52,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       if (property === 'observeDependency') return observeDependency;
       if (property === 'captureDependencyMemo') return captureMemo;
       if (property === 'replayDependencyMemo') return replayMemo;
+      if (property === 'narrowSourceRead') return narrowSourceRead;
       if (property === 'getPythonModuleLayout') return pythonLayout;
       if (property === 'getDeclarationFiles') return declarationFiles;
       if (property === 'observePythonLookup') return observePythonLookup;

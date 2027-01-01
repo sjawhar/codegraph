@@ -3,6 +3,7 @@ import { isDeclarationFile } from '../resolution/ambient-modules';
 import { contentClassesNamed, mayBeInContentClass } from '../resolution/content-classes';
 import { isIgnoredGoModuleDir } from '../resolution/go-module';
 import { getFrameworkResolver } from '../resolution/frameworks';
+import { GO_HEADER_KIND, goHeaderKeyRange } from '../resolution/go-file-header';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import type { InputOperation } from '../resolution/input-reader';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
@@ -127,12 +128,13 @@ export interface PostingLookup {
   inputRead(path: string): boolean;
   /**
    * Added (L9): the distinct keys the predecessor posted under `kind`, readers live or not, each
-   * once; with `prefix`, only the keys that start with it. The root-set readers key
-   * `python-root-set` by the roots fingerprint they read, and the change side touches each posted
-   * fingerprint the target's differs from (census item 7, every key). A scope manifest's
-   * `declared-package` keys are listed by the manifest's prefix (census items 3 and 6).
+   * once. With no `start`, every key: the root-set readers key `python-root-set` by the roots
+   * fingerprint they read, and the change side touches each posted fingerprint the target's
+   * differs from (census item 7). With `start` alone, the keys that start with it: a scope
+   * manifest's `declared-package` keys (census items 3 and 6). With both, the keys in
+   * [start, end): a changed file's `go-header` keys (goHeaderKeyRange, census item 4).
    */
-  postedKeys(kind: string, prefix?: string): Iterable<string>;
+  postedKeys(kind: string, start?: string, end?: string): Iterable<string>;
 }
 
 /**
@@ -175,6 +177,12 @@ export interface ChangeSet {
    * package directory changes, and required then.
    */
   readonly goModulePath?: (directory: string) => string | null;
+  /**
+   * Added: the `go-header` key the target's text gives a changed path (goHeaderKeyOfBytes),
+   * or undefined where the source does not read the target's text. Every `go-header` key of a
+   * changed path other than this one is touched, so undefined touches them all.
+   */
+  readonly goHeaderKey?: (path: string) => string | undefined;
 }
 
 export type SelectionResult =
@@ -512,6 +520,16 @@ function deriveChangedReaders(
   if (mockSetMayEmpty && before.anyManualMock() !== after.anyManualMock()) add('manual-mocks', '');
   if (goModDirs.size || goFileDirs.added.size || goFileDirs.deleted.size) {
     addGoModuleLayoutContacts({ before, after }, postings, change, goModDirs, goFileDirs, add);
+  }
+  // A Go header reader (go-file-header.ts) posted the header it read in its key. Its
+  // answer changes only when the target's text gives that file another header.
+  for (const file of new Set([...change.changedPaths, ...change.inputPaths])) {
+    const [start, end] = goHeaderKeyRange(file);
+    let current: string | undefined | null = null;
+    for (const key of postings.postedKeys(GO_HEADER_KIND, start, end)) {
+      if (current === null) current = change.goHeaderKey?.(file);
+      if (key !== current) add(GO_HEADER_KIND, key);
+    }
   }
   const comparedPaths = new Set(change.changedPaths);
   for (const { before: old, after: current } of change.postExtractChanges) {
@@ -999,16 +1017,16 @@ export function inputReadIn(db: SqliteDatabase, schemas: readonly string[]): (pa
 }
 
 /**
- * PostingLookup.postedKeys over the postings of `schemas`. With a prefix, one index range per
- * schema; without one, a skip scan of the primary key (kind, key, producer): one index seek per
- * distinct key, not one row per reader.
+ * PostingLookup.postedKeys over the postings of `schemas`. With a range or a prefix, one
+ * primary-key range per schema; with neither, a skip scan of the primary key (kind, key,
+ * producer): one index seek per distinct key, not one row per reader.
  */
 export function postedKeysIn(db: SqliteDatabase, schemas: readonly string[]): PostingLookup['postedKeys'] {
   let ranges: SqliteStatement[] | undefined;
   let seeks: Array<{ first: SqliteStatement; next: SqliteStatement }> | undefined;
-  return function* (kind, prefix) {
+  return function* (kind, start, end) {
     const seen = new Set<string>();
-    if (prefix === undefined) {
+    if (start === undefined) {
       seeks ??= schemas.map(schema => ({
         first: db.prepare(`SELECT key FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key >= '' ORDER BY key LIMIT 1`),
         next: db.prepare(`SELECT key FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key > ? ORDER BY key LIMIT 1`),
@@ -1019,12 +1037,14 @@ export function postedKeysIn(db: SqliteDatabase, schemas: readonly string[]): Po
       yield* seen;
       return;
     }
-    if (!prefix) throw new Error('postedKeys needs a key prefix');
-    ranges ??= schemas.map(schema => db.prepare(`SELECT key FROM ${schema}.${DEPENDENCY_POSTINGS}
-      WHERE kind = ? AND key >= ? AND key < ? GROUP BY key`));
-    const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    if (end === undefined) {
+      if (!start) throw new Error('postedKeys needs a key prefix');
+      end = start.slice(0, -1) + String.fromCharCode(start.charCodeAt(start.length - 1) + 1);
+    }
+    ranges ??= schemas.map(schema => db.prepare(`SELECT DISTINCT key FROM ${schema}.${DEPENDENCY_POSTINGS}
+      WHERE kind = ? AND key >= ? AND key < ?`));
     for (const range of ranges) {
-      for (const { key } of range.iterate(kind, prefix, end) as Iterable<{ key: string }>) {
+      for (const { key } of range.iterate(kind, start, end) as Iterable<{ key: string }>) {
         if (seen.has(key)) continue;
         seen.add(key);
         yield key;

@@ -1015,21 +1015,21 @@ expectedRedTableTest(EXPECTED_RED);
   };
 
   describe.runIf(process.platform === 'linux')('memoized Go name-matcher reads (a2 go)', () => {
-    // GO_BUILD_CONSTRAINTS (goFileConstraint), read by preferGoBuildTwin for each twin's file.
+    // GO_FILE_HEADERS and GO_BUILD_CONSTRAINTS (goFileConstraint), read by preferGoBuildTwin for each twin's file.
     test('Go: a build constraint that now matches Linux reaches the later embedding', async () => {
       const run = await runMemoCase(buildConstraint);
       expectKeyedTargetParity(run);
       expectSecondReaderPostings(run, buildConstraint);
     }, 120_000);
 
-    // GO_BUILD_TWINS (preferGoBuildTwin), with GO_PACKAGE_CLAUSES for the twin's clause.
+    // GO_BUILD_TWINS (preferGoBuildTwin), with GO_FILE_HEADERS for the twin's clause.
     test('Go: a twin that joins the package reaches the later embedding', async () => {
       const run = await runMemoCase(buildTwins);
       expectKeyedTargetParity(run);
       expectSecondReaderPostings(run, buildTwins);
     }, 120_000);
 
-    // GO_PACKAGE_CLAUSES (goPackageClause), read by isGoNameVisible for the candidate's file.
+    // GO_FILE_HEADERS (goPackageClause), read by isGoNameVisible for the candidate's file.
     test('Go: a type whose file joins the package reaches the later embedding', async () => {
       const run = await runMemoCase(packageClause);
       expectKeyedTargetParity(run);

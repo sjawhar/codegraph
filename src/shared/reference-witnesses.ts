@@ -465,7 +465,8 @@ export class ReferenceWitnesses {
           // These forward through the current context; the leaf reads are
           // recorded there. Every other unknown capability fails closed.
           if (key === 'rememberNode' || key === 'resolveImport' || key === 'resolveModuleFile' ||
-              key === 'observeDependency' || key === 'captureDependencyMemo' || key === 'replayDependencyMemo') {
+              key === 'observeDependency' || key === 'captureDependencyMemo' || key === 'replayDependencyMemo' ||
+              key === 'narrowSourceRead') {
             return (fn as (...args: never[]) => unknown)(...args);
           }
           if (!Object.hasOwn(CONTEXT_PROBES, key) ||

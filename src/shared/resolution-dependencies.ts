@@ -538,6 +538,32 @@ export class ResolutionDependencyCapture {
     }
   }
 
+  /**
+   * A read whose answer depends on `file`'s text only through the lookups that
+   * `narrow(answer)` names (ResolutionContext.narrowSourceRead): the reads it
+   * posts are kept, less `('source', file)`, and those lookups are posted for
+   * the reader. A read that throws keeps every read it posted.
+   */
+  narrowSourceRead<T>(file: string, read: () => T, narrow: (answer: T) => readonly (readonly [kind: string, key: string])[]): T {
+    const previous = this.active;
+    if (!previous) return read();
+    const current = { ...previous, dependencies: new OccurrenceReads() };
+    this.active = current;
+    let answer: T;
+    let narrowed = false;
+    try {
+      answer = read();
+      narrowed = true;
+    } finally {
+      this.active = previous;
+      for (const dependency of current.dependencies.values()) {
+        if (!narrowed || dependency[0] !== 'source' || dependency[1] !== file) this.read(...dependency);
+      }
+    }
+    for (const [kind, key] of narrow(answer)) this.read(kind, key);
+    return answer;
+  }
+
   replayMemo(memo: object, key: string): void {
     const reads = this.memoReads.get(memo)?.get(key);
     if (!reads) {

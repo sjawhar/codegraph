@@ -54,7 +54,7 @@ const UNMAPPED_WHOLE_SCANS: Readonly<Partial<Record<keyof QueryBuilder, true>>> 
 const OBSERVER_ANSWERED: Readonly<Record<Exclude<keyof ResolutionContext, ObservedContextMethod>, true>> = {
   input: true, observeDependency: true, captureDependencyMemo: true, replayDependencyMemo: true,
   getPythonModuleLayout: true, getDeclarationFiles: true, observePythonLookup: true, isOutOfRepoImport: true,
-  isDeclaredPackage: true,
+  isDeclaredPackage: true, narrowSourceRead: true,
 };
 
 type Phase = 'candidates' | 'evaluate';

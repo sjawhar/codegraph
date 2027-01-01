@@ -57,7 +57,7 @@ type Recorder = (kind: string, key: string, empty?: boolean) => void;
 
 /** Context properties the post-extract view answers itself; every other method goes through `recordRead`. */
 type ViewAnswered = 'input' | 'observeDependency' | 'observePythonLookup' | 'captureDependencyMemo' |
-  'replayDependencyMemo' | 'isOutOfRepoImport';
+  'replayDependencyMemo' | 'isOutOfRepoImport' | 'narrowSourceRead';
 
 /**
  * Every ResolutionContext method a post-extract pass reads through the observed view. `recordRead`
@@ -319,6 +319,10 @@ export function observePostExtract(context: ResolutionContext, recordPartition: 
           answered = observe;
           break;
         }
+        // A post-extract partition records the whole source a header reader reads: the view
+        // answers no narrowing (L9 go-header narrows only the resolver's own capture).
+        case 'narrowSourceRead':
+          return undefined;
         case 'isOutOfRepoImport': {
           if (typeof value !== 'function') return value;
           // Its reads go through the view it is handed.

@@ -113,6 +113,8 @@ export interface SchemaSelectionOptions {
   readInput?: (path: string) => string | null;
   /** As ChangeSet.goModulePath: this sync's resolver's goModulePathAt. */
   goModulePath?: (directory: string) => string | null;
+  /** As ChangeSet.goHeaderKey. */
+  goHeaderKey?: (path: string) => string | undefined;
 }
 
 interface SchemaSelection {
@@ -136,7 +138,7 @@ export function schemaSelectionSource(db: SqliteDatabase, options: SchemaSelecti
 
 function openSchemaSelection(db: SqliteDatabase, {
   hasPrior, paths, bundles, inputPaths = paths, sourceOrderChanged = false, changedInputOperations = [], postExtractIds = [],
-  frameworks, liveBaseFrameworkReference, contentClassesOf, targetPythonRoots, readInput, goModulePath,
+  frameworks, liveBaseFrameworkReference, contentClassesOf, targetPythonRoots, readInput, goModulePath, goHeaderKey,
 }: SchemaSelectionOptions): SchemaSelection {
   if (dependencyReceipt(db, 'base') !== 'sealed') {
     return { source: refusedSelectionSource(new IncompatibleOrDamaged('damaged-dependency-receipt'), paths) };
@@ -294,6 +296,7 @@ function openSchemaSelection(db: SqliteDatabase, {
         targetPythonRoots,
         readInput,
         goModulePath,
+        goHeaderKey,
       },
     },
     detail: { before, after, rows },
@@ -311,7 +314,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   hasPrior: boolean, {
     bundles, inputPaths = paths, sourceOrderChanged = false,
     changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [], frameworks, liveBaseFrameworkReference,
-    contentClassesOf, targetPythonRoots, readInput, goModulePath,
+    contentClassesOf, targetPythonRoots, readInput, goModulePath, goHeaderKey,
   }: {
     bundles: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
@@ -328,10 +331,12 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     readInput?: (path: string) => string | null;
     /** As SchemaSelectionOptions.goModulePath. */
     goModulePath?: (directory: string) => string | null;
+    /** As ChangeSet.goHeaderKey. */
+    goHeaderKey?: (path: string) => string | undefined;
   }): DependencySelection | undefined {
   const { source, detail } = openSchemaSelection(db,
     { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds, frameworks,
-      liveBaseFrameworkReference, contentClassesOf, targetPythonRoots, readInput, goModulePath });
+      liveBaseFrameworkReference, contentClassesOf, targetPythonRoots, readInput, goModulePath, goHeaderKey });
   const result = selectChangedReaders(source.views, source.postings, source.change);
   // A typed refusal (D1) leaves the keyed route as itself: the caller routes damage or an older
   // receipt format to the rebuild from the base, never to a missing selection (an edit shape).
