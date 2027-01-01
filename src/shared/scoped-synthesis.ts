@@ -11,7 +11,8 @@ import {
 import { isManualMockPath } from '../resolution/name-matcher';
 import {
   DOMAIN_PARTITION, readSynthPassReceipt, RECEIPT_PARTITION, SYNTH_PASS_BOUNDARY, SYNTH_PASS_GATE_KIND, synthPassEvaluators,
-  type CapturedView, type SynthesisChange, type SynthesisProposalEmit, type SynthesisSelection, type SynthPassEvaluator,
+  type CapturedView, type SynthesisChange, type SynthesisProposalEmit, type SynthesisSelection, type SynthesisSettlerInput,
+  type SynthPassEvaluator, type SynthPassSettler,
 } from '../resolution/synthesis-pass-evaluators';
 import { captureQueries } from '../resolution/synthesis-queries';
 import { SynthesisReads } from '../resolution/synthesis-reads';
@@ -153,6 +154,8 @@ export interface SynthesisPassActivity {
   readonly unproved: boolean;
   /** The partitions the edit's touched addresses meet, never '' or '#domain'. */
   readonly met: ReadonlySet<string>;
+  /** `met` by the boundary of the met reads (a settler adapter must replace each). */
+  readonly metIn: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 /**
@@ -193,17 +196,19 @@ export function activeSynthesisPasses(
   for (const { pass, version } of evaluators) {
     const receipt = readSynthPassReceipt(prior, pass);
     if (!receipt || receipt.version !== version) {
-      activity.set(pass, { active: true, unproved: true, met: new Set() });
+      activity.set(pass, { active: true, unproved: true, met: new Set(), metIn: new Map() });
       continue;
     }
     let active = false;
     const met = new Set<string>();
+    const metIn = new Map<string, ReadonlySet<string>>();
     for (const boundary of new Set([SYNTH_PASS_BOUNDARY, ...receipt.boundaries])) {
       const found = metSynthesisPartitions(reads, { pass, boundary }, touched, meetsIn(boundary));
       active ||= found.met;
       for (const partition of found.partitions) met.add(partition);
+      if (found.partitions.size) metIn.set(boundary, found.partitions);
     }
-    activity.set(pass, { active, unproved: false, met });
+    activity.set(pass, { active, unproved: false, met, metIn });
   }
   return activity;
 }
@@ -301,6 +306,8 @@ export interface PartitionedSynthesisInput {
   seekProposals(source: string, target: string): readonly SynthesisProposal[] | undefined;
   change: SynthesisChange;
   activity: ReadonlyMap<string, SynthesisPassActivity>;
+  /** The graph's languages before and after the edit (a settler adapter's gate). */
+  languages: SynthesisSettlerInput['languages'];
   onYield: MaybeYield;
 }
 
@@ -312,6 +319,8 @@ export interface PartitionedSynthesis {
   /** The pass's complete proposals at each pair a replaced partition proposed before or proposes now. */
   registryUpdates: { source: string; target: string; pass: string; proposals: SynthesisProposal[] }[];
   work: Record<string, PartitionedPassWork>;
+  /** Settled passes whose settler made a whole-project read (the sync refuses `global-synthesis-reads`). */
+  globalPasses: string[];
 }
 
 /** `SynthesisReads` with capture on, that lists the partitions an evaluation entered. */
@@ -355,9 +364,15 @@ function partitionListingReads(of: SynthesisReadsOf): { reads: SynthesisReads; e
 export async function settleSynthesisPartitioners(
   input: PartitionedSynthesisInput, evaluators: readonly SynthPassEvaluator[] = synthPassEvaluators(),
 ): Promise<PartitionedSynthesis> {
-  const result: PartitionedSynthesis = { settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [], work: {} };
-  for (const { pass, boundary, partitioner } of evaluators) {
+  const result: PartitionedSynthesis = {
+    settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [], work: {}, globalPasses: [],
+  };
+  for (const { pass, boundary, partitioner, settler } of evaluators) {
     const activity = input.activity.get(pass);
+    if (settler && activity && !activity.unproved) {
+      await settleByAdapter(input, pass, settler, activity, result);
+      continue;
+    }
     if (!partitioner || !activity || activity.unproved) continue;
     const of = { pass, boundary };
     const { reads, entered } = partitionListingReads(of);
@@ -422,6 +437,52 @@ export async function settleSynthesisPartitioners(
     }
   }
   return result;
+}
+
+/**
+ * The settler adapter's dispatch (C3Lead4's decision): the settler is called when
+ * a stored read of its pass meets the edit or its `candidates` name something.
+ * It must write a partition update for every met partition (it may grow the
+ * selection, never shrink it), else the sync refuses with the typed reason
+ * `unsettled-synthesis-partition: <pass>`. Counters: selected = the met
+ * partitions plus what it replaced, evaluated = what it replaced.
+ */
+async function settleByAdapter(
+  input: PartitionedSynthesisInput, pass: string, settler: SynthPassSettler, activity: SynthesisPassActivity, result: PartitionedSynthesis,
+): Promise<void> {
+  const candidates = new Set(settler.candidates(input.change, input.queries, input.context));
+  if (!activity.active && !candidates.size) return;
+  const settlement = await settler.settle({
+    queries: input.queries, context: input.context, prior: input.prior, seekProposals: input.seekProposals, change: input.change,
+    languages: input.languages, met: activity.metIn, candidates, onYield: input.onYield,
+  });
+  const replaced = new Set<string>();
+  const evaluated = new Set<string>();
+  for (const update of settlement.derivedPartitions) {
+    if (update.pass !== pass) throw new Error(`Synthesis settler ${pass} wrote a partition of ${update.pass}`);
+    replaced.add(JSON.stringify([update.boundary, update.partition]));
+    if (update.partition !== RECEIPT_PARTITION && update.partition !== DOMAIN_PARTITION) evaluated.add(update.partition);
+  }
+  for (const [boundary, partitions] of activity.metIn) {
+    for (const partition of partitions) {
+      requirePatch(replaced.has(JSON.stringify([boundary, partition])), `unsettled-synthesis-partition: ${pass}`);
+    }
+  }
+  if (settlement.proposalReplacements.some(replacement => replacement.pass !== pass) ||
+      settlement.registryUpdates.some(update => update.pass !== pass || update.proposals.some(proposal => proposal.pass !== pass))) {
+    throw new Error(`Synthesis settler ${pass} replaced another pass's proposals`);
+  }
+  const order = [...evaluated].sort();
+  result.work[pass] = {
+    partitionsSelected: [...new Set([...activity.met, ...order])].sort(), partitionsEvaluated: order, evaluatorCalls: Number(order.length > 0),
+  };
+  result.settledPasses.push(pass);
+  for (const update of settlement.derivedPartitions) result.derivedPartitions.push(update);
+  for (const replacement of settlement.proposalReplacements) result.proposalReplacements.push(replacement);
+  for (const { source, target, proposals } of settlement.registryUpdates) {
+    result.registryUpdates.push({ source, target, pass, proposals: [...proposals] });
+  }
+  if (settlement.globalRead) result.globalPasses.push(pass);
 }
 
 /** A pass gated out in both views has no proposals to carry or produce. */

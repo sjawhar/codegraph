@@ -222,11 +222,14 @@ export async function settleBundleSynthesis(
   // registry passes must settle; a pass no stored read of which meets the edit
   // keeps its prior proposals and reads.
   const change = { changedFiles, changedNodes, touched: changedLookups };
-  const activity = activeSynthesisPasses(activityReads, priorReads, change, { previous: input.previousLanguages, next: input.nextLanguages });
-  // D6 step 3: an active pass with a partitioner re-runs only its selected partitions.
+  const languages = { previous: input.previousLanguages, next: input.nextLanguages };
+  const activity = activeSynthesisPasses(activityReads, priorReads, change, languages);
+  // D6 step 3: an active pass with a partitioner re-runs only its selected partitions;
+  // a settler adapter replaces at least its met partitions.
   const partitioned = await settleSynthesisPartitioners({
-    queries, context, prior: priorReads, seekProposals: prior.seek, change, activity, onYield: input.onYield,
+    queries, context, prior: priorReads, seekProposals: prior.seek, change, activity, languages, onYield: input.onYield,
   });
+  for (const pass of partitioned.globalPasses) globalPasses.add(pass);
   for (const update of partitioned.derivedPartitions) derivedPartitions.push(update);
   for (const replacement of partitioned.proposalReplacements) proposalReplacements.push(replacement);
   for (const pass of partitioned.settledPasses) {
