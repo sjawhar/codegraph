@@ -238,6 +238,37 @@ Use `--sealed-release-sha` with the SHA-256 of the Linux archive that built both
 generations. The harness publishes the newer generation in the private old
 store after the trial overlay has opened on the old generation.
 
+### Shared sync memory: `sync-memory.mjs`
+
+Each shared `sync` and `init` must finish at Node's default heap: the release
+launcher sets no `--max-old-space-size`. `sync-memory.mjs` runs every candidate
+and stock `sync` and `init` of the acceptance parts under `peak-rss.py`, also
+when a shell runs the CLI (the delay control and the measure-first I/O reader).
+The wrapper waits for the command with `wait4` and writes its exit status or
+signal, its spawn-to-reap seconds and `ru_maxrss` (the peak RSS of the command
+and every descendant it waited for). Both arms of a timed pair run under the
+wrapper, and the timed seconds are the wrapper's spawn-to-reap seconds, so
+Python's own start and exit are not in them. A no-op reads about 10 MB of peak
+RSS: the forked wrapper before `exec`. For each candidate CLI, one `--version`
+run with the `heap-limit-probe.cjs` preload reads the heap limit that V8 gives
+the launcher's Node process.
+
+The log has a `heap-limit {...}` line for each candidate CLI and a
+`peak-rss {...}` line for each run. An entry has `command`, `arm`, `shared`,
+`at` (the stage, the edit and trial, or the profile label), `exit`, `signal`,
+`seconds`, `maxRssBytes` and `heapLimitBytes` (shared candidate runs only). Each
+stage record in `PART-stages.json` keeps its runs in `peakRss`. Each c-r9 and
+measure-first `performance decision` line keeps the runs since the last decision
+in `peakRss`: five timed syncs of each arm for each edit, and the profiled syncs.
+
+A shared run that ends by a signal, or whose stderr holds V8's heap-exhaustion
+text, is `FAIL SYNC_ABORTED` (`acceptance.shared-sync-finish`). The subject
+names the command, the arm and where it ran, for example `sync in arm shared at
+stage overlay`. A run with no wrapper record or a zero peak RSS is `UNKNOWN`, as
+is a command that cannot start. A stock or standalone run that ends by a signal
+stays a harness error. The c-r3 meter classifies a traced shared `init` from the
+wait status in its receipt, but records no peak RSS for it.
+
 ## Build-cluster recipe
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
@@ -331,7 +362,9 @@ it is `UNKNOWN (not run: STAGE did not pass)`. If the part returns with a
 declared stage unrun, it fails with `UNKNOWN: PART stages did not run`.
 `UNKNOWN` never means pass. It means that the harness could not measure the
 check, for example a missing seal record or a sample with no changed-file edge.
-Exit 1 is a check failure; exit 2 is `UNKNOWN` or a harness error.
+Exit 1 is a check failure; exit 2 is `UNKNOWN` or a harness error. A stage
+record keeps the peak RSS of its `sync` and `init` runs in `peakRss` (see
+"Shared sync memory").
 
 ### Per-check Jobs
 
@@ -420,7 +453,9 @@ one of `CHECK_CODES`. `detail` takes only the string keys `subject`, `table`
 and `path`. `defineCheck('<area>.<check>', code)` names one check and binds it
 to one code. Self-controls use `expectCheckFailure(fn, code, {check})` or
 `expectCheckFailureAsync`. These match the code and the check name, and never
-the message.
+the message. `SYNC_ABORTED` (`acceptance.shared-sync-finish`) is a shared
+`sync` or `init` that ended by a signal or printed V8's heap-exhaustion text
+(see "Shared sync memory").
 
 ### Message scrambler: `scramble-check-message.cjs`
 

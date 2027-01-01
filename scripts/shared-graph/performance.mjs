@@ -10,6 +10,7 @@ import { applyEdits, editableFiles, fileDifferences, freshFileDifferenceCensus }
 import { compareRows } from './rows.mjs';
 import { createRequire } from 'node:module';
 import { assertEffectiveStatusDifferences } from './status.mjs';
+import { withSyncMemory } from './sync-memory.mjs';
 import { runWithDelay } from './timed-control.mjs';
 
 const init = ['init', '--yes', '--local-only'];
@@ -79,7 +80,7 @@ function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = 
   // Linux folds waited children's I/O into the shell's counters. Read after the
   // wait, while the PID still exists; nothing else in this shell writes files.
   const result = run('sh', ['-c', 'output=$1; shift; "$@"; rc=$?; cat /proc/$$/io > "$output"; exit "$rc"',
-    'measure-codegraph', io, cli, 'sync'], { ...arm, env });
+    'measure-codegraph', io, cli, 'sync'], { ...arm, env }, { where: label });
   if (traceWitnesses) {
     for (const line of result.stderr.toString().split('\n')) {
       if (line.startsWith('[reference-witness] ')) console.log(`${label} ${line}`);
@@ -191,6 +192,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
           reset();
           assert.deepEqual(applyMergeEdit(ctx, edit, start), paths);
           const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
+          ctx.syncMemory.mark(`${label} trial ${trial + 1}${delaySeconds === undefined ? '' : ' delay control'}`);
           for (const name of (index * trialsPerEdit + trial) % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
             const program = name === 'shared' ? cli : stockCli;
             const result = name === 'shared' && delaySeconds !== undefined
@@ -286,6 +288,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
 }
 
 export function runPerformance(ctx) {
+  ctx = withSyncMemory(ctx);
   const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared,
     measureFirst, requireReuse, selectedEdits: editsByGeneration, syncGeneration } = ctx;
   const stockVersion = run(stockCli, ['--version'], arm('stock-version')).stdout.toString().trim();
@@ -303,7 +306,8 @@ export function runPerformance(ctx) {
     const start = base.manifest.commit;
     const selectedEdits = editsByGeneration?.[kind];
     const record = summary => {
-      const result = { repo: ctx.repo, base: start, ...summary };
+      const peakRss = ctx.syncMemory.drain();
+      const result = { repo: ctx.repo, base: start, ...summary, ...(peakRss.length ? { peakRss } : {}) };
       summaries.push(result);
       console.log(`performance decision ${JSON.stringify(result)}`);
       if (measureFirst) writeFileSync(join(scratch, 'measure-first-summary.json'), JSON.stringify(summaries));
@@ -481,6 +485,7 @@ export function runPerformance(ctx) {
           ? () => run(cli, ['sync'], shared)
           : () => runWithDelay(run, cli, ['sync'], shared, delaySeconds);
         for (let trial = 0; trial < 5; trial++) {
+          ctx.syncMemory.mark(`${label} trial ${trial + 1}${delaySeconds === undefined ? '' : ' delay control'}`);
           if (restoreEstablished) {
             writeFileSync(trialFile, originalBytes);
             restoreEstablished();
@@ -518,6 +523,7 @@ export function runPerformance(ctx) {
           if (!compared) checkIndexedEdits(timed, sourceHashes, trialCensuses.get(censusKey), establishedOracle);
           if (!priorCount) reset();
         }
+        ctx.syncMemory.mark(null);
         return samples;
       };
       try {

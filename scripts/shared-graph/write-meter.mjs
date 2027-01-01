@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertSharedRunFinished, signalName } from './sync-memory.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const helper = join(here, 'process-io.py');
@@ -20,6 +21,21 @@ const lastUnknown = stderr => {
   const lines = text(stderr).split('\n').filter(Boolean);
   return lines.filter(line => line.startsWith('UNKNOWN: ')).at(-1) ?? lines.at(-1) ?? '(no diagnostic)';
 };
+
+// A shared init that did not finish is FAIL SYNC_ABORTED (C26), even where the
+// trace check can only give UNKNOWN: the meter's receipt holds the wait status,
+// negative for a signal, and the CLI's stderr follows the meter's own.
+function checkFinished(label, args, target, receipt, stderr) {
+  let status;
+  try {
+    ({ status } = JSON.parse(readFileSync(receipt, 'utf8')));
+  } catch {
+    return;
+  }
+  if (!Number.isInteger(status) || status === 0) return;
+  assertSharedRunFinished({ command: args[0], target, at: `c-r3 ${label}`, exit: status < 0 ? null : status,
+    signal: status < 0 ? signalName(-status) : null, stderr });
+}
 
 export function processIoMeter({ strace, scratch, run, env, python = 'python3', log = console.log }) {
   const evidence = join(scratch, 'c-r3-meter');
@@ -57,6 +73,7 @@ export function processIoMeter({ strace, scratch, run, env, python = 'python3', 
     const receipt = join(evidence, `${label}.process-io.json`);
     const syscalls = join(evidence, `${label}.strace`);
     const result = invoke(['trace', strace, receipt, syscalls, String(deadline), cli, ...args], target);
+    checkFinished(label, args, target, receipt, result.stderr);
     if (result.status !== 0) throw new Error(`UNKNOWN: c-r3 ${label} measurement did not finish: ${lastUnknown(result.stderr)}`);
     const data = JSON.parse(readFileSync(receipt, 'utf8'));
     if (data.status !== 0) throw new Error(`${label} init exited ${data.status}: ${text(result.stderr)}`);

@@ -15,6 +15,7 @@ import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs'
 import { checkCliControls, checkSampleRoles, runPublicControls } from './controls.mjs';
 import { checkSealStage } from './seal.mjs';
 import { declaredStages, stageLedger } from './stages.mjs';
+import { syncMemory } from './sync-memory.mjs';
 import { processIoMeter } from './write-meter.mjs';
 import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
 
@@ -208,10 +209,16 @@ async function runPart(deps, ledger) {
   if (historical) assert(options['legacy-cli'], 'UNKNOWN: c-r2 requires --legacy-cli for the historical Agent Infrastructure control');
   const declared = declaredStages(part, { full, historical, pullRequests: scenario?.pullRequests });
   if (declared) ledger.current = stageLedger(part, declared, { file: join(scratch, `${part}-stages.json`) });
-  const stage = name => ledger.current?.enter(name);
+  let currentStage = null;
+  const stage = name => {
+    ledger.current?.enter(name);
+    currentStage = name;
+  };
   const legacyCli = options['legacy-cli'] && executable(options['legacy-cli']);
   const stockCli = options['stock-cli'] && executable(options['stock-cli']);
   if (stockCli) assert(stockCli !== cli, 'stock and candidate CLI must be distinct');
+  // Each candidate and stock sync and init runs under the peak RSS wrapper (C26).
+  const memory = syncMemory({ run, cli, stockCli, stage: () => currentStage, note: entry => ledger.current?.note(entry) });
   console.log(`Fixture: ${options.fixture}; repo=${repo}; from=${from}; to=${to}; checkout=${checkout}`);
   const arm = (label, store) => {
     const environment = isolatedEnv(scratch, label);
@@ -311,7 +318,7 @@ async function runPart(deps, ledger) {
       mkdirSync(snapshotDir);
       opts.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS = snapshotDir;
     }
-    const result = io ? meter.measure(label, cli, args, opts, { deadline: io }) : run(cli, args, opts);
+    const result = io ? meter.measure(label, cli, args, opts, { deadline: io }) : memory.run(cli, args, opts);
     assert(!result.stderr.includes('CODEGRAPH_TRACE_PARSE is incomplete'), `UNKNOWN: ${label} parser trace is incomplete`);
     const paths = parsePaths(trace, target.cwd);
     console.log(`${label} ${args[0]}: ${result.seconds.toFixed(3)} s; ${paths.length} parses`
@@ -335,8 +342,8 @@ async function runPart(deps, ledger) {
   };
   const ctx = {
     arm, checkout, scratch, source, from, to, repo, git, blob, env, scenario, init, allocated, meter, setRevision,
-    buildBase, readShared, publishNewest, run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
-    stage,
+    buildBase, readShared, publishNewest, run: memory.run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
+    stage, syncMemory: memory,
     changedInitDeadline() {
       const left = Math.floor(initDeadlineEnd - Date.now() / 1000);
       assert(left > 0, 'UNKNOWN: c-r3 --init-deadline passed before a changed init started');
