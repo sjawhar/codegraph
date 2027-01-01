@@ -1850,24 +1850,29 @@ test.runIf(process.platform === 'linux')('detinput: a resolver-only framework th
   try { await detBridgeEnters(); } finally { restore(); }
 }, 60_000);
 
-// A resolver-only framework enters and then leaves the set while the reader and its target never
-// change. The second sync's set equals the base's, so only the selection's ('framework-set',
-// language) key computed against the prior overlay's recorded set (replay-dependency-selection.ts,
-// `recordedResolverFrameworks`) re-resolves the reader; against the base's set it would keep the
-// first sync's answer.
-async function detResolverOnlyEntersLeaves(label: string, options: {
+// A resolver-only framework enters or leaves the set and then reverses, while the reader and its
+// target never change. While Vue is in a sync's set, its claim check reads ('scope', 'project') for
+// every reference (ReferenceResolver frameworkClaimsReference, measured by B3FwSeal2), so any later
+// edit re-resolves the reader through that posting: the row where Vue enters and then leaves cannot
+// tell which framework set the selection compares. The row where Vue is in the base's set, leaves,
+// and comes back can: the first sync resolves comp.ts without Vue, so in the second sync only the
+// selection's ('framework-set', language) key computed against the prior overlay's recorded set
+// (replay-dependency-selection.ts, `recordedResolverFrameworks`) re-resolves it; against the base's
+// set, which equals the second sync's, it would keep the first sync's answer.
+async function detResolverOnlyToggles(label: string, options: {
   files: Record<string, string>; toggle: string; toggleSource: string; reader: string; target: { path: string; name: string };
-  targetWith: boolean; passesOff: readonly string[];
+  targetWith: boolean; passesOff: readonly string[]; inBase?: boolean;
 }): Promise<void> {
   const restore = detPassesOff(options.passesOff);
   try {
-    const { checkout, generation, directory } = await fixture(0, false, options.files, 'clean');
+    const files = options.inBase ? { ...options.files, [options.toggle]: options.toggleSource } : options.files;
+    const { checkout, generation, directory } = await fixture(0, false, files, 'clean');
     const answer = () => {
       const latest = openPublished(checkout, generation);
       try { return detCallTargets(latest.getDb(), options.reader).some(({ path, name }) => path === options.target.path && name === options.target.name); }
       finally { latest.close(); }
     };
-    expect(answer(), `${label}: the base's answer, without the framework`).toBe(!options.targetWith);
+    expect(answer(), `${label}: the base's answer`).toBe(!!options.inBase === options.targetWith);
     const step = async (name: string, expectWith: boolean) => {
       const { measured, summary, error } = await rev2Sync(`${label}-${name}`, checkout, generation);
       if (error) throw new Error(`the ${name} sync refused: ${summary}`);
@@ -1877,28 +1882,32 @@ async function detResolverOnlyEntersLeaves(label: string, options: {
       try { await detExpectFresh(`${label}-${name}`, checkout, directory, latest.getDb()); } finally { latest.close(); }
       expect(answer(), `${label}: the ${name} sync's answer`).toBe(expectWith === options.targetWith);
     };
+    const enters = async () => { write(checkout.root, options.toggle, options.toggleSource); await step('enters', true); };
+    const leaves = async () => { fs.unlinkSync(path.join(checkout.root, options.toggle)); await step('leaves', false); };
     // kept.py stays changed in both syncs, so the second one does not return the checkout to the base.
     write(checkout.root, 'kept.py', 'def kept():\n    return 1\n');
-    write(checkout.root, options.toggle, options.toggleSource);
-    await step('enters', true);
-    fs.unlinkSync(path.join(checkout.root, options.toggle));
-    await step('leaves', false);
+    if (options.inBase) { await leaves(); await enters(); } else { await enters(); await leaves(); }
   } finally { restore(); }
 }
 
 // Vue is detected from a .vue file in the file list and has no `extract` for TypeScript. With it,
 // `defineProps()` in the unchanged comp.ts is a compiler macro; without it the call resolves by name to
 // the decoy in lib/macros.ts.
+const detVueMacro = {
+  files: {
+    'src/comp.ts': 'export function setup() {\n  return defineProps();\n}\n',
+    'src/lib/macros.ts': 'export function defineProps(): number { return 1; }\n',
+  },
+  toggle: 'src/App.vue', toggleSource: '<template>\n  <div></div>\n</template>\n',
+  reader: 'src/comp.ts', target: { path: 'src/lib/macros.ts', name: 'defineProps' }, targetWith: false,
+  passesOff: ['vueEdges'],
+};
 test.runIf(process.platform === 'linux')('detinput: a resolver-only framework enters and leaves the set, its reader follows (Vue macro)', async () => {
-  await detResolverOnlyEntersLeaves('vue', {
-    files: {
-      'src/comp.ts': 'export function setup() {\n  return defineProps();\n}\n',
-      'src/lib/macros.ts': 'export function defineProps(): number { return 1; }\n',
-    },
-    toggle: 'src/App.vue', toggleSource: '<template>\n  <div></div>\n</template>\n',
-    reader: 'src/comp.ts', target: { path: 'src/lib/macros.ts', name: 'defineProps' }, targetWith: false,
-    passesOff: ['vueEdges'],
-  });
+  await detResolverOnlyToggles('vue', detVueMacro);
+}, 120_000);
+
+test.runIf(process.platform === 'linux')('detinput: a resolver-only framework of the base leaves and comes back, its reader follows (Vue macro)', async () => {
+  await detResolverOnlyToggles('vue-base', { ...detVueMacro, inBase: true });
 }, 120_000);
 
 // Next.js app gating per directory, with c3's Next synthesis passes off (they leave the keyed route
