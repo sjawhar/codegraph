@@ -8,6 +8,8 @@
  */
 import type { Node } from '../../types';
 import {
+  arkuiStateBuildDomain,
+  arkuiStateBuildStructEdges,
   flutterBuildClassEdges,
   flutterBuildDomain,
 } from '../callback-synthesizer';
@@ -49,5 +51,14 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
     candidates: (change, view) => changedOwners(change, view,
       (node) => node.kind === 'class' && node.language === 'dart',
       (node) => node.kind === 'method' && node.language === 'dart'),
+  }),
+  /** One partition per ArkTS struct, by id. */
+  arkuiStateEdges: partitionedEvaluator({
+    pass: 'arkuiStateEdges',
+    domain: (view) => arkuiStateBuildDomain(view.queries),
+    item: (key, view) => arkuiStateBuildStructEdges(key, view.queries, view.ctx),
+    candidates: (change, view) => changedOwners(change, view,
+      (node) => node.kind === 'struct' && node.language === 'arkts',
+      (node) => (node.kind === 'method' || node.kind === 'property') && node.language === 'arkts'),
   }),
 };
