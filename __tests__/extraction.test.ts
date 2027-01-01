@@ -281,6 +281,47 @@ class ENGINE_API UNetConnectionRepControl : public UObject
     expect(detectLanguage('stdio.h', '#ifndef STDIO_H\nvoid printf();\n#endif\n')).toBe('c');
   });
 
+  it('should detect a .h whose only C++ signal is a function defined in a struct body as cpp', () => {
+    // Plain structs with inline member functions: no class, namespace,
+    // template, access section, base clause or `using`. The C grammar has no
+    // member functions, so read as C the header lost every method.
+    expect(detectLanguage('shards.h', 'struct FastShard { void Clear() {} };\n')).toBe('cpp');
+    expect(detectLanguage('lone.h', 'struct Lone {\n  static void Make() {}\n};\n')).toBe('cpp');
+    expect(detectLanguage('point.h', 'struct Point { int x; int get() const { return x; } };\n')).toBe('cpp');
+    expect(detectLanguage('counter.h', 'struct Counter { int n; Counter() : n(0) {} };\n')).toBe('cpp');
+    expect(detectLanguage('guard.h', 'struct Guard { ~Guard() {} };\n')).toBe('cpp');
+    expect(detectLanguage('value.h', 'union Value { int i; float f; int asInt() const { return i; } };\n')).toBe('cpp');
+    expect(detectLanguage('packet.h', 'struct __attribute__((packed)) Packet { unsigned short size() const { return 0; } };\n')).toBe('cpp');
+    // Past the 8 KB sample, behind a long C-compatible preamble.
+    const preamble = '#ifndef BIG_H\n#define BIG_H\n' + 'int value_0(int x);\n'.repeat(500);
+    expect(preamble.length).toBeGreaterThan(8192);
+    expect(detectLanguage('big.h', `${preamble}struct FastShard { void Clear() {} };\n#endif\n`)).toBe('cpp');
+  });
+
+  it('should keep a C .h of structs C next to the struct-body member-function check', () => {
+    const controls: Record<string, string> = {
+      // function-pointer members,
+      'ops.h': 'struct ops { void (*open)(int fd); int (*close)(int fd, void *ctx); };\n',
+      // array bounds that call a macro,
+      'buf.h': 'struct buf { char data[ALIGN_UP(64, 8)]; unsigned long bits[BITS_TO_LONGS(128)]; };\n',
+      // a struct followed by a function defined outside it,
+      'norm.h': 'struct point { int x; int y; };\nstatic inline int norm(struct point p) { return p.x + p.y; }\n',
+      // nested struct and union bodies, first among them one whose attribute
+      // ends in `)` just before its `{`,
+      'outer.h': 'struct outer {\n  int a;\n  union __attribute__((aligned(8))) { int b; long c; } u;\n  struct { int d; } in;\n  int (*cb)(void);\n};\nstruct wrap { int a; struct __declspec(align(16)) { char d; } p; };\nstatic inline void touch(struct outer *o) { if (o) { o->cb(); } }\n',
+      // and the shape in a comment, a string and a macro body.
+      'text.h': '/* struct S { void f() {} }; */\n#define DECL struct S { void f() {} }\nstatic const char *doc = "struct S { void f() {} };";\nstruct S { int a; };\n',
+    };
+    for (const [name, source] of Object.entries(controls)) {
+      expect(detectLanguage(name, source), name).toBe('c');
+    }
+  });
+
+  it('should detect a .h whose only C++ signal is a `using X =` alias as cpp', () => {
+    expect(detectLanguage('alias.h', 'struct Inner {};\nstruct Outer { using Part = Inner; };\n')).toBe('cpp');
+    expect(detectLanguage('file-alias.h', 'struct Inner {};\nusing Part = Inner;\n')).toBe('cpp');
+  });
+
   it('should extract a derived struct from a plain base-clause .h, with no phantom function (#1592)', () => {
     const result = extractFromSource('src/min.h', 'struct Base {};\nstruct Derived : Base {};\n');
     const derived = result.nodes.find((n) => n.name === 'Derived');
