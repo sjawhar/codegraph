@@ -12,6 +12,8 @@ import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { InitialSynthesisSeed } from './replay-initial-synthesis';
+import { initializeReplayEdgeOrder, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS,
+  sealReplayEdgeOrder } from './replay-logical-order';
 import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND } from './resolution-dependencies';
@@ -67,6 +69,55 @@ export function hasRubyFile(db: SqliteDatabase): boolean {
  * The caller records it on the overlay, and the next edit names it as an edit-shape exit.
  */
 export interface UnsealedInitialOrder { unsealed: string }
+
+/** The phases a reference edge's winner may name (the winners table's check). */
+const REFERENCE_EDGE_PHASES = new Set(['prerequisite', 'dependent', 'conformance', 'this-member']);
+
+/**
+ * Record a winner for each overlay edge that the synthesis seed did not, as a keyed publication does, and seal
+ * the edge order receipt. Without the receipt a keyed successor publishes in physical edge order, so an edge it
+ * replaces comes last (ordered parity with a fresh index). A raw edge is owned by its extracted row and a
+ * reference edge by its first attempt in phase, batch and attempt order, as keyed arbitration owns them. With the
+ * receipt, readers place a base edge from the base's own admission, raw and synthesis-span rows, not from its
+ * storage ID, so a shifted base edge order (overlay_base_edge_order) seals too. An edge with no such owner
+ * leaves the receipt unsealed, and the successor keeps its physical edge order.
+ */
+function sealInitialEdgeOrder(db: SqliteDatabase): readonly string[] {
+  const seeded = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(REPLAY_EDGE_ORDER_WINNERS);
+  const identity = (alias: string) => `${alias}.source = e.source AND ${alias}.target = e.target AND ${alias}.kind = e.kind
+    AND ifnull(${alias}.line, -1) = ifnull(e.line, -1) AND ifnull(${alias}.col, -1) = ifnull(e.col, -1)`;
+  const payload = (alias: string) => `${alias}.metadata IS e.metadata AND ${alias}.provenance IS e.provenance`;
+  const rows = db.prepare(`SELECT e.id AS edge_id,
+      (SELECT json_array(r.id, coalesce(n.file_path, b.file_path), ${payload('r')}) FROM main.raw_edges r
+        LEFT JOIN main.nodes n ON n.id = r.source LEFT JOIN base.nodes b ON b.id = r.source
+        WHERE ${identity('r')} ORDER BY r.id LIMIT 1) AS raw,
+      (SELECT json_array(a.phase, a.raw_id, (SELECT count(*) FROM main.${ATTEMPTS} p
+          WHERE p.raw_id = a.raw_id AND p.phase = a.phase AND p.batch = a.batch AND p.attempt < a.attempt), ${payload('a')})
+        FROM main.${ATTEMPTS} a INDEXED BY resolution_attempts_identity WHERE ${identity('a')}
+        ORDER BY CASE a.phase WHEN 'prerequisite' THEN 0 WHEN 'dependent' THEN 1 WHEN 'conformance' THEN 2 ELSE 3 END,
+          a.batch, a.attempt LIMIT 1) AS reference
+    FROM main.edges e WHERE e.id > 0${seeded ? ` AND NOT EXISTS (SELECT 1 FROM main.${REPLAY_EDGE_ORDER_WINNERS} w
+      WHERE w.edge_id = e.id)` : ''} ORDER BY e.id`).all() as Array<{ edge_id: number; raw: string | null; reference: string | null }>;
+  const winners: Array<readonly [edge: number, phase: string, rawId: number | null, owner: string | null, attempt: number]> = [];
+  for (const row of rows) {
+    if (row.raw !== null) {
+      const [id, file, same] = JSON.parse(row.raw) as [number, string | null, number];
+      if (!same || typeof file !== 'string' || !Number.isSafeInteger(id)) return [];
+      winners.push([row.edge_id, 'raw', null, file, Math.abs(id)]);
+    } else if (row.reference !== null) {
+      const [phase, rawId, attempt, same] = JSON.parse(row.reference) as [string, number, number, number];
+      if (!same || !REFERENCE_EDGE_PHASES.has(phase) || !Number.isSafeInteger(rawId) || rawId <= 0) return [];
+      winners.push([row.edge_id, phase, rawId, null, attempt]);
+    } else {
+      return [];
+    }
+  }
+  initializeReplayEdgeOrder(db);
+  const put = db.prepare(`INSERT INTO main.${REPLAY_EDGE_ORDER_WINNERS} (edge_id, phase, raw_id, owner, attempt) VALUES (?, ?, ?, ?, ?)`);
+  for (const winner of winners) put.run(...winner);
+  sealReplayEdgeOrder(db);
+  return [REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT];
+}
 
 /**
  * Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage.
@@ -216,7 +267,8 @@ export function prepareInitialReferenceOrder(
           }
           writeReferenceHighWaterMark(db, highWaterMark);
           publishBundleOrder(db, order);
-          return [...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? []];
+          // After the bundle order: the edge order receipt needs the reference order receipt.
+          return [...new Set([...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? [], ...sealInitialEdgeOrder(db)])];
         })();
       } catch (error) {
         if (error instanceof UnclosedDerivedEdges) return undefined;
