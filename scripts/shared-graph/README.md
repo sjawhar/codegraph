@@ -50,10 +50,15 @@ record for each chosen merge. The `pulls.json` input is an array of objects with
 `number`, `mergedAt` and `mergeCommit.oid` from `gh pr view --json
 number,mergedAt,mergeCommit`. Prepare the samples independently; do not place
 these indexes in the fixture checkout or give the candidate their state paths.
+`$a_db` is the `codegraph.db` of a base built at A, beside its `manifest.json`;
+`$fresh_b_db` is a fresh index of a clean B checkout. The script refuses
+(`UNKNOWN`) a base whose manifest names another commit or other files, and a B
+index that holds a file B does not hold, or that disagrees with the base on a
+file that A and B hold as the same or as different blobs.
 
 ```sh
 "$bundle/node" scripts/shared-graph/prepare-scenario.mjs \
-  "$local_clone" "$a" "$a_db" "$fresh_b_db" "$pulls_json" "$scenario"
+  "$local_clone" "$a" "$a_db" "$fresh_b_db" "$pulls_json" "$scenario" "$b"
 ```
 
 ## Allocation, parity, startup and read latency

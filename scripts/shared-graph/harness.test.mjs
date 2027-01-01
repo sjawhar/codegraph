@@ -780,3 +780,112 @@ test('the decision 65 order driver gets a temporary directory of its own in the 
     assert(tmp.startsWith(`${cell}/`) && existsSync(tmp), `${name}: ${tmp} is not a directory in the cell`);
   }
 });
+
+// prepare-scenario.mjs chooses the c-r1 and c-r2 samples from the A base and a fresh index of B.
+
+const prepareScenario = fileURLToPath(new URL('./prepare-scenario.mjs', import.meta.url));
+
+function scenarioInputs(t) {
+  const dir = scratchDir(t, 'prepare-scenario-');
+  const clone = join(dir, 'clone');
+  mkdirSync(clone);
+  const git = (...args) => execFileSync('git', ['-C', clone, '-c', 'core.hooksPath=/dev/null', ...args]).toString().replace(/\n$/, '');
+  const commit = label => {
+    git('add', '-A');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', label);
+    return git('rev-parse', 'HEAD');
+  };
+  const put = (path, text) => writeFileSync(join(clone, path), text);
+  git('init', '-q', '--initial-branch=main');
+  put('hub.ts', 'export function unchangedFunction() { return 0; }\n');
+  put('caller.ts', 'export function callerFunction() { return 0; }\n');
+  for (let i = 0; i < 10; i++) put(`imp${i}.ts`, `import { unchangedFunction } from './hub';\nexport const v${i} = unchangedFunction();\n`);
+  const from = commit('A');
+  const pullRequests = [];
+  for (let number = 1; number <= 5; number++) {
+    put(`pr${number}.ts`, number === 1 ? 'export function changedFunction() { return 1; }\n' : `export const pr${number} = 1;\n`);
+    if (number === 5) put('caller.ts', 'import { changedFunction } from "./pr1";\nexport function callerFunction() { return changedFunction(); }\n');
+    pullRequests.push({ number, mergedAt: `2026-01-0${number}T00:00:00Z`, mergeCommit: { oid: commit(`pull request ${number}`) } });
+  }
+  const to = git('rev-parse', 'HEAD');
+  const blobs = revision => new Map(git('ls-tree', '-r', '-z', '--full-tree', revision).split('\0').filter(Boolean)
+    .map(entry => [entry.slice(entry.indexOf('\t') + 1), entry.split(' ')[2].split('\t')[0]]));
+  // Stand-ins for the index's content hashes: one value per file content.
+  const contentHash = oid => `content-${oid}`;
+  const atFrom = blobs(from);
+  const atTo = blobs(to);
+  const manifestFiles = [...atFrom].map(([path, blob]) => ({ path, size: 1, contentHash: contentHash(blob), blob, language: 'typescript' }));
+  const prs = join(dir, 'pulls.json');
+  writeFileSync(prs, JSON.stringify(pullRequests));
+
+  const database = (path, files, nodes, edges, generated) => {
+    mkdirSync(join(path, '..'), { recursive: true });
+    const db = new DatabaseSync(path);
+    db.exec(`CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT${generated ? ', generated INTEGER' : ''});
+      CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT, kind TEXT, file_path TEXT, start_line INTEGER);
+      CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, provenance TEXT, metadata TEXT);`);
+    for (const [file, hash] of files) db.prepare(`INSERT INTO files VALUES (?, ?${generated ? ', 0' : ''})`).run(file, hash);
+    for (const [id, name, file] of nodes) db.prepare("INSERT INTO nodes VALUES (?, ?, 'function', ?, 1)").run(id, name, file);
+    for (const edge of edges) db.prepare('INSERT INTO edges VALUES (?, ?, ?, ?, ?)').run(...edge);
+    db.close();
+    return path;
+  };
+  const importers = Array.from({ length: 10 }, (_, i) => [`imp${i}`, `importer${i}`, `imp${i}.ts`]);
+  const baseNodes = [['u1', 'unchangedFunction', 'hub.ts'], ['k1', 'callerFunction', 'caller.ts'], ...importers];
+  const baseEdges = importers.map(([id]) => [id, 'u1', 'imports', 'static', null]);
+  const freshNodes = [['u1', 'unchangedFunction', 'hub.ts'], ['k1', 'callerFunction', 'caller.ts'], ['c1', 'changedFunction', 'pr1.ts']];
+  const freshEdges = [['k1', 'c1', 'calls', 'static', null], ['k1', 'c1', 'calls', 'heuristic', '{"registeredAt":"hub.ts:1"}']];
+  const base = (name, { commit = from, files = manifestFiles, rows = manifestFiles } = {}) => {
+    const path = database(join(dir, name, 'codegraph.db'), rows.map(file => [file.path, file.contentHash]), baseNodes, baseEdges, false);
+    writeFileSync(join(dir, name, 'manifest.json'), JSON.stringify({ commit, files }));
+    return path;
+  };
+  const fresh = (name, hashes = atTo) => database(join(dir, name, 'codegraph.db'),
+    [...hashes].map(([path, blob]) => [path, contentHash(blob)]), freshNodes, freshEdges, true);
+  let outputs = 0;
+  const prepare = (baseDb, freshDb) => {
+    const output = join(dir, `scenario-${++outputs}.json`);
+    const run = spawnSync(process.execPath, [prepareScenario, clone, from, baseDb, freshDb, prs, output, to], { encoding: 'utf8' });
+    assert.ifError(run.error);
+    return { ...run, output, scenario: existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : null };
+  };
+  return { from, to, atFrom, atTo, manifestFiles, base, fresh, prepare };
+}
+
+test('scenario preparation selects the samples from a base built at FROM and a fresh index of B', t => {
+  const { base, fresh, prepare } = scenarioInputs(t);
+  const { status, stderr, scenario } = prepare(base('a'), fresh('b'));
+  assert.equal(status, 0, stderr);
+  assert.equal(scenario.highFanIn, 'hub.ts');
+  assert.deepEqual(scenario.samples.map(({ role, symbol }) => [role, symbol]), [['changed', 'changedFunction'],
+    ['caller', 'callerFunction'], ['third-file', 'callerFunction'], ['unchanged', 'unchangedFunction']]);
+});
+
+test('scenario preparation refuses databases that are not the base at FROM and a fresh index of B', t => {
+  const { to, atFrom, atTo, manifestFiles, base, fresh, prepare } = scenarioInputs(t);
+  const good = { a: base('a'), b: fresh('b') };
+  // B_COMMIT changed caller.ts; this "B" index holds its FROM content.
+  const stale = fresh('b-with-from-caller', new Map([...atTo, ['caller.ts', atFrom.get('caller.ts')]]));
+  // The manifest and database of a base built at B_COMMIT, not at FROM.
+  const wrongCommit = base('a-at-b', { commit: to });
+  // A manifest beside a database whose rows are another tree's.
+  const otherRows = base('a-other-rows', { rows: manifestFiles.map(file => file.path === 'imp3.ts' ? { ...file, contentHash: 'content-other' } : file) });
+  // An index of a file that B_COMMIT does not hold.
+  const extraPath = fresh('b-with-extra-path', new Map([...atTo, ['untracked.ts', 'e'.repeat(40)]]));
+  // An index of only the files B added shares no file with FROM, so nothing binds it to B.
+  const onlyAdded = fresh('b-only-added', new Map([...atTo].filter(([path]) => !atFrom.has(path))));
+  const wrong = [];
+  for (const [label, baseDb, freshDb, reason] of [
+    ['B index holds FROM content', good.a, stale, /UNKNOWN: B_FRESH_DB holds the FROM content of caller\.ts, which B_COMMIT changed/],
+    ['base built at another commit', wrongCommit, good.b, /UNKNOWN: BASE_DB was built at [0-9a-f]{40}, not at FROM/],
+    ['base rows differ from its manifest', otherRows, good.b, /UNKNOWN: BASE_DB is not the database of its manifest: imp3\.ts differs/],
+    ['B index holds a path B lacks', good.a, extraPath, /UNKNOWN: B_FRESH_DB indexes untracked\.ts, which is not a file of B_COMMIT/],
+    ['B index shares no file with FROM', good.a, onlyAdded, /UNKNOWN: B_FRESH_DB cannot be told from another tree/],
+  ]) {
+    const run = prepare(baseDb, freshDb);
+    if (run.status === 0 || !reason.test(run.stderr) || run.scenario !== null) {
+      wrong.push(`${label}: exit ${run.status}, ${run.scenario ? 'wrote a scenario' : 'no scenario'}, stderr ${run.stderr.trim().split('\n').at(-1)}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
