@@ -244,6 +244,13 @@ export function defaultSynthPassVersion(): number {
 export interface TailPassCaptureOptions {
   /** For 1d: an edit over the fixture that creates a key, for a pass whose meeting edit creates none. */
   readonly creatingEdit?: Files;
+  /**
+   * For 1c: lookup kinds whose one address has the empty key (a single global
+   * lookup, not an enumeration of the domain) that a key's partition may read,
+   * each by a lead's ruling: arkuiEmitter's named buckets read `workspace-set`,
+   * their scope. Default none.
+   */
+  readonly keyPartitionGlobals?: readonly string[];
 }
 
 const HOOK_MS = 120_000;
@@ -375,7 +382,9 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
         }
         for (const [key, reads] of partitions) {
           expect(reads.length, `${pass} ${key}: its partition records its reads`).toBeGreaterThan(0);
-          expect(reads.filter(wholeDomainRead).map((read) => [read.lookupKind, read.lookupKey]), `${pass} ${key}`).toEqual([]);
+          const globals = new Set(options.keyPartitionGlobals ?? []);
+          const whole = reads.filter((read) => wholeDomainRead(read) && !(read.lookupKey === '' && globals.has(read.lookupKind)));
+          expect(whole.map((read) => [read.lookupKind, read.lookupKey]), `${pass} ${key}`).toEqual([]);
         }
       }, TEST_MS);
     }
