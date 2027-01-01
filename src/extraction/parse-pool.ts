@@ -167,13 +167,15 @@ interface ParseJob {
   hardKillTimer?: ReturnType<typeof setTimeout>;
 }
 
-/** Shape of a message a worker posts back (grammar-load ack or a parse result). */
+/** Shape of a message a worker posts back (grammar-load ack, parse trace or parse result). */
 interface ParseWorkerMessage {
   type?: string;
   id?: number;
   result?: ExtractionResult;
   /** Worker-side parse duration — the worker's own clock, immune to main-thread stalls. */
   parseMs?: number;
+  /** The file a parser started on ('parse-trace'). */
+  filePath?: string;
 }
 
 export interface ParseWorkerPoolOptions {
@@ -209,8 +211,11 @@ export interface ParseWorkerPoolOptions {
    * the worker's own disk read.
    */
   grammarBuffers?: Record<string, Uint8Array>;
-  /** The file each worker appends its parse trace to (parse-trace.ts), or none. */
-  traceFile?: string | null;
+  /**
+   * Called on this thread with each file a worker's parser starts on, for the
+   * run's parse trace (parse-trace.ts); without it, workers report none.
+   */
+  onParseTrace?: ((filePath: string) => void) | null;
 }
 
 export class ParseWorkerPool {
@@ -242,12 +247,12 @@ export class ParseWorkerPool {
   private readonly loadSettleMs: number;
   private readonly log: (msg: string) => void;
   private readonly grammarBuffers?: Record<string, Uint8Array>;
-  private readonly traceFile: string | null;
+  private readonly onParseTrace: ((filePath: string) => void) | null;
 
   constructor(opts: ParseWorkerPoolOptions) {
     this.languages = opts.languages;
     this.grammarBuffers = opts.grammarBuffers;
-    this.traceFile = opts.traceFile ?? null;
+    this.onParseTrace = opts.onParseTrace ?? null;
     this.maxSize = Math.max(1, Math.min(opts.size, MAX_PARSE_POOL_SIZE));
     this.expectedParses = opts.expectedParses;
     this.recycleInterval = opts.recycleInterval ?? DEFAULT_RECYCLE_INTERVAL;
@@ -340,10 +345,15 @@ export class ParseWorkerPool {
     // Load grammars; the worker replies 'grammars-loaded' and only then is idle.
     // Pre-read WASM bytes (when the orchestrator provided them) make this a
     // memory load instead of a per-spawn disk read.
-    w.postMessage({ type: 'load-grammars', languages: this.languages, grammarBuffers: this.grammarBuffers, traceFile: this.traceFile });
+    w.postMessage({ type: 'load-grammars', languages: this.languages, grammarBuffers: this.grammarBuffers, trace: this.onParseTrace !== null });
   }
 
   private onMessage(w: ParsePoolWorker, m: ParseWorkerMessage): void {
+    if (m.type === 'parse-trace') {
+      // Sent as the parser starts, ahead of its result: a parse that never ends is traced too.
+      if (!this.destroyed && m.filePath !== undefined) this.onParseTrace?.(m.filePath);
+      return;
+    }
     if (m.type === 'grammars-loaded') {
       this.loadSettled(w);
       if (!this.workers.has(w)) return; // recycled/destroyed before ready

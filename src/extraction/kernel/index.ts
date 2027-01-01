@@ -993,6 +993,7 @@ export function tryKernelExtractRaw(
   if (!kernel) return null;
   if (kernelDeferred(filePath, source, language, kind)) return null; // already deferred
   if (takeTimedOut(filePath, source, language, kind) !== null) return null; // already timed out
+  onParse?.(); // before the hook, as tryKernelExtract
   // Undefined: the kernel applies the language's hook itself (hoistedSource).
   const pre = hoistedSource(filePath, source, language, documentKind);
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
@@ -1006,7 +1007,6 @@ export function tryKernelExtractRaw(
   // on this path only when the binary mints them).
   const mint = macroMethodsMintedByKernel(language === 'cpp', pre, language);
   try {
-    onParse?.();
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
@@ -1108,6 +1108,8 @@ export function tryKernelExtract(
   if (kernelDeferred(filePath, source, language, kind)) return null; // already deferred
   const timedOut = takeTimedOut(filePath, source, language, kind);
   if (timedOut !== null) return parseTimeoutResult(filePath, timedOut);
+  // Before the hook, as the reference extractor traces (tree-sitter.ts).
+  traceParserEntry();
   const t0 = Date.now();
   // Undefined: the kernel applies the language's hook itself (hoistedSource);
   // its output is then checked well-formed in the kernel, which defers a text
@@ -1119,7 +1121,6 @@ export function tryKernelExtract(
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
   const mint = macroMethodsMintedByKernel(mintCppMacroMethods, pre, language);
   try {
-    traceParserEntry();
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, kind, pre };
