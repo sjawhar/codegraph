@@ -367,7 +367,8 @@ function edgeFields(alias: string): string {
   return PATCH_EDGE_FIELDS.split(', ').map(field => `${alias}.${field}`).join(', ');
 }
 
-export function writeDependencySnapshot(db: SqliteDatabase, filename: string, phase: SharedCheckpoint): void {
+export function writeDependencySnapshot(db: SqliteDatabase, filename: string, phase: SharedCheckpoint,
+  projectOrdinaryFlow?: () => void): void {
   db.prepare('ATTACH DATABASE ? AS checkpoint').run(filename);
   try {
     for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
@@ -378,6 +379,7 @@ export function writeDependencySnapshot(db: SqliteDatabase, filename: string, ph
         table === 'nodes' && phase === 'raw' ? 'temp.dependency_raw_nodes' : `temp.${table}`;
       db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${source}`);
     }
+    projectOrdinaryFlow?.();
     materializeReplayLogicalOrderCheckpoint(db);
     // The raw checkpoint must undo changes later passes made to member lists.
     const memberRows = phase === 'raw' ? `
