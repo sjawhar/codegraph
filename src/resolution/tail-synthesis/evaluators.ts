@@ -11,6 +11,7 @@ import { CPP_TEMPLATE_EVALUATORS } from './cpp-template';
 import { FILE_EVALUATORS } from './file';
 import { OWNER_EVALUATORS } from './owner';
 import { SVELTEKIT_EVALUATORS } from './sveltekit';
+import { TAURI_EVALUATORS } from './tauri';
 
 const TAIL_ENTRIES: Record<string, SynthPassEvaluator> = {
   ...OWNER_EVALUATORS,
@@ -19,6 +20,7 @@ const TAIL_ENTRIES: Record<string, SynthPassEvaluator> = {
   ...CHANNEL_JVM_EVALUATORS,
   ...CHANNEL_EVALUATORS,
   ...CPP_TEMPLATE_EVALUATORS,
+  ...TAURI_EVALUATORS,
 };
 
 // After the entries, so that a family's import and entry lines merge without a conflict.
