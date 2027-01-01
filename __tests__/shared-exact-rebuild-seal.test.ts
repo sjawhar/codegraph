@@ -20,10 +20,13 @@ import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
+import { PostExtractPartitions } from '../src/resolution/frameworks/post-extract-partitions';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { priorDerivedReads } from '../src/shared/replay-derived-dependencies';
+import { DEPENDENCY_POSTINGS, DERIVED_PARTITION_POSTING_KIND } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
@@ -32,6 +35,11 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 const EXPECTED_RED: ExpectedRedTable = {
   // The exact rebuild seals; the keyed route refuses a base with a framework suffix until b3's port.
   '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"/ },
+  // b2's seed seals an inherited framework suffix only; b3 seals a changed one (B3Lead2, 2027-01-01).
+  '4.3 exact rebuild seals keyed receipts: a changed React route table': { pr: 'b3',
+    reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
+  '4.3 exact rebuild shows the post-extract partitions of a base of its tree: a deleted route file (FastAPI)': { pr: 'b2-seal-pending',
+    reason: /^the exact rebuild shows post-extract partitions that a base of its tree does not have/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -167,8 +175,14 @@ async function expectFreshParity(checkout: SharedCheckout, generation: string, d
   finally { oracle.close(); }
 }
 
-type Edit = readonly [file: string, source: string];
+/** A file's new source, or `null` to delete it. */
+type Edit = readonly [file: string, source: string | null];
 interface Row { files: Record<string, string>; keyed: Edit; rebuilt: Edit; next: Edit }
+
+function apply(root: string, [file, source]: Edit): void {
+  if (source === null) fs.rmSync(path.join(root, file));
+  else write(root, file, source);
+}
 
 const pyGo = {
   'reader.py': 'import provider\n\ndef read():\n    return provider.action()\n', 'provider.py': 'def action():\n    return 1\n',
@@ -191,6 +205,11 @@ const reactRouteTable = {
   'src/App.tsx': "import { useRoutes } from 'react-router-dom';\nimport routes from './routes';\n\n" +
     'export default function App() {\n  return useRoutes(routes);\n}\n',
 };
+const reactRoutes = (...pages: string[]) => pages.map(page => `import ${page} from './${page}';\n`).join('') +
+  `\nconst routes = [${pages.map(page => `{ path: '/${page.toLowerCase()}', element: <${page} /> }`).join(', ')}];\n\nexport default routes;\n`;
+const fastapiMounts = (items: string) => 'from fastapi import FastAPI\nfrom .items import router as items_router\n' +
+  `from .orders import router as orders_router\napp = FastAPI()\napp.include_router(items_router, prefix="${items}")\n` +
+  'app.include_router(orders_router, prefix="/b")\n';
 const subjectFiles = {
   'decoy0.ts': 'export class Decoy0 { draw0(): void {} }\n', 'base0.ts': 'export class Base0 {}\n',
   'subject0.ts': "import { Base0 } from './base0';\nexport class Subject0 extends Base0 {}\n",
@@ -250,6 +269,24 @@ const ROWS: Record<string, Row> = {
     files: { ...reactRouteTable, 'other.ts': 'export function other(): number { return 1; }\n' },
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'], next: extraTs },
+  // The rebuild adds a route to the table, so the references React appends are not the base's
+  // framework suffix. b2's seed seals only an inherited suffix and records this one
+  // (unsealed-exact-appended-references); b3's framework-suffix port seals it (B3Lead2, 2027-01-01).
+  'a changed React route table': {
+    files: { ...reactRouteTable, 'src/About.tsx': 'export default function About() { return <main>About</main>; }\n',
+      'other.ts': 'export function other(): number { return 1; }\n' },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['src/routes.tsx', reactRoutes('Home', 'About')], next: extraTs },
+  // The rebuild deletes a mounted router file, so its full evaluation writes no partition for that file;
+  // the next edit adds the file back with another route. Ruling 191 item 4: the exact rebuild seals
+  // the receipts a base build of its tree has (see the partition test below).
+  'a deleted route file (FastAPI)': {
+    files: {
+      'requirements.txt': 'fastapi\n', 'api/main.py': fastapiMounts('/a'),
+      'api/items.py': fastapiRouter('/x'), 'api/orders.py': fastapiRouter('/y'),
+    },
+    keyed: ['api/main.py', fastapiMounts('/k')], rebuilt: ['api/orders.py', null],
+    next: ['api/orders.py', fastapiRouter('/z')] },
   'deferred producers in the base': {
     files: { ...subjectFiles, 'reader0.ts': deferredReader },
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
@@ -294,13 +331,13 @@ const ROWS: Record<string, Row> = {
 test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('4.3 exact rebuild seals keyed receipts: %s', async name => {
   const row = ROWS[name]!;
   const { checkout, generation, directory } = await fixture(row.files);
-  write(checkout.root, ...row.keyed);
+  apply(checkout.root, row.keyed);
   const keyed = await observeSync(checkout);
-  write(checkout.root, ...row.rebuilt);
+  apply(checkout.root, row.rebuilt);
   const rebuilt = await observeSync(checkout, true);
   const published = publishedReceipts(checkout, generation);
   await expectFreshParity(checkout, generation, directory, `${name}: exact rebuild`);
-  write(checkout.root, ...row.next);
+  apply(checkout.root, row.next);
   const next = await observeSync(checkout);
   const unchanged = await observeSync(checkout);
   const record = { keyed, rebuilt, published, next, unchanged };
@@ -324,12 +361,12 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('an unsealed ex
   const row = ROWS[name]!;
   const { checkout, generation, directory } = await fixture(row.files);
   vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
-  write(checkout.root, ...row.keyed);
+  apply(checkout.root, row.keyed);
   await observeSync(checkout);
-  write(checkout.root, ...row.rebuilt);
+  apply(checkout.root, row.rebuilt);
   const rebuilt = await observeSync(checkout, true);
   const published = publishedReceipts(checkout, generation);
-  write(checkout.root, ...row.next);
+  apply(checkout.root, row.next);
   const next = await observeSync(checkout);
   const evidence = JSON.stringify({ name, rebuilt, published, next });
   console.log(`R9_B2_EXACT_CAUSE ${evidence}`);
@@ -342,6 +379,120 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('an unsealed ex
   expect(published.recordedReason, `the exact rebuild published no keyed receipts and recorded no cause: ${evidence}`).not.toBeNull();
   expect(next.runs.map(run => run.route?.reason), `the next edit does not report the recorded cause: ${evidence}`)
     .toEqual([published.recordedReason]);
+}, 180_000);
+
+/** The fields of a derived posting key: each is a code-unit count, a colon, UTF-16LE hex and a colon. */
+function derivedFields(key: string): string[] {
+  const fields: string[] = [];
+  for (let at = 0; at < key.length;) {
+    const colon = key.indexOf(':', at);
+    const end = colon + 1 + Number(key.slice(at, colon)) * 4;
+    fields.push(Buffer.from(key.slice(colon + 1, end), 'hex').toString('utf16le'));
+    at = end + 1;
+  }
+  return fields;
+}
+
+interface PostExtractRead { pass: string; partition: string; lookupKind: string; lookupKey: string; empty: boolean }
+
+/** Every post-extract read a schema stores, from its partition postings. */
+function storedPostExtractReads(db: SqliteDatabase, schema: 'main' | 'base'): PostExtractRead[] {
+  return db.prepare(`SELECT key, empty FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND producer = 0`)
+    .all(DERIVED_PARTITION_POSTING_KIND).flatMap(row => {
+      const [boundary, pass, partition, lookupKind, lookupKey] = derivedFields(row.key as string);
+      return boundary === 'post-extract' ? [{ pass: pass!, partition: partition!, lookupKind: lookupKind!, lookupKey: lookupKey!, empty: Boolean(row.empty) }] : [];
+    });
+}
+
+/** The post-extract reads a reader of the published overlay sees: its partitions, then the base's it does not replace. */
+function shownPostExtractReads(checkout: SharedCheckout, generation: string) {
+  const published = openPublished(checkout, generation);
+  try {
+    const db = published.getDb();
+    const reads = priorDerivedReads(db, 'main');
+    const names = new Set([...storedPostExtractReads(db, 'main'), ...storedPostExtractReads(db, 'base')]
+      .map(({ pass, partition }) => JSON.stringify([pass, partition])));
+    return [...names].flatMap(name => {
+      const [pass, partition] = JSON.parse(name) as [string, string];
+      return [...reads.byPartition('post-extract', pass, partition)];
+    });
+  } finally { published.close(); }
+}
+
+/** The post-extract reads of a base built from the checkout's current tree (a new fixture, built last). */
+async function freshBasePostExtractReads(root: string) {
+  const tree = Object.fromEntries(fs.readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => path.relative(root, path.join(entry.parentPath, entry.name)))
+    .filter(file => !file.split(path.sep).some(part => part === '.git' || part === '.codegraph'))
+    .map(file => [file, fs.readFileSync(path.join(root, file), 'utf8')]));
+  const oracle = await fixture(tree);
+  const db = createDatabase(path.join(generationDirectory(oracle.checkout.repoDir, oracle.generation), 'codegraph.db'), { readOnly: true }).db;
+  try { return storedPostExtractReads(db, 'main'); } finally { db.close(); }
+}
+
+const readRows = (reads: readonly PostExtractRead[]) =>
+  [...new Set(reads.map(({ pass, partition, lookupKind, lookupKey, empty }) => JSON.stringify([pass, partition, lookupKind, lookupKey, empty])))].sort();
+
+// Ruling 191 item 4 and repair plan 4.3: the exact rebuild seals keyed receipts as the base build does. After
+// it deletes a route file, the post-extract partitions a reader of the overlay sees (the overlay's, then the
+// base's the overlay does not replace) are those of a base built from the same tree: none is left for the
+// deleted file, whose base partition the keyed route would otherwise read as its predecessor's.
+test.runIf(process.platform === 'linux')('4.3 exact rebuild shows the post-extract partitions of a base of its tree: a deleted route file (FastAPI)', async () => {
+  const row = ROWS['a deleted route file (FastAPI)']!;
+  const { checkout, generation } = await fixture(row.files);
+  apply(checkout.root, row.keyed);
+  await observeSync(checkout);
+  apply(checkout.root, row.rebuilt);
+  const rebuilt = await observeSync(checkout, true);
+  const published = publishedReceipts(checkout, generation);
+  const evidence = JSON.stringify({ rebuilt, published });
+  expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
+  expect(published, `the exact rebuild published no keyed receipts: ${evidence}`).toEqual({ receipts: KEYED_RECEIPTS, recordedReason: null });
+  const shown = readRows(shownPostExtractReads(checkout, generation));
+  const fresh = readRows(await freshBasePostExtractReads(checkout.root));
+  const partitions = (rows: string[]) => [...new Set(rows.map(row => JSON.stringify((JSON.parse(row) as string[]).slice(0, 2))))].sort();
+  const difference = (actual: string[], expected: string[]) =>
+    ({ shownOnly: actual.filter(row => !expected.includes(row)), freshOnly: expected.filter(row => !actual.includes(row)) });
+  const partitionDifference = difference(partitions(shown), partitions(fresh));
+  expect(partitionDifference, `the exact rebuild shows post-extract partitions that a base of its tree does not have: ${JSON.stringify(partitionDifference)}`)
+    .toEqual({ shownOnly: [], freshOnly: [] });
+  const readDifference = difference(shown, fresh);
+  expect(readDifference, `the exact rebuild shows post-extract reads that a base of its tree does not have: ${JSON.stringify(readDifference)}`)
+    .toEqual({ shownOnly: [], freshOnly: [] });
+}, 180_000);
+
+// b1's M5 condition (B1Lead, 2027-01-01): the seed's post-extract takes the base build's path, where a failing
+// hook throws. A TypeError in a post-extract hook during an exact rebuild with a prior overlay reaches the
+// caller of the sync; nothing on that route catches it. The injection is checked first.
+test.runIf(process.platform === 'linux')('a TypeError in a post-extract hook of an exact rebuild with a prior overlay reaches the sync caller', async () => {
+  const row = ROWS['framework post-extract (FastAPI)']!;
+  const { checkout } = await fixture(row.files);
+  apply(checkout.root, row.keyed);
+  expect((await observeSync(checkout)).runs.map(run => run.route)).toMatchObject([{ route: 'keyed' }]);
+  const injected = new TypeError('injected post-extract hook failure');
+  // For each injection: whether the replay it fired in had a prior overlay.
+  const fired: boolean[] = [];
+  let prior: boolean | undefined;
+  const evaluate = PostExtractPartitions.prototype.evaluate;
+  vi.spyOn(PostExtractPartitions.prototype, 'evaluate').mockImplementation(function (this: PostExtractPartitions,
+    partition: string, run: (context: never) => unknown, mode?: 'partition' | 'seek' | 'cohort') {
+    const hook = this.pass === 'fastapi' && prior !== undefined
+      ? () => { fired.push(prior!); throw injected; }
+      : run;
+    return evaluate.call(this, partition, hook as never, mode) as never;
+  } as never);
+  const replayOverlay = replay.replayOverlay;
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    prior = options.previousOverlayPath !== undefined;
+    try { return await replayOverlay({ ...options, forceExactReplay: true, sparsePublicationFallback: 'edit-shape-exit' }); }
+    finally { prior = undefined; }
+  });
+  apply(checkout.root, row.rebuilt);
+  const outcome = await syncShared(checkout).then(generation => ({ generation }), (error: unknown) => error);
+  expect(fired, 'the injected hook failure did not fire in an exact rebuild with a prior overlay').toContain(true);
+  expect(outcome, `the caller of the sync did not get the hook's TypeError: ${outcome instanceof Error ? outcome.stack : JSON.stringify(outcome)}`)
+    .toBe(injected);
 }, 180_000);
 
 // S-e (repair plan 1.3 D3): a base without the raw reference bundle index has an older format. The
