@@ -27,6 +27,7 @@
  */
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { isDeclarationFile } from './ambient-modules';
+import { cppMacroTypeNamesIn } from './cpp-macro-type-text';
 import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
 import type { ResolutionContext } from './types';
 
@@ -222,6 +223,14 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     extensions: ['.ts', '.cts', '.mts'],
     needles: ['redirectTo'],
     matches: text => text.includes('redirectTo'),
+  },
+  {
+    // name-matcher cppMacroTypeNames: the headers whose `#define`s declare a type name where they are expanded.
+    id: 'cpp-macro-type-names',
+    extensions: ['.h', '.hh', '.hpp', '.hxx', '.h++', '.inl', '.inc', '.ipp', '.tcc'],
+    ignoreCase: true,
+    needles: ['define'],
+    matches: text => cppMacroTypeNamesIn(text).size > 0,
   },
 ];
 

@@ -32,6 +32,7 @@ import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInne
 import { lineAt, linesOf } from './synth-utils';
 import { readInputMemo, unownedInputReads } from './input-reader';
 import { contentClassMembers, isManualMockPath } from './content-classes';
+import { cppMacroTypeNamesIn } from './cpp-macro-type-text';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -22805,15 +22806,10 @@ function cppMacroTypeNames(context: ResolutionContext): Map<string, ReadonlySet<
 
 function cppMacroTypeNamesRead(context: ResolutionContext): Map<string, ReadonlySet<string>> {
   const macros = new Map<string, ReadonlySet<string>>();
-  for (const file of context.getAllFiles()) {
-    if (!/\.(?:h|hh|hpp|hxx|h\+\+|inl|inc|ipp|tcc)$/i.test(file)) continue;
-    const raw = context.readFile(file);
-    if (!raw || !raw.includes('define')) continue;
-    // Each `#define` with the lines it continues; only its body is stripped of comments.
-    for (const m of raw.matchAll(/^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?:\([^)\n]*\))?((?:[^\n\\]|\\\r?\n|\\(?!\r?\n))*)/gm)) {
-      if (macros.has(m[1]!) || !/\b(?:using|typedef|template)\b/.test(m[2]!)) continue;
-      const names = cppTypeNamesDeclared(stripCommentsForRegex(m[2]!.replace(/\\\r?\n/g, ' '), 'cpp'));
-      if (names.size > 0) macros.set(m[1]!, names);
+  // Only the headers whose `#define`s declare a type name (ruling 199), in path order as before: the first wins.
+  for (const file of contentClassMembers(context, 'cpp-macro-type-names')) {
+    for (const [macro, names] of cppMacroTypeNamesIn(context.readFile(file) ?? '')) {
+      if (!macros.has(macro)) macros.set(macro, names);
     }
   }
   return macros;
