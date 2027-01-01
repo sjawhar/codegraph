@@ -889,3 +889,42 @@ test('scenario preparation refuses databases that are not the base at FROM and a
   }
   assert.deepEqual(wrong, []);
 });
+
+test('the historical 1.6.4 control removes its donor worktree whether or not it finishes', t => {
+  const dir = scratchDir(t, 'historical-donor-');
+  const source = join(dir, 'source');
+  const checkout = join(dir, 'checkout');
+  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const git = (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: source, env }).stdout.toString().trimEnd();
+  mkdirSync(source);
+  git('init', '-q', '--initial-branch=main');
+  writeFileSync(join(source, 'a.ts'), 'export const a = 1;\n');
+  git('add', '-A');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'A');
+  const from = git('rev-parse', 'HEAD');
+  git('worktree', 'add', '-q', '--detach', checkout, from);
+  // A stand-in for upstream 1.6.4: it reports the version, and its init leaves
+  // either no database (the donor check fails) or an empty closed one (the
+  // control goes on past the copy and fails at the row comparison).
+  const legacyCli = join(dir, 'codegraph-1.6.4');
+  writeFileSync(legacyCli, ['#!/bin/sh', 'case "$1" in', "  --version) echo 'codegraph 1.6.4' ;;",
+    '  init) mkdir -p "$CODEGRAPH_DIR" && if [ "$FAKE_LEGACY_DB" = closed ]; then : > "$CODEGRAPH_DIR/codegraph.db"; fi ;;',
+    'esac', ''].join('\n'), { mode: 0o700 });
+  const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree '))
+    .map(line => line.slice('worktree '.length));
+  const left = [];
+  for (const [database, reason] of [['none', /UNKNOWN: historical donor has no closed database/], ['closed', /no such table/]]) {
+    const scratch = join(dir, `scratch-${database}`);
+    mkdirSync(scratch);
+    const ctx = {
+      run, legacyCli, scratch, checkout, source, env, from, setRevision() {},
+      arm: label => ({ cwd: checkout, env: { ...env, CODEGRAPH_DIR: `.codegraph-${database}-${label}`, FAKE_LEGACY_DB: database } }),
+    };
+    assert.throws(() => acceptanceChecks.historicalControl(ctx, from), reason, database);
+    const donor = join(scratch, 'legacy-donor');
+    if (worktrees().includes(donor)) left.push(`${database}: ${donor} is still a registered worktree`);
+    if (existsSync(donor)) left.push(`${database}: ${donor} is still there`);
+  }
+  assert.deepEqual(left, []);
+  assert.deepEqual(worktrees(), [source, checkout]);
+});

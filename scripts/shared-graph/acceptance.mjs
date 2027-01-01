@@ -286,11 +286,17 @@ export function historicalControl(ctx, expectedTo) {
   assert.match(run(legacyCli, ['--version'], legacy).stdout.toString().trim(), /^(?:codegraph(?: version)?\s+)?v?1\.6\.4$/i);
   const donor = join(scratch, 'legacy-donor');
   run('git', ['worktree', 'add', '--detach', donor, from], { cwd: source, env });
-  run(legacyCli, ['init', '--yes', '--local-only'], { ...legacy, cwd: donor });
-  const oldState = join(donor, legacy.env.CODEGRAPH_DIR);
-  assert(existsSync(join(oldState, 'codegraph.db')) && !existsSync(join(oldState, 'codegraph.db-wal')),
-    'UNKNOWN: historical donor has no closed database');
-  run('cp', ['-a', '--reflink=auto', '--', oldState, join(checkout, legacy.env.CODEGRAPH_DIR)], legacy);
+  // The donor is needed until its state is copied; its registration must not
+  // outlive the control in the fixture clone.
+  try {
+    run(legacyCli, ['init', '--yes', '--local-only'], { ...legacy, cwd: donor });
+    const oldState = join(donor, legacy.env.CODEGRAPH_DIR);
+    assert(existsSync(join(oldState, 'codegraph.db')) && !existsSync(join(oldState, 'codegraph.db-wal')),
+      'UNKNOWN: historical donor has no closed database');
+    run('cp', ['-a', '--reflink=auto', '--', oldState, join(checkout, legacy.env.CODEGRAPH_DIR)], legacy);
+  } finally {
+    run('git', ['worktree', 'remove', '--force', donor], { cwd: source, env });
+  }
   setRevision(expectedTo);
   run(legacyCli, ['sync'], legacy);
   run(legacyCli, ['init', '--yes', '--local-only'], oracle);
