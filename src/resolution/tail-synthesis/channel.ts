@@ -102,7 +102,9 @@ const arkuiEmitter = channelEvaluator<ArkuiEmitterSite, readonly string[]>({
 const erlangBehaviourEdges = channelEvaluator<ErlangBehaviourSite>({
   pass: 'erlangBehaviourEdges',
   prefix: 'cb:',
-  fileRe: ERLANG_EXT,
+  // Read on use: callback-synthesizer imports the evaluator registry, which imports
+  // TAIL_EVALUATORS, so this module can load before callback-synthesizer sets it.
+  get fileRe() { return ERLANG_EXT; },
   order: 'merged',
   files: (view) => erlangBehaviourDomain(view.queries, view.ctx),
   scan: (file, view) => erlangBehaviourSites(file, view.ctx),
