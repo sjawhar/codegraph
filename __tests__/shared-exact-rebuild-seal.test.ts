@@ -33,6 +33,7 @@ const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: callback synthesis (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: JSX synthesis (React)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: a mount prefix (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
@@ -183,6 +184,9 @@ const publish = (body: string) => `import { notifications } from './listeners';\
 const app = (child: string) => `import React from 'react';\nexport function App() { return <Child />; }\nfunction Child() { return ${child}; }\n`;
 const fastapi = (value: number) => 'from fastapi import FastAPI\napp = FastAPI()\n\n@app.get("/")\ndef root():\n' +
   `    return helper()\n\ndef helper():\n    return ${value}\n`;
+const fastapiMount = (module: string, prefix: string) => `from fastapi import FastAPI\nfrom .${module} import router\n` +
+  `app = FastAPI()\napp.include_router(router, prefix="${prefix}")\n`;
+const fastapiRouter = (route: string) => `from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get("${route}")\ndef read():\n    return 1\n`;
 const reactRouteTable = {
   'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
   'src/Home.tsx': 'export default function Home() { return <main>Home</main>; }\n',
@@ -215,6 +219,17 @@ const ROWS: Record<string, Row> = {
   'framework post-extract (FastAPI)': {
     files: { 'requirements.txt': 'fastapi\n', 'main.py': fastapi(1) },
     keyed: ['main.py', fastapi(2)], rebuilt: ['main.py', fastapi(3)], next: extraPy },
+  // The mount pass records each file's mount targets in its partition. The exact rebuild moves the
+  // mount to another router, and the next edit drops it: keyed replay finds the router to re-evaluate
+  // through the mount target in the partition the exact rebuild published. With the base's partition
+  // it re-evaluates the old router, and the new router's route keeps its prefix (parity fails).
+  'a mount prefix (FastAPI)': {
+    files: {
+      'requirements.txt': 'fastapi\n', 'api/main.py': fastapiMount('items', '/a'),
+      'api/items.py': fastapiRouter('/x'), 'api/orders.py': fastapiRouter('/y'),
+    },
+    keyed: ['api/main.py', fastapiMount('items', '/k')], rebuilt: ['api/main.py', fastapiMount('orders', '/b')],
+    next: ['api/main.py', 'from fastapi import FastAPI\napp = FastAPI()\n'] },
   // The route table's node gets its references after extraction: the base build appends them
   // (resolution_post_extract_refs) and exact replay appends them again to the pending set.
   'React route table': {
