@@ -203,19 +203,21 @@ const cases: Record<string, D3Case> = {
   // its `__enter__` returns only self (pythonPatternTypeHolds, pythonReturnsOnlySelf reads
   // res.py's member lines). `return self` becomes `return None` at the same length, so no
   // node row of res.py changes; `get` and `update` are builtin-named calls on the shared view.
-  // Other has the same methods, so an untyped `r.update()` has no single answer (probe Job
-  // b2l5-rd-d3-probe-2: without Other the change left a fresh index unchanged).
+  // Other, first in res.py, has the same methods, so an untyped `r.update()` has no single
+  // answer in the imported file (probe Jobs b2l5-rd-d3-probe-2 and -3: with no Other, or with
+  // Other in a file the reader does not import, the change left a fresh index unchanged).
   'PYTHON_MEMBER_LINES: an __enter__ that stops returning self reaches the later with-block': {
     memo: 'a1 PYTHON_MEMBER_LINES',
     before: {
-      'res.py': 'class Res:\n    def __enter__(self):\n        return self\n\n    def __exit__(self, *args):\n        pass\n\n' +
+      'res.py': 'class Other:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n\n\n' +
+        'class Res:\n    def __enter__(self):\n        return self\n\n    def __exit__(self, *args):\n        pass\n\n' +
         '    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
-      'other.py': 'class Other:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
       'b_first.py': 'from res import Res\n\n\ndef first():\n    with Res() as r:\n        r.get()\n',
       'c_second.py': 'from res import Res\n\n\ndef second():\n    with Res() as r:\n        r.update()\n',
     },
     change: {
-      'res.py': 'class Res:\n    def __enter__(self):\n        return None\n\n    def __exit__(self, *args):\n        pass\n\n' +
+      'res.py': 'class Other:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n\n\n' +
+        'class Res:\n    def __enter__(self):\n        return None\n\n    def __exit__(self, *args):\n        pass\n\n' +
         '    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
     },
   },
@@ -255,23 +257,24 @@ const cases: Record<string, D3Case> = {
     change: { 'api.lua': 'local impl = require("impl")\nreturn { run = impl.ran }\n' },
   },
   // GO_SCOPE_INDEXES (goScopeIndex, rows-a1 3963): goSignatureResultType reads Get's type
-  // parameters from lib.go's scope index. `[T any]` becomes `[U any]`, so the result T is the
-  // package's type T and `v.Run()` reaches T.Run; the indexed signature `() T` is unchanged.
-  // S.Run makes an untyped `v.Run()` ambiguous (probe Job b2l5-rd-d3-probe-2: with T.Run alone
-  // no caller's answer changed). The manual mock puts Go calls on one shared view (census:
-  // without it each call has a view of its own).
+  // parameters from lib.go's scope index. In the parent the result S is the package's type S,
+  // so `v.Run()` reaches S.Run; the change names Get's type parameter S, so the result is no
+  // package's type. The indexed signature `() S` is unchanged. (Probe Jobs b2l5-rd-d3-probe-2
+  // and -3: the opposite change, `[T any]() T` to `[U any]() T`, changed no caller's answer.)
+  // The manual mock puts Go calls on one shared view (census: without it each call has a
+  // view of its own).
   'GO_SCOPE_INDEXES: a renamed type parameter reaches the later method call': {
     memo: 'a1 GO_SCOPE_INDEXES',
     before: {
       '__mocks__/mocked.ts': 'export function mockedOnly() {}\n',
       'go.mod': 'module example.com/d3\n\ngo 1.22\n',
       's.go': 'package main\n\ntype S struct{}\n\nfunc (S) Run() {}\n',
-      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[T any]() T {\n\tvar zero T\n\treturn zero\n}\n',
+      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[T any]() S {\n\tvar zero S\n\treturn zero\n}\n',
       'a_first.go': 'package main\n\nfunc first() {\n\tv := Get()\n\tv.Run()\n}\n',
       'b_second.go': 'package main\n\nfunc second() {\n\tv := Get()\n\tv.Run()\n}\n',
     },
     change: {
-      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[U any]() T {\n\tvar zero T\n\treturn zero\n}\n',
+      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[S any]() S {\n\tvar zero S\n\treturn zero\n}\n',
     },
   },
   // ACCESSOR_CLASSES (accessorClass, rows-c ruby-constant-paths.ts 208): `client` is a bare
