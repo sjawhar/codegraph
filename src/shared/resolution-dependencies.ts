@@ -294,6 +294,9 @@ export class ResolutionDependencyCapture {
       this.unownedInputOperations.add(key);
     } else if (this.frameworkDetectionDepth) {
       this.frameworkDetectionOperations.add(key);
+      // A memo that detection warms (the resolver's file and existence caches) is replayed by
+      // the references that read the same input later: each of them posts it (ruling 190).
+      this.inputMemo?.keys.add(key);
     } else if (!this.active || !Number.isSafeInteger(this.active.producer) || this.active.producer <= 0) {
       this.unownedInputOperations.add(key);
     } else {
