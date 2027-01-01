@@ -52,6 +52,13 @@ interface SelectionCase {
   readers: NamedReader[];
   /** Synthesis passes whose language gate is off for the whole case. */
   disabledPasses?: readonly string[];
+  /**
+   * P holds post-extract output (here the React route table's route node). The pre-seal form of arm U
+   * selects before T's post-extract runs, so it reads that output as removed and may select more than
+   * arm S, never less: for it the case checks that arm U holds arm S's producers and touched keys.
+   * The sealed form still checks equality.
+   */
+  preSealSuperset?: boolean;
 }
 
 interface Arm {
@@ -139,6 +146,22 @@ interface CaseRun {
 }
 
 const cases: Record<string, SelectionCase> = {
+  // Review M5: P's React route table reference `Home` (the framework suffix,
+  // resolution_post_extract_refs) has no raw row. A new Python `Home` touches the name it reads, so
+  // both sources must hold it live and select it.
+  'React route table reference': {
+    before: {
+      'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
+      'src/Home.tsx': 'export default function Home() { return <main>Home</main>; }\n',
+      'src/routes.tsx': "import Home from './Home';\n\nconst routes = [{ path: '/home', element: <Home /> }];\n\nexport default routes;\n",
+      'src/App.tsx': "import { useRoutes } from 'react-router-dom';\nimport routes from './routes';\n\n" +
+        'export default function App() {\n  return useRoutes(routes);\n}\n',
+    },
+    change: { 'home.py': 'class Home:\n    pass\n' },
+    readers: [],
+    preSealSuperset: true,
+  },
+
   // Same line count and columns: no declaration fact changes (ruling 136 item 2), so
   // no reader in another file is named; the sources must still agree.
   'body edit': {
@@ -623,7 +646,7 @@ function describeProducers(run: CaseRun, result: selection.SelectionResult): str
 }
 
 /** Both arms return the same route, producers and touched keys; arm U in both of its forms. */
-function expectSameSelection(run: CaseRun): void {
+function expectSameSelection(run: CaseRun, spec?: SelectionCase): void {
   if (run.schema.length === 0) {
     throw new Error(`arm S made no bundle-route selection: sync routes ${JSON.stringify(run.routes)}; ` +
       `failed resolver inputs ${JSON.stringify(run.failedInputs)}`);
@@ -640,6 +663,11 @@ function expectSameSelection(run: CaseRun): void {
     expect(u.route, `route ${refusal(u)} ${against} ${refusal(s)}`).toBe(s.route);
     expect(s.route, `route ${refusal(s)}`).toBe('keyed');
     if (s.route !== 'keyed' || u.route !== 'keyed') return;
+    if (form === 'pre-seal' && spec?.preSealSuperset) {
+      expect(describeProducers(run, u), `producers ${against}`).toEqual(expect.arrayContaining(describeProducers(run, s)));
+      expect(keyText(u.touchedKeys), `touched keys ${against}`).toEqual(expect.arrayContaining(keyText(s.touchedKeys)));
+      continue;
+    }
     expect(describeProducers(run, u), `producers ${against}`).toEqual(describeProducers(run, s));
     expect(keyText(u.touchedKeys), `touched keys ${against}`).toEqual(keyText(s.touchedKeys));
   }
@@ -665,7 +693,8 @@ describe.runIf(process.platform === 'linux')('both selection sources select the 
   for (const name of Object.keys(cases)) {
     test(`same readers: ${name}`, async () => {
       const run = await runCase(cases[name]!);
-      expectSameSelection(run);
+      expectSameSelection(run, cases[name]);
+
       expectNamedReaders(run);
     }, 180_000);
   }
