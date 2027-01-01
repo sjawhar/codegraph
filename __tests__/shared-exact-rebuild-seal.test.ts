@@ -220,6 +220,8 @@ interface Row {
   files: Record<string, string>; keyed: Edit; rebuilt: Edit; next: Edit;
   /** The row's live input: the rebuilt graph holds an edge of this synthesis pass, and the base holds one iff `inBase`. */
   synthesized?: { by: string; inBase: boolean };
+  /** The row's live input: the exact rebuild shifted the base edge order (it published `overlay_base_edge_order`). */
+  shiftedBase?: true;
 }
 
 function apply(root: string, [file, source]: Edit): void {
@@ -404,12 +406,20 @@ const ROWS: Record<string, Row> = {
   // synthesized edge. The rebuild and the next edit touch no file of that edge.
   'a const-alias edge in the base': {
     files: { ...nextjsSite, ...constAlias(handlerTs) }, keyed: otherTs(2), rebuilt: webPage, next: otherTs(3),
-    synthesized: { by: 'const-alias', inBase: true } },
+    synthesized: { by: 'const-alias', inBase: true }, shiftedBase: true },
   // P-S: the rebuilt edit gives target.ts its handler, so the exact rebuild adds the synthesized edge.
   'a rebuild that adds a const-alias edge': {
     files: { ...nextjsSite, ...constAlias(spareTs) }, keyed: otherTs(2), rebuilt: ['target.ts', `${spareTs}${handlerTs}`],
     next: otherTs(3), synthesized: { by: 'const-alias', inBase: false } },
 };
+
+/** Whether the published overlay shifted the base edge order (exact replay's `overlay_base_edge_order`). */
+function shiftedBaseEdgeOrder(checkout: SharedCheckout, generation: string): boolean {
+  const published = openPublished(checkout, generation);
+  try {
+    return published.getDb().prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'overlay_base_edge_order'`).get() !== undefined;
+  } finally { published.close(); }
+}
 
 /** How many published edges the synthesis pass `by` wrote. */
 function synthesizedEdges(checkout: SharedCheckout, generation: string, by: string): number {
@@ -432,12 +442,13 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('4.3 exact rebu
   apply(checkout.root, row.rebuilt);
   const rebuilt = await observeSync(checkout, true);
   const published = publishedReceipts(checkout, generation);
+  const shiftedBase = shiftedBaseEdgeOrder(checkout, generation);
   if (synthesized) synthesized.rebuilt = synthesizedEdges(checkout, generation, synthesizedBy!);
   await expectFreshParity(checkout, generation, directory, `${name}: exact rebuild`);
   apply(checkout.root, row.next);
   const next = await observeSync(checkout);
   const unchanged = await observeSync(checkout);
-  const record = { keyed, rebuilt, published, synthesized, next, unchanged };
+  const record = { keyed, rebuilt, published, shiftedBase, synthesized, next, unchanged };
   const evidence = JSON.stringify(record);
   console.log(`R9_B2_EXACT_SEAL ${JSON.stringify({ name, ...record })}`);
   // Live-route control: the rebuild ran exact replay with the established overlay as its prior.
@@ -448,6 +459,8 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('4.3 exact rebu
     expect({ base: synthesized.base > 0, rebuilt: synthesized.rebuilt > 0 }, `the row's synthesized edge: ${evidence}`)
       .toEqual({ base: row.synthesized!.inBase, rebuilt: true });
   }
+  // Live-input control: a row that names a shifted base edge order gets one, so the seal is checked over it.
+  if (row.shiftedBase) expect(shiftedBase, `the exact rebuild did not shift the base edge order: ${evidence}`).toBe(true);
   expect(published, `the exact rebuild published no keyed receipts: ${evidence}`).toEqual({ receipts: KEYED_RECEIPTS, recordedReason: null });
   expect(next.runs.map(run => run.route), `the next edit after the exact rebuild is not keyed: ${evidence}`)
     .toMatchObject([{ route: 'keyed', donorBytes: 0 }]);
