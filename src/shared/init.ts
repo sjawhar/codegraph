@@ -53,7 +53,13 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   try {
     reportVerificationWindow('initial-verification', null, 'start');
     prepared = prepareOverlay(checkout, generation, base);
-    if (!prepared.replay) verifyInputs(checkout.root, prepared.manifest);
+    // The sources equal the base's. The base graph is current when each base resolver input
+    // still reads as the base recorded; otherwise the first init replays keyed from the base
+    // (D5 resolver-inputs), as syncLocked does.
+    if (!prepared.replay &&
+        classifyInheritedInputChanges(checkout.root, prepared.manifest.resolutionInputs).currentOperations.length) {
+      prepared.replay = true;
+    }
   } finally { release(); }
 
   const local = getCodeGraphDir(checkout.root);
@@ -645,14 +651,9 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         // predecessor, which keeps an overlay that is already current.
         const baseChanges = hasDelta
           ? classifyInheritedInputChanges(checkout.root, prepared.manifest.resolutionInputs) : inputChanges;
-        if (baseChanges?.currentOperations.length) {
-          // A path outside the checkout has no keyed reader to select. A changed detection
-          // input has the keyed patch detect again.
-          const unsupported = (inputChanges?.currentOperations ?? []).find(({ op }) =>
-            path.isAbsolute(op.path) || op.path === '..' || op.path.startsWith('../'));
-          if (unsupported) throw new SharedIndexError('needs-rebase', `input ${unsupported.op.op} ${unsupported.op.path}`);
-          prepared.replay = true;
-        }
+        // A changed resolver input selects its readers by its `input-operation` key, inside the
+        // checkout or outside it; a changed detection input has the keyed patch detect again.
+        if (baseChanges?.currentOperations.length) prepared.replay = true;
       }
       if (prepared.replay || hasDelta || rebuild !== undefined) {
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'

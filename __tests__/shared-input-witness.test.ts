@@ -353,7 +353,7 @@ it.runIf(process.platform !== 'win32').each(['{"exclude":["hidden/"],"webRoot":"
     expect(fs.existsSync(path.join(shared.repoDir, 'newest'))).toBe(false);
   });
 
-it.runIf(process.platform !== 'win32')('refuses attachment when a literal PHP include only resolves inside the base root', async () => {
+it.runIf(process.platform !== 'win32')('a literal PHP include that only resolves inside the base root resolves nowhere after a keyed first init', async () => {
   const { fresh, shared } = sharedFixture(baseSource => ({
     'main.php': `<?php require '${path.join(baseSource, 'lib.php')}';`,
     'lib.php': '<?php function included() {}',
@@ -376,5 +376,13 @@ it.runIf(process.platform !== 'win32')('refuses attachment when a literal PHP in
   const witness = manifest.resolutionInputs.find(({ op }) => op.op === 'kind' && op.path === literal);
   expect(witness).toBeDefined();
   expect(replayInput(shared.root, witness!)).toBe(false);
-  await expect(initShared(shared)).rejects.toMatchObject({ state: 'needs-rebase', detail: `input kind ${literal}` });
+  // The base resolver input reads otherwise in this checkout, so the first init replays keyed from
+  // the base (review M2 of the resolver-inputs port): the include resolves nowhere, as in a fresh index.
+  await initShared(shared);
+  const overlay = await CodeGraph.open(shared.root, { readOnly: true });
+  try {
+    const callers = overlay.getNodesInFile('main.php').map(node => node.id);
+    expect(callers).not.toEqual([]);
+    expect(overlay.getOutgoingEdgesFrom(callers, ['imports'])).toEqual([]);
+  } finally { overlay.close(); }
 }, 120_000);
