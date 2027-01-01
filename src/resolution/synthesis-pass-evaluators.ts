@@ -459,5 +459,15 @@ export async function runSynthPassEvaluator(
   await evaluator.evaluateAll(view, proposal => { emitted.push(proposal); }, env.onYield);
   // Array sort is stable: equal ordinals keep their emit order.
   const edges = emitted.sort((a, b) => a.ordinal - b.ordinal).map(proposal => proposal.edge);
-  return env.capture ? { edges, capture: { reads: reads.all(), proposals: edges.map(edge => ({ edge })) } } : { edges };
+  if (!env.capture) return { edges };
+  if (evaluator.partitioner) {
+    // A partitioned pass stores what a scoped run of its partitions replaces: each
+    // proposal ordered by its partition, and one pair read per partition and pair.
+    // Loaded here, not at the top: scoped-synthesis reads SYNTH_PASSES while it
+    // loads, and callback-synthesizer imports this module before it defines them.
+    const { partitionerCapture } = await import('../shared/scoped-synthesis');
+    const captured = partitionerCapture(evaluator, emitted, reads.all());
+    return { edges, capture: { reads: captured.reads, proposals: captured.proposals.map(stored) } };
+  }
+  return { edges, capture: { reads: reads.all(), proposals: edges.map(edge => ({ edge })) } };
 }
