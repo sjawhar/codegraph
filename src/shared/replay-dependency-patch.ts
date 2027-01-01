@@ -243,6 +243,7 @@ function appGatingChangeFiles(db: SqliteDatabase, orchestrator: ExtractionOrches
     if (typeof fileLanguage !== 'string') return false;
     const reached = directories.some(directory => directory === '' || file.startsWith(`${directory}/`)) ||
       getApplicableFrameworks(reachedByGate, fileLanguage as Language).length > 0;
+    // On a version bump every signature here is equal; kept, as no record holds the old names and it measured 2-4% of the sync (L-d).
     return reached && stored(file) !== orchestrator.extractionSignature(file, fileLanguage as Language);
   });
 }
