@@ -42,6 +42,9 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
   '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'b3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
+  // Review finding 9: the seed publishes every post-extract partition of its full evaluation (b2 fixes it).
+  '4.3 exact rebuild publishes only post-extract partitions that differ from the base: a mount prefix (FastAPI)': { pr: 'b2',
+    reason: /^the exact rebuild publishes post-extract partitions equal to the base's: \{"equalToBase":\["[^\n]*\],"missing":\[\]\}/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -575,6 +578,55 @@ test.runIf(process.platform === 'linux')('4.3 exact rebuild shows the post-extra
   const readDifference = difference(shown, fresh);
   expect(readDifference, `the exact rebuild shows post-extract reads that a base of its tree does not have: ${JSON.stringify(readDifference)}`)
     .toEqual({ shownOnly: [], freshOnly: [] });
+}, 180_000);
+
+// Review finding 9: the exact rebuild publishes a post-extract partition only where its reads differ from the base's;
+// a reader of the overlay reads the base's partition for every other one (the test above checks what it shows). The
+// expected set comes from two bases, not from the seed: the partitions whose reads differ between the fixture's base
+// and a base built from the rebuilt tree, counting a partition only one of them has. The rebuild does not touch the
+// extra router, so the rebuilt tree has more partitions than the expected set.
+test.runIf(process.platform === 'linux')('4.3 exact rebuild publishes only post-extract partitions that differ from the base: a mount prefix (FastAPI)', async () => {
+  const row = ROWS['a mount prefix (FastAPI)']!;
+  const { checkout, generation } = await fixture({ ...row.files, 'api/users.py': fastapiRouter('/u') });
+  apply(checkout.root, row.keyed);
+  await observeSync(checkout);
+  apply(checkout.root, row.rebuilt);
+  const rebuilt = await observeSync(checkout, true);
+  const published = publishedReceipts(checkout, generation);
+  const evidence = JSON.stringify({ rebuilt, published });
+  expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
+  expect(published, `the exact rebuild published no keyed receipts: ${evidence}`).toEqual({ receipts: KEYED_RECEIPTS, recordedReason: null });
+  const overlay = openPublished(checkout, generation);
+  let replaced: string[];
+  let base: string[];
+  try {
+    const db = overlay.getDb();
+    const masks = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'derived_dependency_replaced_partition'`).get();
+    replaced = masks ? db.prepare(`SELECT pass, partition FROM main.derived_dependency_replaced_partition WHERE boundary = 'post-extract'`)
+      .all().map(({ pass, partition }) => JSON.stringify([pass, partition])).sort() : [];
+    base = readRows(storedPostExtractReads(db, 'base'));
+  } finally { overlay.close(); }
+  const shown = readRows(shownPostExtractReads(checkout, generation));
+  const fresh = readRows(await freshBasePostExtractReads(checkout.root));
+  expect(shown, 'the exact rebuild shows post-extract reads that a base of its tree does not have').toEqual(fresh);
+  const byPartition = (rows: string[]) => {
+    const partitions = new Map<string, string[]>();
+    for (const read of rows) {
+      const key = JSON.stringify((JSON.parse(read) as string[]).slice(0, 2));
+      partitions.set(key, [...partitions.get(key) ?? [], read]);
+    }
+    return partitions;
+  };
+  const before = byPartition(base);
+  const after = byPartition(fresh);
+  const differing = [...new Set([...before.keys(), ...after.keys()])]
+    .filter(key => JSON.stringify(before.get(key) ?? []) !== JSON.stringify(after.get(key) ?? [])).sort();
+  const partitions = JSON.stringify({ differing, rebuiltTree: [...after.keys()] });
+  expect(differing.length, `the rebuild changed no post-extract partition: ${partitions}`).toBeGreaterThan(0);
+  expect(after.size, `the rebuilt tree has no post-extract partition equal to the base's: ${partitions}`).toBeGreaterThan(differing.length);
+  const difference = { equalToBase: replaced.filter(key => !differing.includes(key)), missing: differing.filter(key => !replaced.includes(key)) };
+  expect(difference, `the exact rebuild publishes post-extract partitions equal to the base's: ${JSON.stringify(difference)}`)
+    .toEqual({ equalToBase: [], missing: [] });
 }, 180_000);
 
 // b1's M5 condition (B1Lead, 2027-01-01): the seed's post-extract takes the base build's path, where a failing
