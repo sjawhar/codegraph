@@ -670,7 +670,7 @@ test('the collect pod serves the exact generation on loopback, deletes only that
     await gone.body?.cancel();
     await (await fetch(`${base}/stop`)).body?.cancel();
     assert.equal(await pod.run.exited, 0);
-    assert.equal(pod.run.stdout, `SERVING theorem-build-io ${outputName} ${generation} ${sha256(bytes)}\nDELETED ${outputName} ${generation} 404\n`);
+    assert.equal(pod.run.stdout, `SERVING theorem-build-io ${outputName} ${generation} ${sha256(bytes)}\nDELETED ${outputName} ${generation} 404\nCOLLECT_EXIT 0\n`);
     assert.equal(pod.run.stderr, '');
     assert.deepEqual(storage.requests.map((r) => [r.method, r.query.alt ?? null, r.query.ifGenerationMatch ?? r.query.generation]),
       [['GET', null, generation], ['GET', 'media', generation], ['DELETE', null, generation], ['GET', 'json', generation]]);
@@ -690,8 +690,8 @@ test('the collect pod refuses metadata or bytes that differ from RESULT_OBJECT a
   const generation = storage.put('theorem-build-io', outputName, bytes);
   const line = (size, digest) => `RESULT_OBJECT theorem-build-io ${outputName} ${generation} ${size} ${digest}`;
   for (const [resultLine, expected] of [
-    [line(bytes.length, sha256(Buffer.from('other'))), 'COLLECT_FAILED download-sha256\n'],
-    [line(bytes.length + 1, sha256(bytes)), 'COLLECT_FAILED metadata\n'],
+    [line(bytes.length, sha256(Buffer.from('other'))), 'COLLECT_FAILED download-sha256\nCOLLECT_EXIT 1\n'],
+    [line(bytes.length + 1, sha256(bytes)), 'COLLECT_FAILED metadata\nCOLLECT_EXIT 1\n'],
   ]) {
     const pod = await collectPod(storage, resultLine);
     try {
@@ -703,6 +703,74 @@ test('the collect pod refuses metadata or bytes that differ from RESULT_OBJECT a
   }
   assert.equal(storage.objects.has(`theorem-build-io/${outputName}`), true);
 }));
+
+// D9: the collect pod's end marker is on every exit path, so its log stream holds the whole log only when it
+// holds COLLECT_EXIT. The served-and-deleted exit (0) and a refusal (1) are in the two tests above.
+test('the collect pod prints its end marker COLLECT_EXIT also on an uncaught exception and on SIGTERM (D9)', () => withStorage(async (storage) => {
+  const bytes = randomBytes(5000);
+  const generation = storage.put('theorem-build-io', outputName, bytes);
+  const resultLine = resultLineOf('theorem-build-io', outputName, generation, bytes);
+  // An uncaught exception: another process holds the loopback port, so the server cannot bind after its download.
+  const taken = net.createServer();
+  await new Promise((resolve) => taken.listen(0, '127.0.0.1', resolve));
+  try {
+    const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine, port: taken.address().port, storageUrl: storage.baseUrl, scratch: plainDir('scratch') });
+    const run = startScript(job, storage);
+    try {
+      assert.deepEqual([await run.exitWithin(20_000), run.stdout, run.stderr], [1, 'COLLECT_EXIT 1\n', '']);
+    } finally {
+      await run.stop();
+    }
+  } finally {
+    taken.close();
+  }
+  // SIGTERM while serving (the pod's deadline, or the pod deleted).
+  const pod = await collectPod(storage, resultLine);
+  try {
+    assert.equal(await pod.run.waitFor(/^SERVING .*\n/m), true, pod.run.stdout);
+    pod.run.child.kill('SIGTERM');
+    assert.deepEqual([await pod.run.exitWithin(20_000), pod.run.stdout.split('\n').slice(1), pod.run.stderr], [143, ['COLLECT_EXIT 143', ''], '']);
+  } finally {
+    await pod.run.stop();
+  }
+}));
+
+// D9: the default follow is `kubectl logs -f` through the pod's own context, every container, into a file it
+// makes (0600, never one that exists); `ended` resolves when kubectl exits and stop ends a stream still open.
+test('the default follow runs kubectl logs -f through the pod\'s context into a new 0600 file, and stop ends it (D9)', async () => {
+  const bin = plainDir('bin');
+  const argsFile = path.join(bin, 'args');
+  fs.writeFileSync(path.join(bin, 'kubectl'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nprintf 'INPUT_CERT a b c\\n'\n[ "$FAKE_FOLLOW_HOLD" = 1 ] && exec sleep 30\nexit 0\n`, { mode: 0o700 });
+  const savedPath = process.env.PATH;
+  const follow = (file, hold) => {
+    process.env.PATH = `${bin}:${savedPath}`;
+    process.env.FAKE_FOLLOW_HOLD = hold ? '1' : '0';
+    try {
+      return lib().followLog({ context: 'dispatch', pod: podName, file });
+    } finally {
+      process.env.PATH = savedPath;
+      delete process.env.FAKE_FOLLOW_HOLD;
+    }
+  };
+  const dir = privateDir();
+  const file = path.join(dir, 'harness-pod.log');
+  assert.equal(await follow(file, false).ended, 0);
+  assert.deepEqual(fs.readFileSync(argsFile, 'utf8').split('\n').filter(Boolean), ['--context', 'dispatch', '-n', 'builds', 'logs', '-f', podName, '--all-containers=true']);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'INPUT_CERT a b c\n');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  // A file that exists is never written over, and no kubectl runs.
+  fs.rmSync(argsFile);
+  assert.throws(() => follow(file, false), { code: 'EEXIST' });
+  assert.equal(fs.existsSync(argsFile), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'INPUT_CERT a b c\n');
+  // stop ends a stream that is still open; what it wrote stays.
+  const heldFile = path.join(dir, 'collect-pod.log');
+  const held = follow(heldFile, true);
+  for (let i = 0; i < 100 && !(fs.existsSync(argsFile) && fs.readFileSync(heldFile, 'utf8') !== ''); i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  held.stop();
+  assert.equal(await held.ended, 'SIGTERM');
+  assert.equal(fs.readFileSync(heldFile, 'utf8'), 'INPUT_CERT a b c\n');
+});
 
 test('the collect-job CLI prints only the Job JSON and refuses a RESULT_OBJECT line of another run', async () => {
   const bytes = Buffer.from('ciphertext');
@@ -835,7 +903,7 @@ test('collect authenticates the served ciphertext, checks the receipt, then has 
     assert.deepEqual(result.output, { object: `gs://${c.key}`, generation: c.generation, status: 'ABSENT', http: 404, reason: 'notFound', line: true, delete: 204 });
     assert.equal(storage.objects.has(c.key), false);
     assert.equal(await c.server.run.exited, 0);
-    assert.equal(c.server.run.stdout, `SERVING theorem-build-io ${outputName} ${c.generation} ${sha256(c.bytes)}\nDELETED ${outputName} ${c.generation} 404\n`);
+    assert.equal(c.server.run.stdout, `SERVING theorem-build-io ${outputName} ${c.generation} ${sha256(c.bytes)}\nDELETED ${outputName} ${c.generation} 404\nCOLLECT_EXIT 0\n`);
     assert.equal(JSON.stringify(result).includes(canaryValue), false);
   } finally {
     await c.server.run.stop();
@@ -917,7 +985,7 @@ test('collect reports PRESENT when storage keeps the object, UNKNOWN on 403 and 
     assert.deepEqual([result.output.status, result.output.http, result.output.delete], ['PRESENT', 200, 204]);
     assert.equal(storage.objects.has(c.key), true);
     assert.equal(await c.server.run.exited, 1);
-    assert.equal(c.server.run.stdout.split('\n')[1], `DELETED ${outputName} ${c.generation} 200`);
+    assert.deepEqual(c.server.run.stdout.split('\n').slice(1), [`DELETED ${outputName} ${c.generation} 200`, 'COLLECT_EXIT 1', '']);
   });
   await withCollect({}, async (c, storage) => {
     storage.faults.forbidden.add(c.key);
@@ -931,7 +999,7 @@ test('collect reports PRESENT when storage keeps the object, UNKNOWN on 403 and 
     const result = await lib().collect(c.args);
     assert.deepEqual([result.output.status, result.output.http, result.output.reason], ['FAILED', 404, 'gone']);
     assert.equal(await c.server.run.exited, 1);
-    assert.equal(c.server.run.stdout.split('\n')[1], `DELETED ${outputName} ${c.generation} 404-unproven`);
+    assert.deepEqual(c.server.run.stdout.split('\n').slice(1), [`DELETED ${outputName} ${c.generation} 404-unproven`, 'COLLECT_EXIT 1', '']);
   });
 });
 
@@ -1158,18 +1226,80 @@ function cloudLogging(args, logs) {
 // openssl and tar on what stage uploaded), and the real collect Job script running
 // here once the collect Job is created. gcloud is faked; route-canary.cjs is the real CLI
 // and reads what the fake pods printed (their markers), Cloud Logging as JSON and their events.
-// events: 'present' (one event per route object), 'expire' (the harness Job's and pod's events expire once the
-// Job ends, as Kubernetes drops events after about an hour) or 'none'; eventLeak plants the canary in the harness
-// pod's event message; eventFail names an object whose event read exits 1.
+// events: 'present' (one event per route object, in the object's own cluster: the manager Jobs' in the manager
+// cluster, the worker Jobs' and the pods' in the worker cluster), 'expire' (the harness Job's, its worker Job's
+// and its pod's events expire once the Job ends, as Kubernetes drops events after about an hour) or 'none';
+// eventLeak plants the canary in the harness pod's event message; eventFail names an object whose event read exits 1.
+// MultiKueue (D9, review 4): on the poll where a manager Job turns Complete (the harness Job on the poll after
+// its pod ended, the collect Job once its server exited), the worker Job, its pod and the pod's log go away.
+// follow is `kubectl logs -f` on these pods: on each kubectl call a stream gets what its pod printed since, and
+// it ends when the pod's container ends or the pod goes away. lag holds the harness stream's bytes until the poll
+// after its manager Job turned Complete; streamCut ends the first harness stream (true) or each one ('always')
+// after its first bytes while the pod runs; harnessRunsOnPoll is the poll after stage on which the harness pod
+// prints its end; removeAtRun removes the harness pod on that poll; harnessPrints 'no-exit' prints RESULT_OBJECT
+// and no Harness exit line; collectPod: false never makes the collect pod; stranger puts a pod and a Job of the
+// same names and other UIDs in the worker cluster once MultiKueue removed the route's; completeDelay is how many
+// more polls the harness manager Job takes to turn Complete after its pod ended.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null,
+  lag = false, streamCut = false, harnessRunsOnPoll = 1, removeAtRun = false, collectPod: makeCollectPod = true, stranger = false, completeDelay = 0,
 } = {}) {
   const port = await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
   const { manager, west } = state.clusters;
   const harnessJob = manager.jobs[0];
-  const world = { calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null };
+  const world = {
+    calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null,
+    streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0,
+  };
+  const terminate = (pod, exitCode) => {
+    pod.status = {
+      phase: exitCode === 0 ? 'Succeeded' : 'Failed', conditions: [{ type: 'Ready', status: 'False' }],
+      containerStatuses: [{ name: 'build', restartCount: 0, state: { terminated: { exitCode } } }],
+    };
+  };
+  const podLog = (name) => (world.removed.includes(name) ? undefined : name === podName ? west.logs[podName] : name === collectPodName ? world.server?.run.stdout : undefined);
+  // MultiKueue: the manager Job turns Complete; the worker Job, its pod and the pod's log go away.
+  const complete = (managerJob, workerJobUid, name) => {
+    managerJob.status = { conditions: [{ type: 'Complete', status: 'True' }] };
+    world.finalLogs[name] = podLog(name) ?? '';
+    west.jobs = west.jobs.filter((job) => job.metadata.uid !== workerJobUid);
+    west.pods = west.pods.filter((pod) => pod.metadata.name !== name);
+    delete west.logs[name];
+    world.removed.push(name);
+  };
+  const finish = (stream, status) => {
+    if (stream.done) return;
+    stream.done = true;
+    stream.resolve(status);
+  };
+  // Each open stream gets what its pod printed since; it ends when the container ended or the pod is gone.
+  world.flush = () => {
+    for (const stream of world.streams.filter((s) => !s.done)) {
+      if (world.hold && stream.pod === podName) continue;
+      const gone = world.removed.includes(stream.pod);
+      const text = gone ? world.finalLogs[stream.pod] : podLog(stream.pod) ?? '';
+      if (text.length > stream.written) {
+        fs.appendFileSync(stream.file, text.slice(stream.written));
+        stream.written = text.length;
+      }
+      const pod = west.pods.find((p) => p.metadata.name === stream.pod);
+      if (gone || stream.cut || pod?.status.containerStatuses?.[0]?.state?.terminated) finish(stream, 0);
+    }
+  };
+  world.follow = ({ context, pod, file }) => {
+    world.calls.push({ kind: 'follow', context, pod, file });
+    fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+    const first = !world.streams.some((s) => s.pod === podName);
+    const stream = { pod, file, written: 0, done: false, cut: pod === podName && (streamCut === 'always' || (streamCut === true && first)) };
+    stream.ended = new Promise((resolve) => { stream.resolve = resolve; });
+    world.streams.push(stream);
+    // A stream on a pod that is gone reads nothing (kubectl logs answers NotFound).
+    if (!west.pods.some((p) => p.metadata.name === pod)) finish(stream, 1);
+    else world.flush();
+    return { ended: stream.ended, stop: () => finish(stream, null) };
+  };
   const ok = (value) => ({ status: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
   const runHarnessPod = () => {
     const record = JSON.parse(fs.readFileSync(path.join(world.privateDir, 'input-record.json'), 'utf8'));
@@ -1185,23 +1315,38 @@ async function runWorld(storage, {
       harnessExit: 0, failedStep: null, ...harnessReceipt,
     };
     const { bytes } = podResults({ receipt, runLog: `harness printed ${world.canaryValue}\n`, cert: path.join(world.privateDir, 'collector.pem') });
+    const pod = west.pods.find((p) => p.metadata.name === podName);
     // A pod whose upload failed (PRIVATE_STEP_FAILED upload) made no output object.
-    if (harnessPrints !== 'result') {
+    if (harnessPrints === 'failed') {
       west.logs[podName] += 'PRIVATE_STEP_FAILED upload\nHarness exit: 1\n';
+      terminate(pod, 1);
       return;
     }
     const generation = storage.put('theorem-build-io', outputName, bytes);
     world.resultLine = resultLineOf('theorem-build-io', outputName, generation, bytes);
-    west.logs[podName] += `${world.resultLine}\nHarness exit: 0\n`;
+    // 'no-exit': the container was killed after RESULT_OBJECT, before its Harness exit line.
+    west.logs[podName] += harnessPrints === 'no-exit' ? `${world.resultLine}\n` : `${world.resultLine}\nHarness exit: 0\n`;
+    terminate(pod, harnessPrints === 'no-exit' ? 137 : 0);
+  };
+  const completeHarness = () => {
+    complete(harnessJob, workerUid, podName);
+    if (stranger) {
+      const strangerJobUid = '99999999-7777-4888-9999-000000000001';
+      west.jobs.push({ kind: 'Job', metadata: { name: jobName, namespace: 'builds', uid: strangerJobUid, labels: { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } }, spec: { template: { spec: { containers: [buildContainer] } } } });
+      west.pods.push(workerPod({ uid: otherUid, owner: strangerJobUid, label: strangerJobUid }));
+    }
+    if (eventsMode === 'expire') Object.assign(world.events, { manager: { ...world.events.manager, [jobName]: [] }, west: { ...world.events.west, [jobName]: [], [podName]: [] } });
   };
   const startCollect = () => {
     const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine: world.resultLine, port, storageUrl: storage.baseUrl, scratch: plainDir('scratch') });
-    world.server = { run: startScript(job, storage), port };
-    manager.jobs.push({ kind: 'Job', metadata: { name: collectName, namespace: 'builds', uid: collectManagerUid }, spec: { managedBy: MULTIKUEUE, template: { spec: { containers: [buildContainer] } } } });
+    world.collectManager = { kind: 'Job', metadata: { name: collectName, namespace: 'builds', uid: collectManagerUid }, spec: { managedBy: MULTIKUEUE, template: { spec: { containers: [buildContainer] } } } };
+    manager.jobs.push(world.collectManager);
     west.jobs.push({
       kind: 'Job', metadata: { name: collectName, namespace: 'builds', uid: collectWorkerUid, labels: { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } },
       spec: { template: { spec: { containers: [buildContainer] } } },
     });
+    if (!makeCollectPod) return;
+    world.server = { run: startScript(job, storage), port };
     const pod = workerPod({ name: collectPodName, uid: collectPodUid, owner: collectWorkerUid, label: collectWorkerUid });
     pod.metadata.labels['job-name'] = collectName;
     pod.metadata.labels['batch.kubernetes.io/job-name'] = collectName;
@@ -1214,11 +1359,22 @@ async function runWorld(storage, {
     involvedObject: { apiVersion: kind === 'Pod' ? 'v1' : 'batch/v1', kind, name, namespace: 'builds' },
     reason, message: `${kind} ${reason}`, type: 'Normal', count: 1, source: { component: kind === 'Pod' ? 'kubelet' : 'job-controller' },
   });
-  world.events = eventsMode === 'none' ? {} : {
-    [jobName]: [event('Job', jobName, 'SuccessfulCreate')], [podName]: [event('Pod', podName, 'Started')],
-    [collectName]: [event('Job', collectName, 'SuccessfulCreate')], [collectPodName]: [event('Pod', collectPodName, 'Started')],
+  world.events = eventsMode === 'none' ? { manager: {}, west: {} } : {
+    manager: { [jobName]: [event('Job', jobName, 'Admitted')], [collectName]: [event('Job', collectName, 'Admitted')] },
+    west: {
+      [jobName]: [event('Job', jobName, 'SuccessfulCreate')], [podName]: [event('Pod', podName, 'Started')],
+      [collectName]: [event('Job', collectName, 'SuccessfulCreate')], [collectPodName]: [event('Pod', collectPodName, 'Started')],
+    },
   };
-  world.exec = (command, args, { input } = {}) => {
+  // Every kubectl call first sees the collect pod end once its server exited, and then feeds the open streams.
+  world.exec = (command, args, options = {}) => {
+    const collectPod = west.pods.find((p) => p.metadata.name === collectPodName);
+    if (collectPod && world.server?.run.status !== undefined && !collectPod.status.containerStatuses) terminate(collectPod, world.server.run.status);
+    const answer = reply(command, args, options);
+    world.flush();
+    return answer;
+  };
+  const reply = (command, args, { input } = {}) => {
     const call = { command, args, input };
     world.calls.push(call);
     if (command === process.execPath && path.basename(args[0]) === 'cluster-job.cjs') {
@@ -1241,7 +1397,7 @@ async function runWorld(storage, {
     }
     if (command === 'gcloud') {
       call.kind = 'logging';
-      return cloudLogging(args, { [podName]: west.logs[podName], [collectPodName]: world.server?.run.stdout ?? '' });
+      return cloudLogging(args, { [podName]: west.logs[podName] ?? world.finalLogs[podName], [collectPodName]: world.server?.run.stdout ?? '' });
     }
     if (command !== 'kubectl') return { status: 127, stdout: '', stderr: 'not faked' };
     if (args[2] === 'delete') {
@@ -1267,23 +1423,37 @@ async function runWorld(storage, {
     }
     if (args[1] === 'theorem-multikueue' && rest === `get job ${jobName} -o json` && fs.existsSync(path.join(world.privateDir, 'input-record.json'))) {
       call.kind = 'poll';
-      // The pod runs after the first poll that follows stage; the next poll sees the Job complete.
+      // The pod runs on poll harnessRunsOnPoll after stage; the next poll sees the Job complete, and
+      // MultiKueue removes its worker Job and pod; with lag the stream's bytes arrive on the poll after that.
+      world.polls += 1;
       if (!world.ran) {
-        world.ran = true;
-        runHarnessPod();
+        if (world.polls >= harnessRunsOnPoll) {
+          world.ran = world.polls;
+          runHarnessPod();
+          if (removeAtRun) completeHarness();
+        }
+      } else if (!world.removed.includes(podName)) {
+        if (world.polls > world.ran + completeDelay) completeHarness();
       } else {
-        harnessJob.status = { conditions: [{ type: 'Complete', status: 'True' }] };
-        if (eventsMode === 'expire') Object.assign(world.events, { [jobName]: [], [podName]: [] });
+        world.hold = false;
       }
     }
-    if (rest === `logs ${collectPodName} -c build` || rest === `logs ${collectPodName} --all-containers=true`) return ok(world.server?.run.stdout ?? '');
-    if (rest === `logs ${podName} --all-containers=true`) return ok(west.logs[podName]);
+    // The collect Job completes on the first manager read after its server exited.
+    if (args[1] === 'theorem-multikueue' && rest === `get job ${collectName} -o json` && world.server?.run.status !== undefined && !world.removed.includes(collectPodName)) {
+      complete(world.collectManager, collectWorkerUid, collectPodName);
+    }
+    const logs = /^logs (\S+) (?:-c build|--all-containers=true)$/.exec(rest);
+    if (logs && [podName, collectPodName].includes(logs[1])) {
+      const text = podLog(logs[1]);
+      return text === undefined ? { status: 1, stdout: '', stderr: `Error from server (NotFound): pods "${logs[1]}" not found` } : ok(text);
+    }
     const events = /^get events --field-selector involvedObject\.name=(\S+) -o json$/.exec(rest);
     if (events) {
       call.kind = 'events';
       call.object = events[1];
+      call.cluster = state.contexts[args[1]];
       if (events[1] === eventFail) return { status: 1, stdout: '', stderr: 'Error from server (Forbidden)' };
-      const items = (world.events[events[1]] ?? []).map((item) => (eventLeak && events[1] === podName
+      const items = (world.events[call.cluster]?.[events[1]] ?? []).map((item) => (eventLeak && events[1] === podName && call.cluster === 'west'
         ? { ...item, message: `Back-off restarting: ${world.canaryValue}` } : item));
       return ok({ apiVersion: 'v1', kind: 'List', items, metadata: { resourceVersion: '' } });
     }
@@ -1292,7 +1462,7 @@ async function runWorld(storage, {
   return world;
 }
 
-async function runCase(storage, { world: options = {}, deleteJobs = false } = {}) {
+async function runCase(storage, { world: options = {}, deleteJobs = false, polls } = {}) {
   const world = await runWorld(storage, options);
   const data = inputs();
   world.privateDir = privateDir();
@@ -1302,7 +1472,7 @@ async function runCase(storage, { world: options = {}, deleteJobs = false } = {}
     const record = await lib().run({
       privateDir: world.privateDir, sessionDir: session, profile: 'rehearsal', run: RUN, target: 'codegraph', mode: 'seal', head: HEAD,
       archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: Object.values(data.files), canary: data.canary,
-      rehearsalFrom: '426559e2'.padEnd(40, '0'), deleteJobs, exec: world.exec, storage: storage.client(),
+      rehearsalFrom: '426559e2'.padEnd(40, '0'), deleteJobs, exec: world.exec, storage: storage.client(), follow: world.follow, polls,
       forward: async () => ({ url: `http://127.0.0.1:${world.port}`, stop() {} }), pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
     });
     // The collect pod exits 0 once it proved its generation deleted (also after a refused readback, D2).
@@ -1410,7 +1580,8 @@ test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect
   // The canary check reads both pods' logs and Cloud Logging with their markers, the Job and pod objects, every receipt and both prefixes.
   const sources = Object.fromEntries(world.manifest.sources.map((s) => [s.id, s]));
   assert.deepEqual(sources['harness-pod-log'].marker, [`INPUT_CERT ${podName} ${podUid}`, 'Harness exit:']);
-  assert.deepEqual(sources['collect-cloud-logging'].marker, ['SERVING ']);
+  // D9: the collect pod's end marker, COLLECT_EXIT, is the last line it prints.
+  assert.deepEqual(sources['collect-cloud-logging'].marker, ['COLLECT_EXIT ']);
   for (const id of ['harness-job', 'harness-pod', 'harness-pod-events', 'harness-cloud-logging', 'collect-job', 'collect-pod-log', 'receipt-collect.json', 'receipt-summary.json']) {
     assert.ok(sources[id], id);
   }
@@ -1515,6 +1686,78 @@ test('an empty event list read with exit 0 is allowed, but a run that read no ev
   // An event read that failed read nothing: UNKNOWN, even when other lists hold events.
   const failed = await runCase(storage, { world: { eventFail: collectPodName } });
   assert.deepEqual([failed.record.canaryCheck.verdict, failed.record.canaryCheck.unknown], ['UNKNOWN', [{ source: 'collect-pod-events', reason: 'unreadable' }]]);
+}));
+
+const stepsOf = (record) => JSON.stringify(record.steps.map((s) => [s.step, s.status, s.detail ?? null]));
+const verdictOf = (session) => Object.fromEntries(JSON.parse(fs.readFileSync(path.join(session, 'canary-verdict.json'), 'utf8')).sources.map((s) => [s.id, s.status]));
+const logLinesOf = (text) => text.split('\n').filter(Boolean);
+
+// D9 (review 4, rehearsal defect 2): MultiKueue removes the worker Job, its pod and the pod's log when the manager
+// Job turns Complete, before run can read them. run takes RESULT_OBJECT and Harness exit from the `kubectl logs -f`
+// stream it started when pod-cert found the pod, and the wait ends only when the stream has ended AND the manager
+// Job is terminal (with lag, the stream's last bytes arrive after the manager Job turned Complete). The collect pod
+// goes the same way after its server exits: run reads its stream to COLLECT_EXIT first.
+test('run takes the result from the log stream it started at pod-cert when MultiKueue removes the worker Job, pod and log (D9)', () => withStorage(async (storage) => {
+  // stranger: objects of the same names and other UIDs after the removal are not the route's, and are not kept.
+  // completeDelay: the stream ends polls before the manager Job is terminal, and the wait still takes its condition.
+  for (const options of [{}, { lag: true }, { stranger: true }, { completeDelay: 3 }]) {
+    const { world, record, session } = await runCase(storage, { world: options });
+    const label = JSON.stringify(options);
+    assert.equal(record.status, 'PASS', `${label}: ${stepsOf(record)}`);
+    const result = JSON.parse(fs.readFileSync(path.join(session, 'result.json'), 'utf8'));
+    assert.deepEqual([result.job, result.resultLine, result.harnessExit, result.logStream], ['Complete', world.resultLine, 0, 'COMPLETE'], label);
+    assert.deepEqual(world.removed, [podName, collectPodName], label);
+    // One stream per pod, through the pod's own cluster, into the private dir.
+    const follows = world.calls.filter((c) => c.kind === 'follow');
+    assert.deepEqual(follows.map((c) => [c.context, c.pod, path.dirname(c.file)]), [['dispatch', podName, path.join(world.privateDir, 'logs')], ['dispatch', collectPodName, path.join(world.privateDir, 'logs')]]);
+    assert.equal(fs.readFileSync(follows[0].file, 'utf8'), `${certLine(podKey().cert)}${world.resultLine}\nHarness exit: 0\n`);
+    assert.deepEqual(logLinesOf(fs.readFileSync(follows[1].file, 'utf8')).map((line) => line.split(' ')[0]), ['SERVING', 'DELETED', 'COLLECT_EXIT']);
+    assert.deepEqual(record.streams, { harness: { follows: 1, complete: true, exit: 0, stopped: false }, collect: { follows: 1, complete: true, exit: 0, stopped: false } });
+    // The last reads of the manager Job, the worker Job and the pod, kept in the private dir while they existed.
+    const kept = (name) => JSON.parse(fs.readFileSync(path.join(world.privateDir, 'logs', name), 'utf8'));
+    assert.deepEqual(kept('harness-job.json').status.conditions.map((c) => c.type), ['Complete']);
+    assert.equal(kept('harness-worker-job.json').metadata.uid, workerUid);
+    assert.deepEqual([kept('harness-pod.json').metadata.uid, kept('harness-pod.json').status.containerStatuses[0].state.terminated.exitCode], [podUid, 0]);
+    assert.deepEqual([kept('collect-worker-job.json').metadata.uid, kept('collect-pod.json').metadata.uid], [collectWorkerUid, collectPodUid]);
+    // So the canary check read the streams and the objects, although the pods were gone by then.
+    const read = verdictOf(session);
+    for (const id of ['harness-pod-log', 'harness-pod', 'collect-pod-log', 'collect-pod']) assert.equal(read[id], 'READ', `${id} ${label}`);
+  }
+}));
+
+test('a log stream that ended without the pod\'s end marker is UNKNOWN: wait fails and no collect Job is made (D9)', () => withStorage(async (storage) => {
+  // The container was killed after RESULT_OBJECT; or the stream broke early and the pod was removed before a new one.
+  for (const options of [{ harnessPrints: 'no-exit' }, { streamCut: true, removeAtRun: true }]) {
+    const { world, record, session } = await runCase(storage, { world: options });
+    const wait = record.steps.find((s) => s.step === 'wait');
+    assert.equal(wait?.status, 'failed', `${JSON.stringify(options)}: ${stepsOf(record)}`);
+    assert.match(wait.detail, /ended without its Harness exit line: UNKNOWN/);
+    const result = JSON.parse(fs.readFileSync(path.join(session, 'result.json'), 'utf8'));
+    assert.deepEqual([result.logStream, result.resultLine, result.harnessExit], ['UNKNOWN', null, null]);
+    assert.equal(world.calls.some((c) => c.kind === 'create' && c.job === 'infra-6812-t2b-collect-'), false);
+    assert.equal(record.status, 'FAIL');
+    assert.ok(record.canaryCheck.unknown.some((u) => u.source === 'harness-pod-log' && u.reason === 'missing-marker'), JSON.stringify(record.canaryCheck.unknown));
+  }
+}));
+
+test('run follows the log again when its stream ends early while the pod exists, and the new stream holds the whole log (D9)', () => withStorage(async (storage) => {
+  // The first stream breaks after INPUT_CERT. Then either the pod ends and is still there (one more stream reads
+  // it whole), or the pod still runs (a new stream is open when the pod ends and MultiKueue removes it at once).
+  for (const options of [{ streamCut: true }, { streamCut: true, harnessRunsOnPoll: 2, removeAtRun: true }]) {
+    const { world, record, session } = await runCase(storage, { world: options });
+    assert.equal(record.status, 'PASS', `${JSON.stringify(options)}: ${stepsOf(record)}`);
+    const streams = world.calls.filter((c) => c.kind === 'follow' && c.pod === podName).map((c) => fs.readFileSync(c.file, 'utf8'));
+    assert.deepEqual(streams, [certLine(podKey().cert), `${certLine(podKey().cert)}${world.resultLine}\nHarness exit: 0\n`], JSON.stringify(options));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(session, 'result.json'), 'utf8')).resultLine, world.resultLine);
+    assert.equal(record.streams.harness.follows, 2);
+    assert.equal(verdictOf(session)['harness-pod-log'], 'READ');
+  }
+  // Bounded: a stream that breaks each time while the pod runs is not followed once per round.
+  const rounds = 20;
+  const { world, record } = await runCase(storage, { world: { streamCut: 'always', harnessRunsOnPoll: Infinity }, polls: { wait: [1, rounds] } });
+  const follows = world.calls.filter((c) => c.kind === 'follow' && c.pod === podName).length;
+  assert.deepEqual(record.steps.find((s) => s.step === 'wait')?.status, 'failed');
+  assert.ok(follows >= 2 && follows <= rounds / 2, `${follows} streams in ${rounds} rounds`);
 }));
 
 test('run keeps the Jobs after a FAIL verdict even when asked to delete them (D4)', () => withStorage(async (storage) => {
@@ -1820,7 +2063,7 @@ test('end to end: the generated Job\'s pod, stage, collect and route-canary meet
     });
     assert.deepEqual([collected.readback, collected.harnessExit, collected.failedStep, collected.output.status], ['OK', 0, null, 'ABSENT']);
     assert.equal(await server.exitWithin(10_000), 0);
-    assert.equal(server.stdout, `SERVING theorem-codegraph-bases-test ${resultName} ${output.generation} ${sha256(output.data)}\nDELETED ${resultName} ${output.generation} 404\n`);
+    assert.equal(server.stdout, `SERVING theorem-codegraph-bases-test ${resultName} ${output.generation} ${sha256(output.data)}\nDELETED ${resultName} ${output.generation} 404\nCOLLECT_EXIT 0\n`);
     // The pod's receipt names the staged input by exactly these four fields, with the session's values.
     const receipt = JSON.parse(fs.readFileSync(path.join(dir, 'results', 'receipt.json'), 'utf8'));
     assert.deepEqual(Object.keys(receipt.input), ['object', 'generation', 'sha256', 'plainSha256']);

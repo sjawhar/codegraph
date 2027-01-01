@@ -474,6 +474,7 @@ function notServing(reason) {
 async function collect({
   privateDir, profile, run, repositoryId, expected, resultLine, collectJob, exec = defaultExec, contexts,
   forward = portForward, port = COLLECT_PORT, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  onPod = () => {},
 }) {
   const dir = checkPrivateDir(privateDir);
   const route = profileRoute(profile, run, repositoryId);
@@ -493,6 +494,8 @@ async function collect({
 
   const found = findWorkerPod({ job: collectJob, exec, contexts, step: 'collect' });
   if (!found.ready) throw notServing(found.reason);
+  // D9: run starts the collect pod's log stream from the moment the pod is found.
+  onPod(found);
   const podRead = kubectl(exec, found.context, ['get', 'pod', found.pod, '-o', 'json']);
   let podObject = null;
   try {
@@ -823,11 +826,13 @@ function routeJob(template, route, role, script) {
 }
 
 // The collect pod's server (python3 -B). It holds only ciphertext. stdout carries
-// only SERVING, DELETED and COLLECT_FAILED <step>; the request log is off.
+// only SERVING, DELETED, COLLECT_FAILED <step> and the end marker COLLECT_EXIT <n>;
+// the request log is off.
 const COLLECT_SERVER = String.raw`
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -846,9 +851,20 @@ def say(line):
     sys.stdout.flush()
 
 
+# D9: the end marker on every exit path (an exit, an uncaught exception, SIGTERM), so a
+# log stream that holds it holds the whole log; a stream without it is UNKNOWN.
+def leave(code):
+    say('COLLECT_EXIT %d' % code)
+    sys.exit(code)
+
+
+sys.excepthook = lambda kind, value, trace: say('COLLECT_EXIT 1')
+signal.signal(signal.SIGTERM, lambda signum, frame: leave(143))
+
+
 def fail(step):
     say('COLLECT_FAILED ' + step)
-    sys.exit(1)
+    leave(1)
 
 
 def storage(method, query):
@@ -970,7 +986,7 @@ while not state['stopped'] and time.monotonic() - state['last'] < C['idle']:
 server.server_close()
 if os.path.exists(FILE):
     os.remove(FILE)
-sys.exit(0 if state['deleted'] else 1)
+leave(0 if state['deleted'] else 1)
 `;
 
 // The collect Job: as the profile account, download <output><uid>/results.p7m at the
@@ -1049,6 +1065,122 @@ function harnessOutcome(log) {
 
 const eventsArgs = (name) => ['get', 'events', '--field-selector', `involvedObject.name=${name}`, '-o', 'json'];
 
+// D9: each route pod's log is a `kubectl logs -f` stream into the private dir, from the moment the pod is found.
+// The end marker is the last line each pod prints (contract, Pod side 7; the collect server's COLLECT_EXIT).
+const END_MARKERS = { harness: 'Harness exit:', collect: 'COLLECT_EXIT ' };
+const END_EXIT = { harness: /^Harness exit: (-?[0-9]{1,5})$/, collect: /^COLLECT_EXIT ([0-9]{1,3})$/ };
+const FOLLOW_LIMIT = 5;
+
+// `kubectl logs -f POD --all-containers=true` through the pod's context, stdout into a new file (0600).
+// `ended` resolves when kubectl exits: the container ended, the pod went away, or the stream broke.
+function followLog({ context, pod, file }) {
+  const { spawn } = require('node:child_process');
+  const fd = fs.openSync(file, 'wx', 0o600);
+  let child;
+  try {
+    child = spawn('kubectl', ['--context', context, '-n', 'builds', 'logs', '-f', pod, '--all-containers=true'], { stdio: ['ignore', fd, 'ignore'] });
+  } finally {
+    fs.closeSync(fd);
+  }
+  const ended = new Promise((resolve) => {
+    child.on('error', () => resolve(127));
+    child.on('close', (status, signal) => resolve(status ?? signal));
+  });
+  return { ended, stop: () => { child.kill(); } };
+}
+
+// The build container's state in a pod object: waiting, running or terminated (null: no pod).
+function containerState(pod) {
+  if (!pod) return null;
+  const state = (pod.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state ?? {};
+  for (const name of ['terminated', 'running', 'waiting']) if (state[name]) return name;
+  return { Running: 'running', Succeeded: 'terminated', Failed: 'terminated' }[pod.status?.phase] ?? 'waiting';
+}
+
+// One route pod, watched from the moment it is found (D9): its log stream in <private>/logs/<role>-pod.log (a
+// follow again goes to <role>-pod.<n>.log and holds the whole log again), and the last successful read of the
+// manager Job, the worker Job and the pod object, each kept in <private>/logs/ (MultiKueue removes the worker
+// Job and its pod when the manager Job ends).
+function podWatch({ dir, role, step, exec, follow, pause, job, found, start = false }) {
+  const logs = path.join(dir, 'logs');
+  fs.mkdirSync(logs, { mode: 0o700, recursive: true });
+  const marker = END_MARKERS[role];
+  const keptFile = (name) => path.join(logs, `${role}-${name}.json`);
+  const text = (file) => fs.readFileSync(file, 'utf8');
+  const watch = {
+    role, context: found.context, pod: found.pod, podUid: found.podUid, workerJobUid: found.workerJobUid,
+    markers: role === 'harness' ? [`INPUT_CERT ${found.pod} ${found.podUid}`, marker] : [marker],
+    files: [], stream: null, managerEnd: null, managerGone: false, followedTerminated: false, stopped: false,
+  };
+  // A read kept only when it names the object of this watch (by UID); returns the object or null.
+  watch.read = (name, context, args, uid) => {
+    const answer = kubectl(exec, context, [...args, '-o', 'json']);
+    const value = parsedJson(answer);
+    if (value?.metadata?.uid !== uid) return null;
+    fs.writeFileSync(keptFile(name), answer.stdout, { mode: 0o600 });
+    return value;
+  };
+  watch.kept = (name) => (fs.existsSync(keptFile(name)) ? text(keptFile(name)) : null);
+  const follows = () => {
+    const file = path.join(logs, watch.files.length === 0 ? `${role}-pod.log` : `${role}-pod.${watch.files.length + 1}.log`);
+    watch.files.push(file);
+    const stream = { done: false, ...follow({ context: found.context, pod: found.pod, file }) };
+    Promise.resolve(stream.ended).then(() => { stream.done = true; }, () => { stream.done = true; });
+    watch.stream = stream;
+  };
+  // The last stream that holds the end marker holds the whole log; null when none does (UNKNOWN).
+  watch.complete = () => {
+    const file = watch.files.findLast((name) => logLines(text(name)).some((line) => line.startsWith(marker)));
+    return file === undefined ? null : text(file);
+  };
+  watch.ended = () => watch.stream?.done === true;
+  watch.poll = () => {
+    const answer = kubectl(exec, MANAGER_CONTEXT, ['get', 'job', job.name, '-o', 'json']);
+    const manager = parsedJson(answer);
+    need(manager === null || manager.metadata?.uid === job.uid, step, `Job ${job.name} now has another UID`);
+    if (manager) {
+      fs.writeFileSync(keptFile('job'), answer.stdout, { mode: 0o600 });
+      watch.managerEnd = jobEnd(manager);
+    }
+    watch.managerGone = answer.status !== 0 && /\(NotFound\)/.test(answer.stderr ?? '');
+    watch.read('worker-job', found.context, ['get', 'job', job.name], found.workerJobUid);
+    const pod = watch.read('pod', found.context, ['get', 'pod', found.pod], found.podUid);
+    // Follow (again) while the pod exists and its container has started, when no stream holds the end marker:
+    // while the container runs, up to FOLLOW_LIMIT streams; once it has terminated, one more stream.
+    const state = containerState(pod);
+    const needed = watch.stream === null || (watch.stream.done && watch.complete() === null);
+    if (needed && pod && state !== 'waiting' && watch.files.length < FOLLOW_LIMIT && !(state === 'terminated' && watch.followedTerminated)) {
+      watch.followedTerminated = state === 'terminated';
+      follows();
+    }
+  };
+  // Ends when the stream has ended AND the manager Job is terminal or gone; false when the limit came first.
+  watch.settle = async ([interval, rounds]) => {
+    for (let round = 0; round < rounds; round += 1) {
+      watch.poll();
+      if (watch.ended() && (watch.managerEnd !== null || watch.managerGone)) return true;
+      await pause(interval);
+    }
+    return false;
+  };
+  // Every stream file in order, for the canary check; null when no stream started.
+  watch.streamText = () => (watch.files.length === 0 ? null
+    : watch.files.map(text).map((log) => (log === '' || log.endsWith('\n') ? log : `${log}\n`)).join(''));
+  watch.stop = () => {
+    if (watch.stream && !watch.stream.done) {
+      watch.stopped = true;
+      watch.stream.stop();
+    }
+  };
+  watch.summary = () => {
+    const log = watch.complete();
+    const exits = log === null ? [] : logLines(log).map((line) => END_EXIT[role].exec(line)).filter(Boolean);
+    return { follows: watch.files.length, complete: log !== null, exit: exits.length > 0 ? Number(exits.at(-1)[1]) : null, stopped: watch.stopped };
+  };
+  if (start) follows();
+  return watch;
+}
+
 // The canary check's sources (contract, Session side canary-check), all kept in <private>/canary.
 async function canarySources({ dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false }, early = [] }) {
   const out = path.join(dir, 'canary');
@@ -1058,6 +1190,8 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
     fs.writeFileSync(path.join(out, `${id}.txt`), text ?? '', { mode: 0o600, flag: 'wx' });
     sources.push({ id, kind, file: `${id}.txt`, ...extra });
   };
+  // A source that could not be read stays in the manifest with no file: UNKNOWN (unreadable), never left out.
+  const saveOrUnknown = (id, kind, text, extra = {}) => (text === null ? sources.push({ id, kind, file: `${id}.txt`, ...extra }) : save(id, kind, text, extra));
   // Event reads, [id, kubectl answer]: the early reads right after pod-cert, then one per route object now.
   const eventReads = [...early];
   for (const [role, job] of Object.entries(jobs)) {
@@ -1065,16 +1199,19 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
     eventReads.push([`${role}-job-events`, kubectl(exec, MANAGER_CONTEXT, eventsArgs(job.name))]);
     const pod = pods[role];
     if (!pod) continue;
-    const read = (args) => {
-      const answer = kubectl(exec, pod.context, args);
-      return answer.status === 0 ? answer.stdout : '';
-    };
-    const object = read(['get', 'pod', pod.pod, '-o', 'json']);
-    save(`${role}-pod`, 'k8s-object', object);
+    // The pod: a read now when it still exists, else its last successful read (MultiKueue removes it when the
+    // manager Job ends).
+    pod.read('pod', pod.context, ['get', 'pod', pod.pod], pod.podUid);
+    const object = pod.kept('pod');
+    saveOrUnknown(`${role}-pod`, 'k8s-object', object);
     eventReads.push([`${role}-pod-events`, kubectl(exec, pod.context, eventsArgs(pod.pod))]);
-    save(`${role}-pod-log`, 'pod-log', read(['logs', pod.pod, '--all-containers=true']), { marker: pod.markers });
-    const restarted = (parsedJson({ status: 0, stdout: object })?.status?.containerStatuses ?? []).some((c) => c.restartCount > 0);
-    if (restarted) save(`${role}-pod-log-previous`, 'pod-log', read(['logs', pod.pod, '--all-containers=true', '--previous']), { marker: pod.markers });
+    // D9: the pod log source is the stream, every stream file in order; no stream is UNKNOWN.
+    saveOrUnknown(`${role}-pod-log`, 'pod-log', pod.streamText(), { marker: pod.markers });
+    const restarted = (parsedJson({ status: 0, stdout: object ?? '' })?.status?.containerStatuses ?? []).some((c) => c.restartCount > 0);
+    if (restarted) {
+      const previous = kubectl(exec, pod.context, ['logs', pod.pod, '--all-containers=true', '--previous']);
+      save(`${role}-pod-log-previous`, 'pod-log', previous.status === 0 ? previous.stdout : '', { marker: pod.markers });
+    }
     // JSON entries: route-canary's cloud-logging source is a JSON array of LogEntry objects.
     const logging = exec('gcloud', ['logging', 'read',
       `resource.type="k8s_container" AND resource.labels.namespace_name="builds" AND resource.labels.pod_name="${pod.pod}"`,
@@ -1159,7 +1296,7 @@ function runLines(record) {
 async function run({
   privateDir, sessionDir: session, profile, run: runId, repositoryId, target, mode, head, archiveSha256, scratchGiB,
   template, files, canary, rehearsalFrom, deleteJobs = false,
-  exec = defaultExec, storage = createStorage(), forward = portForward, pause = sleep, now = () => new Date().toISOString(),
+  exec = defaultExec, storage = createStorage(), forward = portForward, follow = followLog, pause = sleep, now = () => new Date().toISOString(),
   polls = {}, clusterJob = path.join(__dirname, 'cluster-job.cjs'), routeCanary = path.join(__dirname, 'route-canary.cjs'),
 }) {
   const dir = checkPrivateDir(privateDir);
@@ -1175,7 +1312,7 @@ async function run({
     ? ['agent-infra.cases.json', 'agent-infra cases needs its case list, agent-infra.cases.json, among the input files']
     : ['agent-infra.pins.json', 'agent-infra needs its pins file, agent-infra.pins.json, among the input files'];
   need(target !== 'agent-infra' || (files ?? []).some((file) => path.basename(file) === privateInput), 'run', missing);
-  const limits = { podCert: [10_000, 180], wait: [30_000, 960], collect: [5_000, 120], ...polls };
+  const limits = { podCert: [10_000, 180], wait: [30_000, 960], collect: [5_000, 120], collectEnd: [5_000, 120], ...polls };
   const steps = [];
   const record = { route: ROUTE, run: runId, profile, target, mode, head, startedAt: now(), steps };
   const receipt = (name, value) => writeJson(path.join(session, name), value, 'wx');
@@ -1220,13 +1357,16 @@ async function run({
     const found = await step('pod-cert', async () => {
       for (let round = 0; round < limits.podCert[1]; round += 1) {
         const answer = podCert({ job: jobs.harness, exec, certFile });
-        if (answer.ready) return answer;
+        if (answer.ready) {
+          // D9: the harness pod's log stream starts the moment pod-cert finds the pod.
+          pods.harness = podWatch({ dir, role: 'harness', step: 'wait', exec, follow, pause, job: jobs.harness, found: answer, start: true });
+          return answer;
+        }
         await pause(limits.podCert[0]);
       }
       throw new RouteError('pod-cert', 'the pod printed no INPUT_CERT line in time');
     });
     receipt('pod-cert.json', found);
-    pods.harness = { context: found.context, pod: found.pod, markers: [`INPUT_CERT ${found.pod} ${found.podUid}`, 'Harness exit:'] };
     early.push(['harness-job-events-early', kubectl(exec, MANAGER_CONTEXT, eventsArgs(jobs.harness.name))]);
     early.push(['harness-pod-events-early', kubectl(exec, found.context, eventsArgs(found.pod))]);
     await step('stage', async () => {
@@ -1234,22 +1374,16 @@ async function run({
       receipt('stage.json', { object: gsUrl({ bucket: route.input.bucket, object: staged.object }), generation: staged.generation, size: staged.size, sha256: staged.sha256 });
     });
     outcome = await step('wait', async () => {
-      fs.mkdirSync(path.join(dir, 'logs'), { mode: 0o700, recursive: true });
-      for (let round = 0; round < limits.wait[1]; round += 1) {
-        const job = parsedJson(kubectl(exec, MANAGER_CONTEXT, ['get', 'job', jobs.harness.name, '-o', 'json']));
-        need(job === null || job.metadata?.uid === jobs.harness.uid, 'wait', `Job ${jobs.harness.name} now has another UID`);
-        const log = kubectl(exec, found.context, ['logs', found.pod, '-c', 'build']);
-        if (log.status === 0) fs.writeFileSync(path.join(dir, 'logs', 'harness-pod.log'), log.stdout, { mode: 0o600 });
-        const end = jobEnd(job);
-        if (end) {
-          const ended = { job: end, ...harnessOutcome(log.status === 0 ? log.stdout : '') };
-          receipt('result.json', ended);
-          need(ended.resultLine !== null, 'wait', `the harness pod printed ${ended.resultLines} RESULT_OBJECT lines`);
-          return ended;
-        }
-        await pause(limits.wait[0]);
-      }
-      throw new RouteError('wait', `Job ${jobs.harness.name} did not end in time`);
+      // D9: the wait ends when the log stream has ended AND the manager Job is terminal or gone. MultiKueue
+      // removes the worker Job, its pod and the pod's log when the manager Job ends, so nothing is read after.
+      need(await pods.harness.settle(limits.wait), 'wait', `Job ${jobs.harness.name} did not end in time`);
+      // RESULT_OBJECT and Harness exit come from the stream; a stream without the end marker is UNKNOWN.
+      const log = pods.harness.complete();
+      const ended = { job: pods.harness.managerEnd, logStream: log === null ? 'UNKNOWN' : 'COMPLETE', ...harnessOutcome(log ?? '') };
+      receipt('result.json', ended);
+      need(log !== null, 'wait', 'the harness pod log stream ended without its Harness exit line: UNKNOWN');
+      need(ended.resultLine !== null, 'wait', `the harness pod printed ${ended.resultLines} RESULT_OBJECT lines`);
+      return ended;
     });
     await step('collect-job', () => {
       const file = path.join(session, 'collect-job.json');
@@ -1259,23 +1393,34 @@ async function run({
       writeJson(path.join(session, 'jobs.json'), jobs);
     });
     await step('collect', async () => {
+      // D9: the collect pod's log stream starts the moment collect first finds the pod.
+      const onPod = (seen) => {
+        if (!pods.collect) {
+          pods.collect = podWatch({ dir, role: 'collect', step: 'collect', exec, follow, pause, job: jobs.collect, found: seen });
+        }
+        need(seen.podUid === pods.collect.podUid, 'collect', 'the collect pod changed');
+        pods.collect.poll();
+      };
       for (let round = 0; round < limits.collect[1]; round += 1) {
         let value;
         try {
           value = await collect({
             privateDir: dir, profile, run: runId, repositoryId, expected: { head, target, mode, pod: found.pod, podUid: found.podUid },
-            resultLine: outcome.resultLine, collectJob: jobs.collect, exec, forward, pause,
+            resultLine: outcome.resultLine, collectJob: jobs.collect, exec, forward, pause, onPod,
           });
         } catch (error) {
           if (!error?.notReady) throw error;
           await pause(limits.collect[0]);
           continue;
         }
-        pods.collect = { context: value.context, pod: value.collectPod, markers: ['SERVING '] };
         receipt('collect.json', value);
         absent.output = value.output.status === 'ABSENT';
+        // D9: after /stop the collect pod prints COLLECT_EXIT and ends; its stream and its objects are read
+        // to the end before MultiKueue removes them.
+        const settled = await pods.collect.settle(limits.collectEnd);
         need(value.readback === 'OK', 'collect', `the readback was refused (${value.refusal}); the output generation is ${value.output.status}`);
         need(value.output.status === 'ABSENT', 'collect', `the output generation is ${value.output.status}, not proven absent`);
+        need(settled && pods.collect.complete() !== null, 'collect', 'the collect pod log stream ended without its COLLECT_EXIT line: UNKNOWN');
         return value;
       }
       throw new RouteError('collect', 'the collect pod did not serve in time');
@@ -1283,6 +1428,9 @@ async function run({
   } catch {
     // The failed step is in steps; cleanup and the canary check still run.
   }
+  // D9: a stream still running (a step failed first) stops here; what it holds stays, and its end marker decides.
+  for (const watch of Object.values(pods)) watch.stop();
+  record.streams = Object.fromEntries(Object.entries(pods).map(([role, watch]) => [role, watch.summary()]));
 
   // Delete the input copy whenever it was staged (and, in the rehearsal, prove the output's 404 too).
   const recordFile = path.join(dir, 'input-record.json');
@@ -1492,7 +1640,7 @@ module.exports = {
   ROUTE, AUTH_ENVELOPED_OID, STEPS, RouteError,
   profileRoute, checkPrivateDir, keygen, authEnveloped, encrypt, decrypt, tarEntries,
   createStorage, stage, collect, parseResultLine, deleteObjects, routeTarget, privateRepositoryId,
-  collectJob, findWorkerPod, podCert, portForward, run, runLines, canaryLines, main,
+  collectJob, findWorkerPod, podCert, portForward, followLog, run, runLines, canaryLines, main,
 };
 
 if (require.main === module) {
