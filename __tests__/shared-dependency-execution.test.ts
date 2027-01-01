@@ -1978,3 +1978,71 @@ test.runIf(process.platform === 'linux')('L1: deleting the file of a withdrawn o
   const latest = openPublished(checkout, generation);
   try { await expectFreshRubyFlow(checkout.root, latest.getDb(), 'L1 deleted guess'); } finally { latest.close(); }
 }, 300_000);
+
+// B3RevFix2 probes (review of the ruby-flow fixes; scratch only, not for landing). Oracle: a fresh index of the
+// same checkout (expectFreshRubyFlow). Each probe is run at 4c6c8390 (reds, no fix) and at d7075fc5 (all fixes).
+async function probeF2Sync(checkout: SharedCheckout, generation: string, edit: () => void, label: string) {
+  edit();
+  const measured = await observeSync(checkout);
+  if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+  const execution = measured.runs.length ? dependencyExecution(measured.runs.at(-1)!.result) : undefined;
+  const latest = openPublished(checkout, generation);
+  try { await expectFreshRubyFlow(checkout.root, latest.getDb(), `${label} [route ${JSON.stringify(execution)}]`); }
+  finally { latest.close(); }
+  return execution;
+}
+
+function probeF2Targets(checkout: SharedCheckout, generation: string, expected: string): void {
+  const before = openPublished(checkout, generation);
+  try { expect(rubyFlowTargets(before.getDb()), 'fixture before the edit').toEqual([{ name: expected }]); } finally { before.close(); }
+}
+
+// H1, removed file: the only write of `add_to` lives in a mapped `.thor` file (control `.rb`); deleting it lets the flow stand.
+test.runIf(process.platform === 'linux').each(['rb', 'thor'] as const)(
+  'PROBE-F2 H1 removed: deleting the Ruby file (.%s) that holds the only write keeps parity', async extension => {
+    const mention = `lib/mention.${extension}`;
+    const { checkout, generation } = await fixture(4, false,
+      { ...RUBY_FLOW_DEFINITIONS, [mention]: "NOTE = 'add_to'\n", 'codegraph.json': THOR_AS_RUBY });
+    probeF2Targets(checkout, generation, 'Table::column');
+    const execution = await probeF2Sync(checkout, generation, () => fs.rmSync(path.join(checkout.root, mention)),
+      `F2 H1 removed ${extension}`);
+    expect(execution, `route ${JSON.stringify(execution)}`).toMatchObject({ route: 'keyed' });
+  }, 300_000);
+
+// H1, codegraph.json changes in the same sync: `lib/mention.thor` holds a write of `add_to`; the mapping that makes it
+// Ruby is added (the flow is held back) or removed (the flow stands).
+test.runIf(process.platform === 'linux').each(['added', 'removed'] as const)(
+  'PROBE-F2 H1 mapping: a codegraph.json extension mapping %s in the sync keeps parity', async arm => {
+    const files: Record<string, string> = { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.thor': "NOTE = 'add_to'\n" };
+    if (arm === 'removed') files['codegraph.json'] = THOR_AS_RUBY;
+    const { checkout, generation } = await fixture(4, false, files);
+    probeF2Targets(checkout, generation, arm === 'removed' ? 'Table::column' : 'TableDefinition::column');
+    const execution = await probeF2Sync(checkout, generation, () => arm === 'added'
+      ? write(checkout.root, 'codegraph.json', THOR_AS_RUBY) : fs.rmSync(path.join(checkout.root, 'codegraph.json')),
+    `F2 H1 mapping ${arm}`);
+    expect(execution, `route ${JSON.stringify(execution)}`).toMatchObject({ route: 'keyed' });
+  }, 300_000);
+
+// H2, downward: `lib/big.rb` starts with a write of `add_to` and is %s the limit in the base (over: read as empty, so the
+// flow stands), then shrinks to the write alone.
+test.runIf(process.platform === 'linux').each(SOURCE_SIZES)(
+  'PROBE-F2 H2 shrink: a Ruby file that starts %s the source limit and shrinks keeps parity', async (label, bytes) => {
+    const large = `NOTE = 'add_to'\n${bigRuby(bytes)}`;
+    expect(Buffer.byteLength(large) > SOURCE_LIMIT).toBe(label === 'over');
+    const { checkout, generation } = await fixture(4, false,
+      { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'unrelated'\n", 'lib/big.rb': large }, 'clean');
+    probeF2Targets(checkout, generation, label === 'over' ? 'TableDefinition::column' : 'Table::column');
+    await probeF2Sync(checkout, generation, () => write(checkout.root, 'lib/big.rb', "NOTE = 'add_to'\n"), `F2 H2 shrink ${label}`);
+  }, 600_000);
+
+// H2, upward with a write: `lib/big.rb` holds a write of `add_to` (the flow is held back) and grows %s the limit
+// (over: it reads as empty, so its write is withdrawn and the flow stands).
+test.runIf(process.platform === 'linux').each(SOURCE_SIZES)(
+  'PROBE-F2 H2 grow: a Ruby file that holds a write and grows %s the source limit keeps parity', async (label, bytes) => {
+    const large = `NOTE = 'add_to'\n${bigRuby(bytes)}`;
+    expect(Buffer.byteLength(large) > SOURCE_LIMIT).toBe(label === 'over');
+    const { checkout, generation } = await fixture(4, false,
+      { ...RUBY_FLOW_DEFINITIONS, 'lib/mention.rb': "NOTE = 'unrelated'\n", 'lib/big.rb': "NOTE = 'add_to'\n" });
+    probeF2Targets(checkout, generation, 'Table::column');
+    await probeF2Sync(checkout, generation, () => write(checkout.root, 'lib/big.rb', large), `F2 H2 grow ${label}`);
+  }, 600_000);
