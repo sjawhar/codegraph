@@ -20,7 +20,9 @@ export function* contributionKeys(producer: number, edge: HierarchyEdge, source:
   target: HierarchyNode): IterableIterator<string> {
   // The attempt identity includes its location, so distinct edges to the same
   // target still occupy distinct positions in the resolver's ordered answer.
-  const member = JSON.stringify([producer, edge.source, edge.target, edge.kind, edge.line ?? -1, edge.column ?? -1]);
+  // CONTROL: ruling 142's 5-element member; the producer is not in the key.
+  void producer;
+  const member = JSON.stringify([edge.source, edge.target, edge.kind, edge.line ?? -1, edge.column ?? -1]);
   const suffix = `${separator}c${member}`;
   yield hierarchyLookupKey('supertype', edge.source) + suffix;
   if (edge.kind === 'extends') yield hierarchyLookupKey('extends', edge.source) + suffix;
@@ -117,6 +119,8 @@ const postingRole = (key: string) => key[key.indexOf(separator) + 1];
 
 function decodeContender(key: string): { producer: number; identity: string } {
   const start = key.indexOf(separator) + 3;
+  // CONTROL: a 5-element member names no producer; its identity is the whole member.
+  if (!/^\d/.test(key.slice(start))) return { producer: 0, identity: key.slice(start - 1) };
   const end = key.indexOf(',', start);
   const producer = Number(key.slice(start, end));
   requireIntact(end > start && Number.isSafeInteger(producer) && producer > 0, 'damaged-hierarchy-visibility-receipt');
@@ -324,7 +328,11 @@ export function planHierarchyVisibility(db: SqliteDatabase, inputs: VisibilityIn
     for (const post of rows) {
       work[scope === 'cut' ? 'cutPostingRows' : 'directPostingRows']++;
       const role = postingRole(post.key);
-      if (role === 'c' && post.producer === 0) contributions.push({ ...post, ...decodeContender(post.key) });
+      // CONTROL: the planner uses only what the key holds; a contender whose key names no producer gives no batch.
+      if (role === 'c' && post.producer === 0) {
+        const contender = decodeContender(post.key);
+        if (contender.producer > 0) contributions.push({ ...post, ...contender });
+      }
       else if ((role === 'r' || role === 'd') && post.producer > 0) readers.push(post);
       else throw new IncompatibleOrDamaged('damaged-hierarchy-visibility-receipt');
     }
