@@ -5,7 +5,7 @@
  */
 
 import * as crypto from 'crypto';
-import { createInputReader, pythonRootSetReads, readAbsoluteInputKind, type InputReader } from './input-reader';
+import { createInputReader, pythonRootSetReads, readAbsoluteInputKind, unpostedMemoFill, type InputReader } from './input-reader';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
@@ -820,15 +820,19 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   // Concrete Python lookups own their path probes. The project-wide root
   // discovery's config reads have no per-reference owner: they are posted
   // under PYTHON_ROOT_SET_PRODUCER, which ('python-root-set','') proves.
-  const fullIndex = () => full ??= pythonRootSetReads(context.input, () => buildPythonModuleIndex(context));
+  const fullIndex = () => full ??= unpostedMemoFill(context.input, () =>
+    pythonRootSetReads(context.input, () => buildPythonModuleIndex(context)));
   layout = {
-    // A keyed sync whose root set held hands over the roots; the rest is probed.
+    // A keyed sync whose root set held hands over the roots; the rest is probed. The index
+    // and the folder suffixes are whole-project memos: each reader posts the keys of the
+    // lookups it makes on them, so the fill posts nothing for the reader that fills it
+    // (L9WPy, census item 2), and its config reads go to PYTHON_ROOT_SET_PRODUCER.
     get index() {
       if (index) return index;
       const staged = context.stagedPythonRoots?.();
       return (index = staged ? stagedPythonModuleIndex(staged) : fullIndex());
     },
-    get folderSuffixes() { return folderSuffixes ??= buildProjectFolderSuffixes(context); },
+    get folderSuffixes() { return folderSuffixes ??= unpostedMemoFill(context.input, () => buildProjectFolderSuffixes(context)); },
     get rootsFingerprint() {
       const { projectRoots, localRoots } = this.index;
       return rootsFingerprint ??= crypto.createHash('sha256').update(JSON.stringify([

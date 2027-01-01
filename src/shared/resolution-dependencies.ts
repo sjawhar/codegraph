@@ -389,6 +389,25 @@ export class ResolutionDependencyCapture {
     }
   }
 
+  /**
+   * Fill a memo whose readers each post the finer keys of the part they read, as every
+   * Python lookup posts its module, directory, head, folder-suffix and root-set key
+   * (observePythonLookup). The fill posts nothing for the reader that happens to be
+   * active, so no reader carries the whole memo's reads (ruling 190), and its input
+   * operations stay unowned.
+   */
+  unpostedMemoFill<T>(read: () => T): T {
+    // With no active reader an input read is unowned (readInputKey), unless a proven
+    // producer inside the fill reads it (the Python root discovery, PYTHON_ROOT_SET_PRODUCER).
+    const active = this.active;
+    this.active = undefined;
+    try {
+      return read();
+    } finally {
+      this.active = active;
+    }
+  }
+
   /** Post the input reads of framework detection under FRAMEWORK_DETECTION_PRODUCER. An unowned read stays unowned. */
   frameworkDetectionReads<T>(read: () => T): T {
     return this.provenReads(FRAMEWORK_DETECTION_PRODUCER, read);

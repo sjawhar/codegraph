@@ -4676,6 +4676,15 @@ export class ReferenceResolver {
     return ws ? workspacePackageDirOf(ws, file) : null;
   }
 
+  /**
+   * The Python root-set key over this resolver's tree: the roots fingerprint each
+   * root-set reader posts (`python-root-set`, dependency-reads.ts). The keyed selection
+   * touches only the posted keys that differ from it.
+   */
+  pythonRootSetKey(): string {
+    return getPythonModuleLayout(this.context).rootsFingerprint;
+  }
+
   /** What a sync must re-open after these Python files were added or removed (see `pythonReopenScope`). */
   getPythonReopenScope(changedFiles: string[]): ReturnType<typeof pythonReopenScope> {
     return pythonReopenScope(this.diskContext(), changedFiles);

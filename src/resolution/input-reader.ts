@@ -392,6 +392,12 @@ export function unownedInputReads<T>(input: InputReader, read: () => T): T {
   return capture ? capture.unownedInputReads(read) : read();
 }
 
+/** A memo fill whose readers post their own finer keys (ResolutionDependencyCapture.unpostedMemoFill). */
+export function unpostedMemoFill<T>(input: InputReader, read: () => T): T {
+  const capture = readerState.get(input)?.dependencies?.();
+  return capture ? capture.unpostedMemoFill(read) : read();
+}
+
 /** Framework detection's reads, which the keyed route proves by detecting again (FRAMEWORK_DETECTION_PRODUCER). */
 export function frameworkDetectionReads<T>(input: InputReader, read: () => T): T {
   const capture = readerState.get(input)?.dependencies?.();
