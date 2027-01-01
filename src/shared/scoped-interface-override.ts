@@ -1,15 +1,13 @@
-import type { QueryBuilder } from '../db/queries';
-import type { MaybeYield } from '../resolution/cooperative-yield';
 import {
   captureInterfaceOverrideOwner, compareInterfaceOverrideOwners, createInterfaceOverrideEvaluator,
-  IFACE_OVERRIDE_CONTENDER, IFACE_OVERRIDE_PASS, isInterfaceOverrideOwner, settleInterfaceOverrideOwners,
+  IFACE_OVERRIDE_CONTENDER, IFACE_OVERRIDE_PASS, interfaceOverrideGate, isInterfaceOverrideOwner, settleInterfaceOverrideOwners,
   type InterfaceOverrideCapture, type InterfaceOverrideOwner,
 } from '../resolution/interface-override-synthesis';
-import type { ResolutionContext } from '../resolution/types';
-import type { Node } from '../types';
+import type {
+  SynthesisChange, SynthesisSettlement, SynthesisSettlerInput, SynthPassSettler,
+} from '../resolution/synthesis-pass-evaluators';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import type { DerivedRead } from './resolution-dependencies';
-import type { ScopedSynthesisInput } from './scoped-synthesis';
 import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
 
 const BOUNDARY = 'callback-after-go-implements';
@@ -22,26 +20,6 @@ interface RegistryUpdate {
   target: string;
   pass: string;
   proposals: readonly SynthesisProposal[];
-}
-
-export interface ScopedInterfaceOverrideInput {
-  queries: QueryBuilder;
-  context: ResolutionContext;
-  priorReads: ScopedSynthesisInput['prior'];
-  changedFiles: Iterable<string>;
-  changedNodes: Iterable<Node>;
-  changedLookups: ScopedSynthesisInput['changedLookups'];
-  activePasses: ReadonlySet<string>;
-  ifaceActive: boolean;
-  onYield: MaybeYield;
-}
-
-export interface ScopedInterfaceOverride {
-  derivedPartitions: DerivedPartitionUpdate[];
-  proposalReplacements: SynthesisProposalReplacement[];
-  registryUpdates: RegistryUpdate[];
-  settledPasses: string[];
-  work: { owners: number; contenderKeys: number; postingRows: number };
 }
 
 function membership(partition: string, lookupKind: string, lookupKey: string, empty = false): DerivedRead {
@@ -84,48 +62,52 @@ export function createInterfaceOverrideCapture(active: boolean) {
   return { ...captured, attempts };
 }
 
-/** Select read changes, then close over both generations of pair competitors before spending any cap. */
-export async function planScopedInterfaceOverride(input: ScopedInterfaceOverrideInput): Promise<ScopedInterfaceOverride> {
-  const { queries, context, priorReads, onYield, ifaceActive } = input;
-  const { capture, derivedPartitions } = collectInterfaceOverrideCapture();
-  const work = { owners: 0, contenderKeys: 0, postingRows: 0 };
-  function* partition(id: string): IterableIterator<DerivedRead> {
-    for (const read of priorReads.byPartition(BOUNDARY, IFACE_OVERRIDE_PASS, id)) {
-      work.postingRows++;
-      yield read;
-    }
-  }
-  const ready = [...partition('')];
-  if (ready.length !== 1 || ready[0]!.lookupKind !== FORMAT || ready[0]!.empty ||
-      (ready[0]!.lookupKey !== 'active' && ready[0]!.lookupKey !== 'inactive')) {
-    throw new Error('Cannot settle interface overrides without a compatible contender receipt');
-  }
-  const wasActive = ready[0]!.lookupKey === 'active';
-  const activePass = input.activePasses.has(IFACE_OVERRIDE_PASS);
-  if (activePass !== (wasActive || ifaceActive)) throw new Error('Interface override gate disagrees with the synthesis stage');
-  if (input.activePasses.has('goImplements')) throw new Error('Cannot settle interface overrides before implicit Go implements');
+/** The gate of the pass in one view of the graph's languages. */
+function gateOpen(languages: ReadonlySet<string>): boolean {
+  return interfaceOverrideGate((...enabled) => enabled.some(language => languages.has(language)));
+}
 
-  const selected = new Set<string>();
+/**
+ * The owners a change can give a first override that no stored read meets: a
+ * changed owner node (a new class, or one whose declaration changed).
+ */
+function interfaceOverrideCandidates(change: SynthesisChange): Set<string> {
+  const owners = new Set<string>();
+  for (const node of change.changedNodes) if (isInterfaceOverrideOwner(node)) owners.add(node.id);
+  return owners;
+}
+
+/**
+ * The ifaceEdges settler adapter (C3Lead4's decision): re-evaluate the met owner
+ * partitions and the candidates, and close the selection over both generations of
+ * pair competitors (IFACE_OVERRIDE_CONTENDER) before spending any cap: owners that
+ * propose one pair share the original pass's first-seen state. When the gate
+ * flips between the two views, every owner with contenders is selected and the
+ * ready partition is rewritten. The base capture stays the pass's own
+ * (`createInterfaceOverrideCapture`). Implicit Go implements settle before the
+ * driver runs (`settleBundleSynthesis`).
+ */
+export function interfaceOverrideSettler(): SynthPassSettler {
+  return {
+    candidates: change => interfaceOverrideCandidates(change),
+    settle: settleInterfaceOverride,
+  };
+}
+
+async function settleInterfaceOverride(input: SynthesisSettlerInput): Promise<SynthesisSettlement> {
+  const { queries, context, prior: priorReads, onYield } = input;
+  const wasActive = gateOpen(input.languages.previous);
+  const ifaceActive = gateOpen(input.languages.next);
+  const activePass = wasActive || ifaceActive;
+  const { capture, derivedPartitions } = collectInterfaceOverrideCapture();
+
+  const selected = new Set<string>([...input.met.get(BOUNDARY) ?? [], ...input.candidates]);
   const lookedUp = new Set<string>();
   function select(kind: string, key: string): void {
     const address = JSON.stringify([kind, key]);
     if (lookedUp.has(address)) return;
     lookedUp.add(address);
-    for (const read of priorReads.byLookup(BOUNDARY, IFACE_OVERRIDE_PASS, kind, key)) {
-      work.postingRows++;
-      selected.add(read.partition);
-    }
-    if (kind === IFACE_OVERRIDE_CONTENDER) work.contenderKeys++;
-  }
-
-  for (const node of input.changedNodes) if (isInterfaceOverrideOwner(node)) selected.add(node.id);
-  for (const file of input.changedFiles) select('source', file);
-  for (const { kind, key } of input.changedLookups) {
-    if (kind === 'source' || kind === 'graph-file' || kind === 'node' || kind === 'name') select(kind, key);
-    if (kind === 'outgoing') {
-      const [, edgeKind] = JSON.parse(key) as [string, string];
-      if (edgeKind === 'contains' || edgeKind === 'extends' || edgeKind === 'implements') select(kind, key);
-    }
+    for (const read of priorReads.byLookup(BOUNDARY, IFACE_OVERRIDE_PASS, kind, key)) selected.add(read.partition);
   }
   if (wasActive !== ifaceActive) {
     select(OWNER_WITH_CONTENDERS, '');
@@ -156,7 +138,7 @@ export async function planScopedInterfaceOverride(input: ScopedInterfaceOverride
       const proposals: SynthesisProposal[] = [];
       replacements.set(id, proposals);
       proposalReplacements.push({ pass: IFACE_OVERRIDE_PASS, partition: id, proposals });
-      for (const read of partition(id)) {
+      for (const read of priorReads.byPartition(BOUNDARY, IFACE_OVERRIDE_PASS, id)) {
         if (read.lookupKind === IFACE_OVERRIDE_CONTENDER) select(read.lookupKind, read.lookupKey);
         if (read.lookupKind === WINNER_PAIR) touched.set(read.lookupKey, []);
       }
@@ -166,7 +148,6 @@ export async function planScopedInterfaceOverride(input: ScopedInterfaceOverride
       const owner = captureInterfaceOverrideOwner(evaluate, node, scopedCapture);
       if (ifaceActive) owners.push(owner);
     } else derivedPartitions.push(update(id, []));
-    work.owners++;
     await onYield();
   }
   if (ifaceActive) {
@@ -180,5 +161,5 @@ export async function planScopedInterfaceOverride(input: ScopedInterfaceOverride
     registryUpdates.push({ source, target, pass: IFACE_OVERRIDE_PASS, proposals });
     await onYield();
   }
-  return { derivedPartitions, proposalReplacements, registryUpdates, settledPasses: activePass ? [IFACE_OVERRIDE_PASS] : [], work };
+  return { derivedPartitions, proposalReplacements, registryUpdates };
 }
