@@ -28,6 +28,7 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import { FIELD_CHANNEL_PASS } from '../src/resolution/field-channel-synthesizer';
 import { IFACE_OVERRIDE_PASS } from '../src/resolution/interface-override-synthesis';
 import { REACT_RENDER_PASS } from '../src/resolution/react-render-synthesizer';
+import { TIER_PASS } from '../src/resolution/tier-synthesizer';
 import * as evaluatorRegistry from '../src/resolution/synthesis-pass-evaluators';
 import { RECEIPT_PARTITION, synthPassEvaluators, type SynthPassEvaluator } from '../src/resolution/synthesis-pass-evaluators';
 import { SYNTH_PASS_PAIR_KIND } from '../src/shared/scoped-synthesis';
@@ -164,16 +165,55 @@ const SETTLERS: readonly Settler[] = [
       evaluated: 1,
     },
   },
+  {
+    // Partitions span three boundaries: files, tier facts (JSON[file, kind,
+    // ordinal]) and groups (one per HTTP method and path). The cases name how many.
+    pass: TIER_PASS,
+    shape: 'settler',
+    settlerKinds: [],
+    cases: [
+      {
+        // The client file, its one fact, and the fact's group.
+        title: 'a deleted fetch is met through its file partition',
+        edit: { 'src/client.js': "async function loadUsers () { return [] }\nmodule.exports = { loadUsers }\n" },
+        evaluated: 3,
+      },
+      {
+        // Both files, the old fact and the new one, and their one group.
+        title: 'a fetch that moves to a new file re-runs both files and its group',
+        edit: {
+          'src/client.js': "async function loadUsers () { return [] }\nmodule.exports = { loadUsers }\n",
+          'src/users.js': "async function fetchUsers () { return fetch('/api/users') }\nmodule.exports = { fetchUsers }\n",
+        },
+        evaluated: 5,
+      },
+      {
+        title: 'a settler that skips a met partition takes the typed exit',
+        edit: C3_PASS_FIXTURES[TIER_PASS]!.meetingEdit,
+        evaluated: 0,
+        skipsMet: true,
+      },
+    ],
+    // Every background copy's loadUsers joins the one /api/users group: the group is
+    // one partition at every size.
+    growth: {
+      title: 'a deleted fetch',
+      edit: { 'src/client.js': "async function loadUsers () { return [] }\nmodule.exports = { loadUsers }\n" },
+      evaluated: 3,
+    },
+  },
 ];
 
-/** The registry with `pass`'s settler dropping its first replaced partition (a settler that shrinks its selection). */
+/** The registry with `pass`'s settler dropping the first met partition it replaced (a settler that shrinks its selection). */
 function skippingRegistry(pass: string): readonly SynthPassEvaluator[] {
   return evaluatorRegistry.synthPassEvaluators().map(evaluator => {
     const settler = evaluator.settler;
     if (evaluator.pass !== pass || !settler) return evaluator;
     return { ...evaluator, settler: { ...settler, async settle(input) {
       const settled = await settler.settle(input);
-      return { ...settled, derivedPartitions: settled.derivedPartitions.slice(1) };
+      const skipped = settled.derivedPartitions.findIndex(update => input.met.get(update.boundary)?.has(update.partition));
+      if (skipped < 0) throw new Error(`the ${pass} settler replaced no met partition`);
+      return { ...settled, derivedPartitions: settled.derivedPartitions.filter((_, i) => i !== skipped) };
     } } };
   });
 }
