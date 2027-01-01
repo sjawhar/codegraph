@@ -23,6 +23,7 @@ import type { PriorInputDiscovery } from './replay-affected-references';
 import type { PatchPublication } from './replay-patch-storage';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
+import { DEFERRED_PRODUCERS } from './resolution-producers';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
@@ -250,14 +251,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     // Exact replay rebuilds from the base whether or not a prior overlay exists, so it seeds the
     // keyed receipts (bundle order, schedule coverage, dependency seal) in both cases.
     const baseScheduleVersion = readBaseDependencySchedule(db)?.version;
+    // A sealed version 2 schedule is a base with deferred producers: the seed records them too.
     const initialOrderEligible = options.discovery !== undefined &&
-      baseDependencyReceipt === 'sealed' && baseScheduleVersion === 1;
-    // A sealed version 2 schedule is a base with deferred producers, which the seed does not order.
-    if (options.discovery !== undefined && baseDependencyReceipt === 'sealed' && baseScheduleVersion === 2) {
-      unsealed = 'unsealed-exact-deferred-producers';
-    }
+      baseDependencyReceipt === 'sealed' && (baseScheduleVersion === 1 || baseScheduleVersion === 2);
     const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const dependencyCapture = initialOrderEligible ? new ResolutionDependencyCapture(logicalDb, () => false) : undefined;
+    let outcomes: ReplayDependencyOutcomes | undefined;
     if (dependencyCapture) {
       const exact = () => captureInitialOrder;
       const producer = (ref: Parameters<ReplayReferences['overlayInput']>[0]) => {
@@ -266,10 +265,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         // Local occurrence IDs live in the overlay's raw extraction table.
         return input && (input.local ? -input.rawId : input.rawId);
       };
-      resolver.referenceDependencies = {
-        capture: dependencyCapture, producer, exact,
-        outcomes: new ReplayDependencyOutcomes(logicalDb, producer, () => false, initialOrderEligible),
-      };
+      // The seed records deferred producers (their reads, outcomes and attempts) as keyed replay does.
+      outcomes = new ReplayDependencyOutcomes(logicalDb, producer, () => false, initialOrderEligible, exact);
+      resolver.referenceDependencies = { capture: dependencyCapture, producer, exact, outcomes };
     }
     const finishReferences = startSharedPhase('reference-replay');
     let referenceBatchPopulation: number | undefined;
@@ -337,6 +335,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       // Its output still needs a producer receipt before it can seed keyed replay.
       if (!initialSynthesisEmpty) unsealed = 'unsealed-exact-synthesis-outputs';
       else if (referenceBatchPopulation === undefined) unsealed = 'missing-initial-batch-population';
+      else if (outcomes?.deferredIncomplete) unsealed = 'unproved-initial-deferred-producers';
       else {
         const prepared = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation);
         if (prepared && 'unsealed' in prepared) unsealed = prepared.unsealed;
@@ -351,11 +350,11 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       if (captureInitialOrder && !initialTables) db.exec(`DELETE FROM main.${DEPENDENCY_POSTINGS}`);
       const tables: string[] = [...DEPENDENCY_OVERLAY_EXTRACTION];
       if (initialTables) {
-        tables.push(...DEPENDENCY_OVERLAY_OUTCOMES, ...initialTables, ...DEPENDENCY_OVERLAY_GRAPH);
+        tables.push(...DEPENDENCY_OVERLAY_OUTCOMES, DEFERRED_PRODUCERS, ...initialTables, ...DEPENDENCY_OVERLAY_GRAPH);
         if (db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?')
           .get('table', OVERLAY_BASE_EDGE_ORDER)) tables.push(OVERLAY_BASE_EDGE_ORDER);
       } else {
-        for (const table of DEPENDENCY_OVERLAY_OUTCOMES) db.exec(`DROP TABLE main.${table}`);
+        for (const table of [...DEPENDENCY_OVERLAY_OUTCOMES, DEFERRED_PRODUCERS]) db.exec(`DROP TABLE main.${table}`);
       }
       dependencyCapture.seal(tables);
       if (!initialTables && unordered) {

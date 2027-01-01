@@ -27,15 +27,12 @@ import * as replay from '../src/shared/replay';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-// Families the exact replay seed does not seal yet (planner's eighteenth change log: deferred producers b2;
-// synthesis c3 or b2; post-extract b3 or b2). B2Lead4 renames the PR when the owners confirm.
+// Families the exact replay seed does not seal yet (planner's eighteenth change log; B2Lead4, 2027-01-01:
+// b2 builds the synthesis and post-extract seeds too).
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: callback synthesis (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: JSX synthesis (React)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: deferred producers in the base': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: a deferred producer added by the edit': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: the next edit changes a deferred answer': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

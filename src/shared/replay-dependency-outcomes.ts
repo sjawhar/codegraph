@@ -19,9 +19,16 @@ export class ReplayDependencyOutcomes {
 
   stable = true;
   private deferredObserved = 0;
+  /** Exact replay seeding a keyed predecessor: a deferred result had no producer to record. */
+  deferredIncomplete = false;
+  private readonly writeDeferred?: SqliteStatement;
 
+  /**
+   * `recordsDeferred`: exact replay that seeds a keyed predecessor records each deferred producer
+   * (its outcome, edge attempts and target postings) as keyed replay's settlement writes them.
+   */
   constructor(private readonly db: SqliteDatabase, private readonly producer: (ref: UnresolvedRef) => number | undefined,
-    private readonly compareBase: () => boolean, retainOutcomes = true) {
+    private readonly compareBase: () => boolean, retainOutcomes = true, private readonly recordsDeferred?: () => boolean) {
     if (retainOutcomes) {
       db.exec(`CREATE TABLE main.resolution_reference_producers (
       raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, batch INTEGER NOT NULL, outcome TEXT NOT NULL
@@ -41,6 +48,13 @@ export class ReplayDependencyOutcomes {
         VALUES (${attemptFields.map(() => '?').join(', ')})`);
     }
     this.postTarget = db.prepare(`INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS} VALUES ('node', ?, ?, 0)`);
+    if (recordsDeferred) {
+      // The schema keyed replay publishes (replay-bundle-settlement.ts, replay-dependency-publication.ts).
+      db.exec(`CREATE TABLE main.${DEFERRED_PRODUCERS} (
+        raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, outcome TEXT NOT NULL
+      )`);
+      this.writeDeferred = db.prepare(`INSERT INTO main.${DEFERRED_PRODUCERS} VALUES (?, ?, ?)`);
+    }
   }
 
   record(phase: ReferencePhase, batch: number, result: ResolutionResult, deferred: ReadonlySet<number>,
@@ -95,11 +109,15 @@ export class ReplayDependencyOutcomes {
   }
 
   observesDeferred(): boolean {
-    return this.compareBase() && this.stable;
+    return this.recordsDeferred?.() === true || (this.compareBase() && this.stable);
   }
 
   verifyDeferred(phase: DeferredReferencePhase, result: ResolutionResult, edges: readonly Edge[],
     ordinals: readonly (number | undefined)[]): void {
+    if (this.recordsDeferred?.()) {
+      this.recordDeferred(phase, result, edges, ordinals);
+      return;
+    }
     if (!this.compareBase() || !this.stable) return;
     const read = this.db.prepare(`SELECT raw_id, outcome FROM base.${DEFERRED_PRODUCERS} WHERE phase = ? AND raw_id = ?`);
     const before = this.db.prepare(`SELECT ${edgeFields.map(field => `e.${field}`).join(', ')}
@@ -125,6 +143,29 @@ export class ReplayDependencyOutcomes {
     };
     for (const { original } of result.resolved) check(original, 'resolved');
     for (const ref of result.unresolved) check(ref, 'failed');
+  }
+
+  /** One deferred pass: attempt i of batch 0 is its i-th edge, as keyed replay's settlement numbers them. */
+  private recordDeferred(phase: DeferredReferencePhase, result: ResolutionResult, edges: readonly Edge[],
+    ordinals: readonly (number | undefined)[]): void {
+    this.db.transaction(() => {
+      for (const [attempt, edge] of edges.entries()) {
+        const producer = ordinals[attempt];
+        if (producer === undefined) {
+          this.deferredIncomplete = true;
+          continue;
+        }
+        this.writeEdge?.run(phase, 0, attempt, producer, ...edgePayload(edge));
+        this.postTarget.run(edge.target, producer);
+      }
+      const settle = (ref: UnresolvedRef, outcome: 'resolved' | 'failed') => {
+        const producer = this.producer(ref);
+        if (producer === undefined) this.deferredIncomplete = true;
+        else this.writeDeferred?.run(producer, phase, outcome);
+      };
+      for (const { original } of result.resolved) settle(original, 'resolved');
+      for (const ref of result.unresolved) settle(ref, 'failed');
+    })();
   }
 
   coversDeferredPopulation(): boolean {

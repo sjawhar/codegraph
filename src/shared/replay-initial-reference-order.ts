@@ -13,6 +13,7 @@ import { IncompatibleOrDamaged } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND } from './resolution-dependencies';
+import { DEFERRED_PRODUCERS } from './resolution-producers';
 
 const PRODUCERS = 'resolution_reference_producers';
 const ATTEMPTS = 'resolution_edge_attempts';
@@ -65,23 +66,30 @@ export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
 ): InitialReferenceOrder | UnsealedInitialOrder | undefined {
   const base = readBaseDependencySchedule(db);
-  // The caller seeds only from a sealed version 1 schedule on a base with the bundle index.
-  if (!base || base.version !== 1 || !hasBaseReferenceBundleIndex(db)) {
-    throw new Error('The initial reference order needs a version 1 base schedule and the raw reference bundle index');
+  // The caller seeds only from a sealed version 1 or 2 schedule on a base with the bundle index.
+  if (!base || (base.version !== 1 && base.version !== 2) || !hasBaseReferenceBundleIndex(db)) {
+    throw new Error('The initial reference order needs a version 1 or 2 base schedule and the raw reference bundle index');
   }
   if (hasRubyFile(db)) return undefined;
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
       WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) {
     return { unsealed: 'unproved-initial-hierarchy-phase' };
   }
+  // A dependent producer the ordinary pass deferred settles in one deferred pass; its final
+  // outcome is the deferred row's (the rows keyed replay's settlement writes).
   const proof = db.prepare(`SELECT count(*) AS population,
-      coalesce(sum(p.outcome = 'failed'), 0) AS failed,
-      coalesce(sum(p.outcome NOT IN ('failed', 'resolved') OR p.phase NOT IN ('prerequisite', 'dependent')
-        OR (r.prerequisite = 1) <> (p.phase = 'prerequisite')), 0) AS unproved
-    FROM ${REPLAY_ORDER} r CROSS JOIN main.${PRODUCERS} p ON p.raw_id = r.id`).get();
+      coalesce(sum(coalesce(d.outcome, p.outcome) = 'failed'), 0) AS failed,
+      coalesce(sum(p.phase NOT IN ('prerequisite', 'dependent') OR (r.prerequisite = 1) <> (p.phase = 'prerequisite')
+        OR CASE p.outcome WHEN 'deferred' THEN d.raw_id IS NULL OR p.phase <> 'dependent'
+            OR d.phase NOT IN ('conformance', 'this-member') OR d.outcome NOT IN ('failed', 'resolved')
+          ELSE p.outcome NOT IN ('failed', 'resolved') OR d.raw_id IS NOT NULL END), 0) AS unproved
+    FROM ${REPLAY_ORDER} r CROSS JOIN main.${PRODUCERS} p ON p.raw_id = r.id
+    LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = p.raw_id`).get();
   if (proof.population !== expectedPopulation || proof.unproved || proof.population !==
       db.prepare(`SELECT count(*) AS n FROM main.${PRODUCERS}`).get().n || proof.population !==
-      db.prepare(`SELECT count(*) AS n FROM ${REPLAY_ORDER}`).get().n) {
+      db.prepare(`SELECT count(*) AS n FROM ${REPLAY_ORDER}`).get().n || db.prepare(`SELECT count(*) AS n
+        FROM main.${DEFERRED_PRODUCERS}`).get().n !== db.prepare(`SELECT count(*) AS n FROM main.${PRODUCERS}
+        WHERE outcome = 'deferred'`).get().n) {
     // A deferred-phase producer has no ordinary outcome the seed can order.
     const deferred = db.prepare(`SELECT 1 FROM main.${PRODUCERS} WHERE outcome = 'deferred' LIMIT 1`).get();
     return { unsealed: deferred ? 'unsealed-exact-deferred-producers' : 'unproved-initial-reference-population' };
@@ -93,8 +101,9 @@ export function prepareInitialReferenceOrder(
   const sameRaw = REFERENCE_FIELDS.split(', ').map(field => `f.${field} IS r.${field}`).join(' AND ');
   if (db.prepare(`SELECT 1 FROM temp.replay_visible_refs f
       LEFT JOIN main.${PRODUCERS} p ON p.raw_id = f.id
+      LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = f.id
       LEFT JOIN temp.replay_ref_input r ON r.id = f.id
-      WHERE f.status <> 'failed' OR p.outcome IS NOT 'failed' OR NOT (${sameRaw}) LIMIT 1`).get() || proof.failed !==
+      WHERE f.status <> 'failed' OR coalesce(d.outcome, p.outcome) IS NOT 'failed' OR NOT (${sameRaw}) LIMIT 1`).get() || proof.failed !==
       db.prepare('SELECT count(*) AS n FROM temp.replay_visible_refs').get().n) return { unsealed: 'unproved-initial-visible-references' };
 
   const offset = db.prepare(`SELECT max(?, ?,
@@ -114,6 +123,22 @@ export function prepareInitialReferenceOrder(
   // Preserve observed multiplicity and keep retired base failures masked even
   // when a replacement emitted an identical payload under a different ID.
   if (db.prepare(`SELECT count(*) AS n FROM ${FAILURES}`).get().n !== proof.failed) return { unsealed: 'unproved-initial-failure-count' };
+  const inherits = fields.map(field => `f.${field} IS b.${field}`).join(' AND ');
+  const unmasked = 'NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id)';
+  // A version 2 base: the schedule seal (sealInitialOverlayDependencySchedule, hiddenDeferred) gives
+  // no edge closure when the overlay hides a base deferred producer's output. publish() masks a base
+  // failure that this replay did not observe again; the other arms read masks seedReplay wrote.
+  if (base.version === 2 && db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} d
+      CROSS JOIN base.unresolved_refs b ON b.id = d.raw_id
+      WHERE NOT EXISTS (SELECT 1 FROM ${FAILURES} f WHERE f.id = b.id AND ${inherits} AND ${unmasked})
+    UNION ALL SELECT 1 FROM main.mask_node m
+      CROSS JOIN base.${DEPENDENCY_POSTINGS} p ON p.kind = 'node' AND p.key = m.node_id
+      CROSS JOIN base.${DEFERRED_PRODUCERS} d ON d.raw_id = p.producer
+    UNION ALL SELECT 1 FROM main.mask_edge m
+      CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
+      WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get()) {
+    return { unsealed: 'unsealed-exact-hidden-deferred-outputs' };
+  }
 
   return {
     publish() {
@@ -158,21 +183,25 @@ export function prepareInitialReferenceOrder(
           db.exec(`CREATE TEMP TABLE initial_normalized_producers AS
               SELECT ${storageId} AS raw_id, p.phase, p.batch, p.outcome
               FROM main.${PRODUCERS} p CROSS JOIN ${REPLAY_ORDER} r ON r.id = p.raw_id;
+            CREATE TEMP TABLE initial_normalized_deferred AS
+              SELECT ${storageId} AS raw_id, d.phase, d.outcome
+              FROM main.${DEFERRED_PRODUCERS} d CROSS JOIN ${REPLAY_ORDER} r ON r.id = d.raw_id;
             CREATE TEMP TABLE initial_normalized_postings AS
               SELECT p.kind, p.key, ${storageId} AS producer, p.empty
               FROM main.${DEPENDENCY_POSTINGS} p CROSS JOIN ${REPLAY_ORDER} r ON r.id = p.producer;
             DELETE FROM main.${PRODUCERS};
             INSERT INTO main.${PRODUCERS} SELECT * FROM temp.initial_normalized_producers;
+            DELETE FROM main.${DEFERRED_PRODUCERS};
+            INSERT INTO main.${DEFERRED_PRODUCERS} SELECT * FROM temp.initial_normalized_deferred;
             DELETE FROM main.${DEPENDENCY_POSTINGS} WHERE producer > 0;
             INSERT INTO main.${DEPENDENCY_POSTINGS} SELECT * FROM temp.initial_normalized_postings;
             UPDATE main.${ATTEMPTS}
               SET raw_id = (SELECT ${storageId} FROM ${REPLAY_ORDER} r WHERE r.id = main.${ATTEMPTS}.raw_id);
             DROP TABLE temp.initial_normalized_producers;
-            DROP TABLE temp.initial_normalized_postings;`);
+            DROP TABLE temp.initial_normalized_postings;
+            DROP TABLE temp.initial_normalized_deferred;`);
           // Use the parked rows witnessed before payload-based legacy sealing.
-          // A base row may be kept only for its own still-visible producer.
-          const inherits = fields.map(field => `f.${field} IS b.${field}`).join(' AND ');
-          const unmasked = 'NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id)';
+          // A base row may be kept only for its own still-visible producer (inherits, unmasked above).
           db.exec(`DELETE FROM main.mask_ref;
             INSERT INTO main.mask_ref SELECT b.id FROM base.unresolved_refs b
               WHERE NOT EXISTS (SELECT 1 FROM ${FAILURES} f WHERE f.id = b.id AND ${inherits} AND ${unmasked});
