@@ -15,7 +15,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CHECK_CODES, CheckFailure, isCheckFailure } from './check-failure.mjs';
-import { Fixture, Unknown } from './repair-fixture.mjs';
+import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const faults = join(here, 'faults.cjs');
@@ -130,21 +130,47 @@ function cargoTargetEmpty(cell, options) {
   return { fixture: fixture.root, streams: fixture.streams };
 }
 
-// C: with CODEGRAPH_SHARED_CONFIG unset, a standalone read must not touch the
-// XDG shared config, so a mode-000 file there changes nothing (CONFIG_ACCESS).
+// C: shared mode is opted into with CODEGRAPH_SHARED_CONFIG alone (plan v22,
+// architect decision 62 C: no XDG fallback), which s1's CLI 1 brings. With the
+// variable unset, a standalone read must not read the XDG shared config, so a
+// mode-000 file there changes nothing (CONFIG_ACCESS). Fixture.env builds the
+// environment from nothing, so leaving the key out unsets it; an empty value is
+// not unset. An engine that ignores the variable cannot be judged: UNKNOWN.
+const sharedMode = (result) => {
+  if (result.status !== 0) return false;
+  try { return JSON.parse(result.stdout).mode === 'shared'; } catch { return false; }
+};
+
 function xdgMode000(cell, options) {
   if (process.getuid?.() === 0) throw new Unknown('mode 000 needs a non-root identity');
   const fixture = new Fixture(cell, 'xdg-mode-000', { 'src/main.ts': 'export function optinAnchor() { return 1; }\n' }, options);
   fixture.codegraph(fixture.fresh, ['init', '--yes', '--local-only'], { label: 'standalone-init' });
   const query = ['query', 'optinAnchor', '--json'];
-  const env = { XDG_CONFIG_HOME: fixture.sharedXdg, CODEGRAPH_SHARED_CONFIG: '' };
-  const before = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query', extra: env });
+  const status = ['status', '--json'];
+  // Positive control: with no XDG config, the variable naming the fixture's
+  // repository must turn the read shared.
+  const optedIn = fixture.codegraph(fixture.fresh, status, { label: 'opt-in-status', extra: { CODEGRAPH_SHARED_CONFIG: fixture.config } });
+  if (!sharedMode(optedIn)) {
+    throw new Unknown(`s1 CLI 1 not in this engine: with CODEGRAPH_SHARED_CONFIG naming ${REPO} and no XDG config, ` +
+      `status --json exited ${optedIn.status} without mode shared`, fixture);
+  }
+  const unset = { XDG_CONFIG_HOME: fixture.sharedXdg };
+  const unsetStatus = fixture.codegraph(fixture.fresh, status, { label: 'standalone-status', extra: unset });
+  if (sharedMode(unsetStatus)) {
+    throw failWith('CONFIG_ACCESS', { path: 'codegraph/shared.json', subject: 'xdg-fallback' },
+      'with CODEGRAPH_SHARED_CONFIG unset, the read turned shared from the XDG shared.json', fixture);
+  }
+  const before = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query', extra: unset });
+  if (before.status !== 0 || names(before.stdout).join() !== 'optinAnchor') throw new Unknown('the standalone read did not answer', fixture);
   chmodSync(fixture.config, 0);
   let after;
+  let unreadable;
   try {
-    after = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query-xdg-000', extra: env });
+    after = fixture.codegraph(fixture.fresh, query, { label: 'standalone-query-xdg-000', extra: unset });
+    // The control: named by the variable, the mode-000 file must be unreadable to the CLI.
+    unreadable = fixture.codegraph(fixture.fresh, status, { label: 'opt-in-status-000', extra: { CODEGRAPH_SHARED_CONFIG: fixture.config } });
   } finally { chmodSync(fixture.config, 0o644); }
-  if (before.status !== 0 || names(before.stdout).join() !== 'optinAnchor') throw new Unknown('the standalone read did not answer', fixture);
+  if (unreadable.status === 0) throw new Unknown('the CLI still read the mode-000 shared.json, so the XDG read cannot be judged', fixture);
   if (after.status !== before.status || after.stdout !== before.stdout || after.stderr !== before.stderr) {
     throw failWith('CONFIG_ACCESS', { path: 'codegraph/shared.json', subject: 'xdg-mode-000' },
       `standalone read with an unreadable XDG shared.json exited ${after.status}: ${after.stderr.trim()}`, fixture);

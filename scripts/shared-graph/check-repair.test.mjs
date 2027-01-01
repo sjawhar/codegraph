@@ -167,3 +167,21 @@ test('the default self-check names a planted case, follows an alias and excepts 
   assert.deepEqual(uncoveredDefaults(DEFAULT_CASES, runCaseGroups(census)), []);
   assert.throws(() => runCaseGroups('async function runCase() {}'), /no case switch/);
 });
+
+test('C:optin is UNKNOWN, naming s1 CLI 1, where the engine does not honour CODEGRAPH_SHARED_CONFIG', { skip: !nonRoot && 'mode 000 needs a non-root identity' }, () => {
+  const run = driverRun('C', stubCli({ config: 'xdg' }), { caseName: 'optin' });
+  const result = run.byCase.optin;
+  assert.equal(result?.result, 'unknown', JSON.stringify(result));
+  assert.match(result.reason, /s1 CLI 1 not in this engine/);
+  assert.equal(run.status, 2);
+});
+
+test('C:optin fails a read that falls back to XDG shared.json with CODEGRAPH_SHARED_CONFIG unset, and passes the opt-in twin', { skip: !nonRoot && 'mode 000 needs a non-root identity' }, () => {
+  const fallback = driverRun('C', stubCli({ config: 'fallback' }), { caseName: 'optin' });
+  assert.equal(fallback.byCase.optin?.result, 'fail', JSON.stringify(fallback.byCase.optin));
+  assert.equal(fallback.byCase.optin.code, 'CONFIG_ACCESS');
+  assert.equal(fallback.status, 1);
+  const twin = driverRun('C', stubCli({ config: 'opt-in' }), { caseName: 'optin' });
+  assert.equal(twin.byCase.optin?.result, 'pass', JSON.stringify(twin.byCase.optin));
+  assert.equal(twin.status, 0);
+});

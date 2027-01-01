@@ -457,9 +457,14 @@ case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
   The subject must give one answer on its fresh, synced and shared arms, equal
   to the pinned `fork` answer. The baseline must equal the pinned `offer`
   answer and must fail the arm check. `--order-driver` and `--order-pinned`
-  override the two files. `optin` (`xdg-mode-000`): with
-  `CODEGRAPH_SHARED_CONFIG` unset, a mode-000 XDG `shared.json` must not change
-  a standalone read (`CONFIG_ACCESS`).
+  override the two files. `optin` (`xdg-mode-000`): shared mode is opted
+  into with `CODEGRAPH_SHARED_CONFIG` alone (s1's CLI 1; no XDG fallback).
+  With the variable naming the fixture's configuration and no XDG config,
+  `status --json` must report shared mode; an engine that does not is UNKNOWN
+  ("s1 CLI 1 not in this engine"). With the variable unset (not empty), the
+  read must stay standalone, and a mode-000 XDG `shared.json` must not change
+  it (`CONFIG_ACCESS`). The variable naming the mode-000 file must make the
+  CLI fail, or the case is UNKNOWN.
 
 The class B row parity, after a retry and in each census, compares the shared
 graph with a fresh index of the same tree. It compares the search tables too:
