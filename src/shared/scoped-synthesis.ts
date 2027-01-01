@@ -284,7 +284,7 @@ export function partitionerCapture(
     const address = JSON.stringify([partition, pair]);
     if (!pairs.has(address)) {
       pairs.add(address);
-      stored.push({ ...of, partition, lookupKind: SYNTH_PASS_PAIR_KIND, lookupKey: pair, empty: false });
+      stored.push({ boundary: of.boundary, pass: of.pass, partition, lookupKind: SYNTH_PASS_PAIR_KIND, lookupKey: pair, empty: false });
     }
     return { pass: of.pass, ordinal, edge, order: emit.order ?? { partition, file: '', offset: 0, ordinal: emit.ordinal } };
   });
