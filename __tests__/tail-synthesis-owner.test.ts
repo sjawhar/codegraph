@@ -59,3 +59,10 @@ describeTailPassCapture('arkuiStateEdges', {
 });
 
 describeTailPassCapture('cppEdges');
+
+describeTailPassCapture('kotlinExpectActual', {
+  creatingEdit: {
+    'shared/src/commonMain/kotlin/Clock.kt': lines('package com.example.shared', '', 'expect fun nowMillis(): Long'),
+    'shared/src/jvmMain/kotlin/Clock.jvm.kt': lines('package com.example.shared', '', 'actual fun nowMillis(): Long = 0L'),
+  },
+});
