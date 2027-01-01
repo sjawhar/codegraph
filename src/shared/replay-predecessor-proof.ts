@@ -117,10 +117,14 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   // its seal: a different span is damage.
   requireIntact((graph?.synthesis_after ?? null) === (synthesis?.after ?? null) &&
     (graph?.synthesis_through ?? null) === (synthesis?.through ?? null), 'damaged-predecessor-synthesis-span');
+  // A sealed framework reference table without its seal triggers is damage, as a dependency table
+  // without its guard is (`damaged-prior-dependency-guard` above; review M2).
+  const closure = frameworkReferenceClosure(db, prior);
+  requireIntact(closure !== undefined, 'damaged-prior-framework-reference-guard');
   // The writer records the base's span on every row, and stores edge_closure 0 when it cannot close
   // the derived edges over that healthy span, and the closure that its framework suffix references
   // record otherwise: a different value is an edit shape.
-  requirePatch(graph?.edge_closure === frameworkReferenceClosure(db, prior), 'unproved-predecessor-derived-output');
+  requirePatch(graph?.edge_closure === closure, 'unproved-predecessor-derived-output');
   // The seal writes the version from the overlay's own base edge order table, which only exact
   // replay creates, before the seal; no later publication changes either.
   const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);

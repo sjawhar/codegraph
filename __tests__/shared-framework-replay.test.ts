@@ -545,3 +545,65 @@ test.runIf(process.platform === 'linux').each<{
     }
   } finally { oracle.close(); published.close(); }
 }, 60_000);
+
+// Review M2: a sealed framework reference table without one of its seal triggers is damage, as a
+// prior overlay without a dependency guard is (`damaged-prior-dependency-guard`). The next sync
+// rebuilds as IncompatibleOrDamaged, and the edit after the rebuild is keyed again. A keyed overlay
+// writes that table only when an edit changes the React route table's references, and such a TS edit
+// leaves the keyed route until c3 (the link pass); so the test gives the overlay the base's table (its
+// DDL and indexes) and two of the three seal triggers a keyed publication creates on it.
+test.runIf(process.platform === 'linux')('M2: a prior overlay missing a framework reference seal trigger rebuilds as damaged', async () => {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const { root, checkout, generation } = await sharedFixture({
+    'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
+    'src/Home.tsx': 'export default function Home() { return <main>Home</main>; }\n',
+    'src/routes.tsx': "import Home from './Home';\n\nconst routes = [{ path: '/home', element: <Home /> }];\n\nexport default routes;\n",
+    'src/App.tsx': "import { useRoutes } from 'react-router-dom';\nimport routes from './routes';\n\n" +
+      'export default function App() {\n  return useRoutes(routes);\n}\n',
+    'provider.py': 'def action():\n    return 1\n',
+  });
+  const original = replay.replayOverlay;
+  const outcomes: replay.OverlayReplay[] = [];
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    outcomes.push(result);
+    return result;
+  });
+  const edit = async (source: string) => {
+    fs.writeFileSync(path.join(root, 'provider.py'), source);
+    expect(await syncShared(checkout)).toBe(generation);
+    const execution = outcomes.at(-1)?.replayWork.dependencyExecution;
+    return { route: execution?.route, reason: execution?.reason };
+  };
+  expect(await edit('def action():\n    return 2\n')).toEqual({ route: 'keyed', reason: undefined });
+  const triggers = ['delete', 'insert', 'update'].map(operation => `dependency_resolution_post_extract_refs_${operation}`);
+  const shared = openSharedIndex(checkout).connection!;
+  let schema: { type: string; name: string; sql: string }[];
+  try {
+    schema = shared.getDb().prepare(`SELECT type, name, sql FROM base.sqlite_schema WHERE tbl_name = 'resolution_post_extract_refs'
+      AND sql IS NOT NULL ORDER BY type <> 'table', name`).all() as typeof schema;
+
+  } finally { shared.close(); }
+  // Copy the table and its indexes. (The base seals the table through its postings; the seal
+  // triggers are the overlay's, replay-dependency-publication.ts.)
+  schema = schema.filter(row => row.type !== 'trigger');
+  expect(schema.map(row => row.type)).toContain('table');
+  const filename = overlayPath(checkout);
+  const mode = fs.statSync(filename).mode & 0o777;
+  fs.chmodSync(filename, mode | 0o200);
+  try {
+    const db = createDatabase(filename).db;
+    try {
+      expect(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE name = 'resolution_post_extract_refs'`).get()).toBeUndefined();
+      for (const row of schema) db.exec(row.sql);
+      // The publication's seal triggers, without the delete trigger.
+      for (const name of triggers.slice(1)) {
+        db.exec(`CREATE TRIGGER main.${name} AFTER ${name.slice(name.lastIndexOf('_') + 1).toUpperCase()}
+          ON resolution_post_extract_refs BEGIN DELETE FROM resolution_dependency_seal; END`);
+      }
+    } finally { db.close(); }
+  } finally { fs.chmodSync(filename, mode); }
+
+  expect(await edit('def action():\n    return 3\n')).toEqual({ route: 'fallback', reason: 'damaged-prior-framework-reference-guard' });
+  expect(await edit('def action():\n    return 4\n')).toEqual({ route: 'keyed', reason: undefined });
+}, 120_000);
