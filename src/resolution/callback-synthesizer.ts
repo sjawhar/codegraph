@@ -4203,7 +4203,7 @@ const MEDIATR_HANDLER_BASE_RE = /(?:IRequestHandler|INotificationHandler)\s*<\s*
 const MEDIATR_DISPATCH_RE = /([A-Za-z_][\w.]*)\s*\.\s*(Send|Publish)\s*\(\s*(new\s+[A-Z]\w*|[A-Za-z_]\w*)/g;
 const MEDIATR_RECEIVER_RE = /(?:mediator|sender|publisher)/i;
 const MEDIATR_CS_EXT = /\.cs$/;
-const MEDIATR_FANOUT_CAP = 80;
+export const MEDIATR_FANOUT_CAP = 80;
 const MEDIATR_HANDLER_DECL_LOOKAHEAD = 4; // lines from a class startLine to find a wrapped base list
 const MEDIATR_CLASS_HEAD_LINES = 16; // a primary constructor can push the base list down
 const MEDIATR_HANDLE_FIRST_PARAM_RE = /\bHandle\s*\(\s*(?:\[[^\]]*\]\s*)?(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*)/;
@@ -4279,15 +4279,38 @@ function resolveMediatrArgType(arg: string, lines: string[], methodStart: number
 }
 
 async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // Pass 1 — the mediator-ish .Send(x)/.Publish(x) sites and the type each sends. A project with
-  // none is done here, before any handler is looked for.
-  const sites: Array<{ file: string; line: number; verb: string; type: string; from: Node }> = [];
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!MEDIATR_CS_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || (!content.includes('.Send(') && !content.includes('.Publish('))) continue;
+  return channelPassEdges(
+    mediatrDomain(ctx),
+    (file) => mediatrSites(file, ctx),
+    (type, files, sitesOf) => mediatrTypeEdges(type, files, ctx, sitesOf),
+    onYield,
+  );
+}
+
+/**
+ * A site of mediatrEdges, keyed by the request/notification type: a mediator
+ * `.Send(x)`/`.Publish(x)` with the method it is in, or a handler's `Handle`
+ * registered for the type.
+ */
+export type MediatrSite = ChannelSite & (
+  | { kind: 'dispatch'; line: number; verb: string; from: Node }
+  | { kind: 'handler'; node: Node }
+);
+
+/** The `.cs` files mediatrEdges reads, in path order: its domain. */
+export function mediatrDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => MEDIATR_CS_EXT.test(file));
+}
+
+/**
+ * mediatrEdges's sites in one `.cs` file: its mediator dispatches, each with the
+ * type it sends, and one site per handler registration, with the type handled.
+ */
+export function mediatrSites(file: string, ctx: ResolutionContext): MediatrSite[] {
+  const sites: MediatrSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  if (content.includes('.Send(') || content.includes('.Publish(')) {
     const safe = stripCommentsForRegex(content, 'csharp');
     const safeLines = safe.split('\n');
     const nodesInFile = ctx.getNodesInFile(file);
@@ -4299,26 +4322,16 @@ async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
       const from = enclosingFn(nodesInFile, line);
       if (!from) continue;
       const type = resolveMediatrArgType(m[3]!, safeLines, from.startLine, line);
-      if (type) sites.push({ file, line, verb: m[2]!, type, from });
+      if (type) sites.push({ key: type, file, offset: m.index, kind: 'dispatch', line, verb: m[2]!, from });
     }
   }
-  if (!sites.length) return [];
-
-  // Pass 2 — request/notification type → the Handle method of each handler class.
-  const handlers = new Map<string, Node[]>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!MEDIATR_CS_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('Handle(')) continue;
+  if (content.includes('Handle(')) {
     const lines = content.split('\n');
     const nodesInFile = ctx.getNodesInFile(file);
     const handleMethods = nodesInFile.filter((n) => n.kind === 'method' && n.name === 'Handle');
-    if (handleMethods.length === 0) continue;
+    // A handler orders no edge; its type's channel keeps each Handle once, at its first registration.
     const addHandler = (type: string, handle: Node): void => {
-      const known = handlers.get(type);
-      if (!known) handlers.set(type, [handle]);
-      else if (!known.includes(handle)) known.push(handle);
+      sites.push({ key: type, file, offset: 0, kind: 'handler', node: handle });
     };
     for (const cls of nodesInFile) {
       if (cls.kind !== 'class') continue;
@@ -4337,33 +4350,63 @@ async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
       }
     }
   }
-  if (!handlers.size) return [];
+  return sites;
+}
 
-  // Pass 3 — link each site → the handler of the type it sends.
-  const edges: Edge[] = [];
+/**
+ * mediatrEdges for one request/notification type, from its sites in `files` (in
+ * path order): the method at each dispatch of the type → the `Handle` of each
+ * handler of the type the dispatch can reach. At most MEDIATR_FANOUT_CAP edges per
+ * dispatching file for this type.
+ */
+export function mediatrTypeEdges(
+  type: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<MediatrSite> = channelSitesOf((file) => mediatrSites(file, ctx)),
+): ChannelEdge[] {
+  const handlers: Node[] = [];
+  const handlerIds = new Set<string>();
+  const dispatches: Array<MediatrSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, type)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (!handlerIds.has(site.node.id)) {
+        handlerIds.add(site.node.id);
+        handlers.push(site.node);
+      }
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (handlers.length === 0) return edges;
   const seen = new Set<string>();
-  const addedPerFile = new Map<string, number>();
-  for (const { file, line, verb, type, from } of sites) {
-    const targets = handlers.get(type);
-    if (!targets) continue;
-    let added = addedPerFile.get(file) ?? 0;
+  let file = '';
+  let added = 0;
+  for (const site of dispatches) {
+    if (site.file !== file) {
+      file = site.file;
+      added = 0;
+    }
     if (added >= MEDIATR_FANOUT_CAP) continue;
-    for (const target of reachableHandlers(targets, file, verb)) {
-      if (target.id === from.id) continue;
-      const key = `${from.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+    for (const target of reachableHandlers(handlers, site.file, site.verb)) {
+      if (target.id === site.from.id) continue;
+      const pair = `${site.from.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
       edges.push({
-        source: from.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'mediatr-dispatch', via: type, registeredAt: `${file}:${line}` },
+        edge: {
+          source: site.from.id,
+          target: target.id,
+          kind: 'calls',
+          line: site.line,
+          provenance: 'heuristic',
+          metadata: { synthesizedBy: 'mediatr-dispatch', via: type, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
       });
       added++;
     }
-    addedPerFile.set(file, added);
   }
   return edges;
 }
