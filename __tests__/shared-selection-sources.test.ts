@@ -271,6 +271,19 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'b2-seal-pending',
     reason: /^(the second sync did not select over the first overlay: \{"routes":\[.*\{"route":"fallback","reason":"missing-prior-dependency-coverage"\}\]|EditShapeFallback: unsealed-exact-framework-change at )/,
   },
+  // A Java call inherited through a changed base, written bare or on `this`: javaSupertypesOf's
+  // JAVA_SUPERS memo returns a hit without replaying its reads, so the reader posts no address the
+  // edit touches in P and the keyed sync keeps A.m where a fresh index answers A2.m. The memo-replay
+  // family is c1's (shared-memo-deps-a1.test.ts, 'JAVA_SUPERS (javaSupertypesOf)', also pr c1).
+  // The reason is the parity check of each test.
+  'hierarchy inherited call written bare and on this, Java subclass of a changed base': {
+    pr: 'c1',
+    reason: /^arm S: the published graph against a fresh index of T: expected /,
+  },
+  'hierarchy inherited call written bare and on this, Java subclass of a changed base, visibility plan withheld': {
+    pr: 'c1',
+    reason: /^the published graph against a fresh index of T; readers only the visibility plan found: .*: expected /s,
+  },
 };
 
 const test = expectedRedTest(EXPECTED_RED);
@@ -1253,6 +1266,24 @@ const hierarchyCases: Record<string, SelectionCase> = {
     before: { ...javaBinding, 'r/C.java': 'package r;\n\npublic class C extends B {\n  int f() { return super.m(); }\n}\n' },
     change: javaBindingChange,
     readers: [{ file: 'r/C.java', kind: 'calls', name: 'm' }],
+    disabledPasses: JAVA_SYNTHESIS_PASSES,
+  },
+  // A Java base changes in B.java, and C, in a file the edit leaves alone, extends B. C calls the
+  // inherited m bare and on `this`: a fresh index of T answers A2.m for both, where P answered A.m.
+  // matchByExactName keeps a method only when isJavaMethodInScope reaches its owner through
+  // javaSupertypesOf, which reads B's declaration (`name|B`, `source|p/B.java`). Its per-context
+  // memo (JAVA_SUPERS) returns a hit without replaying those reads, so a reader whose walk hits an
+  // entry another reference filled posts none (only `name|m`, `node|`, `source|p/C.java`):
+  // b2l4-super-probe1, b2l4-super-bare-trace1.
+  'inherited call written bare and on this, Java subclass of a changed base': {
+    before: {
+      'p/A.java': 'package p;\n\npublic class A {\n  public int m() { return 1; }\n}\n',
+      'p/A2.java': 'package p;\n\npublic class A2 {\n  public int m() { return 2; }\n}\n',
+      'p/B.java': 'package p;\n\npublic class B extends A {}\n',
+      'p/C.java': 'package p;\n\npublic class C extends B {\n  int t() { return m(); }\n  int u() { return this.m(); }\n}\n',
+    },
+    change: { 'p/B.java': 'package p;\n\npublic class B extends A2 {}\n' },
+    readers: [{ file: 'p/C.java', kind: 'calls', name: 'm' }],
     disabledPasses: JAVA_SYNTHESIS_PASSES,
   },
 };
