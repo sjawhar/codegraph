@@ -13,6 +13,8 @@
  *   published overlay equals a fresh index of the edited tree. The cases are the
  *   defects a partitioner can have: a deleted item (met through its own reads),
  *   an item that moves to another partition (the new one named by `candidates`);
+ *   for a settler adapter, a settler that skips a met partition takes the typed
+ *   exit `unsettled-synthesis-partition: <pass>` (the driver's check, per adapter);
  * - growth: one edit with 2, 4 and 8 copies of the fixture in the background
  *   evaluates the same partitions at every size.
  */
@@ -24,7 +26,9 @@ import { compareRows } from '../scripts/shared-graph/rows.mjs';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { FIELD_CHANNEL_PASS } from '../src/resolution/field-channel-synthesizer';
-import { RECEIPT_PARTITION, synthPassEvaluators } from '../src/resolution/synthesis-pass-evaluators';
+import { REACT_RENDER_PASS } from '../src/resolution/react-render-synthesizer';
+import * as evaluatorRegistry from '../src/resolution/synthesis-pass-evaluators';
+import { RECEIPT_PARTITION, synthPassEvaluators, type SynthPassEvaluator } from '../src/resolution/synthesis-pass-evaluators';
 import { SYNTH_PASS_PAIR_KIND } from '../src/shared/scoped-synthesis';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import type { DerivedRead } from '../src/shared/resolution-dependencies';
@@ -42,14 +46,21 @@ expectedRedTableTest(EXPECTED_RED);
 interface SettlerCase {
   readonly title: string;
   readonly edit: Files;
-  /** The partitions the edit must evaluate: its met partitions plus the partitioner's candidates. */
-  readonly evaluated: readonly string[];
+  /**
+   * The partitions the edit must evaluate (the met partitions plus the candidates,
+   * and a settler's growth), or their number where partitions are node IDs.
+   */
+  readonly evaluated: readonly string[] | number;
+  /** The pass's settler drops its first replaced partition: the sync must take `unsettled-synthesis-partition: <pass>`. */
+  readonly skipsMet?: true;
 }
 
 interface Settler {
   /** The `SYNTH_PASSES` name; its base files are its pass-table fixture's. */
   readonly pass: string;
-  /** Settler rows that a base build of the pass must no longer store, by lookup kind. */
+  /** A partitioner (base stored as a scoped run stores it) or a settler adapter (base capture its own). */
+  readonly shape: 'partitioner' | 'settler';
+  /** Settler rows that a base build of a partitioned pass must no longer store, by lookup kind. */
   readonly settlerKinds: readonly string[];
   readonly cases: readonly SettlerCase[];
   /** A meeting edit for the growth row, with the partitions it evaluates at every size. */
@@ -59,6 +70,7 @@ interface Settler {
 const SETTLERS: readonly Settler[] = [
   {
     pass: FIELD_CHANNEL_PASS,
+    shape: 'partitioner',
     settlerKinds: ['proposal-pair', 'complete'],
     cases: [
       {
@@ -86,7 +98,52 @@ const SETTLERS: readonly Settler[] = [
       evaluated: ['bus.ts'],
     },
   },
+  {
+    // Partitions are class node IDs: the cases name how many.
+    pass: REACT_RENDER_PASS,
+    shape: 'settler',
+    settlerKinds: [],
+    cases: [
+      {
+        title: 'a deleted render is met through its class partition',
+        edit: { 'src/Counter.tsx': "import React from 'react';\nexport class Counter extends React.Component {\n  increment() { this.setState({ n: 1 }); }\n}\n" },
+        evaluated: 1,
+      },
+      {
+        title: 'a setState caller that moves to another class re-runs both classes',
+        edit: {
+          'src/Counter.tsx': "import React from 'react';\nexport class Counter extends React.Component {\n  render() { return <div />; }\n}\n",
+          'src/Toggle.tsx': "import React from 'react';\nexport class Toggle extends React.Component {\n  flip() { this.setState({ on: true }); }\n" +
+            "  increment() { this.setState({ n: 1 }); }\n  render() { return <span />; }\n}\n",
+        },
+        evaluated: 2,
+      },
+      {
+        title: 'a settler that skips a met partition takes the typed exit',
+        edit: { 'src/Counter.tsx': "import React from 'react';\nexport class Counter extends React.Component {\n  increment() { this.setState({ n: 2 }); }\n  render() { return <div />; }\n}\n" },
+        evaluated: 1,
+        skipsMet: true,
+      },
+    ],
+    growth: {
+      title: 'a deleted render',
+      edit: { 'src/Counter.tsx': "import React from 'react';\nexport class Counter extends React.Component {\n  increment() { this.setState({ n: 1 }); }\n}\n" },
+      evaluated: 1,
+    },
+  },
 ];
+
+/** The registry with `pass`'s settler dropping its first replaced partition (a settler that shrinks its selection). */
+function skippingRegistry(pass: string): readonly SynthPassEvaluator[] {
+  return evaluatorRegistry.synthPassEvaluators().map(evaluator => {
+    const settler = evaluator.settler;
+    if (evaluator.pass !== pass || !settler) return evaluator;
+    return { ...evaluator, settler: { ...settler, async settle(input) {
+      const settled = await settler.settle(input);
+      return { ...settled, derivedPartitions: settled.derivedPartitions.slice(1) };
+    } } };
+  });
+}
 
 const SIZES = [2, 4, 8] as const;
 
@@ -132,7 +189,12 @@ async function measureSettler(settler: Settler): Promise<SettlerRun> {
     for (const [i, item] of settler.cases.entries()) {
       const checkout = await secondCheckout(shared, `case-${i}`, generation);
       writeFiles(checkout.root, item.edit);
-      const sync = await measuredSync(checkout, generation);
+      const skipping = item.skipsMet ? skippingRegistry(settler.pass) : undefined;
+      const spy = skipping ? vi.spyOn(evaluatorRegistry, 'synthPassEvaluators').mockReturnValue(skipping) : undefined;
+      let sync: MeasuredSync;
+      try {
+        sync = await measuredSync(checkout, generation);
+      } finally { spy?.mockRestore(); }
       let parity = 'not compared';
       if (sync.refused === undefined) {
         const target = createDatabase(targets.get(item.title)!, { readOnly: true }).db;
@@ -164,8 +226,8 @@ function passWork(sync: MeasuredSync, pass: string) {
   return work;
 }
 
-/** Keyed, no whole-graph synthesis, and the pass evaluated exactly `wanted`, each once. */
-function checkScoped(pass: string, sync: MeasuredSync, wanted: readonly string[]): string[] {
+/** Keyed, no whole-graph synthesis, and the pass evaluated exactly `wanted` (or that many partitions), in one call. */
+function checkScoped(pass: string, sync: MeasuredSync, wanted: readonly string[] | number): string[] {
   const problems: string[] = [];
   if (!keyedOnly(sync)) {
     problems.push(`not keyed: routes ${routesText(sync)}; refused ${sync.refused ?? 'no'}`);
@@ -175,18 +237,27 @@ function checkScoped(pass: string, sync: MeasuredSync, wanted: readonly string[]
   const work = passWork(sync, pass);
   const evaluated = [...work.partitionsEvaluated ?? []].sort();
   const selected = [...work.partitionsSelected ?? []].sort();
-  if (JSON.stringify(evaluated) !== JSON.stringify([...wanted].sort())) problems.push(`evaluated ${JSON.stringify(evaluated)}, wanted ${JSON.stringify([...wanted].sort())}`);
+  const count = typeof wanted === 'number' ? wanted : wanted.length;
+  if (typeof wanted === 'number' ? evaluated.length !== wanted : JSON.stringify(evaluated) !== JSON.stringify([...wanted].sort())) {
+    problems.push(`evaluated ${JSON.stringify(evaluated)}, wanted ${JSON.stringify(typeof wanted === 'number' ? wanted : [...wanted].sort())}`);
+  }
   if (JSON.stringify(evaluated) !== JSON.stringify(selected)) problems.push(`evaluated ${JSON.stringify(evaluated)} is not the selected ${JSON.stringify(selected)}`);
-  if ((work.evaluatorCalls ?? 0) !== (wanted.length ? 1 : 0)) problems.push(`evaluator calls ${work.evaluatorCalls ?? 'absent'}`);
+  if ((work.evaluatorCalls ?? 0) !== (count ? 1 : 0)) problems.push(`evaluator calls ${work.evaluatorCalls ?? 'absent'}`);
   return problems;
 }
 
 for (const settler of SETTLERS) {
-  test.runIf(process.platform === 'linux')(`${settler.pass}: the registry evaluator is a partitioner, and the base stores the pass as a scoped run does`, async () => {
+  test.runIf(process.platform === 'linux')(`${settler.pass}: the registry evaluator is ${settler.shape === 'settler' ? 'a settler adapter, and the base keeps the pass\'s own capture' : 'a partitioner, and the base stores the pass as a scoped run does'}`, async () => {
     const evaluator = synthPassEvaluators().find(candidate => candidate.pass === settler.pass);
     if (!evaluator) throw new Error(`UNKNOWN: no registry evaluator for ${settler.pass}`);
     const run = await settlerRun(settler);
     const problems: string[] = [];
+    if (settler.shape === 'settler') {
+      if (!evaluator.settler || evaluator.partitioner) problems.push('the registry evaluator is not a settler adapter');
+      if (!run.base.some(read => read.partition !== RECEIPT_PARTITION)) problems.push('the base stores no partition of the pass');
+      if (problems.length) throw new Error(problems.join('; '));
+      return;
+    }
     if (!evaluator.partitioner) problems.push('the registry evaluator has no partitioner');
     const own = run.base.filter(read => read.boundary === evaluator.boundary);
     if (own.length === 0) problems.push(`no base read under the evaluator's boundary ${evaluator.boundary}`);
@@ -202,6 +273,12 @@ for (const settler of SETTLERS) {
       const run = await settlerRun(settler);
       const measured = run.cases.get(item.title);
       if (!measured) throw new Error(`UNKNOWN: the case ${item.title} did not run`);
+      if (item.skipsMet) {
+        const reason = `unsettled-synthesis-partition: ${settler.pass}`;
+        const run0 = measured.sync.runs[0];
+        if (run0?.route !== 'fallback' || run0.reason !== reason) throw new Error(`wanted fallback ${reason}; routes ${routesText(measured.sync)}; refused ${measured.sync.refused ?? 'no'}`);
+        return;
+      }
       const problems = checkScoped(settler.pass, measured.sync, item.evaluated);
       if (measured.parity !== 'equal') problems.push(`parity ${measured.parity}`);
       if (problems.length) throw new Error(problems.join('; '));
