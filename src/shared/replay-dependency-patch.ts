@@ -197,14 +197,15 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
-    if (!inputPaths.length && !changed.length && !moved.size) {
-      // The unchanged route: the proven predecessor is current, so the publication changes no graph row.
+    if (!fromBase && !inputPaths.length && !changed.length && !moved.size) {
+      // The unchanged route: the proven prior overlay is current, so the publication changes no row.
+      // A staged first predecessor lacks the metadata a replay stamps (its framework keys, for one):
+      // it takes the keyed route below, which stamps that metadata as a fresh index of the tree does.
       work.dependencyExecution = { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
-      if (fromBase) db.exec('DETACH DATABASE prior_overlay');
-      return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: [], sourcePaths: scan.paths,
+      return { stageDbPath, changedPaths: [], sourcePaths: scan.paths,
         witnesses: [...inheritedInputs], referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
         referenceWrites: { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 }, replayWork: work,
-        publication: { kind: 'patched', ...(fromBase ? {} : { apply: () => undefined }), validate(candidate) {
+        publication: { kind: 'patched', apply: () => undefined, validate(candidate) {
           requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
         }, discardSnapshots, work: publication } };
     }
