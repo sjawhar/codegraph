@@ -141,3 +141,6 @@ if (dir && process.argv.includes('sync')) {
       sites: stats.map((entry, site) => ({ site, calls: entry.calls, rows: entry.rows, maxRows: entry.maxRows })) });
   });
 }
+
+// L5Heap2: the selection-key probe rides on the same preload.
+require('./selection-probe.cjs');
