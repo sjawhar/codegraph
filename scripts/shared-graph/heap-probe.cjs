@@ -144,3 +144,6 @@ if (dir && process.argv.includes('sync')) {
 
 // L5Heap2: the selection-key probe rides on the same preload.
 require('./selection-probe.cjs');
+
+// L7HeapSel: the keyed-exit probe (census, stream-preparation inputs, pod-log copies) rides on it too.
+require('./keyed-exit-probe.cjs');

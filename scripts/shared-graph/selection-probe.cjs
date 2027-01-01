@@ -11,6 +11,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
 const { threadId } = require('node:worker_threads');
+const { analyzeNameKeys } = require('./name-key-probe.cjs');
+const { podLog } = require('./keyed-exit-probe.cjs');
+let lastDb;
 
 const dir = process.env.CG_HEAP_PROBE_DIR;
 if (dir && process.argv.includes('sync')) {
@@ -109,6 +112,26 @@ if (dir && process.argv.includes('sync')) {
         return original(views, postings, materialized);
       }
       write({ call, kind: 'selection', t: Date.now(), change: shape, ...measured.record });
+      podLog({ pid: process.pid, kind: 'selection', call, change: shape, producers: measured.record.producers,
+        touchedKeys: measured.record.touchedKeys, work: measured.record.work, ms: measured.record.ms,
+        catchAllReaders: measured.record.catchAllReaders,
+        kinds: measured.record.kinds.slice(0, 8).map(({ kind, keys, rows, maxKeyRows, distinct, first, exclusive }) =>
+          ({ kind, keys, rows, maxKeyRows, distinct, first, exclusive })) });
+      // Only a wide selection (c-r6) pays for the name-key pass; a timed 1-file or 30-file edit does not.
+      if (measured.result && measured.result.route === 'keyed' && measured.record.producers >= Number(process.env.CG_L7_NAME_KEYS_MIN ?? 50000)) {
+        try {
+          const names = analyzeNameKeys(views, postings, materialized, measured.result, lastDb);
+          write({ call, kind: 'name-keys', t: Date.now(), ...names });
+          podLog({ pid: process.pid, kind: 'name-keys', call, ms: names.ms, selected: names.selected, perKind: names.perKind,
+            onlyLocation: names.onlyLocation, onlyLocationReached: names.onlyLocationReached,
+            reachedByLocation: names.reachedByLocation, nodes: names.nodes, edgeLookup: names.edgeLookup, edgeLookupError: names.edgeLookupError,
+            histogram: names.histogram });
+          podLog({ pid: process.pid, kind: 'name-keys-top', call, top: names.top.slice(0, 25) });
+        } catch (error) {
+          write({ call, kind: 'probe-error', step: 'name-keys', message: String(error && error.message) });
+          podLog({ pid: process.pid, kind: 'probe-error', step: 'name-keys', message: String(error && error.message) });
+        }
+      }
       try {
         const without = measure(original, views, postings, materialized, true);
         write({ call, kind: 'selection-without-catch-all', t: Date.now(), ...without.record });
@@ -124,6 +147,16 @@ if (dir && process.argv.includes('sync')) {
   const originalLoad = Module._load;
   Module._load = function load(request, parent, isMain) {
     const exported = originalLoad.apply(this, arguments);
+    if (exported && typeof exported.seekChangedReferenceDependencies === 'function' && !exported.seekChangedReferenceDependencies.l7probe) {
+      try {
+        const seek = exported.seekChangedReferenceDependencies;
+        const wrappedSeek = function seekProbe(db, ...rest) { lastDb = db; return seek.call(this, db, ...rest); };
+        wrappedSeek.l7probe = true;
+        exported.seekChangedReferenceDependencies = wrappedSeek;
+      } catch (error) {
+        write({ kind: 'probe-error', step: 'wrap-seek', message: String(error && error.message) });
+      }
+    }
     if (exported && typeof exported.selectChangedReaders === 'function' && !exported.selectChangedReaders.l5probe) {
       try {
         exported.selectChangedReaders = wrap(exported.selectChangedReaders);
