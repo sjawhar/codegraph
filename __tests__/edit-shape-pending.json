@@ -294,6 +294,12 @@
     "closedBy": "b2"
   },
   {
+    "reason": "changed-post-extract-scope",
+    "testFile": "__tests__/shared-selection-sources.test.ts",
+    "testName": "a prior overlay that recorded another framework set the next sync selects over the overlay that recorded it",
+    "closedBy": "b3"
+  },
+  {
     "reason": "empty-base-reference-population",
     "testFile": "__tests__/shared-standalone-order.test.ts",
     "testName": "(hooks)",

@@ -59,6 +59,8 @@ interface Arm {
   inputPaths: readonly string[];
   /** For each producer, the touched addresses (`kind|key`) whose posting lookup yielded it. */
   selectors: Map<number, string[]>;
+  /** Arm S: the framework sets its change carried (ChangeSet.frameworks). */
+  frameworks?: selection.FrameworkSets;
 }
 
 /** Edges and references of a graph, named so a failure shows which symbols differ. */
@@ -94,6 +96,8 @@ interface CaseOptions {
    * sync selects over a prior overlay. Arm U's target T holds both changes.
    */
   secondChange?: Record<string, string | null>;
+  /** With `secondChange`: read the overlay the first sync published before the second sync runs. */
+  readFirstOverlay?: boolean;
 }
 
 interface CaseRun {
@@ -124,6 +128,13 @@ interface CaseRun {
   parent: GraphRows;
   /** With `withholdVisibilityReaders`: the readers planHierarchyVisibility found and the sync did not re-run. */
   withheld: number[];
+  /** The resolving frameworks P recorded (resolver_frameworks_at_index), or null. */
+  parentFrameworks: readonly string[] | null;
+  /**
+   * With `readFirstOverlay`: the overlay the first sync published, read before the second sync: the
+   * resolving frameworks it recorded (null: none), its graph, and the arm S selections the first sync made.
+   */
+  firstSync?: { frameworks: readonly string[] | null; rows: GraphRows; selections: number };
 }
 
 const cases: Record<string, SelectionCase> = {
@@ -251,6 +262,14 @@ const EXPECTED_RED: ExpectedRedTable = {
   'posted scope|deferred alone': {
     pr: 'c2',
     reason: /named readers missing from producers: \[[^\]]*c\.ts:\d+:function_ref:this\.handle/,
+  },
+  // D2's exact-rebuild seal (b2's seal work, family 3): the exact fallback after a framework change
+  // captures no keyed receipts (replay.ts: only with the base's framework set), so the next sync
+  // rebuilds from the base (`missing-prior-dependency-coverage`, or the recorded edit-shape cause
+  // `unsealed-exact-framework-change` once the rebuild records why it did not seal).
+  'the next sync selects over the overlay that recorded it': {
+    pr: 'b2-seal-pending',
+    reason: /^(the second sync did not select over the first overlay: \{"routes":\[.*\{"route":"fallback","reason":"missing-prior-dependency-coverage"\}\]|EditShapeFallback: unsealed-exact-framework-change at )/,
   },
 };
 
@@ -393,6 +412,18 @@ function readAppendedTargets(db: SqliteDatabase): CaseRun['appendedTargets'] {
   return result;
 }
 
+/** The published overlay: the resolving frameworks it recorded, its graph, and the arm S selections made so far. */
+function readOverlay(checkout: NonNullable<ReturnType<typeof sharedCheckout>>, selections: number): NonNullable<CaseRun['firstSync']> {
+  const { connection, status } = openSharedIndex(checkout);
+  if (!connection) throw new Error(`The first sync's overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+  try {
+    const db = connection.getDb();
+    const recorded = db.prepare(`SELECT value FROM main.project_metadata WHERE key = 'resolver_frameworks_at_index'`).get();
+    const frameworks = typeof recorded?.value === 'string' ? JSON.parse(recorded.value) as string[] : null;
+    return { frameworks, rows: readRows(db), selections };
+  } finally { connection.close(); }
+}
+
 /** Build P, sync T over it (arm S), then select over P and a fresh index of T (arm U). */
 async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<CaseRun> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-selection-sources-'));
@@ -448,10 +479,11 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       const admit = admitNamed(views.before, spec.readers, options.namedThrough);
       const drop = [...(options.dropSchemaKind ? [options.dropSchemaKind] : []), ...(options.dropSchemaKinds ?? [])];
       const result = selectChangedReaders(views, observedPostings(postings, selectors, drop, admit), change);
-      schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors });
+      schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors, frameworks: change.frameworks });
       return result;
     });
     const withheld: number[] = [];
+    let firstSync: CaseRun['firstSync'];
     const planVisibility = hierarchyVisibility.planHierarchyVisibility;
     const visibility = options.withholdVisibilityReaders
       ? vi.spyOn(hierarchyVisibility, 'planHierarchyVisibility').mockImplementation((db, inputs) => {
@@ -475,6 +507,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       else {
         expect(await syncShared(checkout)).toBe(generation);
         if (options.secondChange) {
+          if (options.readFirstOverlay) firstSync = readOverlay(checkout, schema.length);
           writeFiles(root, options.secondChange);
           expect(await syncShared(checkout)).toBe(generation);
         }
@@ -566,6 +599,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       return {
         routes, schema, parentBase, preSeal, references, appended, appendedTargets: readAppendedTargets(db), named, postings,
         failedInputs, published, fresh: readRows(db), parent: readRows(db, 'base'), withheld,
+        parentFrameworks: selection.recordedResolverFrameworks(db, 'base'), firstSync,
       };
     } finally { db.close(); }
   } finally {
@@ -1751,5 +1785,48 @@ describe.runIf(process.platform === 'linux')('a posting kind outside the kind ta
     expect([...run.named.values()].flat().length, 'named readers in P').toBeGreaterThan(0);
     expect(namedSiteRows(run, run.fresh), "the named readers' answers in a fresh index of T against P")
       .not.toEqual(namedSiteRows(run, run.parent));
+  }, 180_000);
+});
+
+// ---- A prior overlay that recorded another framework set (D-FS, the prior overlay's side) ----
+
+/**
+ * D-FS (L4Kinds6b concern 3): arm S takes the predecessor's framework set from the prior overlay
+ * when there is one (replay-dependency-selection.ts:271), while the keyed patch's frameworks check
+ * compares the sync's detection with the base's set (replay-dependency-patch.ts:289-290). So a sync
+ * can reach selection with a framework change that comes from the prior overlay, not from its own
+ * edit. The first sync names Django in setup.py (Django's detection reads setup.py, an indexed
+ * source file, so no resolver input witness stops the sync) and publishes an overlay that records
+ * Django; the second sync takes it out again, so its detection equals the base's. D2: every
+ * publication route writes a keyed-capable predecessor, so the second sync selects over the first
+ * overlay, sees the overlay's set as the predecessor's, and re-runs the readers the overlay
+ * resolved with Django: it must equal a fresh index of T (P's tree plus app/extra.py).
+ */
+const plainSetup = "from setuptools import setup\nsetup(name='app')\n";
+const recordedFrameworks: SelectionCase = {
+  before: { ...postedRows['framework-set']!.before, 'setup.py': plainSetup },
+  change: {
+    'setup.py': "from setuptools import setup\nsetup(name='app', install_requires=['django'])\n",
+    'app/extra.py': 'def extra():\n    return 1\n',
+  },
+  readers: postedRows['framework-set']!.readers,
+};
+
+describe.runIf(process.platform === 'linux')('a prior overlay that recorded another framework set', () => {
+  test('the next sync selects over the overlay that recorded it', async () => {
+    const run = await runCase(recordedFrameworks, { secondChange: { 'setup.py': plainSetup }, readFirstOverlay: true });
+    const first = run.firstSync!;
+    // The case: the first overlay recorded a set other than P's, and it resolved the named reader
+    // otherwise than P did, so a second sync that keeps the overlay's answer differs from T.
+    expect(first.frameworks, `the first overlay's resolving frameworks against P's`).not.toEqual(run.parentFrameworks);
+    expect(namedSiteRows(run, first.rows), "the named readers' answers in the first overlay against P")
+      .not.toEqual(namedSiteRows(run, run.parent));
+    const second = run.schema.slice(first.selections);
+    const text = JSON.stringify({
+      routes: run.routes, second: second.map(arm => ({ frameworks: arm.frameworks, producers: describeProducers(run, arm.result) })),
+    });
+    if (run.routes.at(-1)?.route !== 'keyed') throw new Error(`the second sync did not select over the first overlay: ${text}`);
+    expect(second.map(arm => arm.frameworks?.before), `the second sync's predecessor framework sets: ${text}`).toContainEqual(first.frameworks);
+    expect(run.published, `the second sync's graph against a fresh index of T: ${text}`).toEqual(run.fresh);
   }, 180_000);
 });
