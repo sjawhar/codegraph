@@ -4,9 +4,10 @@
  * edits or witnesses, and two shapes from the R9 review's findings B1 and B2
  * (`called-function-body-edit`, `post-fallback-return`; repair plan 1.1,
  * reviewer V2 condition 4), and shapes for guards no other shape could turn
- * red (`two-winner-reference`). `shared-scoped-sync-matrix.test.ts` runs each
- * shape from a clean base and from an existing overlay, through a first edit,
- * a second edit, and both reverts.
+ * red (`two-winner-reference`, `withdrawn-contributor-batch-boundary`).
+ * `shared-scoped-sync-matrix.test.ts` runs each shape from a clean base and
+ * from an existing overlay, through a first edit, a second edit, and both
+ * reverts.
  *
  * A shape gives its initial files, two edits (null deletes a file), the files
  * the edits must leave alone, and two witnesses with their expected value at
@@ -161,17 +162,21 @@ const routeRef = 'ci:route:|boundary/inherited:inherited';
 const prefix = '01-shift.php';
 const prefixText = (n: number) => '<?php\n// Earlier prerequisites.\n' +
   Array.from({ length: n }, (_, i) => `class Earlier${i} extends VisibilityPadBase {}\n`).join('');
-const boundary: Record<string, string> = {
-  [hierarchy]: '<?php\nclass Boundary extends VisibilityParent {}\n',
-  [parent]: '<?php\nclass VisibilityParent {\n    public function inherited() { return 1; }\n}\nclass VisibilityPadBase {}\n',
-  [routeReader]: `<?php\ninclude '${routeRef}';\n`,
-  [route]: "<?php\n$route['default_controller'] = 'boundary/inherited';\n",
-  [prefix]: prefixText(0),
+const boundaryFiles = (pads: number): Record<string, string> => {
+  const files: Record<string, string> = {
+    [hierarchy]: '<?php\nclass Boundary extends VisibilityParent {}\n',
+    [parent]: '<?php\nclass VisibilityParent {\n    public function inherited() { return 1; }\n}\nclass VisibilityPadBase {}\n',
+    [routeReader]: `<?php\ninclude '${routeRef}';\n`,
+    [route]: "<?php\n$route['default_controller'] = 'boundary/inherited';\n",
+    [prefix]: prefixText(0),
+  };
+  for (let start = 0; start < pads; start += 200) {
+    const classes = Array.from({ length: Math.min(200, pads - start) }, (_, i) => `class VisibilityPad${start + i} extends VisibilityPadBase {}`);
+    files[`00-pads-${String(start).padStart(4, '0')}.php`] = `<?php\n${classes.join('\n')}\n`;
+  }
+  return files;
 };
-for (let start = 0; start < 4998; start += 200) {
-  const classes = Array.from({ length: Math.min(200, 4998 - start) }, (_, i) => `class VisibilityPad${start + i} extends VisibilityPadBase {}`);
-  boundary[`00-pads-${String(start).padStart(4, '0')}.php`] = `<?php\n${classes.join('\n')}\n`;
-}
+const boundary = boundaryFiles(4998);
 // Each row names its reference, so a boundary reference that changes places
 // with the include it serves does not read as the same two ranks.
 function batchPosition(db: WitnessDb) {
@@ -192,9 +197,31 @@ function boundaryDisposition(db: WitnessDb) {
       WHERE file_path=? AND reference_kind='imports' AND reference_name=?`).all(routeReader, routeRef).map(row => row.status),
   };
 }
-const boundaryResult = ['hit', 'miss', 'hit'].map(state => ({
+const boundaryStates = (states: string[]) => states.map(state => ({
   hierarchy: ['VisibilityParent'], targets: state === 'hit' ? ['Boundary'] : [], failures: state === 'miss' ? ['failed'] : [],
 }));
+const boundaryResult = boundaryStates(['hit', 'miss', 'hit']);
+
+// A withdrawn contributor (the controls C-V and C-V2 make the hierarchy
+// visibility plan select no reader). Each edit rewrites Boundary.php without
+// changing a node fact or its extends clause (spaces after `<?php`), so its
+// producer is withdrawn and selects no reader of its hierarchy
+// (dependency-selection.ts), and moves it across the batch boundary with
+// static includes in 01-shift.php, which add no class. The include stays in
+// batch 1, so only the visibility plan can re-run it: on the first edit for
+// the withdrawn contribution that it saw, on the revert for the staged one.
+const shiftText = (n: number) => '<?php\n// Earlier prerequisites.\n' +
+  Array.from({ length: n }, (_, i) => `include 'shift-${i + 1}.php';\n`).join('');
+const withdrawnHierarchy = (spaces: number) => `<?php${' '.repeat(spaces)}\nclass Boundary extends VisibilityParent {}\n`;
+const withdrawnContributor: MatrixShape = {
+  id: 'withdrawn-contributor-batch-boundary', initial: boundaryFiles(4999),
+  edits: [1, 2].map(n => ({ [prefix]: shiftText(n), [hierarchy]: withdrawnHierarchy(n) })),
+  unchanged: [parent, route, routeReader],
+  // 4,999 pads and n includes precede the boundary reference; the include follows it.
+  ...keyed(batchPosition, [0, 1, 2].map(n => ([['extends', 5000 + n], ['imports', 5001 + n]] as const)
+    .map(([ref, rank]) => ({ ref, rank, batch: Math.floor((rank - 1) / 5000) }))),
+    boundaryDisposition, boundaryStates(['miss', 'hit', 'hit'])),
+};
 
 // Background for the two review shapes, as the R9 review controls build it
 // (`fixture` in shared-r9-review-controls.test.ts): unrelated Go calls that no
@@ -360,4 +387,5 @@ export const shapes: MatrixShape[] = [
   calledFunctionBodyEdit,
   postFallbackReturn,
   twoWinnerReference,
+  withdrawnContributor,
 ];
