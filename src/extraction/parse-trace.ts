@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, writeSync } from 'node:fs';
 import * as path from 'node:path';
 
 /** The parse trace's file, in the project's index directory (.codegraph/). */
@@ -6,8 +6,8 @@ export const PARSE_TRACE_FILE = 'parse-trace.log';
 
 // Append, making the file when it is missing. Never through a link, and never
 // waiting for a reader of a named pipe (ENXIO at once).
-const OPEN = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT |
-  (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const OPEN = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT |
+  (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 /**
  * The parse trace of one indexing run. With CODEGRAPH_TRACE_PARSE=1 the run
@@ -39,9 +39,9 @@ export class ParseTrace {
 
   private constructor(readonly file: string) {
     try {
-      const fd = fs.openSync(file, OPEN, 0o666);
+      const fd = openSync(file, OPEN, 0o666);
       this.fd = fd;
-      const stats = fs.fstatSync(fd);
+      const stats = fstatSync(fd);
       // Another name for the same file could be a file of the project.
       if (!stats.isFile() || stats.nlink !== 1) throw new Error(`${file} is not a regular file with one name`);
     } catch (error) {
@@ -55,7 +55,7 @@ export class ParseTrace {
     const line = Buffer.from(`${filePath.replace(/[%\r\n]/g, encodeURIComponent)}\n`);
     try {
       for (let written = 0; written < line.length;) {
-        const count = fs.writeSync(this.fd, line, written);
+        const count = writeSync(this.fd, line, written);
         if (count <= 0) throw new Error(`${this.file}: a write made no progress`);
         written += count;
       }
@@ -75,7 +75,7 @@ export class ParseTrace {
     this.fd = null;
     if (fd === null) return;
     try {
-      fs.closeSync(fd);
+      closeSync(fd);
     } catch (error) {
       this.fail(error);
     }
