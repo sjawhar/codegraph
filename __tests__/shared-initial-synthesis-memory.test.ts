@@ -47,8 +47,9 @@ const directories: string[] = [];
 const KEYED_RECEIPTS = ['overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage', 'resolution_dependency_seal'];
 const EVENTS_PER_FILE = 50;
 const FILES = { narrow: 8, wide: 32 } as const;
-// At 70d00f18 the seed kept about 280 bytes per event (Job 0132b322: 186 KB at 50 events, 228 KB at 200).
-const RETAINED_BYTES_PER_EVENT = 128;
+// Per event the wide repository adds, 70d00f18's seed held about 2000 bytes in prepare() and kept about 1500
+// to publish() (Job f969b116); the bounded seed about 120 and 80 (Job a812348f), the collector's noise.
+const RETAINED_BYTES_PER_EVENT = 512;
 const SAMPLE_SEEKS = 200;
 type Size = keyof typeof FILES;
 
