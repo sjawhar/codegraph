@@ -1520,6 +1520,14 @@ async function run({
           });
         } catch (error) {
           if (!error?.notReady) throw error;
+          // SessA's hand-off 4: a collect pod whose stream holds COLLECT_FAILED <step> or COLLECT_EXIT ended
+          // before it served and will not serve; the step fails now, naming only the fixed step word.
+          const lines = logLines(pods.collect?.streamText() ?? '');
+          const failed = lines.map((line) => /^COLLECT_FAILED (\S+)$/.exec(line)?.[1]).find(Boolean);
+          if (failed !== undefined) {
+            throw new RouteError('collect', `the collect pod ended before it served: COLLECT_FAILED ${['metadata', 'download'].includes(failed) ? failed : 'unknown'}`);
+          }
+          need(!lines.some((line) => line.startsWith(END_MARKERS.collect)), 'collect', 'the collect pod ended before it served (COLLECT_EXIT)');
           await pause(limits.collect[0]);
           continue;
         }

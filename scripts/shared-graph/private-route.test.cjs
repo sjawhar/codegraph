@@ -1438,21 +1438,30 @@ async function sealObservations() {
 // PRIVATE_STEP_FAILED word before it (harnessReceipt changes the authenticated receipt); observations: false packs
 // random bytes in place of the seal ledger the harness's own stages.mjs writes; summaryAnswer replaces the status on
 // the summary's stdout line. Review 7: summaryPlant puts the canary into the candidate summary file. loggingLag
-// holds a pod's last line (its end marker) out of Cloud Logging for that many reads.
+// holds a pod's last line (its end marker) out of Cloud Logging for that many reads. outputGone removes the output
+// object before the collect pod starts, so the collect pod fails its metadata read; collectPortTaken has another
+// server listen on the collect pod's port, so the pod's bind raises and it ends with COLLECT_EXIT 1 alone;
+// collectPrints(world) is the text a stand-in collect pod prints before it exits 1, in place of the real script.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
   lag = false, streamCut = false, harnessRunsOnPoll = 1, removeAtRun = false, collectPod: makeCollectPod = true, stranger = false, completeDelay = 0,
   managerCondition = 'Complete', workerCondition = 'Complete', podExit = null, streamExit = 0, streamStepFailed = null,
-  observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {},
+  observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {}, outputGone = false, collectPortTaken = false,
+  collectPrints = null,
 } = {}) {
-  const port = await freePort();
+  const holder = collectPortTaken ? await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  }) : null;
+  const port = holder ? holder.address().port : await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
   const { manager, west } = state.clusters;
   const harnessJob = manager.jobs[0];
   const world = {
     calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null,
-    streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0, loggingReads: {},
+    streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0, pauses: 0, loggingReads: {}, holder,
     observations: observations ? await sealObservations() : randomBytes(3000),
   };
   const terminate = (pod, exitCode) => {
@@ -1554,8 +1563,10 @@ async function runWorld(storage, {
       kind: 'Job', metadata: { name: collectName, namespace: 'builds', uid: collectWorkerUid, labels: { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } },
       spec: { template: { spec: { containers: [buildContainer] } } },
     });
+    world.pausesAtCollect = world.pauses;
     if (!makeCollectPod) return;
-    world.server = { run: startScript(job, storage), port };
+    if (outputGone) storage.objects.delete(`theorem-build-io/${outputName}`);
+    world.server = { run: collectPrints ? watch(spawn('bash', ['-c', 'printf %s "$0"; exit 1', collectPrints(world)])) : startScript(job, storage), port };
     const pod = workerPod({ name: collectPodName, uid: collectPodUid, owner: collectWorkerUid, label: collectWorkerUid });
     pod.metadata.labels['job-name'] = collectName;
     pod.metadata.labels['batch.kubernetes.io/job-name'] = collectName;
@@ -1701,7 +1712,8 @@ async function runCase(storage, { world: options = {}, deleteJobs = false, polls
       privateDir: world.privateDir, sessionDir: session, profile: 'rehearsal', run: RUN, target: 'codegraph', mode: 'seal', head: HEAD,
       archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: Object.values(data.files), canary: data.canary,
       rehearsalFrom: '426559e2'.padEnd(40, '0'), deleteJobs, exec: world.exec, storage: storage.client(), follow: world.follow, polls,
-      forward: async () => ({ url: `http://127.0.0.1:${world.port}`, stop() {} }), pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
+      forward: async () => ({ url: `http://127.0.0.1:${world.port}`, stop() {} }),
+      pause: () => { world.pauses += 1; return new Promise((resolve) => setTimeout(resolve, 20)); },
     });
     // The collect pod exits 0 once it proved its generation deleted (also after a refused readback, D2).
     const collected = path.join(session, 'collect.json');
@@ -1710,6 +1722,7 @@ async function runCase(storage, { world: options = {}, deleteJobs = false, polls
     return { world, data, session, record };
   } finally {
     await world.server?.run.stop();
+    world.holder?.close();
   }
 }
 
@@ -2122,6 +2135,32 @@ test('run reads Cloud Logging again until the pod\'s end marker is in its entrie
   assert.deepEqual(bounded.world.loggingReads, { [podName]: 1, [collectPodName]: 2 });
   assert.deepEqual(bounded.record.canaryCheck.unknown, [{ source: 'collect-cloud-logging', reason: 'missing-marker' }]);
   assert.equal(bounded.record.status, 'FAIL');
+}));
+
+// SessA's hand-off 4: a collect pod that failed before it served (COLLECT_FAILED <step>, then COLLECT_EXIT) ends the
+// collect step at once, naming only the fixed step word, not after the whole collect deadline.
+test('collect stops waiting once the collect pod stream holds COLLECT_FAILED or COLLECT_EXIT, and names only the fixed step word', () => withStorage(async (storage) => {
+  const rounds = 400;
+  const { world, record } = await runCase(storage, { world: { outputGone: true }, polls: { collect: [1, rounds] } });
+  const collect = record.steps.find((s) => s.step === 'collect');
+  assert.equal(collect?.status, 'failed', stepsOf(record));
+  assert.match(collect.detail, / COLLECT_FAILED metadata$/);
+  // The pauses after the collect Job was created are the collect step's rounds (the pod needs a few to start).
+  const collectPauses = world.pauses - world.pausesAtCollect;
+  assert.ok(collectPauses < rounds / 2, `${collectPauses} pauses of at most ${rounds} collect rounds`);
+  assert.equal(record.status, 'FAIL');
+  // A collect pod that ended with COLLECT_EXIT alone (an uncaught exception: here its port is taken) also ends it.
+  const crashed = await runCase(storage, { world: { collectPortTaken: true }, polls: { collect: [1, rounds] } });
+  const step = crashed.record.steps.find((s) => s.step === 'collect');
+  assert.deepEqual([step?.status, step?.detail], ['failed', 'collect: the collect pod ended before it served (COLLECT_EXIT)'], stepsOf(crashed.record));
+  assert.ok(crashed.world.server.run.stdout.startsWith('COLLECT_EXIT 1\n'), crashed.world.server.run.stdout);
+  const crashedPauses = crashed.world.pauses - crashed.world.pausesAtCollect;
+  assert.ok(crashedPauses < rounds / 2, `${crashedPauses} pauses of at most ${rounds} collect rounds`);
+  // A step word the collect server does not print (here the canary) is not copied: the detail says unknown.
+  const foreign = await runCase(storage, { world: { collectPrints: (w) => `COLLECT_FAILED ${w.canaryValue}\nCOLLECT_EXIT 1\n` }, polls: { collect: [1, rounds] } });
+  const refused = foreign.record.steps.find((s) => s.step === 'collect');
+  assert.deepEqual([refused?.status, refused?.detail], ['failed', 'collect: the collect pod ended before it served: COLLECT_FAILED unknown'], stepsOf(foreign.record));
+  assert.equal(JSON.stringify(foreign.record).includes(foreign.world.canaryValue), false);
 }));
 
 test('run still deletes the input copy and runs the canary check when the harness pod gives no result', () => withStorage(async (storage) => {
