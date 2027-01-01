@@ -34,7 +34,7 @@ import { prepareInitialReferenceOrder, type InitialReferenceOrder,
   UNPROVED_INITIAL_DERIVED_OUTPUTS } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY } from './replay-predecessor-proof';
 import { captureInitialSynthesis } from './replay-initial-synthesis';
-import { matchBaseFrameworkSuffix, stageBaseFrameworkSuffix, withRetiredBasePartitions } from './replay-initial-post-extract';
+import { sealableFrameworkSuffix, stageFrameworkSuffix, withRetiredBasePartitions } from './replay-initial-post-extract';
 import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { countSyncWork } from './sync-record';
 import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-exit';
@@ -315,17 +315,19 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       phases,
       (canStream, appended) => {
         // Repair plan D2, family 3: the partitions above cover any post-extract change. Appended
-        // references seal when they repeat the base's framework suffix. Another detected framework set
-        // seals too (cause c): the overlay stamps the set it resolved with (stampReplayMetadata), and
-        // keyed replay takes the predecessor's set from the prior overlay.
-        const suffix = initialOrderEligible && canStream ? matchBaseFrameworkSuffix(db, appended) : undefined;
+        // references seal when they repeat the base's framework suffix, or when the React route table
+        // pass places each of them: the seed seals the changed suffix as a keyed edit of the table does
+        // (D5 framework-suffix, PR b3). Another detected framework set seals too (cause c): the overlay
+        // stamps the set it resolved with (stampReplayMetadata), and keyed replay takes the predecessor's
+        // set from the prior overlay.
+        const suffix = initialOrderEligible && canStream ? sealableFrameworkSuffix(db, appended, postExtractPartitions ?? []) : undefined;
         if (suffix) {
           captureInitialOrder = true;
           // Ruby flow runs the base build's shared planner, so the overlay records its own flow receipts.
           if (queries.hasFilesOfLanguage('ruby')) resolver.sharedFlowCapture = { db: logicalDb };
           // Every producer needs its exact outcome and reads to seed a predecessor.
           const feed = references.prepare(true, undefined, appended);
-          stageBaseFrameworkSuffix(db, suffix, feed?.postExtractStart);
+          stageFrameworkSuffix(db, suffix, feed?.postExtractStart);
           postExtractReferencesStreamed = feed !== undefined;
           return feed;
         }

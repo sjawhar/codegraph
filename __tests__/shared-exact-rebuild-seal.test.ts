@@ -35,16 +35,13 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // Families the exact replay seed does not seal yet (planner's eighteenth change log; B2Lead4, 2027-01-01:
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
-  // The exact rebuild seals, and b3's framework-suffix port keeps the post-extract suffix keyed; each keyed
-  // edit of a checkout with a React route table then leaves at c3's scoped-synthesis admission gate for the
-  // React Router link pass (edit-shape-pending.json lists it for these three tests, closed by c3).
+  // The exact rebuild seals the framework suffix, the base's or a changed one (b3), and b3's framework-suffix
+  // port keeps the post-extract suffix keyed; each keyed edit of a checkout with a React route table then
+  // leaves at c3's scoped-synthesis admission gate for the React Router link pass (edit-shape-pending.json
+  // lists it for these three tests, closed by c3).
   '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'c3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-synthesis-passes: reactRouterLinkEdges"/ },
-  // b2's seed seals an inherited framework suffix only; b3 seals a changed one (B3Lead2, 2027-01-01), and
-  // then the next edit meets the same React Router link gate, which c3 closes.
-  '4.3 exact rebuild seals keyed receipts: a changed React route table': { pr: 'c3',
-    reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
-  '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'c3',
-    reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
+  '4.3 exact rebuild seals keyed receipts: a changed React route table': { pr: 'c3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-synthesis-passes: reactRouterLinkEdges"/ },
+  '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'c3', reason: /^the next edit after the exact rebuild is not keyed: \{"keyed"[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-synthesis-passes: reactRouterLinkEdges"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -276,14 +273,15 @@ const ROWS: Record<string, Row> = {
     rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'], next: extraTs },
   // The rebuild adds a route to the table, so the references React appends are not the base's
   // framework suffix. b2's seed seals only an inherited suffix and records this one
-  // (unsealed-exact-appended-references); b3's framework-suffix port seals it (B3Lead2, 2027-01-01).
+  // (unsealed-exact-appended-references); b3's seed seals the changed suffix as a keyed edit of the table
+  // does (B3Lead2, 2027-01-01).
   'a changed React route table': {
     files: { ...reactRouteTable, 'src/About.tsx': 'export default function About() { return <main>About</main>; }\n',
       'other.ts': 'export function other(): number { return 1; }\n' },
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['src/routes.tsx', reactRoutes('Home', 'About')], next: extraTs },
   // The rebuild removes a route from the table, so React removes a node whose references the base appended:
-  // the framework suffix changes by removal. b3 seals a changed suffix (B3Lead2, 2027-01-01).
+  // the framework suffix changes by removal. b3's seed seals a changed suffix (B3Lead2, 2027-01-01).
   'a React route table that loses a route': {
     files: { ...reactRouteTable, 'src/routes.tsx': reactRoutes('Home', 'About'),
       'src/About.tsx': 'export default function About() { return <main>About</main>; }\n',

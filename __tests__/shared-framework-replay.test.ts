@@ -51,20 +51,13 @@ const EXPECTED_RED: ExpectedRedTable = {
   "4.3: an exact rebuild of 'a const-alias synthesized base edge' seals keyed receipts with ordered parity": {
     pr: 'b2', reason: /^next: edges against a fresh index \{"published":/,
   },
-  // The React route table arms: each rebuild adds raw edges ahead of the base's resolved edges, so exact
-  // replay shifts the base edge order (overlay_base_edge_order), over which this seed seals no edge order
-  // receipt; the next edit then publishes in physical edge order, as in 'a const-alias synthesized base
-  // edge'. b2 seals the edge order over a shifted base order (5cef597e on infra-6812/r9-b2-l8-ps).
+  // The control of the React route table arms: the rebuild adds raw edges ahead of the base's resolved edges,
+  // so exact replay shifts the base edge order (overlay_base_edge_order), over which this seed seals no edge
+  // order receipt, and the next edit (other.ts) publishes in physical edge order, as in 'a const-alias
+  // synthesized base edge'. b2 seals the edge order over a shifted base order (5cef597e on
+  // infra-6812/r9-b2-l8-ps).
   "4.3: an exact rebuild of 'an unchanged React route table' seals keyed receipts with ordered parity": {
     pr: 'b2', reason: /^next: edges against a fresh index \{"published":/,
-  },
-  // The exact rebuild's seed seals only a framework suffix equal to the base's (b2's matchBaseFrameworkSuffix);
-  // b3 seals a changed one (task-suffixseal.md).
-  "4.3: an exact rebuild of 'a React route table gains a route' seals keyed receipts with ordered parity": {
-    pr: 'b3', reason: /^the exact rebuild published no keyed receipts: \{[\s\S]*"recordedReason":"unsealed-exact-appended-references"/,
-  },
-  "4.3: an exact rebuild of 'a React route table loses a route' seals keyed receipts with ordered parity": {
-    pr: 'b3', reason: /^the exact rebuild published no keyed receipts: \{[\s\S]*"recordedReason":"unsealed-exact-appended-references"/,
   },
 };
 const test = expectedRedTest(EXPECTED_RED);

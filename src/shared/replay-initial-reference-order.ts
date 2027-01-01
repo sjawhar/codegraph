@@ -4,13 +4,14 @@ import { DEPENDENCY_COVERAGE, DEPENDENCY_FILES, readBaseDependencySchedule,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
-import { INITIAL_REFERENCE_INPUT, INITIAL_REFERENCE_ORDER, installInitialReferenceOrder } from './replay-initial-post-extract';
+import { INITIAL_REFERENCE_INPUT, INITIAL_REFERENCE_ORDER, installInitialReferenceOrder,
+  stagedFrameworkSuffixDelta } from './replay-initial-post-extract';
 import { columns } from './replay-facts';
 import { REPLAY_FLOW_ORDER_KEY, RUBY_FLOW_BOUNDARY } from './replay-flow-output-order';
 import { contributionKeys } from './replay-hierarchy-visibility';
 import { requirePatch, UnprovedOverlayPatch } from './replay-patch-proof';
-import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
-  type RawReference, type ReferenceBundleReplacement } from './replay-reference-bundles';
+import { FRAMEWORK_REFERENCE_EDGE_CLOSURE, FRAMEWORK_REFERENCES, hasBaseReferenceBundleIndex, initializeFrameworkReferences,
+  writeReferenceHighWaterMark, type RawReference, type ReferenceBundleReplacement } from './replay-reference-bundles';
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { InitialSynthesisSeed } from './replay-initial-synthesis';
@@ -213,11 +214,14 @@ export function prepareInitialReferenceOrder(
     coalesce((SELECT max(id) FROM base.unresolved_refs), 0),
     coalesce((SELECT max(id) FROM main.raw_unresolved_refs), 0)) AS id`).get(base.population, expectedPopulation).id as number;
   const localMax = db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.raw_unresolved_refs').get().id as number;
-  const highWaterMark = offset + localMax;
+  // A changed framework suffix takes IDs after the extraction's, as the keyed route's framework reconcile does.
+  const extractionHighWaterMark = offset + localMax;
+  const framework = stagedFrameworkSuffixDelta(db, extractionHighWaterMark);
+  const highWaterMark = extractionHighWaterMark + (framework?.inserted.length ?? 0);
   if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(highWaterMark)) return { unsealed: 'unsafe-initial-reference-id' };
   const fields = columns(db, 'unresolved_refs').filter(field => field !== 'id');
   const csv = fields.join(', ');
-  const storageId = `CASE r.local WHEN 1 THEN r.fact + ${offset} ELSE r.fact END`;
+  const storageId = `CASE r.local WHEN 1 THEN r.fact + ${offset} WHEN 2 THEN r.fact + ${extractionHighWaterMark} ELSE r.fact END`;
   db.exec(`CREATE TEMP TABLE initial_reference_failures (id INTEGER PRIMARY KEY, ${csv});
     INSERT INTO ${FAILURES} SELECT ${storageId}, ${fields.map(field => `f.${field}`).join(', ')}
       FROM temp.replay_visible_refs f CROSS JOIN ${REPLAY_ORDER} r ON r.id = f.id;`);
@@ -258,7 +262,11 @@ export function prepareInitialReferenceOrder(
           }
           requirePatch(inserted.length === db.prepare('SELECT count(*) AS n FROM main.raw_unresolved_refs').get().n,
             'uncovered-initial-extraction-references');
-          const order = seedBundleOrder(db, { changes, withdrawn, inserted, highWaterMark }, sourcePositions, batchSize, moved);
+          // A changed framework suffix is ordered and sealed as the keyed route's framework reconcile seals one.
+          for (const { id } of framework?.withdrawn ?? []) withdrawn.add(id);
+          for (const { row } of framework?.inserted ?? []) inserted.push(row);
+          const order = seedBundleOrder(db, { changes, withdrawn, inserted, highWaterMark, ...framework ? { framework } : {} },
+            sourcePositions, batchSize, moved);
           requirePatch(base.population - withdrawn.size + inserted.length === expectedPopulation, 'wrong-initial-reference-population');
 
           db.prepare('UPDATE main.raw_unresolved_refs SET id = id + ?').run(offset);
@@ -303,13 +311,24 @@ export function prepareInitialReferenceOrder(
           if (!db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1 AND edge_closure = 1`).get()) {
             throw new UnclosedDerivedEdges(UNPROVED_INITIAL_DERIVED_OUTPUTS);
           }
+          if (framework) {
+            initializeFrameworkReferences(db);
+            const put = db.prepare(`INSERT INTO main.${FRAMEWORK_REFERENCES} (id, ${REFERENCE_FIELDS}, status, name_tail, coordinate)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)`);
+            for (const { row, coordinate } of framework.inserted) {
+              put.run(row.id, ...REFERENCE_FIELDS.split(', ').map(field => row[field] as string | number | null), coordinate);
+            }
+            // Readers unaware of the optional suffix table require edge_closure = 1.
+            db.prepare(`UPDATE main.${DEPENDENCY_COVERAGE} SET edge_closure = ? WHERE version = 1`).run(FRAMEWORK_REFERENCE_EDGE_CLOSURE);
+          }
           if (flowPartitions) publishInitialFlowPartitions(db, flowPartitions);
           writeReferenceHighWaterMark(db, highWaterMark);
           publishBundleOrder(db, order);
           // Every seed seals the edge order receipt it can prove, so the keyed successor of an exact
           // rebuild keeps the logical edge order (repair plan 4.3), not only in a Ruby checkout.
           // The synthesis seed and the edge order seal both name the edge order winner and anchor tables: seal each once.
-          return [...new Set([...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? [], ...sealInitialEdgeOrder(db, flowPartitions !== undefined)])];
+          return [...new Set([...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? [], ...framework ? [FRAMEWORK_REFERENCES] : [],
+            ...sealInitialEdgeOrder(db, flowPartitions !== undefined)])];
         })();
       } catch (error) {
         if (error instanceof UnclosedDerivedEdges) return undefined;
