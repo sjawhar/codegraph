@@ -248,7 +248,9 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
         discardStage(staged, preparedDb);
         // A re-entry after an unproved patch verifies again before it publishes.
         reportVerificationWindow('initial-verification', null, 'start');
-        publishStage(await preparedDb.replayExactly(failedPatch));
+        const exact = await preparedDb.replayExactly(failedPatch);
+        reportVerificationWindow('initial-verification', null, 'end');
+        publishStage(exact);
       }
       committed = true;
     } finally {
@@ -637,6 +639,9 @@ function verifyInputs(root: string, manifest: BaseManifest): void {
 }
 
 function prepareOverlay(checkout: SharedCheckout, generation: string, base: string): PreparedOverlay {
+  // Initial verification reads the checkout's inputs from here. The build that stages
+  // the overlay, or a sync that needs none, ends it.
+  reportVerificationWindow('initial-verification', null, 'start');
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
   ownedEntry(base);
@@ -905,6 +910,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
       let published = false;
       try {
         if (live && donor && receipt.discovery && inherited && fallback === undefined) {
+          reportVerificationWindow('initial-verification', null, 'end');
           publishWalOverlay(checkout, locked, base, prepared, owner.id, live, receipt, {
             paths: result.sourcePaths, witnesses: mergeReplayWitnesses(inherited, result.witnesses), publication: patch,
           }, patch.apply.bind(patch));
@@ -914,6 +920,8 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
       } catch (error) {
         if (!(error instanceof UnprovedOverlayPatch)) throw error;
         rejection = error.message;
+        // The exact replay verifies the inputs again before the private-swap route.
+        reportVerificationWindow('initial-verification', null, 'start');
       } finally {
         if (!published) {
           try { patch.discardSnapshots(); }
@@ -966,6 +974,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
     return { ...stage, revision };
   };
   const sealed = seal(stagedOverlay, differences);
+  reportVerificationWindow('initial-verification', null, 'end');
   if (!sealed.publication || !exactReplay) return sealed;
   const replay = exactReplay;
   // Final verification runs under the registration lock, after the previous overlay
@@ -1041,7 +1050,6 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       } catch (error) {
         throw new SharedIndexError('needs-rebase', `Could not record pending overlay verification: ${String(error)}`);
       }
-      reportVerificationWindow('initial-verification', null, 'start');
       const prepared = prepareOverlay(checkout, generation, baseDatabase(checkout, generation));
       const db = connection.getDb();
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
