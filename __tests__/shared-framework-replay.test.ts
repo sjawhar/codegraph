@@ -2,14 +2,17 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
+import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import * as dependencyStage from '../src/shared/replay-dependency-stage';
 import * as referenceBundles from '../src/shared/replay-reference-bundles';
+import { PostExtractPartitions } from '../src/resolution/frameworks/post-extract-partitions';
+
 
 
 import { git, sharedCheckout } from '../src/shared/config';
@@ -674,3 +677,135 @@ test.runIf(process.platform === 'linux')('M3: a framework reference delta of ano
 ;
   expect(reconciled).toBe(1);
 }, 60_000);
+
+// Review M6: the Angular route prefixes and the ASP.NET inherited templates give the same answer
+// whichever file asks first, so a keyed edit to one routes file or controller reconciles that file
+// and the files mounted below it, not every file of its component. The counter is the set of route
+// partitions the pass evaluates in the keyed sync; the published graph must equal a fresh index.
+const angularRoutes = (component: string, child: string) => `import { Routes } from '@angular/router';
+import { ${component} } from './${child}.component';
+
+export const routes: Routes = [
+  { path: 'list', component: ${component} },
+];
+`;
+test.runIf(process.platform === 'linux').each<{
+  arm: string; pass: string; route: RegExp; files: Record<string, string>; edit: Record<string, string>; reconciled: string[];
+  disabledPasses?: readonly string[];
+}>([
+  { arm: 'Angular: an edit to one lazy routes file', pass: 'angular-router', route: /\.ts$/, reconciled: ['src/app/a/a.routes.ts'],
+    files: {
+      'package.json': JSON.stringify({ dependencies: { '@angular/core': '^17.0.0', '@angular/router': '^17.0.0' } }),
+      'src/app/app.routes.ts': `import { Routes } from '@angular/router';
+import { HomeComponent } from './home.component';
+
+export const routes: Routes = [
+  { path: 'home', component: HomeComponent },
+  { path: 'a', loadChildren: () => import('./a/a.routes') },
+  { path: 'b', loadChildren: () => import('./b/b.routes') },
+];
+`,
+      'src/app/home.component.ts': 'export class HomeComponent {}\n',
+      'src/app/a/a.routes.ts': angularRoutes('AListComponent', 'a-list'),
+      'src/app/a/a-list.component.ts': 'export class AListComponent {}\n',
+      'src/app/b/b.routes.ts': angularRoutes('BListComponent', 'b-list'),
+      'src/app/b/b-list.component.ts': 'export class BListComponent {}\n',
+    },
+    edit: { 'src/app/a/a.routes.ts': `${angularRoutes('AListComponent', 'a-list')}export const A_ROUTES = routes.length;\n` } },
+  // The MediatR synthesis pass exits the keyed route for a C# edit (c3's class); the arm turns it off
+  // in the sync and in the fresh index.
+  { arm: 'ASP.NET: an edit to one controller of a shared base', pass: 'aspnet', route: /\.cs$/,
+    reconciled: ['Controllers/UsersController.cs'], disabledPasses: ['mediatrEdges'],
+    files: {
+      'Program.cs': 'var builder = WebApplication.CreateBuilder(args);\nvar app = builder.Build();\napp.MapControllers();\napp.Run();\n',
+      'Controllers/BaseApiController.cs': `using Microsoft.AspNetCore.Mvc;
+
+namespace Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+public abstract class BaseApiController : ControllerBase
+{
+}
+`,
+      'Controllers/UsersController.cs': `using Microsoft.AspNetCore.Mvc;
+
+namespace Api.Controllers;
+
+public class UsersController : BaseApiController
+{
+    [HttpGet]
+    public IActionResult List() { return Ok(1); }
+}
+`,
+      'Controllers/OrdersController.cs': `using Microsoft.AspNetCore.Mvc;
+
+namespace Api.Controllers;
+
+public class OrdersController : BaseApiController
+{
+    [HttpGet]
+    public IActionResult List() { return Ok(2); }
+}
+`,
+    },
+    edit: { 'Controllers/UsersController.cs': `using Microsoft.AspNetCore.Mvc;
+
+namespace Api.Controllers;
+
+public class UsersController : BaseApiController
+{
+    [HttpGet]
+    public IActionResult List() { return Ok(3); }
+}
+` } },
+])('M6: $arm reconciles that file alone and equals a fresh index', async ({ pass, route, files, edit, reconciled, disabledPasses }) => {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  for (const name of disabledPasses ?? []) {
+    const synthesis = callbackSynthesis.SYNTH_PASSES.find(candidate => candidate.name === name);
+    if (!synthesis) throw new Error(`No synthesis pass named ${name}`);
+    const gate = synthesis.gate;
+    synthesis.gate = () => false;
+    onTestFinished(() => { synthesis.gate = gate; });
+  }
+
+  const { root, checkout, generation } = await sharedFixture(files);
+  const initial = openSharedIndex(checkout).connection!;
+  try {
+    // The fixture holds the routes the pass names (the counter counts nothing without them).
+    expect(initial.getDb().prepare(`SELECT count(*) AS n FROM nodes WHERE kind = 'route'`).get()).not.toEqual({ n: 0 });
+  } finally { initial.close(); }
+  const original = replay.replayOverlay;
+  const outcomes: replay.OverlayReplay[] = [];
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    outcomes.push(result);
+    return result;
+  });
+  for (const [file, source] of Object.entries(edit)) fs.writeFileSync(path.join(root, file), source);
+  const evaluated = new Set<string>();
+  const evaluate = PostExtractPartitions.prototype.evaluate;
+  const counter = vi.spyOn(PostExtractPartitions.prototype, 'evaluate').mockImplementation(function (
+    this: PostExtractPartitions, partition: string, ...rest: unknown[]) {
+    if (this.pass === pass && route.test(partition) && !partition.includes('\0')) evaluated.add(partition);
+    return (evaluate as (...args: unknown[]) => unknown).call(this, partition, ...rest);
+  } as typeof evaluate);
+  try { expect(await syncShared(checkout)).toBe(generation); } finally { counter.mockRestore(); }
+  expect(outcomes).toHaveLength(1);
+  const execution = outcomes[0].replayWork.dependencyExecution;
+  expect(execution, execution?.reason).toMatchObject({ route: 'keyed', donorBytes: 0 });
+  expect([...evaluated].sort()).toEqual(reconciled);
+  const fresh = await CodeGraph.init(root);
+  try { expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); } finally { fresh.close(); }
+  const oraclePath = path.join(path.dirname(root), 'oracle.db');
+  fs.renameSync(getDatabasePath(root), oraclePath);
+  const published = openSharedIndex(checkout).connection!;
+  const oracle = createDatabase(oraclePath, { readOnly: true }).db;
+  try {
+    const nodeRows = (db: SqliteDatabase) => db.prepare('SELECT id, kind, name, qualified_name, file_path FROM nodes ORDER BY id').all();
+    expect(nodeRows(published.getDb())).toEqual(nodeRows(oracle));
+    for (const table of ['edges', 'unresolved_refs'] as const) {
+      expect(orderedPayload(published.getDb(), table), table).toEqual(orderedPayload(oracle, table));
+    }
+  } finally { oracle.close(); published.close(); }
+}, 120_000);
