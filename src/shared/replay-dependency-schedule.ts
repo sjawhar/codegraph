@@ -106,8 +106,10 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
     AND e.kind = ${alias}.kind AND ifnull(e.line, -1) = ifnull(${alias}.line, -1)
     AND ifnull(e.col, -1) = ifnull(${alias}.col, -1)
     AND e.metadata IS ${alias}.metadata AND e.provenance IS ${alias}.provenance`;
+  // Ruby flow outputs belong to the flow partitions that the order seed publishes.
   const extraOverlayEdges = db.prepare(`SELECT 1 FROM main.edges e
-    WHERE NOT EXISTS (SELECT 1 FROM main.raw_edges r WHERE ${same('r')})
+    WHERE NOT coalesce(e.kind = 'calls' AND json_type(e.metadata, '$.parameterFlow') = 'text', 0)
+      AND NOT EXISTS (SELECT 1 FROM main.raw_edges r WHERE ${same('r')})
       AND NOT EXISTS (SELECT 1 FROM main.resolution_edge_attempts a WHERE ${same('a')})
       AND NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${same('b')})
       ${seededSynthesis ? `AND NOT EXISTS (SELECT 1 FROM main.${REPLAY_EDGE_ORDER_WINNERS} w

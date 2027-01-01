@@ -717,6 +717,11 @@ export class ReferenceResolver {
    * collects each partition of the full evaluation here instead of writing it to a base.
    */
   postExtractPartitions?: DerivedPartitionUpdate[];
+  /**
+   * An exact replay that seeds keyed receipts plans Ruby parameter flow as the base build
+   * does and keeps the flow partitions here, for the overlay to publish.
+   */
+  sharedFlowCapture?: { db: SqliteDatabase; partitions?: readonly DerivedPartitionUpdate[] };
   referenceDependencies?: {
     capture: ResolutionDependencyCapture;
     producer: (ref: UnresolvedRef) => number | undefined;
@@ -4243,7 +4248,8 @@ export class ReferenceResolver {
     let changed = 0;
     try {
       const flows = this.queries.parameterFlows;
-      const basePlan = this.baseDerivedDb && await planSharedParameterFlows(this.queries, this.context, this.baseDerivedDb);
+      const sharedDb = this.baseDerivedDb ?? this.sharedFlowCapture?.db;
+      const basePlan = sharedDb && await planSharedParameterFlows(this.queries, this.context, sharedDb);
       const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
       for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
@@ -4277,6 +4283,8 @@ export class ReferenceResolver {
           writeDerivedReads(this.baseDerivedDb, basePlan.partitions.slice(start, start + chunk).flatMap(update => update.reads));
           await maybeYield();
         }
+      } else if (basePlan && this.sharedFlowCapture) {
+        this.sharedFlowCapture.partitions = basePlan.partitions;
       }
     } catch (error) {
       if (this.baseDerivedDb) throw error;

@@ -2,9 +2,11 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { BUNDLE_REFERENCE_ORDER_TABLES, publishBundleOrder, seedBundleOrder } from './replay-bundle-coordinates';
 import { DEPENDENCY_COVERAGE, DEPENDENCY_FILES, readBaseDependencySchedule,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { INITIAL_REFERENCE_INPUT, INITIAL_REFERENCE_ORDER, installInitialReferenceOrder } from './replay-initial-post-extract';
 import { columns } from './replay-facts';
+import { REPLAY_FLOW_ORDER_KEY, RUBY_FLOW_BOUNDARY } from './replay-flow-output-order';
 import { contributionKeys } from './replay-hierarchy-visibility';
 import { requirePatch, UnprovedOverlayPatch } from './replay-patch-proof';
 import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
@@ -13,9 +15,14 @@ import { UnprovedReplayReferenceOrder } from './replay-reference-order';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { InitialSynthesisSeed } from './replay-initial-synthesis';
 import { REFERENCE_FIELDS } from './replay-references';
+import { initializeReplayEdgeOrder, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS,
+  sealReplayEdgeOrder } from './replay-logical-order';
+import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
-import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND } from './resolution-dependencies';
+import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND, listDerivedPartitions, seekDerivedReadsByPartition,
+  type DerivedRead } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
+import { RUBY_FLOW_PASSES } from './scoped-parameter-flow';
 
 const PRODUCERS = 'resolution_reference_producers';
 const ATTEMPTS = 'resolution_edge_attempts';
@@ -54,12 +61,91 @@ class UnclosedDerivedEdges extends Error {}
 export const UNPROVED_INITIAL_DERIVED_OUTPUTS = 'unproved-initial-derived-outputs';
 
 /**
- * The exact overlay does not record deferred or Ruby parameter-flow producers, so their
- * effects cannot serve as ordinary outcomes in the next replay: the seed orders no checkout
- * with a Ruby file (repair plan D2 limit until b3, ruby-flow).
+ * The exact overlay's Ruby flow partitions replace the base's: publish each one whose reads
+ * differ and an empty replacement for each base partition that the overlay no longer has.
  */
-export function hasRubyFile(db: SqliteDatabase): boolean {
-  return db.prepare(`SELECT 1 FROM temp.files WHERE language = 'ruby' LIMIT 1`).get() !== undefined;
+function publishInitialFlowPartitions(db: SqliteDatabase, partitions: readonly DerivedPartitionUpdate[]): void {
+  const address = (pass: string, partition: string) => JSON.stringify([pass, partition]);
+  const lookups = (reads: Iterable<DerivedRead>) => {
+    const empty = new Map<string, boolean>();
+    for (const read of reads) {
+      const lookup = JSON.stringify([read.lookupKind, read.lookupKey]);
+      empty.set(lookup, (empty.get(lookup) ?? false) || read.empty);
+    }
+    return JSON.stringify([...empty].sort());
+  };
+  const current = new Map<string, DerivedPartitionUpdate>();
+  for (const update of partitions) {
+    requirePatch(update.boundary === RUBY_FLOW_BOUNDARY, 'unproved-initial-flow-partition');
+    const key = address(update.pass, update.partition);
+    const previous = current.get(key);
+    current.set(key, previous ? { ...update, reads: [...previous.reads, ...update.reads] } : update);
+  }
+  const updates = [...current.values()].filter(update => lookups(update.reads) !==
+    lookups(seekDerivedReadsByPartition(db, 'base', RUBY_FLOW_BOUNDARY, update.pass, update.partition)));
+  for (const pass of RUBY_FLOW_PASSES) {
+    for (const partition of [...listDerivedPartitions(db, 'base', RUBY_FLOW_BOUNDARY, pass)]) {
+      if (!current.has(address(pass, partition))) updates.push({ boundary: RUBY_FLOW_BOUNDARY, pass, partition, reads: [] });
+    }
+  }
+  publishDerivedPartitions(db, updates);
+}
+
+const FLOW_EDGE = `e.kind = 'calls' AND CASE WHEN json_valid(e.metadata) THEN json_type(e.metadata, '$.parameterFlow') END = 'text'`;
+
+/**
+ * Record a winner for each overlay edge of a Ruby checkout, as a keyed publication does, so
+ * that a keyed successor can put an ordinary call that flow gives back at its logical place.
+ * A raw edge is owned by its extracted row and a reference edge by its first attempt in phase,
+ * batch and attempt order; a flow edge is placed by the flow output partitions. An edge with
+ * no such owner leaves the receipt unsealed, and the successor keeps its physical edge order.
+ */
+function sealInitialEdgeOrder(db: SqliteDatabase): readonly string[] {
+  if (db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER)) return [];
+  const identity = (alias: string) => `${alias}.source = e.source AND ${alias}.target = e.target AND ${alias}.kind = e.kind
+    AND ifnull(${alias}.line, -1) = ifnull(e.line, -1) AND ifnull(${alias}.col, -1) = ifnull(e.col, -1)`;
+  const payload = (alias: string) => `${alias}.metadata IS e.metadata AND ${alias}.provenance IS e.provenance`;
+  const rows = db.prepare(`SELECT e.id AS edge_id, ${FLOW_EDGE} AS flow,
+      (SELECT json_array(r.id, coalesce(n.file_path, b.file_path), ${payload('r')}) FROM main.raw_edges r
+        LEFT JOIN main.nodes n ON n.id = r.source LEFT JOIN base.nodes b ON b.id = r.source
+        WHERE ${identity('r')} ORDER BY r.id LIMIT 1) AS raw,
+      (SELECT json_array(a.phase, a.raw_id, (SELECT count(*) FROM main.${ATTEMPTS} p
+          WHERE p.raw_id = a.raw_id AND p.phase = a.phase AND p.batch = a.batch AND p.attempt < a.attempt), ${payload('a')})
+        FROM main.${ATTEMPTS} a INDEXED BY resolution_attempts_identity WHERE ${identity('a')}
+        ORDER BY CASE a.phase WHEN 'prerequisite' THEN 0 WHEN 'dependent' THEN 1 WHEN 'conformance' THEN 2 ELSE 3 END,
+          a.batch, a.attempt LIMIT 1) AS reference
+    FROM main.edges e WHERE e.id > 0 ORDER BY e.id`).all() as Array<{
+      edge_id: number; flow: number | null; raw: string | null; reference: string | null;
+    }>;
+  const winners: Array<readonly [number, string, number | null, string | null, number]> = [];
+  for (const row of rows) {
+    if (row.flow) continue;
+    if (row.raw !== null) {
+      const [id, file, same] = JSON.parse(row.raw) as [number, string | null, number];
+      if (!same || typeof file !== 'string' || !Number.isSafeInteger(id)) return [];
+      winners.push([row.edge_id, 'raw', null, file, Math.abs(id)]);
+    } else if (row.reference !== null) {
+      const [phase, rawId, attempt, same] = JSON.parse(row.reference) as [string, number, number, number];
+      if (!same || !Number.isSafeInteger(rawId) || rawId <= 0) return [];
+      winners.push([row.edge_id, phase, rawId, null, attempt]);
+    } else {
+      return [];
+    }
+  }
+  initializeReplayEdgeOrder(db);
+  const put = db.prepare(`INSERT INTO main.${REPLAY_EDGE_ORDER_WINNERS} (edge_id, phase, raw_id, owner, attempt) VALUES (?, ?, ?, ?, ?)`);
+  for (const winner of winners) put.run(...winner);
+  // Published readers place flow edges by the flow output partitions only under this key.
+  db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)').run(REPLAY_FLOW_ORDER_KEY, '1', Date.now());
+  for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+    const matched = (side: 'OLD' | 'NEW') => `${side}.key = '${REPLAY_FLOW_ORDER_KEY}'`;
+    const when = operation === 'UPDATE' ? `${matched('OLD')} OR ${matched('NEW')}` :
+      matched(operation === 'DELETE' ? 'OLD' : 'NEW');
+    db.exec(`CREATE TRIGGER IF NOT EXISTS main.dependency_flow_order_${operation.toLowerCase()}
+      AFTER ${operation} ON project_metadata WHEN ${when} BEGIN DELETE FROM resolution_dependency_seal; END`);
+  }
+  sealReplayEdgeOrder(db);
+  return [REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT];
 }
 
 /**
@@ -70,18 +156,17 @@ export interface UnsealedInitialOrder { unsealed: string }
 
 /**
  * Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage.
- * Returns why it cannot seal, or undefined for a checkout with a Ruby file (b3 lifts that limit).
+ * Returns why it cannot seal.
  */
 export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
-  synthesis?: InitialSynthesisSeed,
+  synthesis?: InitialSynthesisSeed, flowPartitions?: readonly DerivedPartitionUpdate[],
 ): InitialReferenceOrder | UnsealedInitialOrder | undefined {
   const base = readBaseDependencySchedule(db);
   // The caller seeds only from a sealed version 1 or 2 schedule on a base with the bundle index.
   if (!base || (base.version !== 1 && base.version !== 2) || !hasBaseReferenceBundleIndex(db)) {
     throw new Error('The initial reference order needs a version 1 or 2 base schedule and the raw reference bundle index');
   }
-  if (hasRubyFile(db)) return undefined;
   installInitialReferenceOrder(db);
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
       WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) {
@@ -214,9 +299,11 @@ export function prepareInitialReferenceOrder(
           if (!db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1 AND edge_closure = 1`).get()) {
             throw new UnclosedDerivedEdges(UNPROVED_INITIAL_DERIVED_OUTPUTS);
           }
+          if (flowPartitions) publishInitialFlowPartitions(db, flowPartitions);
           writeReferenceHighWaterMark(db, highWaterMark);
           publishBundleOrder(db, order);
-          return [...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? []];
+          // The synthesis seed and the edge order seal both name the edge order winner and anchor tables: seal each once.
+          return [...new Set([...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? [], ...(flowPartitions ? sealInitialEdgeOrder(db) : [])])];
         })();
       } catch (error) {
         if (error instanceof UnclosedDerivedEdges) return undefined;

@@ -30,9 +30,9 @@ import { isPredecessorRefusal, tryDependencyPatch, UnprovedDependencyPatch } fro
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-refusals';
 import type { InheritedInputChanges } from './replay-dependency-selection';
-import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder,
+import { prepareInitialReferenceOrder, type InitialReferenceOrder,
   UNPROVED_INITIAL_DERIVED_OUTPUTS } from './replay-initial-reference-order';
-import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
+import { UNORDERED_PREDECESSOR_KEY } from './replay-predecessor-proof';
 import { captureInitialSynthesis } from './replay-initial-synthesis';
 import { matchBaseFrameworkSuffix, stageBaseFrameworkSuffix, withRetiredBasePartitions } from './replay-initial-post-extract';
 import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -318,6 +318,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         const suffix = initialOrderEligible && canStream && frameworksUnchanged ? matchBaseFrameworkSuffix(db, appended) : undefined;
         if (suffix) {
           captureInitialOrder = true;
+          // Ruby flow runs the base build's shared planner, so the overlay records its own flow receipts.
+          if (queries.hasFilesOfLanguage('ruby')) resolver.sharedFlowCapture = { db: logicalDb };
           // Every producer needs its exact outcome and reads to seed a predecessor.
           const feed = references.prepare(true, undefined, appended);
           stageBaseFrameworkSuffix(db, suffix, feed?.postExtractStart);
@@ -358,18 +360,18 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       dependencyCapture.flush();
       // Synthesis outputs seed keyed replay through the receipts the capture wrote (family 1).
       const synthesis = synthesisCapture?.prepare();
+      // A Ruby flow pass that failed kept no partitions, so the overlay cannot record its flow receipts.
+      const flow = resolver.sharedFlowCapture;
       if (synthesis && 'unsealed' in synthesis) unsealed = synthesis.unsealed;
       else if (referenceBatchPopulation === undefined) unsealed = 'missing-initial-batch-population';
       else if (outcomes?.deferredIncomplete) unsealed = 'unproved-initial-deferred-producers';
-      else {
-        const prepared = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation, synthesis);
+      else if (!flow || flow.partitions) {
+        const prepared = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation, synthesis, flow?.partitions);
         if (prepared && 'unsealed' in prepared) unsealed = prepared.unsealed;
         else initialOrder = prepared;
       }
     }
     if (initialOrder) publishDerivedPartitions(db, withRetiredBasePartitions(db, postExtractPartitions ?? []));
-    // The seed orders no checkout with a Ruby file until b3: the overlay records why it has no keyed receipts.
-    const unordered = dependencyCapture !== undefined && hasRubyFile(db);
     sealReplay(logicalDb, work);
     let initialTables: readonly string[] | undefined;
     if (dependencyCapture) {
@@ -389,13 +391,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         for (const table of [...DEPENDENCY_OVERLAY_OUTCOMES, DEFERRED_PRODUCERS]) db.exec(`DROP TABLE main.${table}`);
       }
       dependencyCapture.seal(tables);
-      if (!initialTables && unordered) {
-        db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
-          .run(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER, Date.now());
-      }
     }
     // The overlay has no keyed receipts: the next edit's predecessor proof names this cause.
-    if (unsealed !== undefined && !initialTables && !unordered) {
+    if (unsealed !== undefined && !initialTables) {
       db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
         .run(UNORDERED_PREDECESSOR_KEY, unsealed, Date.now());
     }
