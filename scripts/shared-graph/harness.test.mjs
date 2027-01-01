@@ -44,6 +44,60 @@ test('its origin oracle detects an absent base parent without correlated scans',
   } finally { db.close(); }
 });
 
+// The project_metadata answers of a fresh index and of a shared overlay,
+// compared as rows.mjs compares the two readers' getAllMetadata answers.
+test('project_metadata: a key only one side carries is reported, whichever side carries it', async () => {
+  const { expectCheckFailure } = await import('./check-failure.mjs');
+  const rows = await import('./rows.mjs');
+  const both = { index_state: 'complete' };
+  for (const [fresh, published] of [[both, { ...both, fixture_one_sided: '1' }], [{ ...both, fixture_one_sided: '1' }, both]]) {
+    const failure = expectCheckFailure(() => rows.compareProjectMetadata(fresh, published, 'one-sided control'),
+      'ROW_MISMATCH', { check: 'rows.reader-answers' });
+    assert.deepEqual(failure.detail, { table: 'project_metadata', subject: 'fixture_one_sided' });
+  }
+  rows.compareProjectMetadata(both, { ...both }, 'equal control');
+});
+
+test('project_metadata: a key no shared-mode read reads is not compared, and the same difference on a read key is', async () => {
+  const { expectCheckFailure } = await import('./check-failure.mjs');
+  const rows = await import('./rows.mjs');
+  const unread = rows.UNREAD_SHARED_METADATA;
+  assert(Array.isArray(unread) && unread.length > 0, 'UNKNOWN: rows.mjs names no project_metadata key that no shared-mode read reads');
+  const read = 'index_state';
+  assert(!unread.includes(read), `UNKNOWN: ${read} is listed as unread; this test needs a read key`);
+  for (const key of unread) {
+    const fresh = { [read]: 'complete', [key]: '{"flows":[],"written":[]}' };
+    // A different raw value, absence on the published side, and absence on the fresh side.
+    rows.compareProjectMetadata(fresh, { [read]: 'complete', [key]: '' }, `${key} differs`);
+    rows.compareProjectMetadata(fresh, { [read]: 'complete' }, `${key} only fresh`);
+    rows.compareProjectMetadata({ [read]: 'complete' }, { [read]: 'complete', [key]: '' }, `${key} only published`);
+    // The same three differences on a read key are reported.
+    for (const [want, got] of [[{ ...fresh, [read]: 'complete' }, { ...fresh, [read]: '' }],
+      [fresh, { [key]: fresh[key] }], [{ [key]: fresh[key] }, fresh]]) {
+      const failure = expectCheckFailure(() => rows.compareProjectMetadata(want, got, `${read} differs`),
+        'ROW_MISMATCH', { check: 'rows.reader-answers' });
+      assert.deepEqual(failure.detail, { table: 'project_metadata', subject: read });
+    }
+  }
+});
+
+test("project_metadata: an overlay-only key in the shared layer's own namespace is not compared; a fresh-index key there is", async () => {
+  const { expectCheckFailure } = await import('./check-failure.mjs');
+  const rows = await import('./rows.mjs');
+  assert(rows.SHARED_LAYER_METADATA instanceof RegExp, "UNKNOWN: rows.mjs names no shared layer namespace");
+  const both = { index_state: 'complete' };
+  const bookkeeping = ['shared_fixture_generation', 'overlay_fixture_high_water_mark'];
+  for (const key of bookkeeping) assert(rows.SHARED_LAYER_METADATA.test(key), `UNKNOWN: ${key} is outside the namespace`);
+  rows.compareProjectMetadata(both, { ...both, ...Object.fromEntries(bookkeeping.map(key => [key, '1'])) }, 'bookkeeping control');
+  for (const key of bookkeeping) {
+    for (const published of [both, { ...both, [key]: '2' }]) {
+      const failure = expectCheckFailure(() => rows.compareProjectMetadata({ ...both, [key]: '1' }, published, `fresh ${key}`),
+        'ROW_MISMATCH', { check: 'rows.reader-answers' });
+      assert.deepEqual(failure.detail, { table: 'project_metadata', subject: key });
+    }
+  }
+});
+
 test('sealed base group census distinguishes missing, empty, and reusable proof', () => {
   const db = new DatabaseSync(':memory:');
   try {
