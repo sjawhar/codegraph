@@ -22,7 +22,9 @@ import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthes
 import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
 import { JSX_SYNTHESIS_PASS } from '../shared/scoped-jsx-synthesis';
 import { captureTierSynthesis } from '../shared/scoped-tier-synthesis';
-import { compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalOrder } from '../shared/synthesis-proposals';
+import {
+  compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalOrder, type SynthesisProposalReplacement,
+} from '../shared/synthesis-proposals';
 import type { Edge, Node } from '../types';
 import { C_FN_PTR_PASS } from './c-fnptr-synthesizer';
 import { reactJsxChildEdges, SYNTH_PASSES, type SynthPassDef } from './callback-synthesizer';
@@ -135,10 +137,62 @@ export interface SynthPartitioner {
   evaluate(selection: SynthesisSelection, view: CapturedView, emit: SynthesisEmit, onYield: MaybeYield): Promise<void>;
 }
 
+/** What a settler adapter settles with (`SynthPassSettler.settle`). */
+export interface SynthesisSettlerInput {
+  readonly queries: QueryBuilder;
+  readonly context: ResolutionContext;
+  /** Stored reads before this run, in every boundary: base plus prior overlay, minus what the prior overlay replaced. */
+  readonly prior: {
+    byLookup(boundary: string, pass: string, kind: string, key: string): Iterable<DerivedRead>;
+    byPartition(boundary: string, pass: string, partition: string): Iterable<DerivedRead>;
+  };
+  /** Effective prior proposals at a pair, in every registry slot (undefined: the pair cannot be read). */
+  seekProposals(source: string, target: string): readonly SynthesisProposal[] | undefined;
+  readonly change: SynthesisChange;
+  /** The languages of the graph before and after the edit (a settler's gate). */
+  readonly languages: { readonly previous: ReadonlySet<string>; readonly next: ReadonlySet<string> };
+  /**
+   * The partitions the shared lookup met, by boundary, never `RECEIPT_PARTITION`
+   * or `DOMAIN_PARTITION`. The settler must write a partition update for each
+   * (it may write more), or the sync refuses `unsettled-synthesis-partition: <pass>`.
+   */
+  readonly met: ReadonlyMap<string, ReadonlySet<string>>;
+  /** The settler's own `candidates`. */
+  readonly candidates: ReadonlySet<string>;
+  readonly onYield: MaybeYield;
+}
+
+/** What a settler adapter replaces: all of it belongs to its own pass. */
+export interface SynthesisSettlement {
+  readonly derivedPartitions: readonly DerivedPartitionUpdate[];
+  readonly proposalReplacements: readonly SynthesisProposalReplacement[];
+  /** The pass's complete proposals at each pair the settlement changes. */
+  readonly registryUpdates: readonly { source: string; target: string; pass: string; proposals: readonly SynthesisProposal[] }[];
+  /** The settler read something with no key (a whole-project read): the sync refuses `global-synthesis-reads`. */
+  readonly globalRead?: boolean;
+}
+
+/**
+ * A pass whose scoped run keeps its own replacement code (design 3.5, "Existing
+ * settlers"; C3Lead4's adapter decision): it grows its selection during
+ * evaluation, or evaluates from the stored facts of other partitions, so it is
+ * not a `SynthPartitioner`. Its base capture stays its own. The driver decides
+ * its activity from the shared lookup, checks its receipt, gives it the met
+ * partitions, checks that it replaced each one, and keeps its counters.
+ */
+export interface SynthPassSettler {
+  /**
+   * What the change can create or join that no stored read meets (new items):
+   * with none, and no met read, the settler is not called.
+   */
+  candidates(change: SynthesisChange, queries: QueryBuilder, context: ResolutionContext): Iterable<string>;
+  settle(input: SynthesisSettlerInput): Promise<SynthesisSettlement>;
+}
+
 /**
  * One `SYNTH_PASSES` entry, evaluated with capture. A scoped sync in which the
- * pass is active and that has no `partitioner` refuses with the unchanged reason
- * `unproved-synthesis-passes: <names>`.
+ * pass is active and that has neither a `partitioner` nor a `settler` refuses
+ * with the unchanged reason `unproved-synthesis-passes: <names>`.
  */
 export interface SynthPassEvaluator {
   /** The `SYNTH_PASSES` name. */
@@ -154,6 +208,8 @@ export interface SynthPassEvaluator {
   /** Evaluate every partition of the pass's domain (the base build and a fresh run). */
   evaluateAll(view: CapturedView, emit: SynthesisEmit, onYield: MaybeYield): Promise<void>;
   readonly partitioner?: SynthPartitioner;
+  /** A settler adapter (never with a `partitioner`). */
+  readonly settler?: SynthPassSettler;
 }
 
 /** The boundary of every pass's receipt and gate reads, and of the default evaluator's reads. */
