@@ -3,7 +3,8 @@
 // It does not change the heap limit. For each node:sqlite `.all()` call site it records the SQL text (codegraph's
 // own statements, at most 400 characters), the JS call site, the call count, the row total and the largest result;
 // it rewrites a small `current-*.json` before every `.all()`, so an abort inside `.all()` leaves that call on disk,
-// and it logs every 128 MiB step of V8's used heap with the `.all()` site that was running last. Nothing goes to
+// and it logs every 128 MiB step of V8's used heap with the `.all()` site that was running last, with a sampled
+// heap profile (live bytes by allocation site) at each 256 MiB step above 1 GiB. Nothing goes to
 // stdout or stderr. Enabled only when CG_HEAP_PROBE_DIR is set and the process is a `sync`.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -44,6 +45,44 @@ if (dir && process.argv.includes('sync')) {
     Error.stackTraceLimit = savedLimit;
     return Array.isArray(result) ? result : [];
   };
+  // V8's sampling heap profiler (256 KiB interval): at each new 256 MiB step of used heap above 1 GiB, the live
+  // sampled bytes by allocation site (function, script, line) with a short allocation stack, top 60 sites.
+  let profiling = false;
+  let session;
+  try {
+    const inspector = require('node:inspector');
+    session = new inspector.Session();
+    session.connect();
+    session.post('HeapProfiler.startSampling', { samplingInterval: 262144 }, error => { profiling = !error; });
+  } catch { profiling = false; }
+  let profileStep = 0;
+  const frameName = frame => `${frame.functionName || '<anonymous>'} ${frame.url}:${frame.lineNumber + 1}:${frame.columnNumber + 1}`;
+  const profile = (used, site) => {
+    if (!profiling) return;
+    const step = Math.floor(used / (2 * STEP));
+    if (used < 1024 * 1024 * 1024 || step <= profileStep) return;
+    profileStep = step;
+    session.post('HeapProfiler.getSamplingProfile', (error, result) => {
+      if (error || !result?.profile) return;
+      const bySite = new Map();
+      const walk = (node, stack) => {
+        const next = [frameName(node.callFrame), ...stack].slice(0, 12);
+        if (node.selfSize > 0) {
+          const key = next.slice(0, 3).join(' <- ');
+          const entry = bySite.get(key) ?? { bytes: 0, stack: next };
+          entry.bytes += node.selfSize;
+          bySite.set(key, entry);
+        }
+        for (const child of node.children ?? []) walk(child, next);
+      };
+      walk(result.profile.head, []);
+      let total = 0;
+      for (const entry of bySite.values()) total += entry.bytes;
+      const top = [...bySite.values()].sort((a, b) => b.bytes - a.bytes).slice(0, 60);
+      fs.writeFileSync(path.join(dir, `heap-profile-${tag}-${String(step).padStart(3, '0')}.json`),
+        JSON.stringify({ t: ms(), used, site, allCalls, sampledLiveBytes: total, top }));
+    });
+  };
   const heap = site => {
     const used = v8.getHeapStatistics().used_heap_size;
     if (used > peakHeap) peakHeap = used;
@@ -51,6 +90,7 @@ if (dir && process.argv.includes('sync')) {
     if (step > heapStep) {
       heapStep = step;
       line(eventsFd, { kind: 'heap', t: ms(), used, site, allCalls, otherCalls });
+      profile(used, site);
     }
   };
   const current = Buffer.alloc(96, 0x20);
