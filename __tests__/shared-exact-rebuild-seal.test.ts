@@ -42,6 +42,11 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
   '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'b3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
+  // Foreign ICU (L7Engines): the rebuild's seed refuses the base's synthesis receipts, which record another ICU,
+  // so every later sync rebuilds from the base. Keyed-after-rebuild needs an owner decision (the overlay replaces
+  // the base's synthesis receipts, or the receipts stop depending on ICU): B2Lead8 decides which PR closes it.
+  'a base built on another ICU: the edit after its rebuild is keyed': { pr: 'b2',
+    reason: /^the next edit after the rebuild over a base built on another ICU is not keyed: \{[\s\S]*"next":\{"outcome":\{"kind":"ready"[^{}]*\},"runs":\[\{"route":\{"route":"fallback","reason":"unproved-initial-synthesis-receipt"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
