@@ -115,6 +115,11 @@ const INTACT_REASONS = {
   'missing-predecessor': 'missing-base',
   /** The prior overlay has no dependency coverage table, which every publication route writes (repair plan D2). */
   'missing-prior-dependency-coverage': 'receipt-format',
+  /**
+   * The prior overlay records `overlay_unordered_reason` with this value: an engine before the Ruby lift published it
+   * by exact replay in a checkout with a Ruby file, without keyed receipts. No writer of this engine records it.
+   */
+  'unsupported-ruby-reference-order': 'receipt-format',
   /** A published prior overlay is not in WAL mode, so this runtime cannot patch it in place. */
   'prior-overlay-not-wal': 'engine-format',
   /** Exact replay from the base read facts that disagree with a sealed receipt the bundle order seed checks. */

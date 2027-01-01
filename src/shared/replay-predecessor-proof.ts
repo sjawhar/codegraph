@@ -23,10 +23,12 @@ export interface PriorProofOptions {
 }
 
 /**
- * Exact replay records this key in an overlay it publishes without keyed receipts because
- * the order seed does not order a checkout with a Ruby file (`hasRubyFile` in
- * replay-initial-reference-order.ts). Repair plan D2 says the seed seals or ends in a typed
- * class; for Ruby that waits for b3 (ruby-flow), so the next edit names this reason.
+ * An engine before the Ruby lift (repair plan D2, PR b3) recorded this key, with the value
+ * below, in an overlay that its exact replay published without keyed receipts, because its
+ * order seed ordered no checkout with a Ruby file. This engine's exact replay seals keyed
+ * receipts in a Ruby checkout too, and no writer of this engine records the key. An overlay
+ * that carries it has an older receipt format, which the sync rebuilds from the base (ruling
+ * 136 §5; repair plan 1.3 D1): it is not an edit shape.
  */
 export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
 export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
@@ -61,7 +63,7 @@ export function requireProvenPriorReceipts(
   const unordered = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
     db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ? AND value = ?`)
       .get(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER);
-  requirePatch(!unordered, UNSUPPORTED_RUBY_REFERENCE_ORDER);
+  requireIntact(!unordered, UNSUPPORTED_RUBY_REFERENCE_ORDER);
   requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
     .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
   requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
