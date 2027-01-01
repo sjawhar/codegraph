@@ -158,17 +158,33 @@ function normalizeExtKey(raw: string): string | null {
 
 /**
  * Read + JSON-parse a `codegraph.json` once and return its validated view.
- * Every failure mode degrades to the zero-config default — a missing file, bad
- * JSON, or a typo'd value never throws.
+ * A missing file, a name that is not a regular file, bad JSON, or a typo'd
+ * value degrades to the zero-config default; a file that exists but cannot be
+ * read throws.
  */
 function parseConfig(file: string): ParsedConfig {
   let raw: string;
   try {
     raw = readRegularFileSync(file, 'utf-8');
-  } catch {
-    return EMPTY_CONFIG;
+  } catch (err) {
+    // Gone since the stat, or a name that is not a regular file (a FIFO,
+    // #3308): the zero-config default. Any other failure is an error.
+    if (isAbsentName(err) || (err as NodeJS.ErrnoException | undefined)?.code === 'ENOTSUP') return EMPTY_CONFIG;
+    throw unreadableConfig(file, err);
   }
   return parseConfigText(raw, file);
+}
+
+/** ENOENT, or ENOTDIR when a parent of the name is a file: there is no such name. */
+function isAbsentName(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function unreadableConfig(file: string, err: unknown): Error {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code ?? 'unknown error';
+  const detail = err instanceof Error ? err.message : String(err);
+  return Object.assign(new Error(`Cannot read ${PROJECT_CONFIG_FILENAME} at ${file} (${code}): ${detail}`), { code, path: file });
 }
 
 /** Use the captured configuration throughout one shared base build. */
@@ -374,7 +390,8 @@ function extractInclude(parsed: object, file: string): string[] {
 
 /**
  * Load the parsed `codegraph.json` for a project, mtime-cached. A missing or
- * malformed file yields the zero-config default. One `stat` (and at most one
+ * malformed file yields the zero-config default; a file that exists but cannot
+ * be read throws. One `stat` (and at most one
  * read/parse) while a single config file is in force, shared across every field.
  */
 function loadParsedConfig(rootDir: string): ParsedConfig {
@@ -389,8 +406,11 @@ function loadParsedConfig(rootDir: string): ParsedConfig {
   let mtimeMs: number;
   try {
     mtimeMs = fs.statSync(file).mtimeMs;
-  } catch {
-    // No config file — drop any stale cache entry and return the default.
+  } catch (err) {
+    // Only a name that does not exist is "no config": drop any stale cache
+    // entry and return the default. A config that exists but cannot be
+    // read would index a different set of files with no sign of it.
+    if (!isAbsentName(err)) throw unreadableConfig(file, err);
     cache.delete(rootDir);
     return EMPTY_CONFIG;
   }
