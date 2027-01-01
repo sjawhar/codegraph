@@ -83,10 +83,19 @@ export function bundleSynthesisInputs(
     }
   }
   const linked = bundle.synthesisInputs();
+  const linkedLookups = [...linked.changedLookups];
+  // H1 (design 3.3): a changed outgoing `extends` or `implements` edge changes what
+  // `getSuperclassNodes` and the supertype readers answer for the edge's source.
+  for (const { kind, key } of linkedLookups) {
+    if (kind !== 'outgoing') continue;
+    const [id, edgeKind] = JSON.parse(key) as [string, string];
+    if (edgeKind === 'extends') address('extends', id);
+    if (edgeKind === 'extends' || edgeKind === 'implements') address('supertype', id);
+  }
   return {
     changedFiles,
     changedNodes,
-    changedLookups: [...changedLookups, ...linked.changedLookups],
+    changedLookups: [...changedLookups, ...linkedLookups],
     competingPairs: linked.competingPairs,
     previousContext: {
       getNodeById(id) {
