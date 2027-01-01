@@ -8,6 +8,7 @@ import { parseListedMemberId } from '../search/object-member-names';
 import { columns } from './replay-facts';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-row-fields';
+import { FRAMEWORK_REFERENCE_ORDER_POSTING } from './replay-reference-order';
 import { BASE_SOURCE_PATHS, decodeSourcePaths, movedSourcePaths } from './replay-source-order';
 import {
   DEPENDENCY_POSTINGS, dependencyReceipt, HIERARCHY_LOOKUP_SEPARATOR, HIERARCHY_VISIBILITY_KIND, hierarchyLookupKey,
@@ -755,6 +756,12 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
 
   const posted = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
   const ownerRow = db.prepare('SELECT 1 FROM base.raw_unresolved_refs WHERE rowid = ?');
+  // A base framework reference (the React route table's sealed suffix, resolution_post_extract_refs)
+  // has no raw row. It is live while its order posting holds it, as schemaSelectionSource reads it
+  // through `liveBaseFrameworkReference` (review M5); P has no prior overlay to withdraw it.
+  const frameworkRow = hasTable(db, 'base', 'resolution_post_extract_refs') ? db.prepare(`SELECT 1
+    FROM base.resolution_post_extract_refs r JOIN base.${DEPENDENCY_POSTINGS} p ON p.producer = r.id AND p.kind = ?
+    WHERE r.id = ?`) : undefined;
   const live = new Map<ProducerId, boolean>();
   const hierarchy = hierarchyFeed(db, 'base');
   const postings: PostingLookup = {
@@ -763,7 +770,11 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       for (const { producer } of posted.iterate(...address)) {
         if (!Number.isSafeInteger(producer) || producer <= 0) continue;
         let alive = live.get(producer);
-        if (alive === undefined) live.set(producer, alive = ownerRow.get(producer) !== undefined);
+        if (alive === undefined) {
+          live.set(producer, alive = ownerRow.get(producer) !== undefined ||
+            frameworkRow?.get(FRAMEWORK_REFERENCE_ORDER_POSTING, producer) !== undefined);
+        }
+
         if (alive) yield producer as ProducerId;
       }
     },
