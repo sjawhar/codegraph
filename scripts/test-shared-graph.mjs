@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineCheck, expectCheckFailure, isCheckFailure } from './shared-graph/check-failure.mjs';
+import { defineCheck, expectCheckFailure, reportHarnessStop } from './shared-graph/check-failure.mjs';
 import { run } from './shared-graph/command.mjs';
 import { pooledAction, ratioOfMedians, scoreReadTiming, timingAction } from './shared-graph/read-timing.mjs';
 import { compareStreams } from './shared-graph/rows.mjs';
@@ -549,12 +549,6 @@ if (entry && existsSync(entry) && realpathSync(entry) === fileURLToPath(import.m
     await runHarness({ run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
       checkPointPlans, compareCli, timeReads, branch });
   } catch (error) {
-    console.error(error.stack ?? error);
-    if (isCheckFailure(error)) {
-      console.error(`Harness check failure: ${JSON.stringify({ code: error.code, check: error.check, detail: error.detail })}`);
-      process.exitCode = 1;
-    } else {
-      process.exitCode = 2;
-    }
+    process.exitCode = reportHarnessStop(error);
   }
 }
