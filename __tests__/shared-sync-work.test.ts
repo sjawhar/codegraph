@@ -221,9 +221,10 @@ test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrence
     await expectFreshRows(checkout, shared);
     expect(results).toHaveLength(1);
     const { replayWork, referenceReuse } = results[0]!;
-    expect(exactCalls).toEqual(['editedTarget']);
     // An added provider on a clean predecessor is an ordinary edit: ruling 136 section 5 keeps it keyed.
+    // Asserted before the work it implies, so a sync that leaves the keyed route fails here, on its route.
     expect(replayWork.dependencyExecution, JSON.stringify(replayWork.dependencyExecution)).toMatchObject({ route: 'keyed' });
+    expect(exactCalls).toEqual(['editedTarget']);
     return { visits: replayWork.rawReferencesVisited, resolved: referenceReuse.resolved, reused: referenceReuse.reused, unrelatedClaims };
   }
 
@@ -1048,10 +1049,11 @@ test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)
 
     write(checkout.root, 'added.js', 'export function lateTarget() { return 42; }\n');
     const { work, calls } = await syncWithReferenceCalls(checkout, generation);
+    // An added candidate is an ordinary edit: the sync stays keyed and selects the grouped call's producer.
+    // Asserted before the work it implies, so a sync that leaves the keyed route fails here, on its route.
+    expect(work.dependencyExecution, JSON.stringify(work.dependencyExecution)).toMatchObject({ route: 'keyed' });
     expect(calls.filter(({ path }) => path === 'call.js' || path?.startsWith('background'))
       .map(({ path, name }) => ({ path, name }))).toEqual([{ path: 'call.js', name: 'lateTarget' }]);
-    // An added candidate is an ordinary edit: the sync stays keyed and selects the grouped call's producer.
-    expect(work.dependencyExecution, JSON.stringify(work.dependencyExecution)).toMatchObject({ route: 'keyed' });
     expect(work.dependencySelection?.producers).toContain(calls.find(({ path }) => path === 'call.js')!.id);
     const actual = inspectOverlay(checkout, generation, 1, db => {
       if (hasTarget) {
