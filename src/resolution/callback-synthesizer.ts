@@ -3186,53 +3186,78 @@ async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield
  * mapper interfaces are typically uniquely named within a project.
  */
 async function mybatisJavaXmlEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
+  let scanned255 = 0;
+  for (const key of mybatisJavaXmlDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of mybatisJavaXmlStatementEdges(key, queries)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `<ClassName>::<id>` an XML statement is for: its qualified name is
+ * `<namespace>::<id>`, and `ClassName` is the namespace's last dotted segment.
+ */
+function mybatisStatementKey(xml: Node): string | undefined {
+  const colonIdx = xml.qualifiedName.lastIndexOf('::');
+  if (colonIdx < 0) return undefined;
+  const namespace = xml.qualifiedName.slice(0, colonIdx);
+  const id = xml.qualifiedName.slice(colonIdx + 2);
+  if (!namespace || !id) return undefined;
+  const dotIdx = namespace.lastIndexOf('.');
+  const className = dotIdx >= 0 ? namespace.slice(dotIdx + 1) : namespace;
+  return `${className}::${id}`;
+}
+
+/** The `<ClassName>::<methodName>` of a Java or Kotlin method: the last two segments of its qualified name. */
+function mybatisMethodKey(m: Node): string | undefined {
+  const parts = m.qualifiedName.split('::');
+  const last = parts[parts.length - 1];
+  const cls = parts[parts.length - 2];
+  return last && cls ? `${cls}::${last}` : undefined;
+}
+
+/**
+ * The `<ClassName>::<id>` keys of the MyBatis XML statements (extracted as
+ * xml-language method nodes), in the pass's order (each where its first
+ * statement comes): mybatisEdges's domain. The Java and Kotlin methods are not
+ * part of it; each key looks its methods up by name. The partitioner (INFRA-6812
+ * R9, D6, PR c4) keeps one partition per key.
+ */
+export function mybatisJavaXmlDomain(queries: QueryBuilder): string[] {
+  const keys = new Set<string>();
+  for (const xml of queries.iterateNodesByKindIn('method', ['xml'])) {
+    const key = mybatisStatementKey(xml);
+    if (key) keys.add(key);
+  }
+  return [...keys];
+}
+
+/**
+ * mybatisEdges for one `<ClassName>::<id>`: the one Java or Kotlin method
+ * `<ClassName>::<id>` → each XML statement of the key. Precision over recall:
+ * ambiguous mappers (multiple Java classes with the same simple name) are
+ * dropped. One name lookup of `<id>` finds both sides: the extractors name a
+ * statement and a method for the last segment of its qualified name.
+ */
+export function mybatisJavaXmlStatementEdges(key: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const sep = key.lastIndexOf('::');
+  const className = key.slice(0, sep);
+  const id = key.slice(sep + 2);
+  const named = queries.getNodesByName(id).filter((m) => m.kind === 'method');
+  const candidates = named.filter((m) => (m.language === 'java' || m.language === 'kotlin') && mybatisMethodKey(m) === key);
+  // Drop ambiguous matches (multiple same-name classes); the user can
+  // disambiguate by adding the package-suffix match in a future enhancement.
+  if (candidates.length !== 1) return edges;
+  const java = candidates[0]!;
   const seen = new Set<string>();
-  // Collect the XML side FIRST (mapper `<select id=…>` statements extracted as
-  // xml-language method nodes): if the project has none — every Java+XML repo
-  // that doesn't use MyBatis — return before paying the full java-method
-  // stream below. Same rowid stream order as matching inline, so the edge
-  // output is byte-identical when mappers do exist.
-  const xmlMethods: Node[] = [];
-  for (const m of queries.iterateNodesByKindIn('method', ['xml'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    xmlMethods.push(m);
-  }
-  if (xmlMethods.length === 0) return edges;
-
-  // Index Java methods by `<ClassName>::<methodName>` for O(1) lookup.
-  const javaIndex = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKindIn('method', ['java', 'kotlin'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const parts = m.qualifiedName.split('::');
-    const last = parts[parts.length - 1];
-    const cls = parts[parts.length - 2];
-    if (!last || !cls) continue;
-    const key = `${cls}::${last}`;
-    const arr = javaIndex.get(key);
-    if (arr) arr.push(m); else javaIndex.set(key, [m]);
-  }
-
-  for (const xml of xmlMethods) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    // Qualified name: `<namespace>::<id>`. Extract the simple class name.
-    const colonIdx = xml.qualifiedName.lastIndexOf('::');
-    if (colonIdx < 0) continue;
-    const namespace = xml.qualifiedName.slice(0, colonIdx);
-    const id = xml.qualifiedName.slice(colonIdx + 2);
-    if (!namespace || !id) continue;
-    const dotIdx = namespace.lastIndexOf('.');
-    const className = dotIdx >= 0 ? namespace.slice(dotIdx + 1) : namespace;
-    const candidates = javaIndex.get(`${className}::${id}`);
-    if (!candidates || candidates.length === 0) continue;
-    // Drop ambiguous matches (multiple same-name classes); the user can
-    // disambiguate by adding the package-suffix match in a future enhancement.
-    if (candidates.length > 1) continue;
-    const java = candidates[0]!;
-    const key = `${java.id}>${xml.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+  for (const xml of named) {
+    if (xml.language !== 'xml' || mybatisStatementKey(xml) !== key) continue;
+    const pair = `${java.id}>${xml.id}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
     edges.push({
       source: java.id,
       target: xml.id,
