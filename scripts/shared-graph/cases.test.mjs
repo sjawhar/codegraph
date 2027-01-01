@@ -10,6 +10,7 @@
 // Run: node --test scripts/shared-graph/cases.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,7 +133,7 @@ const describe = run => `exit ${run.status}\n${JSON.stringify(run.record ?? run.
 
 // The members the cases Job's observation archive takes from `root` when `root`
 // is its harness scratch: cluster-job.cjs's own find and tar, listed instead of uploaded.
-function observationMembers(root) {
+function casesJobScript() {
   const head = 'a'.repeat(40);
   const template = {
     kind: 'Job',
@@ -147,7 +148,11 @@ function observationMembers(root) {
     input: JSON.stringify(template), encoding: 'utf8',
   });
   assert.equal(generated.status, 0, generated.stderr);
-  const script = JSON.parse(generated.stdout).spec.template.spec.containers[0].args[0];
+  return JSON.parse(generated.stdout).spec.template.spec.containers[0].args[0];
+}
+
+function observationMembers(root) {
+  const script = casesJobScript();
   const start = script.indexOf('find /scratch/results');
   const end = script.indexOf('| gcloud storage cp -', start);
   assert(start > 0 && end > start && script.slice(end, script.indexOf('\n', end)).endsWith("/observations.tgz'"), script);
@@ -162,11 +167,23 @@ function observationMembers(root) {
   });
 }
 
+// The planted label, each commit and each commit's 7-character prefix, searched
+// in the part's stdout and stderr and in the bytes of every member of the Job's
+// observation archive (rulings 102 and 145; L1).
+function assertNoCaseIdentity(run, root, members, [label, ...commits]) {
+  const secrets = [label, ...commits, ...commits.map(commit => commit.slice(0, 7))];
+  assert(members.length > 0, 'the observation archive lists no member to search');
+  const found = [['stdout and stderr', run.output], ...members.map(member => [member, readFileSync(join(root, member), 'utf8')])]
+    .flatMap(([where, text]) => secrets.filter(secret => text.includes(secret)).map(secret => `${where}: ${secret}`));
+  assert.deepEqual(found, [], `a case label or commit ID left the private case folder\n${run.output.slice(-3000)}`);
+}
+
 test('a clean merge is parity at every boundary with positive incremental work, and never PASS without a 191a record', t => {
   const clis = releaseClis();
   const root = scratch(t);
   const fx = fixture(root);
-  const run = runCases(root, clis, caseList(root, [{ label: 'fixture-merge', base: fx.base, merge: fx.merge }]), fx.repo);
+  const label = 'Planted-L1-case-label';
+  const run = runCases(root, clis, caseList(root, [{ label, base: fx.base, merge: fx.merge }]), fx.repo);
   const { record, summary } = run;
   assert(record, describe(run));
   for (const name of boundaries) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
@@ -205,6 +222,11 @@ test('a clean merge is parity at every boundary with positive incremental work, 
   assert(existsSync(join(run.retained, 'case-1', 'replay-work.jsonl')) && existsSync(join(run.retained, 'case-1', 'cli')),
     'the private case folder the archive must leave out was not written');
   t.diagnostic(`observation archive ${JSON.stringify(members)}`);
+  // L1: stdout, stderr and every archive member hold no case label or commit ID;
+  // the private case folder keeps them.
+  assertNoCaseIdentity(run, root, members, [label, fx.base, fx.merge]);
+  assert.deepEqual(JSON.parse(readFileSync(join(run.retained, 'case-1', 'identity.json'), 'utf8')),
+    { index: 1, label, base: fx.base, merge: fx.merge });
 });
 
 test('control 1: one changed row at one boundary is FAIL naming that boundary', t => {
@@ -242,6 +264,50 @@ test('control 2: an empty case list is UNKNOWN, never PASS', t => {
   assert.deepEqual(run.summary.cases, []);
   assert.equal(run.record, null);
   assert.equal(run.status, 2);
+});
+
+// L1 on the paths that fail before any sync: an unreadable case list quoting a
+// label, a label whose commits are not full IDs, and a merge commit the clone
+// lacks (Git's own error names it).
+test('a failing case names itself by index only: no label or commit in stdout, stderr or the archive', t => {
+  const clis = releaseClis();
+  const label = 'Planted-L1-error-label';
+  const absent = 'c0ffee1'.padEnd(40, '9');
+  for (const [name, text, reason] of [
+    ['unreadable list', fx => `{"version":1,"repo":"${repository}","cases":[{"label":"${label}","base":"${fx.base}"} oops]}`, /not readable JSON/],
+    ['short commit', fx => JSON.stringify({ version: 1, repo: repository, cases: [{ label, base: fx.base.slice(0, 12), merge: fx.merge }] }),
+      /case 1 needs distinct full base and merge/],
+    ['absent merge', fx => JSON.stringify({ version: 1, repo: repository, cases: [{ label, base: fx.base, merge: absent }] }), /./],
+  ]) {
+    const root = scratch(t);
+    const fx = fixture(root);
+    const file = join(root, 'input', 'cases.json');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text(fx));
+    const run = runCases(root, clis, file, fx.repo);
+    assert.equal(run.summary?.state, 'UNKNOWN', `${name}: ${describe(run)}`);
+    assert.match(run.record?.error?.reason ?? run.summary.reason, reason, `${name}: ${describe(run)}`);
+    if (name === 'absent merge') assert.equal(run.record.error.stage, 'fixture', describe(run));
+    assertNoCaseIdentity(run, root, observationMembers(root), [label, fx.base, fx.merge, absent]);
+  }
+});
+
+// The cases Job reads its commits from the case list: its header names the
+// candidate, and the list it downloaded by digest, not the fixture's pins.
+test('the cases Job prints the case list digest, not the fixture pins', t => {
+  const root = scratch(t);
+  const lines = casesJobScript().split('\n');
+  const header = lines.find(line => line.startsWith("printf 'Candidate "));
+  const download = lines.findIndex(line => line.startsWith('gcloud storage cp ') && line.endsWith(' ./cases.json'));
+  assert(header && download > 0, lines.join('\n'));
+  const list = '{"planted":"case list"}\n';
+  writeFileSync(join(root, 'cases.json'), list);
+  const printed = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${header}\n${lines[download + 1]}`], {
+    cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH },
+  });
+  assert.equal(printed.status, 0, printed.stderr);
+  const digest = createHash('sha256').update(list).digest('hex');
+  assert.deepEqual(printed.stdout.match(/[0-9a-f]{40,}/g), ['a'.repeat(40), digest], printed.stdout);
 });
 
 test('control 3: a shared sync that dies with V8 heap text is FAIL SYNC_ABORTED', t => {

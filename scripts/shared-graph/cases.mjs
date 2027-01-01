@@ -33,6 +33,9 @@
 // takes them: `cases.json` (the overall verdict and one line per case) and
 // `case-<n>.json` (case n's full record). The checkout, stores, seeds, phase
 // snapshots, traces and command streams stay in the private `case-<n>/` folder.
+// Stdout, stderr and those two outputs name a case by its index only: its label,
+// base and merge stay in `case-<n>/identity.json`, and every reason and stack is
+// redacted of them first (rulings 102 and 145; L1).
 // The process exits 0 for PASS, 1 for FAIL and 2 for UNKNOWN.
 import assert from 'node:assert/strict';
 import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
@@ -70,17 +73,35 @@ export function combine(states) {
 }
 
 export function readCaseList(file, repo) {
-  const list = JSON.parse(readFileSync(file, 'utf8'));
+  let list;
+  try {
+    list = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    // The parser's message quotes the file's text.
+    assert.fail('UNKNOWN: the case list is not readable JSON');
+  }
   assert.equal(list?.version, 1, 'UNKNOWN: the case list is not version 1');
   assert.equal(list.repo, repo, `UNKNOWN: the case list names ${list.repo}, not the clone's repository ${repo}`);
   assert(Array.isArray(list.cases), 'UNKNOWN: the case list has no cases array');
-  for (const entry of list.cases) {
-    assert(caseLabel.test(entry?.label ?? ''), 'UNKNOWN: a case label is 1 to 64 letters, digits, dots, underscores or hyphens');
+  for (const [i, entry] of list.cases.entries()) {
+    assert(caseLabel.test(entry?.label ?? ''), `UNKNOWN: case ${i + 1}'s label is not 1 to 64 letters, digits, dots, underscores or hyphens`);
     assert(commitId.test(entry.base ?? '') && commitId.test(entry.merge ?? '') && entry.base !== entry.merge,
-      `UNKNOWN: case ${entry.label} needs distinct full base and merge commit IDs`);
+      `UNKNOWN: case ${i + 1} needs distinct full base and merge commit IDs`);
   }
   assert.equal(new Set(list.cases.map(entry => entry.label)).size, list.cases.length, 'UNKNOWN: duplicate case label');
   return list.cases;
+}
+
+// Replaces each case's label, and each run of hex that starts with 7 or more
+// characters of its base or merge, in text bound for stdout, stderr or an
+// observation file (L1).
+export function redactor(entries) {
+  const patterns = entries.flatMap(({ label, base, merge }, i) => [
+    ...[base, merge].filter(commit => typeof commit === 'string' && commit.length >= 7)
+      .map(commit => [new RegExp(`${commit.slice(0, 7).replace(/[^0-9A-Za-z]/g, '')}[0-9a-f]*`, 'gi'), `<case ${i + 1} commit>`]),
+    ...(label ? [[new RegExp(String(label).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), `<case ${i + 1} label>`]] : []),
+  ]);
+  return value => patterns.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), String(value ?? ''));
 }
 
 // What the engine's work records say, field by field. Every field the engine
@@ -332,7 +353,7 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
   let stage = null;
   const memory = syncMemory({ run, cli, stockCli, stage: () => stage });
   const ctx = { run, memory, isolatedEnv, configure, branch, cli, dist, stockCli, DatabaseConnection, compareSnapshot,
-    scratch, write, setStage: name => { stage = name; } };
+    scratch, write, setStage: name => { stage = name; }, redact: value => String(value ?? '') };
   try {
     ctx.supplied = realpathSync(options.repo);
     const env = isolatedEnv(scratch, 'git');
@@ -341,20 +362,21 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
     ctx.repo = summary.repo = normalizeOrigin(ctx.origin);
     assert(ctx.repo, 'UNKNOWN: the clone origin names no canonical forge repository');
     const cases = readCaseList(options.cases, ctx.repo);
+    ctx.redact = redactor(cases);
     ctx.syncRecord = summary.syncRecord = syncRecordState(dist);
     if (!cases.length) summary.reason = 'UNKNOWN: the case list holds no cases';
     for (const [i, entry] of cases.entries()) {
       const record = runCase(ctx, entry, i + 1);
-      summary.cases.push({ index: record.index, label: record.label, state: record.state, reasons: record.reasons,
+      summary.cases.push({ index: record.index, state: record.state, reasons: record.reasons,
         file: `case-${record.index}.json`, ratio: record.ratio, estimate: record.estimate });
-      console.log(`Case ${record.index} (${record.label}): ${record.state}${record.reasons.length ? `; ${record.reasons.join('; ')}` : ''}`);
+      console.log(`Case ${record.index}: ${record.state}${record.reasons.length ? `; ${record.reasons.join('; ')}` : ''}`);
       write('cases.json', summary);
     }
     summary.state = combine(summary.cases.map(({ state }) => state));
   } catch (error) {
     summary.state = 'UNKNOWN';
-    summary.reason = firstLine(error.message);
-    console.error(error.stack);
+    summary.reason = ctx.redact(firstLine(error.message));
+    console.error(ctx.redact(error.stack));
   }
   summary.finishedAt = new Date().toISOString();
   write('cases.json', summary);
@@ -365,9 +387,9 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
 
 function runCase(ctx, entry, index) {
   const { run, memory, isolatedEnv, configure, branch, cli, dist, stockCli, DatabaseConnection, compareSnapshot,
-    repo, supplied, origin, scratch, write, setStage } = ctx;
+    repo, supplied, origin, scratch, write, setStage, redact } = ctx;
   const record = {
-    index, label: entry.label, base: entry.base, merge: entry.merge, state: 'UNKNOWN', reasons: [], stage: null,
+    index, identity: `case-${index}/identity.json`, state: 'UNKNOWN', reasons: [], stage: null,
     boundaries: Object.fromEntries(BOUNDARIES.map(name => [name, { state: 'NOT_RUN' }])),
     work: { state: 'NOT_RUN' }, timing: { state: 'NOT_RUN' },
     ratio: { state: 'NOT_RUN', limit: RATIO_LIMIT }, estimate: { state: 'NOT_RUN', limitSeconds: ESTIMATE_SECONDS },
@@ -382,6 +404,7 @@ function runCase(ctx, entry, index) {
   };
   const dir = join(scratch, `case-${index}`);
   mkdirSync(dir);
+  writeFileSync(join(dir, 'identity.json'), `${JSON.stringify({ index, label: entry.label, base: entry.base, merge: entry.merge }, null, 2)}\n`);
   try {
     stage('fixture');
     const env = isolatedEnv(dir, 'builder');
@@ -389,10 +412,10 @@ function runCase(ctx, entry, index) {
     const gitRun = (cwd, ...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env });
     const gitAt = (cwd, ...args) => gitRun(cwd, ...args).stdout.toString().replace(/\r?\n$/, '');
     for (const commit of [entry.base, entry.merge]) {
-      assert.equal(gitAt(supplied, 'rev-parse', '--verify', `${commit}^{commit}`), commit, `UNKNOWN: case ${entry.label} names a commit the clone lacks`);
+      assert.equal(gitAt(supplied, 'rev-parse', '--verify', `${commit}^{commit}`), commit, `UNKNOWN: case ${index} names a commit the clone lacks`);
     }
     const ancestry = run('git', ['merge-base', '--is-ancestor', entry.base, entry.merge], { cwd: supplied, env }, { permitFailure: true });
-    assert.equal(ancestry.status, 0, `UNKNOWN: case ${entry.label}: base is not an ancestor of merge`);
+    assert.equal(ancestry.status, 0, `UNKNOWN: case ${index}: base is not an ancestor of merge`);
     const source = join(dir, 'source');
     gitAt(dir, 'clone', '--shared', '--no-checkout', '--', supplied, source);
     gitAt(source, 'remote', 'set-url', 'origin', origin);
@@ -410,8 +433,8 @@ function runCase(ctx, entry, index) {
     assert.equal(porcelain(), '', 'UNKNOWN: the case checkout has changes before indexing');
     const changed = git('diff', '--no-renames', '--name-only', '-z', entry.base, entry.merge).split('\0');
     assert.equal(changed.pop(), '', 'UNKNOWN: invalid Git changed path list');
-    const edit = { number: entry.label, parent: entry.merge, pullRequestPaths: changed.map(sourcePath).sort() };
-    assert(edit.pullRequestPaths.length > 0, `UNKNOWN: case ${entry.label}: the merge changes no path from its base`);
+    const edit = { number: `case ${index}`, parent: entry.merge, pullRequestPaths: changed.map(sourcePath).sort() };
+    assert(edit.pullRequestPaths.length > 0, `UNKNOWN: case ${index}: the merge changes no path from its base`);
 
     const store = join(dir, 'store');
     const decoy = join(dir, 'config-store-decoy');
@@ -486,7 +509,7 @@ function runCase(ctx, entry, index) {
     const differences = JSON.stringify([...indexedEdit(compareSnapshot, checkout, manifest)]);
     record.paths = edit.pullRequestPaths.length;
     record.indexedDifferences = JSON.parse(differences).length;
-    assert(record.indexedDifferences > 0, `UNKNOWN: case ${entry.label}: the merge changes no indexed file of its base`);
+    assert(record.indexedDifferences > 0, `UNKNOWN: case ${index}: the merge changes no indexed file of its base`);
     const indexed = (db, schema) => JSON.stringify([...fileDifferences(manifest.files, db, schema)]
       .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
     const checkIndexed = () => {
@@ -523,7 +546,7 @@ function runCase(ctx, entry, index) {
         pair.checked = true;
       } catch (error) {
         pair.checked = false;
-        pair.error = firstLine(error.message);
+        pair.error = redact(firstLine(error.message));
       }
       save();
     }
@@ -567,7 +590,7 @@ function runCase(ctx, entry, index) {
         record.boundaries[name] = { state: 'PASS', ...check() };
       } catch (error) {
         record.boundaries[name] = { state: isCheckFailure(error) ? 'FAIL' : 'UNKNOWN', code: error.code ?? null,
-          check: error.check ?? null, reason: firstLine(error.message) };
+          check: error.check ?? null, reason: redact(firstLine(error.message)) };
       }
       save();
     };
@@ -665,10 +688,10 @@ function runCase(ctx, entry, index) {
     });
   } catch (error) {
     if (isCheckFailure(error, 'SYNC_ABORTED')) {
-      record.aborted = { stage: record.stage, reason: error.message };
+      record.aborted = { stage: record.stage, reason: redact(error.message) };
     } else {
-      record.error = { stage: record.stage, reason: firstLine(error.message) };
-      console.error(error.stack);
+      record.error = { stage: record.stage, reason: redact(firstLine(error.message)) };
+      console.error(redact(error.stack));
     }
   }
   const reasons = [];

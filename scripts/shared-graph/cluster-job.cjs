@@ -125,13 +125,17 @@ mkdir -p /scratch/work /scratch/tmp /scratch/results
 cd /scratch/work
 export TMPDIR=/scratch/tmp HOME=/scratch/work
 for tool in git tar flock du sha256sum; do command -v "$tool"; done
-printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b}' '${mode}'
+${mode === 'cases'
+    // A cases Job reads its commits from the case list, not the fixture pins.
+    ? `printf 'Candidate %s; fixture %s; mode %s\\n' '${head}' '${target}' '${mode}'`
+    : `printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b}' '${mode}'`}
 archives=(codegraph-linux-x64.tar.gz harness.tgz '${target}.git.tgz'${stock ? ' stock-1.6.7.tgz' : ''}${legacy ? ' stock-1.6.4.tgz' : ''})
 for archive in "\${archives[@]}"; do gcloud storage cp '${input}/'"$archive" .; done
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
 ${scenario ? `gcloud storage cp '${input}/${target}.scenario.json' ./scenario.json` : ''}
-${mode === 'cases' ? `gcloud storage cp '${input}/${target}.cases.json' ./cases.json` : ''}
+${mode === 'cases' ? `gcloud storage cp '${input}/${target}.cases.json' ./cases.json${target === privateTarget ? ''
+    : `\nprintf 'Case list %s sha256 %s\\n' '${target}.cases.json' "$(sha256sum < cases.json | cut -d' ' -f1)"`}` : ''}
 ${mode === 'c-r3' ? tracerSetup : ''}
 ${privateSample ? `umask 077
 gcloud storage cp '${input}/agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
