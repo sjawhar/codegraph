@@ -3,7 +3,7 @@ import type { CallSiteRow, ParameterFlowQueries } from '../db/parameter-flow-que
 import type { QueryBuilder } from '../db/queries';
 import { referenceNameTail } from '../db/reference-tail';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import { isStoredOverSourceLimit, MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { createYielder } from '../resolution/cooperative-yield';
 import {
   evaluateParameterFlowPartition, type FlowLookupObserver, type FlowPartitionQueries, type ParameterFlowDecision, type ParameterFlowPlan,
@@ -16,7 +16,7 @@ import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { RUBY_FLOW_BOUNDARY as boundary, RUBY_FLOW_OUTPUT_PASS as outputPass,
   type SharedFlowOutput, type SharedFlowOutputOrder } from './replay-flow-output-order';
 import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
-import { IncompatibleOrDamaged, parseIntact, requireIntact } from './replay-refusals';
+import { IncompatibleOrDamaged, parseIntact, requireIntact, requireStable } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 import type { DerivedRead } from './resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup } from './resolution-producers';
@@ -417,8 +417,13 @@ class PreFlowCalls {
   }
 }
 
-/** Ruby's nested class and method lookups include reads performed by its ancestry and initializer helpers. */
-function observedContext(context: ResolutionContext, observe: FlowLookupObserver): ResolutionContext {
+/**
+ * Ruby's nested class and method lookups include reads performed by its ancestry and initializer helpers.
+ * A file the index stores over the source limit reads as the wrapped context reads it in the full pass; a null
+ * read of any other file is an unreadable required input (ruling 136 section 5).
+ */
+function observedContext(context: ResolutionContext, observe: FlowLookupObserver,
+  oversize: (file: string) => boolean): ResolutionContext {
   const nodes = (kind: string, key: string, result: Node[]): Node[] => {
     observe(kind, key, !result.some(node => node.language === language));
     for (const node of result) if (node.language === language) observe('file', node.filePath);
@@ -441,13 +446,13 @@ function observedContext(context: ResolutionContext, observe: FlowLookupObserver
     }),
     readFile: file => {
       const text = context.readFile(file);
-      if (text === null) throw new Error(`Cannot read Ruby parameter-flow input ${file}`);
+      requireStable(text !== null || oversize(file), 'unreadable-required-input');
       observe('file', file);
       return text;
     },
     getFileLines: context.getFileLines && (file => {
       const lines = context.getFileLines!(file);
-      if (!lines) throw new Error(`Cannot read Ruby parameter-flow input ${file}`);
+      requireStable(lines || oversize(file), 'unreadable-required-input');
       observe('file', file);
       return lines;
     }),
@@ -593,10 +598,14 @@ export async function planSharedParameterFlows(
   const countDeltas = new Map<string, number>();
   const counts = new Map<string, number>();
   const maybeYield = createYielder();
+  // The index stores a file over the source limit as its size marker, and every pass reads it as an empty
+  // file (file-limits.ts), as the full Ruby pass does. A null read of any other file is unreadable input.
+  const oversize = (file: string): boolean => isStoredOverSourceLimit(queries.getFileByPath(file));
   const readText = (file: string): string => {
     const text = context.input.readText(file, { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES });
-    if (text === null) throw new Error(`Cannot read Ruby parameter-flow input ${file}`);
-    return text;
+    if (text !== null) return text;
+    requireStable(oversize(file), 'unreadable-required-input');
+    return '';
   };
   const sources = createRubyFlowSources(readText);
   const invalidate = (kind: string, key: string): void => {
@@ -704,7 +713,7 @@ export async function planSharedParameterFlows(
       return count;
     };
     const decisions = await evaluateParameterFlowPartition(observedQueries(flow, calls, observe),
-      observedContext(context, observe), partition, written, observe, stats, maybeYield, sources);
+      observedContext(context, observe, oversize), partition, written, observe, stats, maybeYield, sources);
     const caller = flow.getNodeOutline(partition);
     if (caller?.kind !== 'method' || caller.language !== language) reads.clear();
     partitions.push({ boundary, pass: flowPass, partition, reads: [...reads.values()] });
