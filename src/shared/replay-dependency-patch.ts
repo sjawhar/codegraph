@@ -546,8 +546,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
             stage.reconcileFramework(result, changes, BATCH_SIZE);
             if (result.nodes.length || changes.removedNodeIds.length) invalidate();
           } else {
+            // Edit shape (D1, review M3): a post-extract pass other than the React route table has no
+            // keyed reference order, so a reference delta from it needs the full route.
             requirePatch(changes && !changes.appended.length && !changes.removed.length && !changes.removedNodeIds.length,
               'unproved-post-extract-reference-delta');
+
           }
         },
       });
@@ -643,7 +646,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         // This sync wrote the candidate's framework reference table and sealed it: a missing trigger
         // is a defect of the publication, not an edit shape (review M2).
         if (closure === undefined) throw new Error('Keyed publication left its framework reference table without a seal trigger');
-        requirePatch(coverage?.edge_closure === closure, 'unsealed-published-framework-closure');
+        // This sync wrote the coverage row and the table (invariant, review M3).
+        if (coverage?.edge_closure !== closure) throw new Error('Keyed publication recorded another framework reference closure');
 
       }, discardSnapshots, work: publication } };
   } catch (error) {
