@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
+import type { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
@@ -1152,6 +1153,8 @@ test.runIf(process.platform === 'linux')('rechecks inherited resolver inputs bef
     expect(git(checkout.root, ['check-ignore', 'tsconfig.json']).trim()).toBe('tsconfig.json');
     const measured = await observeSync(checkout);
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    // The changed ignored tsconfig is an input-operation key: its readers re-resolve keyed (B6).
+    expect(dependencyExecution(measured.runs[0]!.result)).toMatchObject({ route: 'keyed' });
     const latest = openPublished(checkout, generation);
     try {
       expect(imports(latest.getDb())).toEqual([{ path: 'alt/pick.ts' }]);
@@ -1160,6 +1163,140 @@ test.runIf(process.platform === 'linux')('rechecks inherited resolver inputs bef
     expect(imports(held.getDb())).toEqual([{ path: 'src/pick.ts' }]);
   } finally { held.close(); }
 });
+
+test.runIf(process.platform === 'linux').each([true, false])(
+  'retargets an ignored tsconfig through keyed sync (with indexed edit: %s)', async editIndexedFile => {
+    const caller = 'import { pick } from "@/pick";\nexport function entry() { return pick(); }\n';
+    const { checkout, generation, directory } = await fixture(4, false, {
+      '.gitignore': '/tsconfig.json\n',
+      'entry.ts': caller,
+      'alt/pick.ts': 'export function pick() { return 1; }\n',
+      'src/pick.ts': 'export function pick() { return 2; }\n',
+      'third/pick.ts': 'export function pick() { return 3; }\n',
+      'quiet.py': 'def quiet():\n    return 0\n',
+    }, 'clean');
+    const targets = (db: SqliteDatabase) => db.prepare(`SELECT e.kind, target.file_path AS path FROM edges e
+      JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+      WHERE source.file_path = 'entry.ts' AND e.kind IN ('imports', 'calls') ORDER BY e.kind`).all();
+    const expected = (target: string) => ['calls', 'imports', 'imports'].map(kind => ({ kind, path: `${target}/pick.ts` }));
+    const held = openPublished(checkout, generation);
+    let firstOverlay: DatabaseConnection | undefined;
+    try {
+      expect(targets(held.getDb())).toEqual(expected('src'));
+      if (editIndexedFile) write(checkout.root, 'quiet.py', 'def quiet():\n    return 1\n');
+      expect(git(checkout.root, ['diff', '--name-only']).trim()).toBe(editIndexedFile ? 'quiet.py' : '');
+      expect(git(checkout.root, ['check-ignore', 'tsconfig.json']).trim()).toBe('tsconfig.json');
+
+      for (const target of ['alt', 'third', 'src']) {
+        if (target === 'src') fs.unlinkSync(path.join(checkout.root, 'tsconfig.json'));
+        else write(checkout.root, 'tsconfig.json', JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@/*': [`${target}/*`] } },
+        }));
+        const measured = await observeSync(checkout);
+        if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+        expect(measured.outcome.generation).toBe(generation);
+        // Deleting tsconfig.json with no indexed edit restores every base input: the sync
+        // publishes the base again and needs no replay, as a full revert does.
+        const restored = !editIndexedFile && target === 'src';
+        expect(measured.runs).toHaveLength(restored ? 0 : 1);
+        if (!restored) {
+          const { result, discoveredChanges } = measured.runs[0]!;
+          expect(discoveredChanges).toEqual(editIndexedFile && target === 'alt' ? ['quiet.py'] : []);
+          const execution = dependencyExecution(result);
+          expect(execution, JSON.stringify(execution ?? result.replayWork.sparsePublicationFallback))
+            .toMatchObject({ route: 'keyed', donorBytes: 0 });
+          expect(execution!.producerVisits).toBeGreaterThan(0);
+          expect(execution!.postingReads).toBeGreaterThan(0);
+          expect(result.replayWork.rawReferencePopulation).toBeGreaterThan(execution!.exactAttempts);
+          expect(result.publication?.kind).toBe('patched');
+          expect(new Set(measured.attempts.map(({ path }) => path))).toEqual(new Set(['entry.ts']));
+          expect(new Set(measured.attempts.map(({ kind }) => kind))).toEqual(new Set(['imports', 'calls']));
+        } else {
+          expect(measured.attempts).toEqual([]);
+        }
+        const latest = openPublished(checkout, generation);
+        try {
+          expect(targets(latest.getDb())).toEqual(expected(target));
+          await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+          if (target === 'alt') firstOverlay = latest;
+        } finally { if (latest !== firstOverlay) latest.close(); }
+        fs.unlinkSync(getDatabasePath(checkout.root));
+        expect(targets(held.getDb())).toEqual(expected('src'));
+        expect(targets(firstOverlay!.getDb())).toEqual(expected('alt'));
+      }
+      if (!editIndexedFile) {
+        write(checkout.root, 'tsconfig.json', '{"compilerOptions":{"paths":{"@/*":["alt/*"]}}}');
+        vi.stubEnv('CODEGRAPH_HARNESS_FAULT', '{}');
+        const hook = Symbol.for('codegraph.harness.verification-window');
+        const hooks = globalThis as Record<symbol, unknown>;
+        const previousHook = hooks[hook];
+        hooks[hook] = ({ window, edge }: { window: string; edge: string }) => {
+          if (window === 'late-revalidation' && edge === 'start') {
+            write(checkout.root, 'tsconfig.json', '{"compilerOptions":{"paths":{"@/*":["third/*"]}}}');
+          }
+        };
+        try {
+          const raced = await observeSync(checkout);
+          expect(dependencyExecution(raced.runs[0]!.result)).toMatchObject({ route: 'keyed' });
+          expect(raced.outcome).toMatchObject({ kind: 'refused', error: {
+            state: 'needs-rebase', detail: 'input readText tsconfig.json',
+          } });
+          const { connection, status } = openSharedIndex(checkout);
+          connection?.close();
+          expect(status.state).toBe('needs-rebase');
+          expect(targets(firstOverlay!.getDb())).toEqual(expected('alt'));
+        } finally {
+          hooks[hook] = previousHook;
+          vi.stubEnv('CODEGRAPH_HARNESS_FAULT', undefined);
+        }
+      }
+    } finally { firstOverlay?.close(); held.close(); }
+  },
+  60_000,
+);
+
+test.runIf(process.platform === 'linux')('repairs a deleted reader of an ignored tsconfig by exact replay', async () => {
+  const { checkout, generation, directory, base } = await fixture(0, false, {
+    '.gitignore': '/tsconfig.json\n',
+    'entry.ts': 'import { pick } from "@/pick";\nexport function entry() { return pick(); }\n',
+    'alt/pick.ts': 'export function pick() { return 1; }\n',
+    'src/pick.ts': 'export function pick() { return 2; }\n',
+  }, 'clean');
+  const mode = fs.statSync(base).mode & 0o777;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const { db } = createDatabase(base);
+    try {
+      const key = JSON.stringify(['kind', 'tsconfig.json', 'resolver']);
+      const readers = db.prepare(`SELECT p.producer FROM resolution_dependency_posting p
+        JOIN raw_unresolved_refs r ON r.id = p.producer
+        WHERE p.kind = 'input-operation' AND p.key = ? AND r.file_path = 'entry.ts' AND r.reference_kind = 'calls'`)
+        .all(key);
+      expect(readers).toHaveLength(1);
+      expect(db.prepare('SELECT version FROM resolution_dependency_seal').get()).toEqual({ version: 1 });
+      expect(db.prepare(`DELETE FROM resolution_dependency_posting
+        WHERE kind = 'input-operation' AND key = ? AND producer = ?`).run(key, readers[0]!.producer).changes).toBe(1);
+      expect(db.prepare('SELECT version FROM resolution_dependency_seal').get()).toBeUndefined();
+      expect(db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode).toBe('delete');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
+
+  write(checkout.root, 'tsconfig.json', '{"compilerOptions":{"paths":{"@/*":["alt/*"]}}}');
+  const measured = await observeSync(checkout);
+  if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+  expect(measured.outcome.generation).toBe(generation);
+  expect(measured.runs).toHaveLength(1);
+  expect(dependencyExecution(measured.runs[0]!.result)).toMatchObject({
+    route: 'fallback', reason: 'damaged-dependency-receipt',
+  });
+  const latest = openPublished(checkout, generation);
+  try {
+    expect(latest.getDb().prepare(`SELECT target.file_path AS path FROM edges e
+      JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+      WHERE source.file_path = 'entry.ts' AND e.kind = 'calls'`).all()).toEqual([{ path: 'alt/pick.ts' }]);
+    await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+  } finally { latest.close(); }
+}, 60_000);
 
 test.runIf(process.platform === 'linux')('replaces the raw payload in an existing occurrence slot across two publications', async () => {
   const { checkout, generation, directory } = await fixture(4, false, {

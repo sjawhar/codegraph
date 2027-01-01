@@ -1,5 +1,5 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
-import { replayInput, type InputWitness } from '../resolution/input-reader';
+import { readInputWitness, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
   ANSWER_FACT_FIELDS, hierarchyFeed, inputReadIn, recordedResolverFrameworks, refusedSelectionSource,
@@ -13,18 +13,20 @@ import { columns } from './replay-facts';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS } from './replay-references';
-import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
+import { DEPENDENCY_POSTINGS, dependencyReceipt, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
 import { inputOperationKey } from './witnesses';
 
 export type { LookupAddress } from './dependency-selection';
 
-export const INPUT_OPERATION_POSTING_KIND = 'input-operation';
+export { INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
 export type UnprovedInputOperation = 'missing-input-operation-reader' | 'unowned-input-operation-reader';
 
 export interface InheritedInputChanges {
   unchanged: InputWitness[];
   changedOperations: string[];
   changedDetectionOperations: string[];
+  /** The current answer of each changed operation, resolver and detection. */
+  currentOperations: InputWitness[];
 }
 
 /** Compare one current operation against all answers retained for that operation. */
@@ -36,13 +38,18 @@ export function classifyInheritedInputChanges(root: string, inherited: readonly 
     if (group) group.push(witness);
     else groups.set(key, [witness]);
   }
-  const result: InheritedInputChanges = { unchanged: [], changedOperations: [], changedDetectionOperations: [] };
+  const result: InheritedInputChanges = {
+    unchanged: [], changedOperations: [], changedDetectionOperations: [], currentOperations: [],
+  };
   for (const [key, group] of groups) {
-    const first = group[0]!;
     // One current answer cannot agree with two different inherited digests.
-    if (group.every(witness => witness.digest === first.digest) && replayInput(root, first)) {
-      result.unchanged.push(first);
-    } else if (first.op.profile === 'resolver') {
+    const current = readInputWitness(root, group[0]!.op);
+    if (group.every(witness => witness.digest === current.digest)) {
+      result.unchanged.push(current);
+      continue;
+    }
+    result.currentOperations.push(current);
+    if (current.op.profile === 'resolver') {
       result.changedOperations.push(key);
     } else {
       result.changedDetectionOperations.push(key);
@@ -304,19 +311,45 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   if (!detail) throw new Error('The keyed selection has no receipt detail for a source it did not refuse');
   let existingFiles = true;
   for (const file of paths) existingFiles &&= detail.before(file).exists && detail.after(file).exists;
-  // Every changed input operation needs an owned reader in the predecessor.
+  // Every changed input operation needs an owned reader in the predecessor, and no
+  // unowned one. With bundles, a base posting whose raw reference is gone is unowned;
+  // one the prior overlay masks or re-ran is not the predecessor's reader (the prior
+  // overlay's own posting is); a prior overlay posting needs its producer's record.
+  // A withdrawn producer still owned its read.
   const operationReaders = new Map<string, UnprovedInputOperation | null>();
   for (const operation of changedInputOperations) operationReaders.set(operation, 'missing-input-operation-reader');
   if (operationReaders.size) {
+    const priorResult = hasPrior && bundles ? db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_POSTINGS}
+      INDEXED BY resolution_dependency_by_producer WHERE producer = ? LIMIT 1`) : undefined;
+    const priorOwner = hasPrior && bundles
+      ? db.prepare('SELECT 1 FROM prior_overlay.resolution_reference_producers WHERE raw_id = ?') : undefined;
+    const baseProducer = bundles ? db.prepare(`SELECT r.file_path,
+      EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path) AS masked
+      FROM base.raw_unresolved_refs r WHERE r.rowid = ?`) : undefined;
+    const liveBase = new Map<number, 'live' | 'masked' | 'missing'>();
     for (const schema of hasPrior ? ['base', 'prior_overlay'] as const : ['base'] as const) {
       const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
       for (const operation of operationReaders.keys()) {
         for (const { producer } of read.iterate(INPUT_OPERATION_POSTING_KIND, operation)) {
           if (!Number.isSafeInteger(producer) || producer <= 0) {
             operationReaders.set(operation, 'unowned-input-operation-reader');
-          } else if (operationReaders.get(operation) === 'missing-input-operation-reader') {
-            operationReaders.set(operation, null);
+            continue;
           }
+          if (schema === 'base' && baseProducer) {
+            let live = liveBase.get(producer);
+            if (live === undefined) {
+              const owner = baseProducer.get(producer);
+              live = !owner ? 'missing' : owner.masked || priorResult?.get(producer) ? 'masked' : 'live';
+              liveBase.set(producer, live);
+            }
+            if (live === 'missing') operationReaders.set(operation, 'unowned-input-operation-reader');
+            if (live !== 'live') continue;
+          }
+          if (schema === 'prior_overlay' && priorOwner && !priorOwner.get(producer)) {
+            operationReaders.set(operation, 'unowned-input-operation-reader');
+            continue;
+          }
+          if (operationReaders.get(operation) === 'missing-input-operation-reader') operationReaders.set(operation, null);
         }
       }
     }

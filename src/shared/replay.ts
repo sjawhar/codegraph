@@ -27,6 +27,7 @@ import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVE
   readBaseDependencySchedule } from './replay-dependency-schedule';
 import { isPredecessorRefusal, tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
+import type { InheritedInputChanges } from './replay-dependency-selection';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
 import { countSyncWork } from './sync-record';
@@ -52,8 +53,10 @@ export interface ReplayOverlayOptions {
   reuseSourceScan?: boolean;
   /** The published overlay on this base, under the checkout lock and base lease. */
   previousOverlayPath?: string;
-  /** External resolver inputs of a clean predecessor whose graph is entirely inherited. */
-  basePredecessor?: readonly InputWitness[];
+  /** The clean predecessor's graph is inherited entirely from the base. */
+  basePredecessor?: true;
+  /** The predecessor's resolver inputs read again: changed operations post `input-operation` keys (D5). */
+  inheritedInputChanges?: InheritedInputChanges;
   publicationPageSize?: number;
   discovery?: PriorInputDiscovery;
   onlyAddedInputs?: boolean;
