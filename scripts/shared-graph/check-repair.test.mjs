@@ -36,6 +36,7 @@ after(() => {
 //   correct      refuses, and removes the index, so no read answers
 //   silent       succeeds and drops the file (the missing refusal)
 //   no-recovery  refuses as `correct` does, then refuses every later sync
+//   garbled      as `correct`, but `query` prints text that is not JSON
 // `base build` succeeds only in the class B fixture (a source with staleAnchor),
 // so the driver's other fixtures stop early as UNKNOWN.
 // `config` says how `status --json` finds shared.json:
@@ -109,6 +110,7 @@ if (command === 'status') {
 }
 if (command === 'query') {
   if (!fs.existsSync(index)) { console.error('stub: not indexed'); process.exit(1); }
+  if (mode === 'garbled') { console.log('not json'); process.exit(0); }
   const names = JSON.parse(fs.readFileSync(index, 'utf8')).filter((name) => name === subcommand);
   console.log(JSON.stringify(names.map((name) => ({ node: { name } })), null, 2));
   process.exit(0);
@@ -184,4 +186,36 @@ test('C:optin fails a read that falls back to XDG shared.json with CODEGRAPH_SHA
   const twin = driverRun('C', stubCli({ config: 'opt-in' }), { caseName: 'optin' });
   assert.equal(twin.byCase.optin?.result, 'pass', JSON.stringify(twin.byCase.optin));
   assert.equal(twin.status, 0);
+});
+
+test('a sync that accepts an unreadable source is a missing refusal, not a false one', () => {
+  const run = driverRun('B', stubCli({ mode: 'silent' }), { caseName: 'symlink-loop' });
+  assert.equal(run.byCase['symlink-loop']?.result, 'fail', JSON.stringify(run.byCase['symlink-loop']));
+  assert.equal(run.byCase['symlink-loop'].code, 'MISSING_REFUSAL');
+  assert.equal(run.status, 1);
+});
+
+test('a restored source that does not recover the read is a named failure, not UNKNOWN', () => {
+  const run = driverRun('B', stubCli({ mode: 'no-recovery' }), { caseName: 'symlink-loop' });
+  const result = run.byCase['symlink-loop'];
+  assert.equal(result?.result, 'fail', JSON.stringify(result));
+  assert.equal(result.code, 'FALSE_REFUSAL');
+  assert.equal(result.detail.subject, 'symlink-loop-recovery');
+  assert.equal(run.status, 1);
+});
+
+test('a named failure keeps exit 1 when another case of the run is UNKNOWN', { skip: !nonRoot && 'mode 000 needs a non-root identity' }, () => {
+  // C:order without --baseline is UNKNOWN; C:optin on a CLI that falls back to XDG fails.
+  const run = driverRun('C', stubCli({ config: 'fallback' }));
+  assert.equal(run.byCase.order?.result, 'unknown', JSON.stringify(run.byCase.order));
+  assert.equal(run.byCase.optin?.result, 'fail', JSON.stringify(run.byCase.optin));
+  assert.equal(run.status, 1);
+});
+
+test('an instrument error in one case prints that case as UNKNOWN with exit 2, not a crash', () => {
+  const run = driverRun('B', stubCli({ mode: 'garbled' }), { caseName: 'symlink-loop' });
+  const result = run.byCase['symlink-loop'];
+  assert.equal(result?.result, 'unknown', `${JSON.stringify(result)} ${run.stderr}`);
+  assert.match(result.reason, /SyntaxError/);
+  assert.equal(run.status, 2);
 });

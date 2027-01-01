@@ -37,7 +37,7 @@ const lines = (file) => existsSync(file)
 test('CheckFailure accepts only the planned codes and detail keys', () => {
   assert.deepEqual([...CHECK_CODES].sort(), [
     'ALLOCATION_BUDGET', 'BYTE_MISMATCH', 'CONFIG_ACCESS', 'FALSE_REFUSAL', 'FORK_PATCH_MISSING', 'MISSING_DEFINITION',
-    'NOT_INDEXED', 'PARSED_FILES', 'PHYSICAL_ID_MISMATCH', 'READ_BUDGET', 'ROW_MISMATCH', 'STALE_READ',
+    'MISSING_REFUSAL', 'NOT_INDEXED', 'PARSED_FILES', 'PHYSICAL_ID_MISMATCH', 'READ_BUDGET', 'ROW_MISMATCH', 'STALE_READ',
     'STANDALONE_DIFF', 'SYNC_BUDGET', 'UNRECORDED_READ', 'WRITE_BUDGET', 'WRONG_DATABASE',
   ]);
   const failure = new CheckFailure('ROW_MISMATCH', { table: 'nodes' }, 'rows differ');

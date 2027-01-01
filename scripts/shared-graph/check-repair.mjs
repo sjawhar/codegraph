@@ -4,8 +4,9 @@
 //   "$runtime" --disable-warning=ExperimentalWarning scripts/shared-graph/check-repair.mjs \
 //     --class {A|B|C|D|E} --cli "$pkg/bin/codegraph" --source "$code" --baseline "$stock/bin/codegraph" \
 //     --scratch "$cell" [--case <name>]
-// Exit 0 pass, 1 a named-class failure (prints the case, fixture and streams),
-// 2 UNKNOWN (the instrument could not see the population it needs).
+// Exit 0 pass, 1 a named-class failure (prints the case, fixture and streams)
+// in any case of the run, else 2 UNKNOWN (the instrument could not see the
+// population it needs, or failed itself).
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -89,13 +90,19 @@ function damagedSource(cell, options, name, damage, restore) {
       throw failWith('STALE_READ', { path: 'src/main.ts', subject: name },
         `${name}: sync exited ${sync.status}, then query exited 0 with the removed staleAnchor`, fixture);
     }
-    if (sync.status === 0) throw failWith('FALSE_REFUSAL', { path: 'src/main.ts', subject: name }, `${name}: sync succeeded on an unreadable input`, fixture);
+    if (sync.status === 0) throw failWith('MISSING_REFUSAL', { path: 'src/main.ts', subject: name }, `${name}: sync succeeded on an unreadable input`, fixture);
   } finally {
     for (const checkout of [fixture.checkout, fixture.fresh]) restore(join(checkout, 'src/main.ts'), original);
   }
+  // With the source restored, the fresh answer is the healthy one again, so a
+  // refusal is false and any other answer is stale.
   const recovered = fixture.codegraph(fixture.checkout, ['sync'], { label: 'recovery-sync' });
   const after = fixture.codegraph(fixture.checkout, query, { label: 'recovery-query' });
-  if (recovered.status !== 0 || after.stdout !== healthy.stdout) throw new Unknown('the restored source did not recover the read', fixture);
+  const recovery = { path: 'src/main.ts', subject: `${name}-recovery` };
+  if (recovered.status !== 0 || after.status !== 0) {
+    throw failWith('FALSE_REFUSAL', recovery, `${name}: with the source restored, sync exited ${recovered.status} and query exited ${after.status}`, fixture);
+  }
+  if (after.stdout !== healthy.stdout) throw failWith('STALE_READ', recovery, `${name}: with the source restored, the read differs from the healthy read`, fixture);
   return { fixture: fixture.root, streams: fixture.streams };
 }
 
@@ -478,7 +485,10 @@ async function main(argv) {
     console.log(JSON.stringify({ class: values.class, result: 'unknown', reason: `class ${values.class} has no driver case yet; see README` }));
     return 2;
   }
-  let status = 0;
+  // A named failure is exit 1 even when another case is UNKNOWN; the JSON
+  // reports every case. Any other error is that case's UNKNOWN, not a crash.
+  let failed = false;
+  let unknown = false;
   for (const name of cases) {
     try {
       const result = await runCase(values.class, name, options);
@@ -488,15 +498,19 @@ async function main(argv) {
         console.log(JSON.stringify({ class: values.class, case: name, result: 'fail', code: error.code, detail: error.detail,
           message: error.message, fixture: error.fixture?.root, streams: error.fixture?.streams,
           evidence: error.fixture?.evidence }, null, 2));
-        status = Math.max(status, 1);
+        failed = true;
       } else if (error instanceof Unknown) {
         console.log(JSON.stringify({ class: values.class, case: name, result: 'unknown', reason: error.message,
           fixture: error.fixture?.root, streams: error.fixture?.streams, evidence: error.evidence }, null, 2));
-        status = 2;
-      } else throw error;
+        unknown = true;
+      } else {
+        console.log(JSON.stringify({ class: values.class, case: name, result: 'unknown',
+          reason: `instrument error: ${error?.stack ?? String(error)}` }, null, 2));
+        unknown = true;
+      }
     }
   }
-  return status;
+  return failed ? 1 : unknown ? 2 : 0;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
