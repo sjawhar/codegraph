@@ -133,6 +133,23 @@ async function fakeStorage({ token = 'fake-token' } = {}) {
       if (faults.forbidden.has(key) || faults.forbidden.has('*')) return error(403, 'forbidden');
       if (query.ifGenerationMatch !== '0') return error(400, 'fake requires create-only uploads');
       if (objects.has(key)) return error(412, 'conditionNotMet');
+      // Review 12: a lost upload reply (faults.upload, key -> mode). commit-drop commits, then closes the socket;
+      // commit-503 commits, then answers 503; drop closes the socket before any commit; plant commits other bytes of
+      // the same size, then closes it; twice commits the bytes as two generations, then closes it.
+      const lost = faults.upload?.get(key);
+      if (lost === 'commit-503') {
+        objects.set(key, { generation: String(next++), data: body });
+        return error(503, 'backendError');
+      }
+      if (lost) {
+        if (lost === 'commit-drop' || lost === 'twice') objects.set(key, { generation: String(next++), data: body });
+        if (lost === 'twice') {
+          retire(key);
+          objects.set(key, { generation: String(next++), data: body });
+        }
+        if (lost === 'plant') objects.set(key, { generation: String(next++), data: randomBytes(body.length) });
+        return req.socket.destroy();
+      }
       const generation = String(next++);
       objects.set(key, { generation, data: body });
       return json(200, meta(bucket, name, objects.get(key)));
@@ -332,6 +349,57 @@ test('stage is create-only: a second stage for the same pod is refused and the f
   await assert.rejects(lib().stage(stageArgs(storage, once, data, { podUid: otherUid, podCert: selfSigned(keys, otherUid).cert })), /input-record/);
   assert.equal(storage.requests.length, before);
 }));
+
+// Review 12: the create can be committed while its reply is lost. stage writes input-intent.json before it sends the
+// create, and on a lost reply or a 5xx takes the one generation at the exact name whose bytes are the staged ciphertext.
+const stagedKey = `theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m`;
+test('stage writes input-intent.json before the create and recovers the committed generation when the reply is lost (review 12)', async () => {
+  for (const mode of ['commit-drop', 'commit-503']) {
+    await withStorage(async (storage) => {
+      storage.faults.upload = new Map([[stagedKey, mode]]);
+      const dir = privateDir();
+      const intentFile = path.join(dir, 'input-intent.json');
+      const client = storage.client();
+      const upload = client.upload.bind(client);
+      let intentAtUpload = null;
+      client.upload = (...args) => {
+        intentAtUpload = fs.existsSync(intentFile) ? JSON.parse(fs.readFileSync(intentFile, 'utf8')) : null;
+        return upload(...args);
+      };
+      const record = await lib().stage({ ...stageArgs(storage, dir, inputs()), storage: client });
+      const committed = storage.objects.get(stagedKey);
+      assert.equal(record.generation, committed.generation, mode);
+      // The intent names the committed bytes (an independent digest of what storage holds), and it was on disk when the
+      // create was sent.
+      assert.deepEqual(intentAtUpload && [intentAtUpload.object, intentAtUpload.size, intentAtUpload.sha256],
+        [`in/infra/run-1/${podUid}/inputs.p7m`, committed.data.length, sha256(committed.data)], mode);
+      assert.equal(intentAtUpload.plainSha256, record.plainSha256, mode);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'input-record.json'), 'utf8')), record, mode);
+      assert.equal((fs.statSync(intentFile).mode & 0o777).toString(8), '600', mode);
+      // The recovery read the versions of the exact name and the one generation's bytes.
+      assert.ok(storage.requests.some((r) => r.method === 'GET' && r.query.prefix === `in/infra/run-1/${podUid}/inputs.p7m` && r.query.versions === 'true'), mode);
+      assert.ok(storage.requests.some((r) => r.method === 'GET' && r.query.generation === committed.generation && r.query.alt === 'media'), mode);
+    });
+  }
+});
+
+test('stage refuses, with no input record, when a lost reply left no generation, other bytes of the same size, or two generations of the bytes (review 12)', async () => {
+  for (const mode of ['drop', 'plant', 'twice']) {
+    await withStorage(async (storage) => {
+      storage.faults.upload = new Map([[stagedKey, mode]]);
+      const dir = privateDir();
+      await assert.rejects(lib().stage(stageArgs(storage, dir, inputs())), (error) => error instanceof lib().RouteError && error.step === 'upload', mode);
+      assert.equal(fs.existsSync(path.join(dir, 'input-record.json')), false, mode);
+      const intent = JSON.parse(fs.readFileSync(path.join(dir, 'input-intent.json'), 'utf8'));
+      assert.equal(intent.object, `in/infra/run-1/${podUid}/inputs.p7m`, mode);
+      // Nothing at the name is deleted: a generation that does not hold the intent is not the route's to remove.
+      assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false, mode);
+      assert.equal(storage.versions('theorem-build-io', `in/infra/run-1/${podUid}/inputs.p7m`).length, { drop: 0, plant: 1, twice: 2 }[mode], mode);
+      if (mode === 'plant') assert.notEqual(sha256(storage.objects.get(stagedKey).data), intent.sha256);
+      if (mode === 'plant') assert.equal(storage.objects.get(stagedKey).data.length, intent.size);
+    });
+  }
+});
 
 test('stage refuses a pod certificate whose CN is not the pod UID, before any upload', () => withStorage(async (storage) => {
   const data = inputs();
@@ -627,6 +695,43 @@ test('the collect Job runs as the profile account, once, for at most an hour, wi
     }
   }
   assert.equal(jobTemplate.spec.template.spec.serviceAccountName, 'builds-template', 'the template is not changed');
+});
+
+// A Kubernetes quantity in base units (cores or bytes), read here rather than by the code under test.
+const quantity = (text) => {
+  const match = /^([0-9]+(?:\.[0-9]+)?)(m|Ki|Mi|Gi|Ti|k|M|G|T)?$/.exec(String(text));
+  assert.ok(match, `quantity ${text}`);
+  return Number(match[1]) * ({ m: 1e-3, Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40, k: 1e3, M: 1e6, G: 1e9, T: 1e12 }[match[2]] ?? 1);
+};
+
+// Tester smaller point: the collect pod runs one small server with one ciphertext, so it asks for 1 CPU and 2 GiB (the
+// size that a manager server dry run admitted on 2027-01-01, where 100m was refused for the 1-CPU floor), not the harness
+// template's size, and a scratch claim that holds the RESULT_OBJECT. The harness's measured size record is not its own.
+test('the collect Job asks for 1 CPU and 2 GiB with requests equal to limits, a small disk, and a scratch claim that holds its ciphertext', () => {
+  const GiB = 2 ** 30;
+  const template = structuredClone(jobTemplate);
+  const harnessSize = { cpu: '4', memory: '16Gi', 'ephemeral-storage': '18Gi' };
+  template.spec.template.spec.containers[0].resources = { requests: { ...harnessSize }, limits: { ...harnessSize } };
+  template.spec.template.spec.volumes[0].ephemeral.volumeClaimTemplate.spec.resources.requests.storage = '20Gi';
+  template.metadata.annotations['size.theorem.dev/source'] = 'measured';
+  template.metadata.annotations['size.theorem.dev/build'] = '{"basis":"the harness build"}';
+  for (const size of [10, 5 * GiB + 1]) {
+    const line = `RESULT_OBJECT theorem-build-io ${outputName} 1767225600000009 ${size} ${'c'.repeat(64)}`;
+    const job = lib().collectJob({ template, profile: 'rehearsal', run: RUN, podUid, resultLine: line });
+    const { resources } = job.spec.template.spec.containers[0];
+    assert.deepEqual(resources.requests, resources.limits, `${size}`);
+    assert.equal(quantity(resources.requests.cpu), 1, `${size}`);
+    assert.equal(quantity(resources.requests.memory), 2 * GiB, `${size}`);
+    const disk = quantity(resources.requests['ephemeral-storage']);
+    assert.ok(disk > 0 && disk <= 2 * GiB, `${size}: ephemeral-storage ${disk}`);
+    const claim = quantity(job.spec.template.spec.volumes.find((v) => v.name === 'scratch').ephemeral.volumeClaimTemplate.spec.resources.requests.storage);
+    assert.ok(claim >= GiB && claim > size, `${size}: claim ${claim}`);
+    if (size === 10) assert.ok(claim <= 2 * GiB, `a small ciphertext gets a small claim, not ${claim}`);
+    assert.deepEqual(Object.keys(job.metadata.annotations).filter((name) => name.startsWith('size.theorem.dev/')), [], `${size}`);
+    // running-heavy-jobs references/sizing.md: size.theorem.dev/source is measured, probe or placeholder.
+    assert.equal(job.spec.template.metadata.annotations['size.theorem.dev/source'], 'placeholder', `${size}`);
+  }
+  assert.deepEqual(template.spec.template.spec.containers[0].resources.requests, harnessSize, 'the template is not changed');
 });
 
 test('collect-job refuses a RESULT_OBJECT line of another run, pod, bucket or member', () => {
@@ -1310,6 +1415,61 @@ test('the delete CLI deletes the staged input, then (rehearsal) the output gener
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8')).objects.map((c) => c.status), ['UNKNOWN', 'UNKNOWN']);
 }));
 
+test('the delete CLI records in cleanup.json whether the pod receipt proved the input read (D11)', () => withStorage(async (storage) => {
+  for (const [readback, expected] of [['OK', 'PROVEN'], ['REFUSED', 'UNPROVEN'], [null, 'UNPROVEN']]) {
+    const [output, input] = outputAndInput(storage);
+    const dir = privateDir();
+    const session = plainDir('session');
+    fs.writeFileSync(path.join(dir, 'input-record.json'), JSON.stringify({ ...staged, generation: input.generation }));
+    if (readback) {
+      fs.writeFileSync(path.join(session, 'collect.json'), JSON.stringify({ readback, result: { object: `gs://${output.bucket}/${output.object}`, generation: output.generation } }));
+    }
+    const result = await cli(['delete', '--private', dir, '--session-dir', session, '--profile', 'rehearsal', '--run', RUN, '--storage-url', storage.baseUrl],
+      { env: { PATH: `${fakeGcloud(storage)}:${process.env.PATH}` } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8')).inputRead, expected, `${readback}`);
+  }
+}));
+
+// --help (tester smaller point). The contract names these commands of private-route.cjs (Session side; summary and
+// canary-check are route-canary.cjs's) and these of their flags (keygen and run --private, the rehearsal's
+// --rehearsal-from and the leak control --control in Profiles).
+const CONTRACT_COMMANDS = ['keygen', 'pod-cert', 'stage', 'collect-job', 'collect', 'delete', 'run'];
+const CONTRACT_FLAGS = { keygen: ['--private'], run: ['--private', '--rehearsal-from', '--control'] };
+test('--help prints each command and its flags, the contract\'s among them, and each command\'s parser accepts every flag it lists', async () => {
+  const help = await cli(['--help']);
+  assert.equal(help.status, 0, help.stderr);
+  assert.equal(help.stderr, '');
+  const listed = {};
+  let current = null;
+  for (const line of help.stdout.split('\n')) {
+    let match;
+    if ((match = /^ {2}([a-z][a-z-]*)(?: .*)?$/.exec(line))) listed[current = match[1]] = [];
+    else if ((match = /^ {4}(--[a-z][a-z0-9-]*)(?: <value>(?:\.\.\.)?)?$/.exec(line))) listed[current].push(match[1]);
+  }
+  for (const command of CONTRACT_COMMANDS) assert.ok(listed[command], `${command} is listed`);
+  for (const [command, flags] of Object.entries(CONTRACT_FLAGS)) {
+    for (const flag of flags) assert.ok(listed[command].includes(flag), `${command} ${flag} is listed`);
+  }
+  // Independent check: the command's own parser takes each listed flag (the command then fails on the values, never on
+  // an unknown option), and refuses a flag it does not list (the control). No cloud tool can run.
+  const bin = plainDir('bin');
+  for (const tool of ['gh', 'kubectl', 'gcloud']) fs.writeFileSync(path.join(bin, tool), '#!/bin/sh\nexit 97\n', { mode: 0o700 });
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  for (const [command, flags] of Object.entries(listed)) {
+    const own = await cli([command, '--help'], { env });
+    assert.equal(own.status, 0, `${command} --help`);
+    for (const flag of flags) assert.ok(own.stdout.split('\n').some((line) => line.trim().split(' ')[0] === flag), `${command} --help lists ${flag}`);
+    for (const flag of flags) {
+      const answer = await cli([command, flag, 'x'], { env, input: '' });
+      assert.doesNotMatch(answer.stderr, /ERR_PARSE_ARGS_/, `${command} ${flag}`);
+      assert.notEqual(answer.status, 64, `${command} ${flag}`);
+    }
+    const unknown = await cli([command, '--no-such-flag', 'x'], { env, input: '' });
+    assert.match(unknown.stderr, /ERR_PARSE_ARGS_UNKNOWN_OPTION/, `${command} refuses a flag it does not list`);
+  }
+});
+
 // cluster-job agreement ------------------------------------------------------
 
 // profileRoute's prefixes, fed to the real cluster-job.cjs generator beside this
@@ -1795,6 +1955,90 @@ test('run refuses agent-infra cases without agent-infra.cases.json among its inp
   assert.deepEqual(calls, [process.execPath]);
 }));
 
+// Tester 4: --control leak-stdout makes the pod print the decrypted canary, a test of the canary check that the contract
+// (Profiles) admits for the public rehearsal only; anything else is refused before keygen and before any call.
+test('run refuses --control for the private profile and any value but leak-stdout, before keygen and before any call', () => withStorage(async (storage) => {
+  const data = inputs();
+  const pinsFile = path.join(plainDir('pins'), 'agent-infra.pins.json');
+  fs.writeFileSync(pinsFile, '{}\n');
+  const calls = [];
+  const exec = (command, args) => {
+    calls.push([command, ...args]);
+    return { status: 1, stdout: '', stderr: 'no cluster in this test' };
+  };
+  const rehearsal = { profile: 'rehearsal', target: 'codegraph', files: Object.values(data.files), rehearsalFrom: '426559e2'.padEnd(40, '0') };
+  for (const [settings, control] of [
+    [{ profile: 'private', repositoryId: 123456789, target: 'agent-infra', files: [...Object.values(data.files), pinsFile] }, 'leak-stdout'],
+    [rehearsal, 'leak-stderr'],
+    [rehearsal, ''],
+  ]) {
+    const [dir, session] = [privateDir(), plainDir('session')];
+    await assert.rejects(lib().run({
+      privateDir: dir, sessionDir: session, run: RUN, mode: 'seal', head: HEAD, archiveSha256: 'e'.repeat(64), scratchGiB: 16,
+      template: jobTemplate, canary: data.canary, exec, storage: storage.client(), ...settings, control,
+    }), (error) => error instanceof lib().RouteError && error.step === 'run' && /--control/.test(error.message), `${settings.profile} ${control}`);
+    assert.deepEqual(calls, []);
+    assert.deepEqual([fs.readdirSync(dir), fs.readdirSync(session)], [[], []]);
+    assert.equal(storage.requests.length, 0);
+  }
+}));
+
+test('the rehearsal run passes --control leak-stdout to cluster-job.cjs, which accepts it and makes the pod print the canary', () => withStorage(async (storage) => {
+  const data = inputs();
+  const generated = [];
+  const exec = (command, args, options) => {
+    if (command === process.execPath && path.basename(args[0]) === 'cluster-job.cjs') generated.push({ args, input: options?.input });
+    return { status: 1, stdout: '', stderr: 'no cluster in this test' };
+  };
+  const attempt = async (control) => {
+    const dir = privateDir();
+    const record = await lib().run({
+      privateDir: dir, sessionDir: plainDir('session'), profile: 'rehearsal', run: RUN, target: 'codegraph', mode: 'seal', head: HEAD,
+      archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: Object.values(data.files), canary: data.canary,
+      rehearsalFrom: '426559e2'.padEnd(40, '0'), control, exec, storage: storage.client(),
+    });
+    assert.deepEqual(record.steps.slice(0, 2).map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'failed']]);
+    return generated.at(-1);
+  };
+  const leak = await attempt('leak-stdout');
+  const plain = await attempt(undefined);
+  assert.deepEqual(leak.args.slice(leak.args.indexOf('--control')), ['--control', 'leak-stdout']);
+  assert.equal(plain.args.includes('--control'), false);
+  // The real generator beside the module takes the arguments run passed and emits the pod's leak only with the control.
+  const script = ({ args, input }) => {
+    const answer = spawnSync(process.execPath, args, { input, encoding: 'utf8' });
+    assert.equal(answer.status, 0, answer.stderr);
+    return scriptOf(JSON.parse(answer.stdout));
+  };
+  const leakLine = 'cat /scratch/private/inputs/canary.txt';
+  assert.deepEqual([script(leak).includes(leakLine), script(plain).includes(leakLine)], [true, false]);
+}));
+
+test('the run CLI refuses --control for the private profile before it reads GitHub or any cluster', async () => {
+  const data = inputs();
+  const bin = plainDir('bin');
+  const log = path.join(bin, 'calls.log');
+  for (const tool of ['gh', 'kubectl', 'gcloud']) fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\necho "${tool} $*" >> '${log}'\nexit 1\n`, { mode: 0o700 });
+  const template = path.join(plainDir('template'), 'template.json');
+  fs.writeFileSync(template, JSON.stringify(jobTemplate));
+  const pinsFile = path.join(plainDir('pins'), 'agent-infra.pins.json');
+  fs.writeFileSync(pinsFile, '{}\n');
+  const args = (dir, session) => ['run', '--private', dir, '--session-dir', session, '--profile', 'private', '--run', RUN, '--target', 'agent-infra',
+    '--mode', 'seal', '--head', HEAD, '--archive-sha256', 'e'.repeat(64), '--scratch-gib', '16', '--template', template, '--canary', data.canary,
+    ...Object.values(data.files), pinsFile];
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const [dir, session] = [privateDir(), plainDir('session')];
+  const refused = await cli([...args(dir, session), '--control', 'leak-stdout'], { env });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /^private-route run: .*--control/);
+  assert.equal(refused.stdout, '');
+  assert.equal(fs.existsSync(log), false);
+  assert.deepEqual([fs.readdirSync(dir), fs.readdirSync(session)], [[], []]);
+  // Control: the same call without --control reads GitHub first (the private profile's repository ID).
+  await cli(args(privateDir(), plainDir('session')), { env });
+  assert.match(fs.readFileSync(log, 'utf8'), /^gh api --hostname github\.com repos\/theorem-labs\/agent-infra /);
+});
+
 test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect-job, collect, delete, summary, outcome, canary-check, in that order', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage);
   assert.deepEqual(record.steps.map((s) => [s.step, s.status]), [
@@ -2209,6 +2453,90 @@ test('run deletes the output generation after a refused readback, writes no summ
   assert.equal(storage.objects.size, 0);
   assert.equal(fs.existsSync(path.join(session, 'summary.json')), false);
   assert.equal(fs.existsSync(path.join(world.privateDir, 'results')), false);
+}));
+
+// D11 (review 10): a run whose wait ended (polls: one round) while the harness pod may still read its input. `job` is
+// what the session reads of the manager Job afterwards (active, gone or unreadable); `pod` is the pod's phase (by
+// default Running), gone or unreadable. The world's pod terminates when it prints its end (runWorld runHarnessPod), so
+// the pod as the world keeps it is not a pod that may still read its input.
+async function runHeld(storage, { job = 'active', pod = 'Running' } = {}) {
+  const world = await runWorld(storage);
+  const data = inputs();
+  world.privateDir = privateDir();
+  world.canaryValue = data.canaryValue;
+  const session = plainDir('session');
+  const answer = (status, value, stderr = '') => ({ status, stdout: value === undefined ? '' : JSON.stringify(value), stderr });
+  const exec = (command, args, options) => {
+    const call = command === 'kubectl' ? args.slice(4).join(' ') : '';
+    if (world.ran && args[1] === 'theorem-multikueue' && call === `get job ${jobName} -o json`) {
+      world.calls.push({ command, args, kind: 'held-job' });
+      if (job === 'gone') return answer(1, undefined, `Error from server (NotFound): jobs.batch "${jobName}" not found`);
+      if (job === 'unreadable') return answer(1, undefined, 'Unable to connect to the server: dial tcp: i/o timeout');
+      return answer(0, { kind: 'Job', metadata: { name: jobName, namespace: 'builds', uid: managerUid }, spec: { managedBy: MULTIKUEUE }, status: { active: 1 } });
+    }
+    if (world.ran && pod && call === `get pod ${podName} -o json`) {
+      world.calls.push({ command, args, kind: 'held-pod' });
+      if (pod === 'gone') return answer(1, undefined, `Error from server (NotFound): pods "${podName}" not found`);
+      if (pod === 'unreadable') return answer(1, undefined, 'Unable to connect to the server: dial tcp: i/o timeout');
+      const object = workerPod();
+      object.status.phase = pod;
+      return answer(0, object);
+    }
+    return world.exec(command, args, options);
+  };
+  const record = await lib().run({
+    privateDir: world.privateDir, sessionDir: session, profile: 'rehearsal', run: RUN, target: 'codegraph', mode: 'seal', head: HEAD,
+    archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: Object.values(data.files), canary: data.canary,
+    rehearsalFrom: '426559e2'.padEnd(40, '0'), exec, storage: storage.client(), polls: { wait: [1, 1] },
+    forward: async () => ({ url: `http://127.0.0.1:${world.port}`, stop() {} }), pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
+  });
+  const stagedJson = JSON.parse(fs.readFileSync(path.join(session, 'stage.json'), 'utf8'));
+  const cleanup = JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8'));
+  return { world, record, session, staged: stagedJson, cleanup };
+}
+const stagedName = `in/infra/run-1/${podUid}/inputs.p7m`;
+
+test('run keeps the input copy while the harness pod may still read it, says so in cleanup.json, and fails the step (D11)', async () => {
+  for (const options of [{}, { job: 'unreadable', pod: 'unreadable' }]) {
+    await withStorage(async (storage) => {
+      const label = JSON.stringify(options);
+      const { world, record, staged: input, cleanup } = await runHeld(storage, options);
+      assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6, 8), [['wait', 'failed'], ['delete', 'failed']], label);
+      assert.equal(record.status, 'FAIL', label);
+      assert.deepEqual(cleanup.objects.map((o) => [o.object, o.generation, o.status, o.reason]),
+        [[`gs://theorem-build-io/${stagedName}`, input.generation, 'KEPT', 'harness-pod-not-terminal']], label);
+      assert.equal(cleanup.inputRead, 'UNPROVEN', label);
+      // The input generation is still there, and no DELETE was sent.
+      assert.deepEqual(storage.versions('theorem-build-io', stagedName), [input.generation], label);
+      assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false, label);
+      assert.ok(world.calls.some((c) => c.kind === 'held-job'), label);
+    });
+  }
+});
+
+test('run deletes the input copy once the harness Job is gone or its pod is terminal or gone (D11)', async () => {
+  for (const options of [{ job: 'gone' }, { pod: 'Succeeded' }, { pod: 'Failed' }, { pod: 'gone' }]) {
+    await withStorage(async (storage) => {
+      const label = JSON.stringify(options);
+      const { record, staged: input, cleanup } = await runHeld(storage, options);
+      assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6, 8), [['wait', 'failed'], ['delete', 'ok']], label);
+      assert.deepEqual(cleanup.objects.map((o) => [o.object, o.generation, o.status]), [[`gs://theorem-build-io/${stagedName}`, input.generation, 'ABSENT']], label);
+      // No readback was made, so nothing proved that the pod read its input.
+      assert.equal(cleanup.inputRead, 'UNPROVEN', label);
+      assert.deepEqual(storage.versions('theorem-build-io', stagedName), [], label);
+    });
+  }
+});
+
+test('cleanup.json says the pod read its input (PROVEN) only after an authenticated readback of its receipt (D11)', () => withStorage(async (storage) => {
+  const read = (session) => JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8'));
+  const proven = await runCase(storage);
+  assert.equal(proven.record.status, 'PASS');
+  assert.deepEqual([read(proven.session).inputRead, read(proven.session).objects.map((o) => o.status)], ['PROVEN', ['ABSENT', 'ABSENT']]);
+  // A refused readback (a receipt for another pod) proves no read; the input copy is still deleted (the Job ended), and
+  // the rehearsal proves the output generation's 404 too.
+  const refused = await runCase(storage, { world: { harnessReceipt: { podUid: otherUid } } });
+  assert.deepEqual([read(refused.session).inputRead, read(refused.session).objects.map((o) => o.status)], ['UNPROVEN', ['ABSENT', 'ABSENT']]);
 }));
 
 test('run names an object-name source it could not list as UNKNOWN, never PASS (D3)', () => withStorage(async (storage) => {

@@ -275,26 +275,68 @@ function createStorage({ baseUrl = STORAGE_URL, token = async () => gcloudToken(
     }
   }
   return {
-    // Create-only upload; returns the new generation.
+    // Create-only upload; returns the new generation. A lost reply (the request threw), a 5xx or an unreadable 2xx
+    // body leaves it unknown whether the create was committed: that error is `ambiguous` (review 12), and stage
+    // reconciles it from the versions of the exact name.
     async upload(target, file) {
       const { size } = fs.statSync(file);
-      const response = await fetch(`${base}/upload/storage/v1/b/${encodeURIComponent(target.bucket)}/o?${new URLSearchParams({
-        uploadType: 'media', name: target.object, ifGenerationMatch: '0',
-      })}`, {
-        method: 'POST',
-        headers: { ...await authorization(), 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) },
-        body: Readable.toWeb(fs.createReadStream(file)),
-        duplex: 'half',
-      });
+      const ambiguous = (detail) => Object.assign(new RouteError('upload', `${detail} for ${gsUrl(target)}`), { ambiguous: true });
+      const headers = { ...await authorization(), 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) };
+      let response;
+      try {
+        response = await fetch(`${base}/upload/storage/v1/b/${encodeURIComponent(target.bucket)}/o?${new URLSearchParams({
+          uploadType: 'media', name: target.object, ifGenerationMatch: '0',
+        })}`, { method: 'POST', headers, body: Readable.toWeb(fs.createReadStream(file)), duplex: 'half' });
+      } catch {
+        throw ambiguous('the upload reply was lost');
+      }
       if (response.status === 412) {
         await response.body?.cancel();
         throw new RouteError('upload', `${gsUrl(target)} already exists`);
       }
+      if (response.status >= 500) {
+        await response.body?.cancel();
+        throw ambiguous(`HTTP ${response.status}`);
+      }
       if (!response.ok) throw await failure('upload', response, target);
-      const object = await response.json();
+      let object;
+      try {
+        object = await response.json();
+      } catch {
+        throw ambiguous('the upload reply was unreadable');
+      }
       need(object.bucket === target.bucket && object.name === target.object && GENERATION.test(object.generation)
         && Number(object.size) === size, 'upload', `storage answered for another object than ${gsUrl(target)}`);
       return { generation: object.generation, size };
+    },
+    // Review 12: every generation that one exact name holds (all versions), with its size.
+    async versions(target) {
+      const found = [];
+      let pageToken;
+      do {
+        const query = { prefix: target.object, versions: 'true', fields: 'items(name,generation,size),nextPageToken', ...(pageToken ? { pageToken } : {}) };
+        const response = await fetch(`${base}/storage/v1/b/${encodeURIComponent(target.bucket)}/o?${new URLSearchParams(query)}`, { headers: await authorization() });
+        if (!response.ok) throw await failure('upload', response, target);
+        const page = await response.json();
+        for (const item of page.items ?? []) {
+          if (item.name === target.object && GENERATION.test(item.generation ?? '')) found.push({ generation: item.generation, size: Number(item.size) });
+        }
+        pageToken = page.nextPageToken;
+      } while (pageToken);
+      return found;
+    },
+    // Review 12: the sha256 of one generation's bytes, read to at most `size` bytes; null for any other size.
+    async digest(target, generation, size) {
+      const response = await fetch(objectUrl(target.bucket, target.object, { generation, alt: 'media' }), { headers: await authorization() });
+      if (!response.ok) throw await failure('upload', response, target);
+      const hash = createHash('sha256');
+      let read = 0;
+      for await (const chunk of Readable.fromWeb(response.body)) {
+        read += chunk.length;
+        if (read > size) return null;
+        hash.update(chunk);
+      }
+      return read === size ? hash.digest('hex') : null;
     },
     // Every object name under a prefix (all pages, every version: D10), for the canary check's object-names
     // source. On a versioned bucket a noncurrent version keeps its name; a listing without versions=true hides it.
@@ -336,6 +378,18 @@ function createStorage({ baseUrl = STORAGE_URL, token = async () => gcloudToken(
 
 // stage --------------------------------------------------------------------------
 
+// Review 12: after an ambiguous upload reply, the staged generation is the one at the exact name whose bytes are the
+// intent's (size, then sha256). Exactly one is accepted. None (nothing was committed, or other bytes are there) or more
+// than one is a refusal; input-intent.json stays in the private dir.
+async function reconcileUpload(storage, target, intent) {
+  const matches = [];
+  for (const version of await storage.versions(target)) {
+    if (version.size === intent.size && await storage.digest(target, version.generation, intent.size) === intent.sha256) matches.push(version.generation);
+  }
+  need(matches.length === 1, 'upload', `the upload reply was lost and ${matches.length} generations of ${gsUrl(target)} hold the staged ciphertext`);
+  return matches[0];
+}
+
 async function stage({ privateDir, profile, run, repositoryId, podUid, podCert, files, canary, storage }) {
   const dir = checkPrivateDir(privateDir);
   const route = profileRoute(profile, run, repositoryId);
@@ -343,6 +397,8 @@ async function stage({ privateDir, profile, run, repositoryId, podUid, podCert, 
   need(certificateSubject(podCert, 'stage') === `subject=CN=${podUid}`, 'stage', 'the pod certificate CN is not the pod UID');
   const recordFile = path.join(dir, 'input-record.json');
   need(!fs.existsSync(recordFile), 'stage', 'input-record.json already exists in the private dir');
+  const intentFile = path.join(dir, 'input-intent.json');
+  need(!fs.existsSync(intentFile), 'stage', 'input-intent.json already exists in the private dir');
   const members = new Map([['canary.txt', canary]]);
   for (const file of files) {
     const name = path.basename(file);
@@ -374,7 +430,16 @@ async function stage({ privateDir, profile, run, repositoryId, podUid, podCert, 
     fs.rmSync(tar);
     const cipher = await digestFile(envelope);
     const target = inputObject(route, podUid);
-    const { generation } = await storage.upload(target, envelope);
+    // Review 12: the intent is on disk before the create is sent, so a lost reply is reconciled against it.
+    const intent = { object: target.object, size: cipher.size, sha256: cipher.sha256, plainSha256: plain.sha256 };
+    writeJson(intentFile, intent, 'wx');
+    let generation;
+    try {
+      ({ generation } = await storage.upload(target, envelope));
+    } catch (error) {
+      if (!error?.ambiguous) throw error;
+      generation = await reconcileUpload(storage, target, intent);
+    }
     const record = { object: target.object, generation, size: cipher.size, sha256: cipher.sha256, plainSha256: plain.sha256 };
     writeJson(recordFile, record, 'wx');
     return record;
@@ -1031,6 +1096,30 @@ if os.path.exists(FILE):
 leave(0 if state['deleted'] else 1)
 `;
 
+// The collect pod runs one python3 server that holds one ciphertext, so it asks for a small size (tester smaller
+// point), not the harness template's: 1 CPU and 2 GiB, requests equal to limits (the template's Guaranteed QoS), and
+// a scratch claim sized from the RESULT_OBJECT size (at least 1 GiB). A manager server dry run admitted this size
+// (INFRA-6812 t2b, 2027-01-01). The size is not measured from runs yet: the pod template says `placeholder`.
+const COLLECT_RESOURCES = { cpu: '1', memory: '2Gi', 'ephemeral-storage': '1Gi' };
+const GIB = 2 ** 30;
+function collectSize(job, size) {
+  const pod = job.spec.template;
+  pod.spec.containers[0].resources = { requests: { ...COLLECT_RESOURCES }, limits: { ...COLLECT_RESOURCES } };
+  const claim = (pod.spec.volumes ?? []).find((volume) => volume.name === 'scratch')?.ephemeral?.volumeClaimTemplate?.spec;
+  need(claim, 'collect-job', 'the template needs its scratch volume (an ephemeral claim)');
+  claim.resources = { ...claim.resources, requests: { ...claim.resources?.requests, storage: `${Math.max(1, Math.ceil((size + GIB / 2) / GIB))}Gi` } };
+  for (const name of Object.keys(job.metadata.annotations ?? {})) {
+    if (name.startsWith('size.theorem.dev/')) delete job.metadata.annotations[name];
+  }
+  pod.metadata.labels = { ...pod.metadata.labels, 'theorem.dev/kind': 'codegraph-t2b-collect' };
+  pod.metadata.annotations = {
+    ...pod.metadata.annotations,
+    'size.theorem.dev/source': 'placeholder',
+    'size.theorem.dev/build': JSON.stringify({ runs: [], basis: 'one python3 server that holds one ciphertext of the RESULT_OBJECT size' }),
+  };
+  return job;
+}
+
 // The collect Job: as the profile account, download <output><uid>/results.p7m at the
 // RESULT_OBJECT generation (metadata, size and sha256 checked) and serve it on the
 // pod's loopback for `kubectl port-forward`, or refuse it (REFUSED, no byte served);
@@ -1049,7 +1138,7 @@ function collectJob({ template, profile, run, repositoryId, podUid, resultLine, 
     sha256: result.sha256, port, idle: COLLECT_IDLE, work,
   };
   const program = `import json\nCONFIG = json.loads(${JSON.stringify(JSON.stringify(config))})\n${COLLECT_SERVER}`;
-  return routeJob(template, route, 'collect', [
+  const job = routeJob(template, route, 'collect', [
     'set -eu',
     'umask 077',
     'exec 2>/dev/null',
@@ -1057,6 +1146,7 @@ function collectJob({ template, profile, run, repositoryId, podUid, resultLine, 
     `printf '%s' ${shellQuote(program)} > ${shellQuote(`${work}/serve.py`)}`,
     `exec python3 -B ${shellQuote(`${work}/serve.py`)}`,
   ].join('\n'));
+  return collectSize(job, result.size);
 }
 
 // run ----------------------------------------------------------------------------
@@ -1399,14 +1489,46 @@ function runLines(record) {
   return lines;
 }
 
+// Tester 4: `--control leak-stdout` makes the pod print the decrypted canary (the defect the canary check must catch).
+// It is a test of the check for the public rehearsal only (contract, Profiles): any other profile or value is refused
+// before keygen and before any call.
+function leakControl(profile, control) {
+  need(control === undefined || (control === 'leak-stdout' && profile === 'rehearsal'), 'run',
+    '--control takes only leak-stdout, and only with the rehearsal profile');
+  return control;
+}
+
+// D11 (review 10): the harness pod may read its input until it is terminal. It is terminal when the manager Job has a
+// terminal condition or is gone (or is now another Job), or the pod's phase is Succeeded or Failed, or the pod is gone.
+// A read that failed proves nothing.
+function harnessEnded(exec, job, pod) {
+  const manager = kubeJson(exec, MANAGER_CONTEXT, ['get', 'job', job.name]);
+  if (manager.error === 'NotFound' || (manager.value && (manager.value.metadata?.uid !== job.uid || jobEnd(manager.value)))) return true;
+  if (!pod) return false;
+  const read = kubeJson(exec, pod.context, ['get', 'pod', pod.pod]);
+  return read.error === 'NotFound' || ['Succeeded', 'Failed'].includes(read.value?.status?.phase);
+}
+
+// D11: the pod's receipt proves its read of the staged input only after an authenticated readback, because collect
+// requires receipt.input to be exactly the staged record (contract, Session side collect).
+function inputReadOf(session) {
+  const file = path.join(session, 'collect.json');
+  try {
+    return fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8')).readback === 'OK' ? 'PROVEN' : 'UNPROVEN';
+  } catch {
+    return 'UNPROVEN';
+  }
+}
+
 // One end-to-end run of the route for one Job (contract, Session side run). Receipts
 // go to the session dir; plaintext and raw logs only to the private dir.
 async function run({
   privateDir, sessionDir: session, profile, run: runId, repositoryId, target, mode, head, archiveSha256, scratchGiB,
-  template, files, canary, rehearsalFrom, deleteJobs = false,
+  template, files, canary, rehearsalFrom, control, deleteJobs = false,
   exec = defaultExec, storage = createStorage(), forward = portForward, follow = followLog, pause = sleep, now = () => new Date().toISOString(),
   polls = {}, clusterJob = path.join(__dirname, 'cluster-job.cjs'), routeCanary = path.join(__dirname, 'route-canary.cjs'),
 }) {
+  leakControl(profile, control);
   const dir = checkPrivateDir(privateDir);
   need(typeof session === 'string' && fs.existsSync(session) && fs.lstatSync(session).isDirectory(), 'run', 'the session dir must exist');
   const [real, sessionReal] = [fs.realpathSync(dir), fs.realpathSync(session)];
@@ -1452,7 +1574,8 @@ async function run({
       const certificate = path.join(dir, 'collector.pem');
       const routeArgs = profile === 'private'
         ? ['--service-account', route.account, '--input', gsPrefix(route.input), '--output', gsPrefix(route.output), '--collector-cert', certificate]
-        : ['--rehearsal', '--input', gsPrefix(route.input), '--output', gsPrefix(route.output), '--collector-cert', certificate, '--rehearsal-from', rehearsalFrom];
+        : ['--rehearsal', '--input', gsPrefix(route.input), '--output', gsPrefix(route.output), '--collector-cert', certificate, '--rehearsal-from', rehearsalFrom,
+          ...(control ? ['--control', control] : [])];
       const job = parsedJson(exec(process.execPath, [clusterJob, target, mode, head, archiveSha256, String(scratchGiB), ...routeArgs],
         { input: JSON.stringify(template) }));
       need(job?.kind === 'Job', 'generate', 'cluster-job.cjs printed no Job for this route');
@@ -1556,18 +1679,25 @@ async function run({
   for (const watch of Object.values(pods)) watch.stop();
   record.streams = Object.fromEntries(Object.entries(pods).map(([role, watch]) => [role, watch.summary()]));
 
-  // Delete the input copy whenever it was staged (and, in the rehearsal, prove the output's 404 too).
+  // Delete the input copy whenever it was staged (and, in the rehearsal, prove the output's 404 too), but only once the
+  // harness pod can no longer read it (D11); otherwise keep it, say so in cleanup.json and fail the step.
   const recordFile = path.join(dir, 'input-record.json');
   if (fs.existsSync(recordFile)) {
     await step('delete', async () => {
       const staged = readJson(recordFile, 'delete');
-      const objects = [{ bucket: route.input.bucket, object: staged.object, generation: staged.generation }];
+      const [input] = [{ bucket: route.input.bucket, object: staged.object, generation: staged.generation }]
+        .map((o) => routeTarget(route, `${gsUrl(o)}#${o.generation}`, 'delete'));
+      const ended = harnessEnded(exec, jobs.harness, pods.harness);
+      const objects = ended ? [input] : [];
       if (profile === 'rehearsal' && outcome?.resultLine) {
         const result = parseResultLine(outcome.resultLine);
-        objects.push({ bucket: result.bucket, object: result.object, generation: result.generation });
+        objects.push(routeTarget(route, `${gsUrl(result)}#${result.generation}`, 'delete'));
       }
-      const cleanup = await deleteObjects({ objects: objects.map((o) => routeTarget(route, `${gsUrl(o)}#${o.generation}`, 'delete')), storage });
-      receipt('cleanup.json', { route: ROUTE, run: runId, profile, objects: cleanup });
+      const cleanup = await deleteObjects({ objects, storage });
+      if (!ended) {
+        cleanup.unshift({ object: gsUrl(input), generation: input.generation, delete: null, http: null, status: 'KEPT', reason: 'harness-pod-not-terminal' });
+      }
+      receipt('cleanup.json', { route: ROUTE, run: runId, profile, inputRead: inputReadOf(session), objects: cleanup });
       absent.input = cleanup[0].status === 'ABSENT';
       if (cleanup.length > 1) absent.output = absent.output || cleanup[1].status === 'ABSENT';
       need(cleanup.every((entry) => entry.status === 'ABSENT'), 'delete', 'a ciphertext generation is not proven absent');
@@ -1652,17 +1782,53 @@ function storageUrl(value) {
   return value;
 }
 
+// Each command's flags (the spec `parse` takes) and its other arguments; --help prints them from this table.
+const CLI = {
+  keygen: { flags: { private: 'string', run: 'string' } },
+  stage: {
+    flags: { private: 'string', profile: 'string', run: 'string', 'pod-uid': 'string', 'pod-cert': 'string', canary: 'string', 'storage-url': 'string' },
+    operands: '<input file>...',
+  },
+  collect: {
+    flags: {
+      private: 'string', 'session-dir': 'string', profile: 'string', run: 'string', head: 'string', target: 'string',
+      mode: 'string', pod: 'string', 'pod-uid': 'string', 'result-line': 'string', 'collect-job': 'string', 'collect-job-uid': 'string',
+    },
+  },
+  delete: {
+    flags: { private: 'string', 'session-dir': 'string', profile: 'string', run: 'string', 'storage-url': 'string' },
+    operands: '[gs://<bucket>/<object>#<generation>...]',
+  },
+  'pod-cert': { flags: { job: 'string', 'job-uid': 'string', 'session-dir': 'string' } },
+  'collect-job': { flags: { profile: 'string', run: 'string', 'pod-uid': 'string', 'result-line': 'string' }, operands: '< template.json' },
+  run: {
+    flags: {
+      private: 'string', 'session-dir': 'string', profile: 'string', run: 'string', target: 'string', mode: 'string', head: 'string',
+      'archive-sha256': 'string', 'scratch-gib': 'string', template: 'string', canary: 'string', 'rehearsal-from': 'string',
+      control: 'string', 'delete-jobs': 'boolean',
+    },
+    operands: '<input file>...',
+  },
+};
+
+function usage(only) {
+  const lines = ['usage: private-route.cjs <command> [flags]', '       private-route.cjs [<command>] --help', 'commands:'];
+  for (const [name, { flags, operands }] of Object.entries(CLI)) {
+    if (only !== undefined && name !== only) continue;
+    lines.push(`  ${name}${operands ? ` ${operands}` : ''}`);
+    for (const [flag, type] of Object.entries(flags)) lines.push(`    --${flag}${type === 'boolean' ? '' : ` <${type === 'list' ? 'value>...' : 'value>'}`}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 const commands = {
   async keygen(argv) {
-    const { values } = parse(argv, { private: 'string', run: 'string' });
+    const { values } = parse(argv, CLI.keygen.flags);
     keygen({ privateDir: values.private, run: values.run });
     console.log('KEYGEN collector.key collector.pem');
   },
   async stage(argv) {
-    const { values, positionals } = parse(argv, {
-      private: 'string', profile: 'string', run: 'string', 'pod-uid': 'string',
-      'pod-cert': 'string', canary: 'string', 'storage-url': 'string',
-    });
+    const { values, positionals } = parse(argv, CLI.stage.flags);
     const { route, repositoryId } = routeOf(values);
     const record = await stage({
       privateDir: values.private, profile: values.profile, run: values.run, repositoryId,
@@ -1672,10 +1838,7 @@ const commands = {
     console.log(`STAGED gs://${route.input.bucket}/${record.object} ${record.generation} ${record.size} ${record.sha256}`);
   },
   async collect(argv) {
-    const { values } = parse(argv, {
-      private: 'string', 'session-dir': 'string', profile: 'string', run: 'string', head: 'string', target: 'string',
-      mode: 'string', pod: 'string', 'pod-uid': 'string', 'result-line': 'string', 'collect-job': 'string', 'collect-job-uid': 'string',
-    });
+    const { values } = parse(argv, CLI.collect.flags);
     const session = sessionDir(values['session-dir']);
     const { repositoryId } = routeOf(values);
     const collected = await collect({
@@ -1694,9 +1857,7 @@ const commands = {
     return collected.readback === 'OK' && output.status === 'ABSENT' ? 0 : 1;
   },
   async delete(argv) {
-    const { values, positionals } = parse(argv, {
-      private: 'string', 'session-dir': 'string', profile: 'string', run: 'string', 'storage-url': 'string',
-    });
+    const { values, positionals } = parse(argv, CLI.delete.flags);
     const session = sessionDir(values['session-dir']);
     const { route } = routeOf(values);
     let targets;
@@ -1719,12 +1880,12 @@ const commands = {
     }
     need(targets.length > 0, 'delete', 'nothing to delete: no objects given, no collect.json and no input-record.json');
     const cleanup = await deleteObjects({ objects: targets, storage: createStorage({ baseUrl: storageUrl(values['storage-url']) }) });
-    writeJson(path.join(session, 'cleanup.json'), { route: ROUTE, run: route.run, profile: route.profile, objects: cleanup }, 'wx');
+    writeJson(path.join(session, 'cleanup.json'), { route: ROUTE, run: route.run, profile: route.profile, inputRead: inputReadOf(session), objects: cleanup }, 'wx');
     for (const entry of cleanup) console.log(`CLEANUP ${entry.object} ${entry.generation} ${entry.status} ${entry.http ?? '-'}`);
     return cleanup.every((entry) => entry.status === 'ABSENT') ? 0 : 1;
   },
   async 'pod-cert'(argv) {
-    const { values } = parse(argv, { job: 'string', 'job-uid': 'string', 'session-dir': 'string' });
+    const { values } = parse(argv, CLI['pod-cert'].flags);
     const session = sessionDir(values['session-dir']);
     const certFile = path.join(session, 'input.pem');
     const found = podCert({ job: { name: values.job, uid: values['job-uid'] }, certFile });
@@ -1733,7 +1894,7 @@ const commands = {
     console.log(`POD ${found.pod} ${found.podUid} ${found.context}`);
   },
   async 'collect-job'(argv) {
-    const { values } = parse(argv, { profile: 'string', run: 'string', 'pod-uid': 'string', 'result-line': 'string' });
+    const { values } = parse(argv, CLI['collect-job'].flags);
     const { repositoryId } = routeOf(values);
     const template = JSON.parse(fs.readFileSync(0, 'utf8'));
     console.log(JSON.stringify(collectJob({
@@ -1741,18 +1902,16 @@ const commands = {
     })));
   },
   async run(argv) {
-    const { values, positionals } = parse(argv, {
-      private: 'string', 'session-dir': 'string', profile: 'string', run: 'string', target: 'string', mode: 'string', head: 'string',
-      'archive-sha256': 'string', 'scratch-gib': 'string', template: 'string', canary: 'string', 'rehearsal-from': 'string',
-      'delete-jobs': 'boolean',
-    });
+    const { values, positionals } = parse(argv, CLI.run.flags);
+    // Refused before any call (the private profile's repository read included), as run itself refuses it.
+    leakControl(values.profile, values.control);
     const session = sessionDir(values['session-dir']);
     const { repositoryId } = routeOf(values);
     const record = await run({
       privateDir: values.private, sessionDir: session, profile: values.profile, run: values.run, repositoryId,
       target: values.target, mode: values.mode, head: values.head, archiveSha256: values['archive-sha256'], scratchGiB: values['scratch-gib'],
       template: JSON.parse(fs.readFileSync(values.template, 'utf8')), files: positionals, canary: values.canary,
-      rehearsalFrom: values['rehearsal-from'], deleteJobs: values['delete-jobs'] === true,
+      rehearsalFrom: values['rehearsal-from'], control: values.control, deleteJobs: values['delete-jobs'] === true,
     });
     for (const line of runLines(record)) console.log(line);
     return record.status === 'PASS' ? 0 : 1;
@@ -1772,8 +1931,12 @@ function sessionDir(dir) {
 async function main(argv) {
   process.umask(0o077);
   const [command, ...rest] = argv;
+  if (['--help', '-h', 'help'].includes(command) || (Object.hasOwn(commands, command) && rest.some((arg) => ['--help', '-h'].includes(arg)))) {
+    process.stdout.write(usage(Object.hasOwn(commands, command) ? command : undefined));
+    return 0;
+  }
   if (!Object.hasOwn(commands, command)) {
-    process.stderr.write(`usage: private-route.cjs <${Object.keys(commands).join('|')}> [flags]\n`);
+    process.stderr.write(usage());
     return 64;
   }
   try {
