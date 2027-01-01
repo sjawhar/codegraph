@@ -250,8 +250,9 @@ function allNative(run, arm) {
 function probeFails(run, arm) {
   assert.equal(run.status, 2, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
   const files = probeFiles(run, arm);
-  assert.match(run.report.result?.unknown ?? '',
-    new RegExp(`^${arm} native parser probe: the built-in fixture used 0 native bundles of ${files}, `), JSON.stringify(run.report.result));
+  const { reason, bundles, kernel } = run.report.result ?? {};
+  assert.deepEqual({ reason, arm: run.report.result?.arm, bundles, kernel }, { reason: 'native-probe', arm, bundles: files, kernel: 0 },
+    JSON.stringify(run.report.result));
   assert.deepEqual(run.report.nativeProbe?.[arm], { bundles: files, kernel: 0 }, JSON.stringify(run.report.nativeProbe));
   assert.deepEqual(run.report.subjects, []);
 }
@@ -310,7 +311,8 @@ test('native mode still requires every bundle of the built-in fixture to be nati
   // file of the fixture's checkout, and none of them native.
   const printed = printedEvidence(join(run.out, 'before.init.stderr'));
   assert.deepEqual(printed, { bundles: tracked(join(run.out, 'checkout')).length, kernel: 0 }, 'before init premise');
-  assert.equal(run.report.result.unknown, `before init used ${printed.kernel} native bundles of ${printed.bundles}`);
+  const { reason, arm, bundles, kernel } = run.report.result;
+  assert.deepEqual({ reason, arm, bundles, kernel }, { reason: 'init-not-native', arm: 'before', ...printed });
   assert.deepEqual(run.report.subjects, []);
   assert.equal(run.report.nativeProbe, undefined, 'a run without --project needs no probe');
 });

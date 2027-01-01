@@ -116,7 +116,15 @@ const FIXTURE_READS = [
 const dumpGraph = fileURLToPath(new URL('../dump-graph.mjs', import.meta.url));
 const TABLES = ['nodes', 'edges', 'refs', 'files'];
 
-export class Unknown extends Error {}
+// UNKNOWN is a result, not a failure. `fields` name the measurement that could
+// not be made (`reason`) and its arm and counts, so a control matches them and
+// never the message.
+export class Unknown extends Error {
+  constructor(message, fields = {}) {
+    super(message);
+    this.fields = fields;
+  }
+}
 
 function sameFile(a, b) {
   return a.dev === b.dev && a.ino === b.ino;
@@ -213,7 +221,10 @@ function capture(tools, arm, checkout, out, { wasm, reads, expectFiles, allNativ
   // The kernel leaves languages it does not parse to wasm, so a project may hold
   // fewer native bundles than bundles; main compares the arms' counts.
   const native = wasm ? kernel === 0 : kernel <= bundles && (!allNative || kernel === bundles);
-  if (!native) throw new Unknown(`${arm.name} init used ${kernel} native bundles of ${bundles}`);
+  if (!native) {
+    throw new Unknown(`${arm.name} init used ${kernel} native bundles of ${bundles}`,
+      { reason: wasm ? 'init-not-wasm' : 'init-not-native', arm: arm.name, bundles, kernel });
+  }
   const dump = run(process.execPath, [dumpGraph, join(checkout, '.codegraph', 'codegraph.db')], checkout);
   if (dump.status !== 0) throw new Unknown(`${arm.name} graph dump exited ${dump.status}: ${dump.stderr}`);
   writeFileSync(join(out, `${arm.name}.graph`), dump.stdout);
@@ -365,7 +376,8 @@ function nativeProbe(tools, arms, scratch, report) {
     report.nativeProbe[arm.name] = counts;
     if (counts.bundles !== expected || counts.kernel !== expected) {
       throw new Unknown(`${prefix} the built-in fixture used ${counts.kernel} native bundles of ${counts.bundles}, ` +
-        `expected ${expected} of ${expected}, so this arm's native parser did not load`);
+        `expected ${expected} of ${expected}, so this arm's native parser did not load`,
+      { reason: 'native-probe', arm: arm.name, bundles: counts.bundles, kernel: counts.kernel });
     }
   }
 }
@@ -503,7 +515,7 @@ function main(argv) {
     return 0;
   } catch (error) {
     if (!(error instanceof Unknown)) throw error;
-    print({ unknown: error.message });
+    print({ unknown: error.message, ...error.fields });
     return 2;
   }
 }

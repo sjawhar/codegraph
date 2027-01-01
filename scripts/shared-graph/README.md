@@ -537,8 +537,11 @@ What a project must hold to be compared:
   run with `--project` therefore starts with a native parser probe. Each arm
   indexes the built-in fixture (3 TypeScript files) in its own checkout, with
   the same runner and environment as its project inits, and all 3 bundles must
-  be native. If not, the run is UNKNOWN (exit 2) and names the arm. The
-  accounting JSON records each arm's probe counts as
+  be native. If not, the run is UNKNOWN (exit 2) and names the arm: the
+  result is `{unknown, reason: 'native-probe', arm, bundles, kernel}`, and an
+  arm whose own init is not all native gives `reason: 'init-not-native'` (or
+  `init-not-wasm` with `--wasm`). Controls match these fields, never the
+  sentence in `unknown`. The accounting JSON records each arm's probe counts as
   `nativeProbe: {before: {bundles, kernel}, after: {bundles, kernel}}`. A
   `--wasm` run has no probe (every bundle must be wasm), and a run without
   `--project` needs none (its fixture case must be all native).
