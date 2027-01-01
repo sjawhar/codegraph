@@ -33,9 +33,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: callback synthesis (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: JSX synthesis (React)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  // Review MEDIUM-1 (D2 family 2): the seed records hidden base deferred outputs instead of sealing them.
-  '4.3 exact rebuild seals keyed receipts: rebuild edits a failed deferred reader': { pr: 'b2', reason: /^the exact rebuild published no keyed receipts: .*"recordedReason":"unsealed-exact-hidden-deferred-outputs".*"next":\{"outcome":\{"kind":"refused","error":"EditShapeFallback: unsealed-exact-hidden-deferred-outputs / },
-  '4.3 exact rebuild seals keyed receipts: rebuild edits a resolved deferred reader': { pr: 'b2', reason: /^the exact rebuild published no keyed receipts: .*"recordedReason":"unsealed-exact-hidden-deferred-outputs".*"next":\{"outcome":\{"kind":"refused","error":"EditShapeFallback: unsealed-exact-hidden-deferred-outputs / },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

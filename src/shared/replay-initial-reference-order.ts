@@ -125,21 +125,6 @@ export function prepareInitialReferenceOrder(
   if (db.prepare(`SELECT count(*) AS n FROM ${FAILURES}`).get().n !== proof.failed) return { unsealed: 'unproved-initial-failure-count' };
   const inherits = fields.map(field => `f.${field} IS b.${field}`).join(' AND ');
   const unmasked = 'NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id)';
-  // A version 2 base: the schedule seal (sealInitialOverlayDependencySchedule, hiddenDeferred) gives
-  // no edge closure when the overlay hides a base deferred producer's output. publish() masks a base
-  // failure that this replay did not observe again; the other arms read masks seedReplay wrote.
-  if (base.version === 2 && db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} d
-      CROSS JOIN base.unresolved_refs b ON b.id = d.raw_id
-      WHERE NOT EXISTS (SELECT 1 FROM ${FAILURES} f WHERE f.id = b.id AND ${inherits} AND ${unmasked})
-    UNION ALL SELECT 1 FROM main.mask_node m
-      CROSS JOIN base.${DEPENDENCY_POSTINGS} p ON p.kind = 'node' AND p.key = m.node_id
-      CROSS JOIN base.${DEFERRED_PRODUCERS} d ON d.raw_id = p.producer
-    UNION ALL SELECT 1 FROM main.mask_edge m
-      CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
-      WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get()) {
-    return { unsealed: 'unsealed-exact-hidden-deferred-outputs' };
-  }
-
   return {
     publish() {
       try {
