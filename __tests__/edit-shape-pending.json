@@ -1,5 +1,17 @@
 [
   {
+    "reason": "changed-inherited-resolver-input",
+    "testFile": "__tests__/shared-base-update.test.ts",
+    "testName": "shared base commands private-swap backup publishes nothing for a generation withdrawn just before it publishes",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "changed-inherited-resolver-input",
+    "testFile": "__tests__/shared-base-update.test.ts",
+    "testName": "shared base commands private-swap backup publishes and registers only while it holds the repository fetch lock",
+    "closedBy": "b3"
+  },
+  {
     "reason": "changed-post-extract-scope",
     "testFile": "__tests__/shared-config-edit-metadata.test.ts",
     "testName": "a go.mod-only edit: published project_metadata equals a fresh index framework-module clean keyed: every project_metadata reader answer equals a fresh index",
