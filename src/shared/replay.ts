@@ -218,7 +218,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
           return paths.filter((file) => {
             if (deleted.has(file)) return false;
             const old = baseFiles.get(file);
-            if (old && old.signature !== orchestrator.extractionSignature(file, old.language)) changed.add(file);
+            // A file re-extracted for a new extraction signature (a framework's extract now applies, or
+            // no longer does) has local raw rows like a changed file, so it takes an extraction receipt.
+            if (old && old.signature !== orchestrator.extractionSignature(file, old.language)) {
+              changed.add(file);
+              differing.add(file);
+            }
             return changed.has(file);
           });
         },
@@ -273,7 +278,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     // Post-extract takes the base build's path, so the seed records its derived partitions (family 3).
     const postExtractPartitions: DerivedPartitionUpdate[] | undefined = initialOrderEligible ? [] : undefined;
     resolver.postExtractPartitions = postExtractPartitions;
-    const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const dependencyCapture = initialOrderEligible ? new ResolutionDependencyCapture(logicalDb, () => false) : undefined;
     let outcomes: ReplayDependencyOutcomes | undefined;
     if (dependencyCapture) {
@@ -311,11 +315,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       phases,
       (canStream, appended) => {
         // Repair plan D2, family 3: the partitions above cover any post-extract change. Appended
-        // references seal when they repeat the base's framework suffix. Another framework set stays
-        // unsealed: keyed replay takes the base's set as its predecessor's (previousFrameworks in
-        // replay-dependency-patch.ts), so it would keep extraction and hooks run under the other set.
-        const frameworksUnchanged = JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
-        const suffix = initialOrderEligible && canStream && frameworksUnchanged ? matchBaseFrameworkSuffix(db, appended) : undefined;
+        // references seal when they repeat the base's framework suffix. Another detected framework set
+        // seals too (cause c): the overlay stamps the set it resolved with (stampReplayMetadata), and
+        // keyed replay takes the predecessor's set from the prior overlay.
+        const suffix = initialOrderEligible && canStream ? matchBaseFrameworkSuffix(db, appended) : undefined;
         if (suffix) {
           captureInitialOrder = true;
           // Ruby flow runs the base build's shared planner, so the overlay records its own flow receipts.
@@ -327,8 +330,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
           return feed;
         }
         if (initialOrderEligible) {
-          unsealed = !frameworksUnchanged ? 'unsealed-exact-framework-change'
-            : canStream ? 'unsealed-exact-appended-references' : 'unsealed-exact-post-extract-scope';
+          unsealed = canStream ? 'unsealed-exact-appended-references' : 'unsealed-exact-post-extract-scope';
         }
         // Keep the exact control physical when a hook mutates the pending set.
         const feed = references.prepare(canStream && appended.length === 0, undefined, appended);
