@@ -17,6 +17,7 @@ const physicalIds = defineCheck('rows.physical-ids', 'PHYSICAL_ID_MISMATCH');
 const physicalCorrespondence = defineCheck('rows.physical-correspondence', 'ROW_MISMATCH');
 const cliBytes = defineCheck('rows.cli-bytes', 'BYTE_MISMATCH');
 const readerAnswers = defineCheck('rows.reader-answers', 'ROW_MISMATCH');
+const origins = defineCheck('rows.origins', 'ROW_MISMATCH');
 
 export function compareStreams(a, b, label, saveMismatch) {
   if (a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr)) return;
@@ -660,7 +661,7 @@ export function checkOrigins(db, schema, label) {
       SELECT ${key} AS origin FROM ${schema}.${child}
       EXCEPT SELECT ${column} AS origin FROM ${schema}.${parent}
     ) LIMIT 1`).get();
-    assert(!orphan, `${label}: ${child}.${key} has an invisible ${parent} origin`);
+    origins.assert(!orphan, { table: child, subject: key }, `${label}: ${child}.${key} has an invisible ${parent} origin`);
   }
 }
 
