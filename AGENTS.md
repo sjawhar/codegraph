@@ -54,7 +54,7 @@ condition, and applied globally it hands the engine's suites the browser builds 
 `web-tree-sitter` and friends. The root config (`vitest.config.mts`, `.mts` because the plugin is
 ESM-only and the repo is CJS) is the shared base; note that a project with `extends: true` **concatenates** the base's `include` with its own, which is why the `ui` project sets `extends: false`.
 
-Node engines: `^22.16.0 || ^24.0.0`. The CLI exits at start on every other release: on Node 25.x for its WASM crash, and on older releases and Node 23 because their `node:sqlite` lacks FTS5 or parts of `DatabaseSync` CodeGraph calls (see `src/bin/node-version-check.ts`; the runtime check that set the range is in `__tests__/node-version-check.test.ts`). That range is what users run. Working in this repo needs the same range: `devEngines` makes `npm ci` and `npm run` stop on any other release.
+Node engines: `^22.16.0 || ^24.0.0`. The CLI exits at start on every other release: on Node 25.x for its WASM crash, and on older releases and Node 23 because their `node:sqlite` needs a flag, lacks parts of `DatabaseSync` CodeGraph calls, or lacks FTS5 (see `src/bin/node-version-check.ts`; the runtime check that set the range is in `__tests__/node-version-check.test.ts`). That range is what users run. Working in this repo needs the same range: `devEngines` makes `npm ci` and `npm run` stop on any other release.
 
 ## Architecture
 
