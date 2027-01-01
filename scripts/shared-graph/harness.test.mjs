@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -51,19 +52,19 @@ test('its origin oracle detects an absent base parent without correlated scans',
   } finally { db.close(); }
 });
 
-test('sealed base group census distinguishes missing, empty, and reusable proof', () => {
+// b2 (infra-6812/r9-part-b2-keyed-route) stops writing the reference_group* tables; its base keeps
+// raw_reference_file_counts (src/shared/replay-facts.ts captureBaseFacts), the population read here.
+test('sealed base reference capacity is the raw reference population, with no reference-group read', () => {
   const db = new DatabaseSync(':memory:');
   try {
-    assert.throws(() => performanceChecks.observeBaseReferenceCapacity(db), /UNKNOWN: sealed raw reference population/);
-    db.exec(`CREATE TABLE raw_reference_file_counts (population INTEGER);
-      INSERT INTO raw_reference_file_counts VALUES (3), (7);`);
-    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10, groups: null, groupReferences: null });
-    db.exec('CREATE TABLE reference_group (population INTEGER)');
-    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10, groups: 0, groupReferences: 0 });
-    db.exec('INSERT INTO reference_group VALUES (2), (3)');
-    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10, groups: 2, groupReferences: 5 });
-    db.exec('INSERT INTO reference_group VALUES (6)');
-    assert.throws(() => performanceChecks.observeBaseReferenceCapacity(db), /sealed group population exceeds raw/);
+    assert.throws(() => performanceChecks.observeBaseReferenceCapacity(db), /UNKNOWN: sealed raw reference population is not available/);
+    db.exec('CREATE TABLE raw_reference_file_counts (path TEXT PRIMARY KEY, population INTEGER NOT NULL, prerequisites INTEGER NOT NULL)');
+    assert.throws(() => performanceChecks.observeBaseReferenceCapacity(db), /UNKNOWN: sealed raw reference population is empty or invalid/);
+    db.exec("INSERT INTO raw_reference_file_counts VALUES ('a.ts', 3, 0), ('b.ts', 7, 2)");
+    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10 });
+    // A base built before b2 still holds the table, here larger than the raw population: it is not read.
+    db.exec('CREATE TABLE reference_group (population INTEGER); INSERT INTO reference_group VALUES (11)');
+    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10 });
   } finally { db.close(); }
 });
 const commandModule = new URL('./command.mjs', import.meta.url).href;
@@ -105,17 +106,56 @@ test('a witnessed timing has to observe nonzero reuse on the measured sync', () 
   assert.deepEqual(performanceChecks.assertObservedReuse([phase], 'one-file'), { reused: 8, invalidated: 1, resolved: 3 });
 });
 
-test('group reference outcomes count once against the later first-pass population', () => {
-  const phase = { phase: 'reference-replay', reused: 2, invalidated: 1, resolved: 3,
-    rawReferencePopulation: 99, referenceBatchPopulation: 100, groupReferencesAdmitted: 95 };
-  assert.deepEqual(performanceChecks.assertObservedReuse([phase], 'one-file'), {
-    reused: 2, invalidated: 1, resolved: 3, rawReferencePopulation: 99, referenceBatchPopulation: 100,
-    groupReferencesAdmitted: 95, reuseFraction: 0.97,
+// The 'reference-replay' record of b2's exact replay: the finishReferences call in src/shared/replay.ts
+// at b2 70d00f18 without its lines 337-341 (groupReferencesAdmitted and the groupRejected* counters,
+// which b2 deletes). Keys as in a real trace record (2026-12-29); counts with no group admission, so
+// reused + resolved is the first-pass population, as invalidated outcomes are resolved again.
+const b2ReferenceReplay = Object.freeze({
+  phase: 'reference-replay', wallMs: 130.42, cpuMicros: 152408, peakStagingBytes: 0, peakWalBytes: 0,
+  reused: 524, invalidated: 4, resolved: 4, lineInputsDigested: 524, inserted: 1, deleted: 0, omitted: 527, retainedFailed: 0,
+  referenceBatchPopulation: 528, rawReferencePopulation: 528,
+  goFuncFieldReused: 0, goFuncFieldChecks: 0, goFuncFieldEdgeSeeks: 0, goFuncFieldNodeSeeks: 0, goFuncFieldProposals: 0,
+});
+
+test('reuse on a b2 replay record is the reused count alone, against the first-pass population', () => {
+  assert.deepEqual(performanceChecks.assertObservedReuse([b2ReferenceReplay], 'one-file'), {
+    reused: 524, invalidated: 4, resolved: 4, rawReferencePopulation: 528, referenceBatchPopulation: 528,
+    reuseFraction: 524 / 528,
   });
-  assert.throws(() => performanceChecks.assertObservedReuse([{ ...phase, referenceBatchPopulation: 99 }], 'one-file'),
-    /UNKNOWN: one-file reference replay population does not balance/);
-  assert.throws(() => performanceChecks.assertObservedReuse([{ ...phase, groupReferencesAdmitted: undefined }], 'one-file'),
-    /UNKNOWN: one-file group reference counters/);
+  const { reused: _reused, ...noReused } = b2ReferenceReplay;
+  const { referenceBatchPopulation: _population, ...noPopulation } = b2ReferenceReplay;
+  for (const [name, phases, expected] of [
+    ['no work record', [], /UNKNOWN: one-file reference replay counters missing or ambiguous/],
+    ['two work records', [b2ReferenceReplay, b2ReferenceReplay], /UNKNOWN: one-file reference replay counters missing or ambiguous/],
+    ['reused absent', [noReused], /UNKNOWN: one-file reference replay counters are malformed/],
+    ['reused 0', [{ ...b2ReferenceReplay, reused: 0, resolved: 528 }], /one-file: no reference outcomes were reused/],
+    ['unbalanced population', [{ ...b2ReferenceReplay, referenceBatchPopulation: 527 }],
+      /UNKNOWN: one-file reference replay population does not balance/],
+    ['first-pass population absent', [noPopulation], /UNKNOWN: one-file reference population counters are empty or malformed/],
+    // A record from before b2, where group admissions cover part of the population, no longer balances.
+    ['group admissions', [{ ...b2ReferenceReplay, reused: 131, groupReferencesAdmitted: 393 }],
+      /UNKNOWN: one-file reference replay population does not balance/],
+  ]) {
+    assert.throws(() => performanceChecks.assertObservedReuse(phases, 'one-file'), expected, `row '${name}'`);
+  }
+});
+
+// b2's ReplayWork (src/shared/replay-facts.ts at 70d00f18) without the fields its deletion plan removes
+// (grouped, groupsAdmitted, groupReferencesAdmitted, groupRejections, rawEdgeGroupsAdmitted, affectedReferences).
+test('the routing probe summarizes a b2 replay with no reference-group counters', () => {
+  const { summarizeReplayRoute } = createRequire(import.meta.url)('./replay-routing-probe.cjs');
+  const replayWork = {
+    measured: true, rawReferencePopulation: 528, rawReferencesVisited: 4, tempReferencesWritten: 1, mainReferencesWritten: 1,
+    edgeInsertAttempts: 2, baseEdgesActivated: 0, mainEdgesWritten: 2, sealReferencesVisited: 0, sealEdgesVisited: 0,
+    goFuncField: { result: 'not-attempted', checks: 0, edgeSeeks: 0, nodeSeeks: 0, proposals: 0 },
+  };
+  const referenceReuse = { reused: 524, invalidated: 4, resolved: 4, lineInputsDigested: 524 };
+  const summary = summarizeReplayRoute({ discovery: { paths: ['src/a.ts'] } }, { replayWork, referenceReuse });
+  assert.equal(summary.route, 'exact-replay');
+  assert.deepEqual(summary.keys, [{ file: 'src/a.ts', route: 'exact-replay', reasons: { patch: 'no-previous-overlay' } }]);
+  assert.deepEqual(summary.referenceReuse, referenceReuse);
+  assert.equal(summary.rawReferencePopulation, 528);
+  assert.equal(Object.hasOwn(summary, 'groups'), false, `the probe reports a reference-group term: ${JSON.stringify(summary)}`);
 });
 
 test('generation filtering is restricted to c-r9 acceptance and accepts only named generations', () => {
