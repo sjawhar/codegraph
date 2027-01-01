@@ -3613,40 +3613,64 @@ async function pascalFormEdges(ctx: ResolutionContext, onYield: MaybeYield): Pro
 async function svelteKitLoadEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const edges: Edge[] = [];
-  const allFiles = new Set(ctx.getAllFiles());
+  for (const file of svelteKitLoadDomain(ctx)) {
+    if ((++scannedFiles & 255) === 0) await onYield();
+    for (const edge of svelteKitLoadPageEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/** A route directory's `+page.svelte` / `+layout.svelte`: the directory and the prefix. */
+const SVELTEKIT_LOAD_PAGE_RE = /(.*\/)(\+(?:page|layout))\.svelte$/;
+
+/**
+ * The `+page.svelte` / `+layout.svelte` files svelteKitEdges links, in the
+ * pass's order: its domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps
+ * one partition per page file.
+ */
+export function svelteKitLoadDomain(ctx: ResolutionContext): string[] {
+  return [...new Set(ctx.getAllFiles())].filter((file) => SVELTEKIT_LOAD_PAGE_RE.test(file));
+}
+
+/**
+ * svelteKitEdges for one page file: its component → each hook of the sibling
+ * loaders (`+page.server.{ts,js}`, `+page.{ts,js}`, same for `+layout`), read
+ * by path. A loader is indexed when it exists, and a file the index does not
+ * hold has no nodes, so a path check and the loader's nodes give the edges a
+ * check against the whole file list gave.
+ */
+export function svelteKitLoadPageEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
   const HOOKS = new Set(['load', 'actions']);
   const HOOK_KINDS = new Set(['function', 'method', 'constant', 'variable']);
-  for (const file of allFiles) {
-    if ((++scannedFiles & 255) === 0) await onYield();
-    const m = file.match(/(.*\/)(\+(?:page|layout))\.svelte$/);
-    if (!m) continue;
-    const dir = m[1]!;
-    const prefix = m[2]!;
-    const page = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
-    if (!page) continue;
-    for (const ext of ['.server.ts', '.server.js', '.ts', '.js']) {
-      const loaderFile = `${dir}${prefix}${ext}`;
-      if (!allFiles.has(loaderFile)) continue;
-      for (const hook of ctx.getNodesInFile(loaderFile)) {
-        // `load` and `actions` by name, and every function the loader file
-        // declares — a form action is an arrow inside `actions`, and it is a
-        // node of its own (`default`, `logout`), where the redirect that ends
-        // the submission is actually written.
-        const named = HOOK_KINDS.has(hook.kind) && HOOKS.has(hook.name);
-        if (!named && hook.kind !== 'function' && hook.kind !== 'method') continue;
-        edges.push({
-          source: page.id,
-          target: hook.id,
-          kind: 'calls',
-          line: page.startLine,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'sveltekit-load',
-            via: hook.name,
-            registeredAt: `${loaderFile}:${hook.startLine ?? 0}`,
-          },
-        });
-      }
+  const m = file.match(SVELTEKIT_LOAD_PAGE_RE);
+  if (!m) return edges;
+  const dir = m[1]!;
+  const prefix = m[2]!;
+  const page = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
+  if (!page) return edges;
+  for (const ext of ['.server.ts', '.server.js', '.ts', '.js']) {
+    const loaderFile = `${dir}${prefix}${ext}`;
+    if (!ctx.fileExists(loaderFile)) continue;
+    for (const hook of ctx.getNodesInFile(loaderFile)) {
+      // `load` and `actions` by name, and every function the loader file
+      // declares — a form action is an arrow inside `actions`, and it is a
+      // node of its own (`default`, `logout`), where the redirect that ends
+      // the submission is actually written.
+      const named = HOOK_KINDS.has(hook.kind) && HOOKS.has(hook.name);
+      if (!named && hook.kind !== 'function' && hook.kind !== 'method') continue;
+      edges.push({
+        source: page.id,
+        target: hook.id,
+        kind: 'calls',
+        line: page.startLine,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'sveltekit-load',
+          via: hook.name,
+          registeredAt: `${loaderFile}:${hook.startLine ?? 0}`,
+        },
+      });
     }
   }
   return edges;
