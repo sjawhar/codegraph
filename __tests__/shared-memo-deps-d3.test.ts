@@ -12,7 +12,9 @@
  * ('scope','project') read removed (repair plan 1.6, V1).
  *
  * Every memo here lives in a file c1 owns (repair plan 1.1: census files with
- * no refusal site), so a case red at b2's head is c1's expected red.
+ * no refusal site: name-matcher.ts, vbnet-receivers.ts, c-macro-renames.ts,
+ * cpp-macro-visibility.ts, ruby-constant-paths.ts, frameworks/expo-modules.ts),
+ * so a case red at b2's head is c1's expected red.
  */
 import { describe } from 'vitest';
 import { expectSecondReader, runReaderCase, type ReaderCase } from './shared-d3-reader-fixture';
@@ -153,6 +155,150 @@ const cases: Record<string, D3Case> = {
       'b.c': '#include "h.h"\nint b(void) { return FOO(1); }\n',
     },
     change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n' },
+  },
+  // The census rows below (groups a1, a2, c, d) name memos whose only reachable case the
+  // keyed patch refused with unselected-incident-edge; each case is kept where the probe
+  // Job shows the keyed route reaches it.
+  // ESM_EXPORT_LISTS (isUnexportedModuleBinding, rows-a1 name-matcher.ts 2626): the
+  // edge-vanishing form of census Job memo-a1-red3 (commit aaf2b454). An unexported class is
+  // reachable while a returned object literal lists it; `new Helper()` is an `instantiates`
+  // reader on the shared dependency view.
+  'ESM_EXPORT_LISTS: an object literal that stops listing a class reaches the later instantiation': {
+    memo: 'a1 ESM_EXPORT_LISTS',
+    before: {
+      'lib.js': 'export function other() {}\nclass Helper {}\nfunction make() { return { Helper }; }\n',
+      'a_first.js': 'function first() { return new Helper(); }\n',
+      'b_second.js': 'function second() { return new Helper(); }\n',
+    },
+    change: { 'lib.js': 'export function other() {}\nclass Helper {}\nfunction make() { return { other }; }\n' },
+  },
+  // TS_GLOBAL_SCOPES (tsGlobalScope through isJsValueInScope, rows-a1 2431; census Job
+  // memo-a1-red3, commit aaf2b454): a CommonJS mention in a comment makes lib.js a module
+  // with no globals, so `new Response()` no longer names its class.
+  'TS_GLOBAL_SCOPES: a comment that makes a script a module reaches the later instantiation': {
+    memo: 'a1 TS_GLOBAL_SCOPES',
+    before: {
+      'lib.js': 'class Response {}\n',
+      'a_first.js': 'export function first() { return new Response(); }\n',
+      'b_second.js': 'export function second() { return new Response(); }\n',
+    },
+    change: { 'lib.js': 'class Response {}\n// module.exports\n' },
+  },
+  // CPP_STEM_HEADERS (cppSameStemHeaders, rows-a1 2765; census Jobs memo-a1-r5b and
+  // memo-a1-r6a, commit b581bd46): renaming lib/impl.c's include within its line puts it in
+  // the translation unit of every includer of lib/impl.h, so both `helper()` calls move from
+  // other.c to lib/impl.c.
+  'CPP_STEM_HEADERS: a same-stem include rename reaches the later caller': {
+    memo: 'a1 CPP_STEM_HEADERS',
+    before: {
+      'lib/impl.c': '#include "impx.h"\nvoid helper(void) {}\n',
+      'lib/impl.h': 'typedef int impl_api;\n',
+      'other.c': 'void helper(void) {}\n',
+      'a_first.c': '#include "lib/impl.h"\nvoid first(void) { helper(); }\n',
+      'b_second.c': '#include "lib/impl.h"\nvoid second(void) { helper(); }\n',
+    },
+    change: { 'lib/impl.c': '#include "impl.h"\nvoid helper(void) {}\n' },
+  },
+  // PYTHON_MEMBER_LINES (pythonMemberLines, rows-a1 613): `with Res() as r` holds a Res while
+  // its `__enter__` returns only self (pythonPatternTypeHolds, pythonReturnsOnlySelf reads
+  // res.py's member lines). `return self` becomes `return None` at the same length, so no
+  // node row of res.py changes; `get` and `update` are builtin-named calls on the shared view.
+  'PYTHON_MEMBER_LINES: an __enter__ that stops returning self reaches the later with-block': {
+    memo: 'a1 PYTHON_MEMBER_LINES',
+    before: {
+      'res.py': 'class Res:\n    def __enter__(self):\n        return self\n\n    def __exit__(self, *args):\n        pass\n\n' +
+        '    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+      'b_first.py': 'from res import Res\n\n\ndef first():\n    with Res() as r:\n        r.get()\n',
+      'c_second.py': 'from res import Res\n\n\ndef second():\n    with Res() as r:\n        r.update()\n',
+    },
+    change: {
+      'res.py': 'class Res:\n    def __enter__(self):\n        return None\n\n    def __exit__(self, *args):\n        pass\n\n' +
+        '    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+    },
+  },
+  // PY_SCOPE_BINDINGS (pythonScopeBindings, rows-a2 34568): the generator's own `conn.get()`
+  // fills the (session, conn) entry first; each `with session() as s` in another file reads
+  // what the generator yields (pythonYieldedClass) through that entry. The change binds conn
+  // to Bravo at the same length, so no node row of a_gen.py changes.
+  'PY_SCOPE_BINDINGS: a generator local rebound reaches the later with-block': {
+    memo: 'a2 PY_SCOPE_BINDINGS',
+    before: {
+      'alpha.py': 'class Alpha:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n\n\n' +
+        'class Bravo:\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+      'a_gen.py': 'from contextlib import contextmanager\nfrom alpha import Alpha, Bravo\n\n\n@contextmanager\n' +
+        'def session():\n    conn = Alpha()\n    conn.get()\n    yield conn\n',
+      'b_first.py': 'from a_gen import session\n\n\ndef first():\n    with session() as s:\n        s.get()\n',
+      'c_second.py': 'from a_gen import session\n\n\ndef second():\n    with session() as s:\n        s.update()\n',
+    },
+    change: {
+      'a_gen.py': 'from contextlib import contextmanager\nfrom alpha import Alpha, Bravo\n\n\n@contextmanager\n' +
+        'def session():\n    conn = Bravo()\n    conn.get()\n    yield conn\n',
+    },
+  },
+  // LUA_MEMBERS (luaModuleMember, rows-a1 3200): api.lua's table re-exports impl.run; the
+  // change re-exports impl.ran at the same length. Each caller's `require` import edge enters
+  // api.lua, which is why the census found no keyed case.
+  'LUA_MEMBERS: a re-exported member retargeted reaches the later caller': {
+    memo: 'a1 LUA_MEMBERS',
+    before: {
+      'impl.lua': 'local M = {}\nfunction M.run() end\nfunction M.ran() end\nreturn M\n',
+      'api.lua': 'local impl = require("impl")\nreturn { run = impl.run }\n',
+      'x_first.lua': 'local api = require("api")\nfunction first() api.run() end\n',
+      'y_second.lua': 'local api = require("api")\nfunction second() api.run() end\n',
+    },
+    change: { 'api.lua': 'local impl = require("impl")\nreturn { run = impl.ran }\n' },
+  },
+  // GO_SCOPE_INDEXES (goScopeIndex, rows-a1 3963): goSignatureResultType reads Get's type
+  // parameters from lib.go's scope index. `[T any]` becomes `[U any]`, so the result T is the
+  // package's type T and `v.Run()` reaches T.Run; the indexed signature `() T` is unchanged.
+  // The manual mock puts Go calls on one shared view (census: without it each call has a
+  // view of its own).
+  'GO_SCOPE_INDEXES: a renamed type parameter reaches the later method call': {
+    memo: 'a1 GO_SCOPE_INDEXES',
+    before: {
+      '__mocks__/mocked.ts': 'export function mockedOnly() {}\n',
+      'go.mod': 'module example.com/d3\n\ngo 1.22\n',
+      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[T any]() T {\n\tvar zero T\n\treturn zero\n}\n',
+      'a_first.go': 'package main\n\nfunc first() {\n\tv := Get()\n\tv.Run()\n}\n',
+      'b_second.go': 'package main\n\nfunc second() {\n\tv := Get()\n\tv.Run()\n}\n',
+    },
+    change: {
+      'lib.go': 'package main\n\ntype T struct{}\n\nfunc (T) Run() {}\n\nfunc Get[U any]() T {\n\tvar zero T\n\treturn zero\n}\n',
+    },
+  },
+  // ACCESSOR_CLASSES (accessorClass, rows-c ruby-constant-paths.ts 208): `client` is a bare
+  // call in an instance method of Svc, reopened in two files; the (Svc, client) entry holds
+  // the class Base#client hands back. The change makes it Bravo at the same length.
+  'ACCESSOR_CLASSES: an accessor that hands back another class reaches the later caller': {
+    memo: 'c ACCESSOR_CLASSES',
+    before: {
+      'alpha.rb': 'class Alpha\n  def run\n  end\n\n  def stop\n  end\nend\n',
+      'bravo.rb': 'class Bravo\n  def run\n  end\n\n  def stop\n  end\nend\n',
+      'base.rb': 'class Base\n  def client\n    Alpha.new\n  end\nend\n',
+      'a_first.rb': 'class Svc < Base\n  def first\n    client.run\n  end\nend\n',
+      'b_second.rb': 'class Svc < Base\n  def second\n    client.stop\n  end\nend\n',
+    },
+    change: { 'base.rb': 'class Base\n  def client\n    Bravo.new\n  end\nend\n' },
+  },
+  // expo-modules.ts:224 bindingMemo (rows-d): the census case of commit 4dd7d358, dropped after
+  // Job memo-d-control-1 fell back with unselected-incident-edge. The memo is keyed by the
+  // reader's file and local name, so both readers are in CameraView.ts.
+  'expo bindingMemo: a changed native module type reaches the second call': {
+    memo: 'd expo-modules bindingMemo',
+    sameFileFill: true,
+    before: {
+      'package.json': '{"dependencies":{"expo-modules-core":"^1.0.0"}}\n',
+      'src/CameraNative.ts': 'export declare class CameraNativeModule {\n  readonly isAvailableAsync: () => Promise<boolean>;\n}\n',
+      'src/OtherNative.ts': 'export declare class OtherNativeModule {\n  readonly isAvailableAsync: () => Promise<boolean>;\n}\n',
+      'src/ExpoCameraManager.ts': "import { requireNativeModule } from 'expo-modules-core';\nimport type { CameraNativeModule } from './CameraNative';\n" +
+        "import type { OtherNativeModule } from './OtherNative';\n\nexport default requireNativeModule<CameraNativeModule>('ExpoCamera');\n",
+      'src/CameraView.ts': "import CameraManager from './ExpoCameraManager';\n\nexport function first(): Promise<boolean> {\n" +
+        '  return CameraManager.isAvailableAsync();\n}\nexport function second(): Promise<boolean> {\n  return CameraManager.isAvailableAsync();\n}\n',
+    },
+    change: {
+      'src/ExpoCameraManager.ts': "import { requireNativeModule } from 'expo-modules-core';\nimport type { CameraNativeModule } from './CameraNative';\n" +
+        "import type { OtherNativeModule } from './OtherNative';\n\nexport default requireNativeModule<OtherNativeModule>('ExpoCamera');\n",
+    },
   },
 };
 

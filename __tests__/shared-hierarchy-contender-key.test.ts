@@ -11,14 +11,14 @@
  *
  * The fixture is the matrix shape `prerequisite-batch-boundary`: the CodeIgniter
  * include in z-reader.php asks for an edge that depends on the hierarchy
- * visible at the start of its prerequisite batch (`Boundary extends
- * VisibilityParent`, an attempt in batch b first contributes at b + 1). The
- * first edit adds one earlier prerequisite, so the `extends` reference moves
- * from the last rank of batch 0 into batch 1, beside the include, and the
- * include no longer sees the edge (the matrix's raw witness pins ranks 4999 and
- * 5000 before, 5000 and 5001 after). Nothing the include reads changes; only the
- * contender's batch, which the planner reads from the producer the contender key
- * names (`compare`, previousBatch and ranks.coordinate of that producer).
+ * visible in its prerequisite batch (`Boundary extends VisibilityParent`,
+ * whose attempt is the include's contender). In the parent both references are
+ * in batch 0 (the matrix pins ranks 4999 and 5000, 5,000 ranks a batch). The
+ * first edit adds one earlier prerequisite in another file, so the `extends`
+ * reference takes rank 5000 (still batch 0) and the include rank 5001 (batch
+ * 1), and the include loses its target. Nothing the include reads changes; the
+ * planner finds the batch of the contender from the producer the contender key
+ * names (`compare`: previousBatch and ranks.coordinate of that producer).
  */
 import { expect, test } from 'vitest';
 import { differing, runReaderCase } from './shared-d3-reader-fixture';
@@ -34,10 +34,10 @@ test.runIf(process.platform === 'linux')('S-k: a reader whose contender crosses 
       WHERE (r.file_path = 'application/controllers/Boundary.php' AND r.reference_kind = 'extends')
          OR (r.file_path = 'z-reader.php' AND r.reference_kind = 'imports') ORDER BY r.reference_kind`).all(),
   });
-  // The parent puts the contender's producer in an earlier batch than its reader, so the
-  // reader saw the edge; the fresh target index shows the reader's answer changed.
+  // The parent puts the contender's producer and its reader in one batch (the matrix's ranks
+  // 4999 and 5000); the fresh target index shows the reader's answer changed.
   expect(run.probes.base, 'parent batches of the contender (extends) and its reader (imports)')
-    .toEqual([{ kind: 'extends', batch: 0 }, { kind: 'imports', batch: 1 }]);
+    .toEqual([{ kind: 'extends', batch: 0 }, { kind: 'imports', batch: 0 }]);
   expect(differing(run.parent.edges, run.target.edges).length + differing(run.parent.refs, run.target.refs).length,
     'the change alters a fresh index (the include loses its target)').toBeGreaterThan(0);
   expect(run.routes.length, `sync replay runs ${JSON.stringify(run.routes)}`).toBeGreaterThan(0);
