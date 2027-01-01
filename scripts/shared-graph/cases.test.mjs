@@ -327,8 +327,18 @@ test('ruling 191a: a missing record or scorer fails the gate, and the record gat
   const root = scratch(t);
   const fx = fixture(root);
   const run = runCases(root, clis, caseList(root, []), fx.repo);
-  assert.equal(run.summary.syncRecord?.state, 'FAIL', describe(run));
-  assert.match(run.summary.syncRecord.reason, /ruling 191a item 2/);
+  // The harness carries the scorer (timed-run-gate.mjs, from b2 70d00f18), so the run-level gate defers to each
+  // case's timed syncs: it names the scorer and is not the missing-scorer FAIL.
+  assert(existsSync(fileURLToPath(new URL('./timed-run-gate.mjs', import.meta.url))), 'the harness carries no timed-run-gate.mjs');
+  assert.equal(run.summary.syncRecord?.scorer, 'timed-run-gate.mjs', describe(run));
+  assert.notEqual(run.summary.syncRecord?.state, 'FAIL', describe(run));
+  // Where a harness has no scorer, the gate fails (ruling 191a item 2), whether or not the engine writes records.
+  for (const engineNamesRecord of [true, false]) {
+    const missing = judgeSyncRecords({ gate: null, engineNamesRecord });
+    assert.equal(missing.state, 'FAIL', JSON.stringify(missing));
+    assert.match(missing.reason, /ruling 191a item 2/);
+    assert.match(missing.reason, /no ruling 191a scorer/);
+  }
   // Verdicts in the shape b1's syncRecordLedger(...).verdict() returns (timed-run-gate.mjs at f397d53a).
   const verdict = (state, failures = [], unknowns = []) => ({ state, failures, unknowns, syncs: [] });
   const rejected = ['a whole-graph evaluation injected', 'one record removed', 'one record corrupted'].map(name => ({ name, rejected: true }));
