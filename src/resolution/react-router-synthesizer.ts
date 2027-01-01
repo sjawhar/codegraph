@@ -92,33 +92,39 @@ interface LinkWrappers {
   defaults: Set<string>;
 }
 
+/** The styled(Link) scan of one file: add the wrappers it declares. */
+function scanLinkWrapper(ctx: ResolutionContext, file: string, wrappers: LinkWrappers): void {
+  if (ctx.fileContains && !ctx.fileContains(file, 'styled')) return;
+  const source = ctx.readFile(file);
+  if (!source || !/\bstyled\s*\(\s*(?:Link|NavLink)\s*\)/.test(source) || !ROUTER_IMPORT.test(source)) return;
+  if (STYLED_LINK_DEFAULT.test(source)) wrappers.defaults.add(file);
+  STYLED_LINK_CONST.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = STYLED_LINK_CONST.exec(source)) !== null) {
+    let set = wrappers.named.get(file);
+    if (!set) wrappers.named.set(file, (set = new Set()));
+    set.add(m[1]!);
+  }
+}
+
 /**
  * Every styled-components / emotion wrapper of `Link` or `NavLink` in the
  * project — react-boilerplate's header links are `export default
  * styled(Link)`…``, used as `<HeaderLink to="/features">` from another file.
  */
 function linkWrappers(ctx: ResolutionContext, observe?: (file: string, scan: () => void) => void): LinkWrappers {
-  const named = new Map<string, Set<string>>();
-  const defaults = new Set<string>();
-  function scan(file: string): void {
-    if (ctx.fileContains && !ctx.fileContains(file, 'styled')) return;
-    const source = ctx.readFile(file);
-    if (!source || !/\bstyled\s*\(\s*(?:Link|NavLink)\s*\)/.test(source) || !ROUTER_IMPORT.test(source)) return;
-    if (STYLED_LINK_DEFAULT.test(source)) defaults.add(file);
-    STYLED_LINK_CONST.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = STYLED_LINK_CONST.exec(source)) !== null) {
-      let set = named.get(file);
-      if (!set) named.set(file, (set = new Set()));
-      set.add(m[1]!);
-    }
-  }
+  const wrappers: LinkWrappers = { named: new Map(), defaults: new Set() };
   for (const file of ctx.getAllFiles()) {
     if (!isReactRouterLinkFile(file)) continue;
-    if (observe) observe(file, () => scan(file));
-    else scan(file);
+    if (observe) observe(file, () => scanLinkWrapper(ctx, file, wrappers));
+    else scanLinkWrapper(ctx, file, wrappers);
   }
-  return { named, defaults };
+  return wrappers;
+}
+
+/** The link scan of a file stops here, before any other read, when its source cannot hold a `to` attribute. */
+function mayWriteLink(source: string | null): source is string {
+  return !!source && /\bto\s*=/.test(source);
 }
 
 /** The link tags `file` can write: React Router's own and the wrappers in scope there. */
@@ -243,7 +249,7 @@ export async function reactRouterLinkEdges(
 
   function scan(file: string, routes: RouteTable): void {
     const source = ctx.readFile(file);
-    if (!source || !/\bto\s*=/.test(source)) return;
+    if (!mayWriteLink(source)) return;
     const tags = linkTagsFor(file, wrappers, ctx);
     const pattern = tags.length === LINK_TAGS.length ? LINK_TAG : linkTagPattern(tags);
     if (!new RegExp(`<(?:${tags.map(escapeRegExp).join('|')})\\b`).test(source)) return;
@@ -324,4 +330,32 @@ export async function reactRouterLinkEdges(
     }
   }
   return edges;
+}
+
+/**
+ * The `wrapper:<file>` and, when `linked`, `link:<file>` partitions of one
+ * file, read as the whole pass reads them, when they show that the file adds
+ * nothing to the pass's output: it declares no styled(Link) wrapper, and its
+ * link scan stops at the source test, so the scan emits no edge and reads
+ * nothing else. Null when the file may declare a wrapper or write a link.
+ * `linked` says whether the route table serves the file, as the file's
+ * previous `link:` partition shows while the table is unchanged.
+ */
+export function reactRouterFileReads(
+  context: ResolutionContext, file: string, linked: boolean,
+): DerivedPartitionUpdate[] | null {
+  const boundary = REACT_ROUTER_LINK_BOUNDARY;
+  const pass = REACT_ROUTER_LINK_PASS;
+  const reads = new SynthesisReads(boundary, pass);
+  const ctx = linkReadContext(context, reads);
+  const wrappers: LinkWrappers = { named: new Map(), defaults: new Set() };
+  const wrapper = `wrapper:${file}`;
+  reads.inPartition(wrapper, () => scanLinkWrapper(ctx, file, wrappers));
+  if (wrappers.named.size > 0 || wrappers.defaults.size > 0) return null;
+  const updates: DerivedPartitionUpdate[] = [{ boundary, pass, partition: wrapper, reads: reads.reads(wrapper) }];
+  if (!linked) return updates;
+  const link = `link:${file}`;
+  if (reads.inPartition(link, () => mayWriteLink(ctx.readFile(file)))) return null;
+  updates.push({ boundary, pass, partition: link, reads: reads.reads(link) });
+  return updates;
 }

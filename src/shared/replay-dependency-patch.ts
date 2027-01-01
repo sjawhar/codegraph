@@ -467,13 +467,18 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               work.cFnPtr = cFnPtr.work;
               const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
+              // The changed files' own React Router reads, re-derived; published only with the retained pass.
+              const reactRouterPartitions: DerivedPartitionUpdate[] = [];
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
-                  await canRetainReactRouterSynthesis(provider)) {
+                  await canRetainReactRouterSynthesis({ ...provider, collect: update => reactRouterPartitions.push(update) })) {
                 settledPasses.add(REACT_ROUTER_LINK_PASS);
+              } else {
+                reactRouterPartitions.length = 0;
               }
               return {
                 settledPasses: [...settledPasses],
-                derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions],
+                derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions,
+                  ...reactRouterPartitions],
                 proposalReplacements: writers.flatMap(writer => writer.proposalReplacements),
                 registryUpdates: writers.flatMap(writer => [...writer.registryUpdates]),
                 globalPasses: [...tier.globalPasses, ...goFuncField.globalPasses, ...jsx.globalPasses,
