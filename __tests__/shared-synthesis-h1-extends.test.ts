@@ -46,13 +46,8 @@ const H1_CLAUSE = 'H1 control: an edit of the superclass extends clause itself r
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
-// Parity: keyed, with the stale emitter edge left in the overlay (read at 5dc91581).
-const EXPECTED_RED: ExpectedRedTable = {
-  [H1]: {
-    pr: 'c3',
-    reason: /^H1 not keyed with parity: routes \[\{"route":"keyed"\}\]; refused no; parity differs: H1 overlay: edges payload mismatch: 0 expected-only, 1 actual-only; published emitter edges \["a\.ts:fire -> c\.ts:onPing \(ping\)"\]$/,
-  },
-};
+// H1 turned green in c3 (changed extends/implements edges touch ('extends', id) and ('supertype', id)).
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
