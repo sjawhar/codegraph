@@ -39,18 +39,38 @@ export function buildNode25BlockBanner(nodeVersion: string): string {
 }
 
 /**
- * Lowest supported Node.js major version. Matches the `engines` floor in
- * package.json. Below this, CodeGraph relies on language features / native APIs
- * that aren't present, and the combination is untested. `engines` alone only
+ * The Node.js releases CodeGraph runs on: for each major line, the first
+ * release whose built-in `node:sqlite` has everything CodeGraph uses. package.json
+ * `engines` (and `devEngines`) state the same releases. `engines` alone only
  * *warns* on install (unless the user set `engine-strict`), so the CLI bootstrap
- * also hard-blocks here to actually enforce the floor.
+ * also refuses every other release.
+ *
+ * A runtime check ran a shared `base build`, `init`, an edit and two keyed
+ * `sync`s through the CLI on each release (INFRA-6812; the table and its Jobs
+ * are in __tests__/node-version-check.test.ts). Below 22.13 and on 23.0-23.3,
+ * `node:sqlite` needs a flag; 22.13-22.14 and 23.4-23.10 lack parts of
+ * `DatabaseSync` the index writer calls (`isOpen`, and on 23.4 `function`), so a
+ * base build fails; 22.15 and every 23.x are built without FTS5, so search falls
+ * back to LIKE and an index built there lacks the full-text search the others
+ * build. Node 25 is refused for the WASM crash above.
  */
-export const MIN_NODE_MAJOR = 20;
+export const SUPPORTED_NODE_RELEASES: ReadonlyArray<{ readonly major: number; readonly minor: number }> = [
+  { major: 22, minor: 16 },
+  { major: 24, minor: 0 },
+];
+
+/** The supported releases in words: "Node.js 22.16 or a later 22.x, or Node.js 24". */
+export function supportedNodeReleases(): string {
+  return SUPPORTED_NODE_RELEASES.map(({ major, minor }) =>
+    minor === 0 ? `Node.js ${major}` : `Node.js ${major}.${minor} or a later ${major}.x`
+  ).join(', or ');
+}
 
 /**
- * Build the bordered banner shown when CodeGraph detects a Node.js major below
- * {@link MIN_NODE_MAJOR}. Pinned via unit test so the recovery commands and the
- * override env var can't be silently stripped by future edits.
+ * Build the bordered banner shown when CodeGraph detects a Node.js release
+ * outside {@link SUPPORTED_NODE_RELEASES} (other than 25.x, which has its own).
+ * Pinned via unit test so the recovery commands and the override env var can't
+ * be silently stripped by future edits.
  *
  * Uses ASCII glyphs to stay readable on Windows OEM-codepage consoles
  * (see ../ui/glyphs.ts for the rationale).
@@ -61,9 +81,9 @@ export function buildNodeTooOldBanner(nodeVersion: string): string {
     sep,
     `[CodeGraph] Unsupported Node.js version: ${nodeVersion}`,
     sep,
-    `CodeGraph requires Node.js ${MIN_NODE_MAJOR} or newer. Older versions lack`,
-    'language features and native APIs CodeGraph depends on, and are not',
-    'tested or supported.',
+    `CodeGraph runs on ${supportedNodeReleases()}.`,
+    'Other releases lack parts of the built-in SQLite (node:sqlite) that',
+    'CodeGraph uses, and are not tested or supported.',
     '',
     'Fix: install Node.js 22 LTS:',
     '  nvm install 22 && nvm use 22                          # nvm',
@@ -78,12 +98,14 @@ export function buildNodeTooOldBanner(nodeVersion: string): string {
 /**
  * The banner the CLI shows before it refuses to start on Node.js `version`
  * (`process.versions.node`, such as `22.16.0`), or undefined where it runs:
- * the Node 25 banner on 25.x and later, the too-old banner below the floor.
- * The CLI bootstrap exits after it unless `CODEGRAPH_ALLOW_UNSAFE_NODE` is set.
+ * the Node 25 banner on 25.x and later, the too-old banner on any other release
+ * outside {@link SUPPORTED_NODE_RELEASES}. The CLI bootstrap exits after it
+ * unless `CODEGRAPH_ALLOW_UNSAFE_NODE` is set.
  */
 export function unsupportedNodeBanner(version: string): string | undefined {
-  const major = parseInt(version.split('.')[0] ?? '0', 10);
+  const [major = NaN, minor = NaN] = version.split('.').map((part) => parseInt(part, 10));
   if (major >= 25) return buildNode25BlockBanner(version);
-  if (major < MIN_NODE_MAJOR) return buildNodeTooOldBanner(version);
+  const line = SUPPORTED_NODE_RELEASES.find((release) => release.major === major);
+  if (!line || !(minor >= line.minor)) return buildNodeTooOldBanner(version);
   return undefined;
 }

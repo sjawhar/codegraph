@@ -16,12 +16,13 @@
 // package ships its own dist/**/*.d.ts tree (pointed at by `types`), built from
 // the same release so it can never skew from the runtime it re-exports.
 //
-// node:sqlite (Node >= 22.5) is required to OPEN a graph, but only lazily inside
-// the SQLite adapter — so loading this module is safe on older Node, and the
-// node:sqlite requirement surfaces with an actionable error only when a DB is
-// actually opened. Heavy extraction additionally wants the bundled launcher's
-// --liftoff-only flag (the WASM Zone-OOM guard, issues #293/#298); an embedded
-// host that drives large indexing should pass that flag to its own Node.
+// node:sqlite (a Node.js release that package.json `engines` admits) is required
+// to OPEN a graph, but only lazily inside the SQLite adapter — so loading this
+// module is safe on older Node, and the node:sqlite requirement surfaces with an
+// actionable error only when a DB is actually opened. Heavy extraction
+// additionally wants the bundled launcher's --liftoff-only flag (the WASM
+// Zone-OOM guard, issues #293/#298); an embedded host that drives large indexing
+// should pass that flag to its own Node.
 
 var path = require('path');
 var os = require('os');

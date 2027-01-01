@@ -16,6 +16,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - This fork's `codegraph query --json` leaves out each symbol's index write time (`updatedAt`) in shared and standalone checkouts, so two indexes of the same code print the same results.
 - On Linux, `npm run build` requires a C compiler to build the SQLite scorer for shared indexes.
+- Running CodeGraph from source or embedding its API now needs Node.js 22.16 or a later 22.x, or Node.js 24, because on older releases and on Node.js 23 CodeGraph cannot build its index or search it in full; the CLI says so when it starts, and the bundled runtime is unchanged.
 
 ### New Features
 

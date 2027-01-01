@@ -659,9 +659,11 @@ that drive the graph directly: `DatabaseConnection`, `QueryBuilder`,
 - Install from npm (`npm i @colbymchenry/codegraph`) so the matching
   per-platform package — which carries the compiled library and its
   dependencies — is fetched alongside the shim.
-- The API runs on **your** runtime, so it needs **Node 22.5+** for the built-in
-  `node:sqlite` (Electron qualifies when its bundled Node is 22.5+). The CLI and
-  MCP server are unaffected — they run on the self-contained bundled runtime.
+- The API runs on **your** runtime, so it needs **Node.js 22.16 or a later
+  22.x, or Node.js 24** for the built-in `node:sqlite` (Electron qualifies when
+  its bundled Node is one of those). Older releases and Node.js 23 lack parts of
+  `node:sqlite` CodeGraph uses. The CLI and MCP server are unaffected — they run
+  on the self-contained bundled runtime.
 - TypeScript types ship with the package. As with any Node-targeting library,
   keep `@types/node` available and `skipLibCheck: true` (the common default).
 

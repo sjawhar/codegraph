@@ -1,9 +1,11 @@
 /**
  * Node's built-in `node:sqlite`, loaded in one place, so that a runtime
- * without it fails with the one explanation that fits it: CodeGraph needs
- * Node.js 22.5+, or its own bundled runtime. Any other failure to open a
- * database is SQLite's own, and is reported as such (see ./open-error.ts).
+ * without it fails with the one explanation that fits it: CodeGraph needs a
+ * supported Node.js release (../bin/node-version-check.ts), or its own bundled
+ * runtime. Any other failure to open a database is SQLite's own, and is
+ * reported as such (see ./open-error.ts).
  */
+import { supportedNodeReleases } from '../bin/node-version-check';
 
 /** The parts of `node:sqlite` CodeGraph uses. */
 export interface NodeSqliteModule {
@@ -17,8 +19,8 @@ export class NodeSqliteUnavailableError extends Error {
     const reason = cause instanceof Error ? cause.message : String(cause);
     super(
       `Node.js ${process.version} could not load its built-in SQLite module (${reason}).\n` +
-        'CodeGraph requires node:sqlite (Node.js 22.5+). Install the self-contained CodeGraph ' +
-        'release (it bundles a compatible Node), or run on Node 22.5+.',
+        `CodeGraph requires node:sqlite (${supportedNodeReleases()}). Install the self-contained ` +
+        'CodeGraph release (it bundles a compatible Node), or run on one of those releases.',
       { cause }
     );
     this.name = 'NodeSqliteUnavailableError';
