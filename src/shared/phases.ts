@@ -22,7 +22,7 @@ export function startSharedPhase(phase: string): (sizes?: PhaseSizes, counters?:
 
 export type VerificationWindow = 'initial-verification' | 'late-revalidation' | 'publication';
 export type VerificationRoute = 'wal' | 'private-swap';
-export type PublicationStep = 'commit' | 'backup' | 'rename';
+export type PublicationStep = 'commit' | 'backup' | 'copy' | 'rename';
 
 // Test-only receipts of the verification windows, for the fault harness
 // (scripts/shared-graph/faults.cjs). A no-op unless CODEGRAPH_HARNESS_FAULT is

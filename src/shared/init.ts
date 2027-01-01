@@ -7,7 +7,7 @@ import { replayInput } from '../resolution/input-reader';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { asUnreadableInput, isRefusal, leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
+import { isRefusal, leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
@@ -365,8 +365,11 @@ async function publishOverlay(
     }
 
     let publishWal = false;
-    // A prior overlay in WAL mode is replaced by SQLite backup into it, where the runtime has backup.
-    const backupPrior = prior?.walPageSize !== undefined && canBackupDatabase();
+    // A prior overlay in WAL mode stays in WAL mode, so a reader that holds it open keeps reading: SQLite backup
+    // replaces it where the runtime has backup, and elsewhere one write transaction copies the staged database into
+    // it (B2 review 3 L-1).
+    const walPrior = prior?.walPageSize !== undefined;
+    const backupPrior = walPrior && canBackupDatabase();
     const connection = replay ? null : DatabaseConnection.initialize(stagedDb, { pageSize: prior?.walPageSize });
     const db = connection?.getDb() ?? createDatabase(stagedDb).db;
     try {
@@ -384,7 +387,7 @@ async function publishOverlay(
       }
       // The next edit patches a keyed predecessor in place through its WAL transport, on every runtime
       // (B2Review LOW-2): a rollback-journal overlay would send every later edit back to the base.
-      if (!backupPrior) {
+      if (!walPrior) {
         publishWal = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?")
           .get(DEPENDENCY_COVERAGE) !== undefined;
       }
@@ -394,7 +397,7 @@ async function publishOverlay(
       else db.close();
     }
 
-    const publishStep = backupPrior ? 'backup' : 'rename';
+    const publishStep = backupPrior ? 'backup' : walPrior ? 'copy' : 'rename';
     reportVerificationWindow('late-revalidation', 'private-swap', 'start', publishStep);
     verifyPublicationInputs(checkout.root, delta, replayPaths);
     if (witnesses) {
@@ -427,13 +430,12 @@ async function publishOverlay(
       ownedEntry(overlay);
       overlaySidecars(overlay);
       await backupDatabase(stagedDb, overlay);
+    } else if (walPrior) {
+      reportVerificationWindow('publication', 'private-swap', 'start', 'copy');
+      prior.db.close();
+      copyIntoWalOverlay(stagedDb, overlay);
     } else {
       reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
-      // Without backup, a prior overlay in WAL mode leaves WAL (its sidecars go) before the rename.
-      if (prior?.walPageSize !== undefined) {
-        prior.db.close();
-        leaveWal(overlay);
-      }
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
     reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
@@ -473,20 +475,71 @@ async function publishOverlay(
 }
 
 /**
- * Take a live overlay out of WAL mode, which removes its sidecars. SQLite changes the mode only while
- * no other connection has the database open: a reader that keeps it open refuses the sync, which may
- * be retried (RetryOrRefuse).
+ * Replace a live WAL overlay with the staged database where the runtime has no SQLite backup (B2 review 3 L-1): one
+ * write transaction drops every object of the overlay and copies the staged schema and rows into it. The overlay stays
+ * in WAL mode, so a reader that holds it keeps its snapshot, as it does through the keyed patch, and reads the new
+ * generation from COMMIT on. Leaving WAL to rename instead needs every other connection closed. The FTS5 tables
+ * (external content) are rebuilt from their content tables, because a connection may refuse writes to shadow tables
+ * (defensive mode).
  */
-function leaveWal(overlay: string): void {
+function copyIntoWalOverlay(stagedDb: string, overlay: string): void {
   ownedEntry(overlay);
+  overlaySidecars(overlay);
+  const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
   const { db } = createDatabase(overlay);
   try {
     db.pragma('busy_timeout = 5000');
-    if (db.prepare('PRAGMA main.journal_mode = DELETE').get()?.journal_mode !== 'delete') {
-      throw new RetryOrRefuse('unreadable-required-input');
+    db.pragma('synchronous = FULL');
+    // Dropped parents and copied children would check foreign keys in the wrong order.
+    db.pragma('foreign_keys = OFF');
+    if (db.pragma('main.journal_mode', { simple: true }) !== 'wal') throw new Error('The live overlay left WAL mode');
+    db.prepare('ATTACH DATABASE ? AS staged').run(stagedDb);
+    type Listed = { name: string; type: string; wr: number };
+    const listed = (schema: 'main' | 'staged') => (db.prepare(`PRAGMA ${schema}.table_list`).all() as Listed[])
+      .filter(({ name }) => name !== 'sqlite_schema' && name !== 'sqlite_temp_schema');
+    type Entry = { type: string; name: string; sql: string };
+    const staged = db.prepare(`SELECT type, name, sql FROM staged.sqlite_schema
+      WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid`).all() as Entry[];
+    const kinds = new Map(listed('staged').map(({ name, type }) => [name, type]));
+    const virtual = staged.filter(({ type, name }) => type === 'table' && kinds.get(name) === 'virtual');
+    for (const { name, sql } of virtual) {
+      if (!/\busing\s+fts5\s*\(/i.test(sql) || !/\bcontent\s*=\s*'[^']+'/i.test(sql)) {
+        throw new Error(`Cannot copy the virtual table ${name} into a live WAL overlay`);
+      }
     }
-  } catch (error) {
-    throw asUnreadableInput(error);
+    db.transaction(() => {
+      for (const { type, name } of db.prepare(`SELECT type, name FROM main.sqlite_schema
+        WHERE type IN ('view', 'trigger') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`).all() as Entry[]) {
+        db.exec(`DROP ${type.toUpperCase()} main.${quote(name)}`);
+      }
+      // A virtual table drops its shadow tables, and a table its indexes.
+      for (const { name } of listed('main').filter(({ type }) => type === 'virtual')) {
+        db.exec(`DROP TABLE main.${quote(name)}`);
+      }
+      for (const { name, type } of listed('main')) {
+        if (type === 'table' && !name.startsWith('sqlite_')) db.exec(`DROP TABLE main.${quote(name)}`);
+      }
+      // Tables first (a virtual table creates its shadow tables), then rows, then the FTS5 indexes, then indexes,
+      // triggers and views, so no trigger fires on a copied row.
+      for (const { type, name, sql } of staged) {
+        if (type === 'table' && kinds.get(name) !== 'shadow') db.exec(sql);
+      }
+      for (const { name, type, wr } of listed('staged')) {
+        if (type !== 'table' || kinds.get(name) === 'shadow') continue;
+        const table = quote(name);
+        if (name.startsWith('sqlite_')) {
+          if (!listed('main').some(entry => entry.name === name)) continue;
+          db.exec(`DELETE FROM main.${table}`);
+        }
+        const columns = (db.prepare(`PRAGMA staged.table_xinfo(${table})`).all() as { name: string; hidden: number }[])
+          .filter(({ hidden }) => hidden === 0).map(({ name: column }) => quote(column));
+        const copied = (wr ? columns : ['rowid', ...columns]).join(', ');
+        db.exec(`INSERT INTO main.${table} (${copied}) SELECT ${copied} FROM staged.${table}`);
+      }
+      for (const { name } of virtual) db.exec(`INSERT INTO main.${quote(name)} (${quote(name)}) VALUES ('rebuild')`);
+      for (const { type, sql } of staged) if (type !== 'table') db.exec(sql);
+    }, { immediate: true })();
+    db.exec('DETACH DATABASE staged');
   } finally { db.close(); }
 }
 
