@@ -11,6 +11,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const observeDependency = capture.read.bind(capture);
   const captureMemo = capture.captureMemo.bind(capture);
   const replayMemo = capture.replayMemo.bind(capture);
+  const narrowSourceRead = capture.narrowSourceRead.bind(capture);
   const pythonLayout = () => getPythonModuleLayout(context);
   const declarationFiles = () => {
     const files = context.getDeclarationFiles?.() ?? context.getAllFiles().filter(isDeclarationFile);
@@ -27,6 +28,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       if (property === 'observeDependency') return observeDependency;
       if (property === 'captureDependencyMemo') return captureMemo;
       if (property === 'replayDependencyMemo') return replayMemo;
+      if (property === 'narrowSourceRead') return narrowSourceRead;
       if (property === 'getPythonModuleLayout') return pythonLayout;
       if (property === 'getDeclarationFiles') return declarationFiles;
       if (property === 'observePythonLookup') return observePythonLookup;

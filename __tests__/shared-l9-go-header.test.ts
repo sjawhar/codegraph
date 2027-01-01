@@ -212,14 +212,7 @@ const ARMS: Record<string, Arm> = {
   },
 };
 
-const EXPECTED_RED: ExpectedRedTable = {
-  // Each Go header read posted ('source', file): every caller of the edited file re-resolves.
-  'L9 Go header: a Go body edit of a file that six packages call re-resolves none of its callers':
-    { pr: 'r9-l9-wide-go', reason: /"untouchedAttempts":[1-9]/ },
-  // GO_PACKAGE_CLAUSES posted its read for the reader that filled it only (ruling 190).
-  'L9 Go header: control: a package clause edit that hides a declaration from its directory re-resolves its readers':
-    { pr: 'r9-l9-wide-go', reason: /"parity":"table edges differs from a fresh index"/ },
-};
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 

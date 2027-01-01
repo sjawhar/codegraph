@@ -205,6 +205,12 @@ export interface ResolutionContext {
   observeDependency?(kind: string, key: string, empty?: boolean): void;
   captureDependencyMemo?<T>(memo: object, key: string, read: () => T): T;
   replayDependencyMemo?(memo: object, key: string): void;
+  /**
+   * Run `read`, whose answer depends on `file`'s text only through the lookups
+   * `narrow(answer)` returns: every read it posts is kept except
+   * `('source', file)`, and those lookups are posted in its place.
+   */
+  narrowSourceRead?<T>(file: string, read: () => T, narrow: (answer: T) => readonly (readonly [kind: string, key: string])[]): T;
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
   getNodesByLowerName(lowerName: string): Node[];
   /**

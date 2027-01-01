@@ -6,11 +6,13 @@ import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
-import { isStoredOverSourceLimit } from '../file-limits';
+import { isStoredOverSourceLimit, MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { ReferenceResolver } from '../resolution';
 import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import { createYielder } from '../resolution/cooperative-yield';
+import { goHeaderKeyOfBytes } from '../resolution/go-file-header';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
+import { createInputReader, readResolverSource } from '../resolution/input-reader';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
@@ -336,6 +338,15 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
+    // The header a changed Go file's snapshot text gives (go-file-header.ts), read as the
+    // resolver reads it and verified against the snapshot. A path outside it has none.
+    const snapshotPaths = new Set(verificationInputs.map(([file]) => file));
+    const headerReader = createInputReader(checkoutRoot, undefined, { replayed: true });
+    const goHeaderKey = (file: string): string | undefined => {
+      if (!snapshotPaths.has(file)) return undefined;
+      const { bytes, size } = readResolverSource(headerReader, file, MAX_SOURCE_FILE_SIZE_BYTES);
+      return verify(file, bytes, undefined, size) ? goHeaderKeyOfBytes(file, bytes) : undefined;
+    };
     const checkpointFlowOwners = new Map<number, ReplayEdgeOwner>();
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (filename, phase) => {
       fs.closeSync(fs.openSync(filename, 'wx'));
@@ -465,7 +476,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
         { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
           changedInputOperations, onUnprovedInputOperation: reason => { unprovedInputOperation ??= reason; },
-          liveBaseFrameworkReference: stage.liveBaseFrameworkReference,
+          liveBaseFrameworkReference: stage.liveBaseFrameworkReference, goHeaderKey,
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, unprovedInputOperation ?? 'missing-touched-dependency-reads');
       work.dependencySelection = selection;

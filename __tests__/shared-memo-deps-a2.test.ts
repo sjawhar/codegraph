@@ -50,9 +50,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   'TS: a barrel that re-exports another alias target reaches the later alias-typed caller': { pr: 'c1', reason: PUBLISHED_EDGES },
   'TS: a Flow libdef that comes to declare the package reaches the later caller of its type': { pr: 'c1', reason: PUBLISHED_EDGES },
   'TS: a file that comes to name the property type reaches the later caller through it': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'Go: a build constraint that now matches Linux reaches the later embedding': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'Go: a twin that joins the package reaches the later embedding': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'Go: a type whose file joins the package reaches the later embedding': { pr: 'c1', reason: PUBLISHED_EDGES },
   'Go: a module rename reaches the later dot-imported embedding': { pr: 'c1', reason: PUBLISHED_EDGES },
   'Go: a module rename reaches the later dot-imported composite literal': { pr: 'c1', reason: PUBLISHED_EDGES },
   'Go: an unread file removed from the package reaches the later call': { pr: 'c2', reason: GO_UNREAD_ROUTE },
@@ -983,17 +980,17 @@ expectedRedTableTest(EXPECTED_RED);
   };
 
   describe.runIf(process.platform === 'linux')('memoized Go name-matcher reads (a2 go)', () => {
-    // GO_BUILD_CONSTRAINTS (goFileConstraint), read by preferGoBuildTwin for each twin's file.
+    // GO_FILE_HEADERS and GO_BUILD_CONSTRAINTS (goFileConstraint), read by preferGoBuildTwin for each twin's file.
     test('Go: a build constraint that now matches Linux reaches the later embedding', async () => {
       expectKeyedTargetParity(await runMemoCase(buildConstraint));
     }, 120_000);
 
-    // GO_BUILD_TWINS (preferGoBuildTwin), with GO_PACKAGE_CLAUSES for the twin's clause.
+    // GO_BUILD_TWINS (preferGoBuildTwin), with GO_FILE_HEADERS for the twin's clause.
     test('Go: a twin that joins the package reaches the later embedding', async () => {
       expectKeyedTargetParity(await runMemoCase(buildTwins));
     }, 120_000);
 
-    // GO_PACKAGE_CLAUSES (goPackageClause), read by isGoNameVisible for the candidate's file.
+    // GO_FILE_HEADERS (goPackageClause), read by isGoNameVisible for the candidate's file.
     test('Go: a type whose file joins the package reaches the later embedding', async () => {
       expectKeyedTargetParity(await runMemoCase(packageClause));
     }, 120_000);

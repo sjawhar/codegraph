@@ -31,6 +31,7 @@ import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWor
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { readInputMemo, unownedInputReads } from './input-reader';
+import { GO_HEADER_KIND, goFileHeader, goHeaderKey, type GoFileHeader } from './go-file-header';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -25335,7 +25336,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   SCALA_OBJECT_PACKAGES.delete(context);
   GO_QUALIFIERS.delete(context);
   GO_SCOPE_INDEXES.delete(context);
-  GO_PACKAGE_CLAUSES.delete(context);
+  GO_FILE_HEADERS.delete(context);
   GO_EMBEDS.delete(context);
   GO_ALIAS_TARGETS.delete(context);
   GO_DOT_IMPORTS.delete(context);
@@ -31926,34 +31927,34 @@ function goValueType(value: string, filePath: string, context: ResolutionContext
   return dir && goPackageTypes(name!, dir, context).length > 0 ? { written, file: filePath } : undefined;
 }
 
-const GO_PACKAGE_CLAUSES = new WeakMap<ResolutionContext, Map<string, string | null>>();
+const GO_FILE_HEADERS = new WeakMap<ResolutionContext, Map<string, GoFileHeader>>();
+
+/**
+ * A Go file's header (goFileHeader): its `package` clause and build
+ * constraint lines. Every call posts the header's own key for the reader, a
+ * memo hit included (ruling 190), and the read of the file's lines posts that
+ * key in place of `('source', file)`: a body edit of the file leaves every
+ * header reader's answer as it was.
+ */
+function goFileHeaderOf(filePath: string, context: ResolutionContext): GoFileHeader {
+  let memo = GO_FILE_HEADERS.get(context);
+  if (!memo) GO_FILE_HEADERS.set(context, (memo = new Map()));
+  const hit = memo.get(filePath);
+  if (hit !== undefined) {
+    context.observeDependency?.(GO_HEADER_KIND, goHeaderKey(filePath, hit));
+    return hit;
+  }
+  const read = () => goFileHeader(context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? null);
+  const header = context.narrowSourceRead
+    ? context.narrowSourceRead(filePath, read, (answer) => [[GO_HEADER_KIND, goHeaderKey(filePath, answer)]])
+    : read();
+  memo.set(filePath, header);
+  return header;
+}
 
 /** The name a Go file's `package` clause gives its package, or null. */
 function goPackageClause(filePath: string, context: ResolutionContext): string | null {
-  let memo = GO_PACKAGE_CLAUSES.get(context);
-  if (!memo) GO_PACKAGE_CLAUSES.set(context, (memo = new Map()));
-  const hit = memo.get(filePath);
-  if (hit !== undefined) return hit;
-  const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
-  let name: string | null = null;
-  let comment = false;
-  for (const line of lines.slice(0, 500)) {
-    if (comment) {
-      if (line.includes('*/')) comment = false;
-      continue;
-    }
-    if (/^\s*\/\*/.test(line) && !line.includes('*/')) {
-      comment = true;
-      continue;
-    }
-    const m = /^\s*package\s+([A-Za-z_]\w*)/.exec(line);
-    if (m) {
-      name = m[1]!;
-      break;
-    }
-  }
-  memo.set(filePath, name);
-  return name;
+  return goFileHeaderOf(filePath, context).clause;
 }
 
 /** What `go build` is asked to build for. */
@@ -32076,6 +32077,8 @@ const GO_BUILD_CONSTRAINTS = new WeakMap<ResolutionContext, Map<string, GoBuildC
  * constraint can't be read.
  */
 function goFileConstraint(filePath: string, context: ResolutionContext): GoBuildConstraint | null {
+  // Read (and post) the header on every call: the memo below holds only what it parses to.
+  const { build } = goFileHeaderOf(filePath, context);
   let memo = GO_BUILD_CONSTRAINTS.get(context);
   if (!memo) GO_BUILD_CONSTRAINTS.set(context, (memo = new Map()));
   if (memo.has(filePath)) return memo.get(filePath)!;
@@ -32091,20 +32094,7 @@ function goFileConstraint(filePath: string, context: ResolutionContext): GoBuild
   } else if (last !== undefined && (GO_KNOWN_OS.has(last) || GO_KNOWN_ARCH.has(last))) {
     parts.push((t) => goBuildTagHolds(last, t));
   }
-  // The constraint comes before the package clause, after only blank lines and line comments.
-  let goBuild: string | undefined;
-  const plusBuild: string[] = [];
-  for (const line of (context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []).slice(0, 200)) {
-    // (Past a byte-order mark.)
-    const text = (line.charCodeAt(0) === 0xfeff ? line.slice(1) : line).trim();
-    if (text === '') continue;
-    if (!text.startsWith('//')) break;
-    const go = /^\/\/go:build\s+(.*)$/.exec(text);
-    if (go && goBuild === undefined) goBuild = go[1];
-    const plus = /^\/\/\s*\+build\s+(.*)$/.exec(text);
-    if (plus) plusBuild.push(plus[1]!);
-  }
-  const header = goBuild !== undefined ? [goParseBuildExpr(goBuild)] : plusBuild.map(goParsePlusBuild);
+  const header = build[0] === 'go' ? [goParseBuildExpr(build[1]!)] : build.slice(1).map(goParsePlusBuild);
   let readable = true;
   for (const c of header) {
     if (c) parts.push(c);
@@ -32137,12 +32127,18 @@ export function preferGoBuildTwin(result: ResolvedRef | null, ref: UnresolvedRef
   let memo = GO_BUILD_TWINS.get(context);
   if (!memo) GO_BUILD_TWINS.set(context, (memo = new Map()));
   let twins = memo.get(target.id);
-  if (!twins) {
+  if (twins) {
+    // A later reader depends on the name and the headers the first one read (ruling 190).
+    context.replayDependencyMemo?.(memo, target.id);
+  } else {
     const dir = goPackageDir(target.filePath);
-    const clause = goPackageClause(target.filePath, context);
-    twins = context.getNodesByName(target.name).filter((n) =>
-      n.language === 'go' && n.kind === target.kind && n.qualifiedName === target.qualifiedName &&
-      goPackageDir(n.filePath) === dir && goPackageClause(n.filePath, context) === clause);
+    const read = () => {
+      const clause = goPackageClause(target.filePath, context);
+      return context.getNodesByName(target.name).filter((n) =>
+        n.language === 'go' && n.kind === target.kind && n.qualifiedName === target.qualifiedName &&
+        goPackageDir(n.filePath) === dir && goPackageClause(n.filePath, context) === clause);
+    };
+    twins = context.captureDependencyMemo ? context.captureDependencyMemo(memo, target.id, read) : read();
     memo.set(target.id, twins);
   }
   if (twins.length < 2) return result;

@@ -1,6 +1,7 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
 import { getFrameworkResolver } from '../resolution/frameworks';
+import { GO_HEADER_KIND, goHeaderKeyRange } from '../resolution/go-file-header';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import type { InputOperation } from '../resolution/input-reader';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
@@ -113,6 +114,8 @@ export interface PostingLookup {
    * reader and probes it first, so only such a JSON file can change an alias map.
    */
   inputRead(path: string): boolean;
+  /** Added: the distinct keys of `kind` in [start, end) that the predecessor posted (any producer, live or not). */
+  postedKeys(kind: string, start: string, end: string): Iterable<string>;
 }
 
 /**
@@ -133,6 +136,12 @@ export interface ChangeSet {
   readonly nodeFields: readonly string[];
   /** Added: the framework sets that the resolver's `framework-set` reads answer from, before and after the edit. */
   readonly frameworks: FrameworkSets;
+  /**
+   * Added: the `go-header` key the target's text gives a changed path (goHeaderKeyOfBytes),
+   * or undefined where the source does not read the target's text. Every `go-header` key of a
+   * changed path other than this one is touched, so undefined touches them all.
+   */
+  readonly goHeaderKey?: (path: string) => string | undefined;
 }
 
 export type SelectionResult =
@@ -306,6 +315,16 @@ function deriveChangedReaders(
       const next = current.refs[i];
       if (previous && next && Object.keys(previous).every(field => field === 'id' || previous[field] === next[field])) continue;
       changedOccurrences++;
+    }
+  }
+  // A Go header reader (go-file-header.ts) posted the header it read in its key. Its
+  // answer changes only when the target's text gives that file another header.
+  for (const file of new Set([...change.changedPaths, ...change.inputPaths])) {
+    const [start, end] = goHeaderKeyRange(file);
+    let current: string | undefined | null = null;
+    for (const key of postings.postedKeys(GO_HEADER_KIND, start, end)) {
+      if (current === null) current = change.goHeaderKey?.(file);
+      if (key !== current) add(GO_HEADER_KIND, key);
     }
   }
   const comparedPaths = new Set(change.changedPaths);
@@ -673,11 +692,31 @@ export function inputReadIn(db: SqliteDatabase, schemas: readonly string[]): (pa
   });
 }
 
+/** PostingLookup.postedKeys over the postings of `schemas`: one primary-key range per schema. */
+export function postedKeysIn(db: SqliteDatabase, schemas: readonly string[]): PostingLookup['postedKeys'] {
+  const ranges = schemas.map(schema => db.prepare(`SELECT DISTINCT key FROM ${schema}.${DEPENDENCY_POSTINGS}
+    WHERE kind = ? AND key >= ? AND key < ?`));
+  return function* (kind, start, end) {
+    const seen = new Set<string>();
+    for (const range of ranges) {
+      for (const { key } of range.iterate(kind, start, end) as Iterable<{ key: string }>) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          yield key;
+        }
+      }
+    }
+  };
+}
+
 /** The source of a predecessor whose receipts cannot be read. */
 export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPaths: readonly string[] = []): SelectionSource {
   return {
     views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
-    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false },
+    postings: {
+      sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false,
+      postedKeys: () => [],
+    },
     change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
       postExtractChanges: [], withdrawn: new Set(), nodeFields: [], frameworks: { before: [], after: [] } },
   };
@@ -841,6 +880,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
     subtypes: hierarchy.subtypes,
     wiredSubtypes: hierarchy.basalWiring,
     inputRead: inputReadIn(db, ['base']),
+    postedKeys: postedKeysIn(db, ['base']),
   };
   return {
     views: { before, after },
