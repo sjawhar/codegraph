@@ -595,6 +595,53 @@ test.runIf(process.platform === 'linux')('D2: a recorded unsealed cause rebuilds
     `the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
 }, 300_000);
 
+// Review MEDIUM-4: exact replay seeds the keyed receipts through the initial reference order, whose publish() wrapped
+// every failed check as IncompatibleOrDamaged('unproved-initial-reference-order'), so the sync refused the base as
+// damaged (needs-rebase). A healthy base reaches one of those checks: its callback synthesis edge comes from the edited
+// file, and the edit removes the only emit, so the replay synthesizes nothing (the seed runs) while the edit masks the
+// base synthesis edge's source (the derived edges cannot close). That is the edit's shape, not damage: the exact replay
+// publishes the edit and the sync never refuses the base. The exact replay is reached through a real edit-shape exit
+// (the keyed selection returns nothing; the test checks that the injection fired).
+const emitterFiles = {
+  'listeners.ts': "import { EventEmitter } from 'events';\nexport const notifications = new EventEmitter();\n" +
+    "export function onDraftCreated() {}\nnotifications.on('draft-created', onDraftCreated);\n",
+  'publish.ts': "import { notifications } from './listeners';\nexport function publish() { notifications.emit('draft-created'); }\n",
+};
+
+test.runIf(process.platform === 'linux')('D2: an exact replay whose seed cannot close derived edges publishes', async () => {
+  const { checkout, generation, directory } = await fixture(4, emitterFiles);
+  const synthesized = () => {
+    const published = openPublished(checkout, generation);
+    try {
+      return published.getDb().prepare(`SELECT count(*) AS n FROM edges e JOIN nodes s ON s.id = e.source
+        JOIN nodes t ON t.id = e.target WHERE s.name = 'publish' AND t.name = 'onDraftCreated'`).get().n as number;
+    } finally { published.close(); }
+  };
+  expect(synthesized(), 'the base has the synthesized callback edge from publish').toBeGreaterThan(0);
+  const injected = { calls: 0 };
+  const selection = vi.spyOn(dependencySelection, 'seekChangedReferenceDependencies').mockImplementation(() => {
+    injected.calls++;
+    return undefined;
+  });
+  write(checkout.root, 'publish.ts', "import { notifications } from './listeners';\nexport function publish() { return notifications; }\n");
+  let exit: Awaited<ReturnType<typeof censusSync>>;
+  try { exit = await censusSync(checkout, directory); } finally { selection.mockRestore(); }
+  const outcome = exit.step.outcome.kind === 'refused'
+    ? { refused: exit.step.outcome.error instanceof Error ? exit.step.outcome.error.message : String(exit.step.outcome.error) }
+    : { ready: exit.step.outcome.value };
+  const evidence = JSON.stringify({ keyedSelections: injected.calls, outcome, calls: exit.step.calls, lines: exit.lines,
+    record: exit.record });
+  console.log(`R9_B2_SEED_EDGE_CLOSURE ${evidence}`);
+  expect(injected.calls, `the keyed selection the injection replaces never ran: ${evidence}`).toBeGreaterThan(0);
+  expect(outcome, `the exact replay refused a healthy base: ${evidence}`).toEqual({ ready: generation });
+  expect(exit.lines, `the sync's census: ${evidence}`).toEqual([
+    { class: 'edit-shape', reason: 'missing-touched-dependency-reads', condition: null },
+  ]);
+  expect(exit.record.counters.exactReplays, `exact replays: ${evidence}`).toBe(1);
+  expect(synthesized(), 'the edit removed the synthesized edge').toBe(0);
+  await expectFreshParity(checkout, generation, directory, 'seed without derived edge closure');
+}, 300_000);
+
 // M5, kept for the sink D2 rewrites (replayOverlay's catch and the predecessor proof's marking): a sink narrows to the
 // three refusal kinds, so a TypeError raised in the predecessor proof of an established overlay propagates, the same
 // object. The test first checks that the injection fired.
