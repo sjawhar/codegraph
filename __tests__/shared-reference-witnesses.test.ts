@@ -33,8 +33,6 @@ export function newCaller() { return lateTarget(); }
   const baseDb = createDatabase(baseDbPath).db;
   try {
     expect(baseDb.prepare("SELECT status FROM unresolved_refs WHERE reference_name = 'lateTarget'").get()).toMatchObject({ status: 'failed' });
-    // Exercise the per-reference receipt independently of cohort admission.
-    expect(baseDb.prepare('DELETE FROM reference_group_schedule WHERE version = 1').run().changes).toBe(1);
     baseDb.pragma('journal_mode = DELETE');
   } finally { baseDb.close(); }
 

@@ -1,19 +1,11 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Language } from '../types';
 import type { GoFuncFieldReplayWork } from './go-func-field-replay';
-import type { AffectedReferenceFallback } from './replay-reference-groups';
 import type { DependencySelection } from './replay-dependency-selection';
 import type { CFnPtrReplayWork } from './scoped-c-fnptr-synthesis';
 
 export const EXTRACTION_CONTEXT = 'raw_extraction_context';
 export const PREREQUISITE_REFERENCES = "'imports', 'extends', 'implements'";
-
-export interface GroupRejections {
-  noProof: number;
-  contactChanged: number;
-  batchChanged: number;
-  probeChanged: number;
-}
 
 export interface DependencyExecutionWork {
   route: 'keyed' | 'fallback';
@@ -25,17 +17,11 @@ export interface DependencyExecutionWork {
 }
 
 export interface ReplayWork {
-  readonly grouped: boolean;
   readonly measured: boolean;
-  groupsAdmitted: number;
-  groupReferencesAdmitted: number;
-  readonly groupRejections: GroupRejections;
-  affectedReferences?: { postingsVisited: number; producers: number; fallback: AffectedReferenceFallback | null };
   sparsePublicationFallback?: string;
   dependencyExecution?: DependencyExecutionWork;
   dependencySelection?: DependencySelection;
   cFnPtr?: CFnPtrReplayWork;
-  rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;
   rawReferencesVisited: number;
   tempReferencesWritten: number;
@@ -48,11 +34,9 @@ export interface ReplayWork {
   readonly goFuncField: GoFuncFieldReplayWork;
 }
 
-export function createReplayWork(grouped: boolean, measured = true): ReplayWork {
-  return { grouped, measured, groupsAdmitted: 0, groupReferencesAdmitted: 0, rawEdgeGroupsAdmitted: 0,
-    rawReferencePopulation: 0, rawReferencesVisited: 0, tempReferencesWritten: 0, mainReferencesWritten: 0,
+export function createReplayWork(measured = true): ReplayWork {
+  return { measured, rawReferencePopulation: 0, rawReferencesVisited: 0, tempReferencesWritten: 0, mainReferencesWritten: 0,
     edgeInsertAttempts: 0, baseEdgesActivated: 0, mainEdgesWritten: 0, sealReferencesVisited: 0, sealEdgesVisited: 0,
-    groupRejections: { noProof: 0, contactChanged: 0, batchChanged: 0, probeChanged: 0 },
     goFuncField: { result: 'not-attempted', checks: 0, edgeSeeks: 0, nodeSeeks: 0, proposals: 0 } };
 }
 
@@ -83,7 +67,6 @@ export function captureBaseFacts(db: SqliteDatabase): void {
       WITHOUT ROWID;
       INSERT INTO raw_reference_file_counts SELECT file_path, COUNT(*), SUM(reference_kind IN (${PREREQUISITE_REFERENCES}))
       FROM raw_unresolved_refs GROUP BY file_path;`);
-    db.exec(`CREATE TABLE raw_edge_group_meta (version INTEGER PRIMARY KEY, last_final_id INTEGER NOT NULL, last_raw_id INTEGER NOT NULL)`);
     for (const table of INVERSE_TABLES) {
       db.exec(`CREATE TEMP TABLE before_${table} AS SELECT rowid AS raw_order, * FROM main.${table}`);
       db.exec(`CREATE UNIQUE INDEX temp.before_${table}_id ON before_${table}(id)`);
@@ -93,19 +76,6 @@ export function captureBaseFacts(db: SqliteDatabase): void {
 
 export function sealBaseFacts(db: SqliteDatabase): void {
   db.transaction(() => {
-    // Fresh extraction writes a file's local relations together. Record each
-    // consecutive run instead of assigning a stored membership row to every edge.
-    db.exec(`CREATE TABLE raw_edge_groups AS WITH ranked AS (
-      SELECT e.id, n.file_path,
-        row_number() OVER (ORDER BY e.id) - row_number() OVER (PARTITION BY n.file_path ORDER BY e.id) AS run
-      FROM temp.before_edges e JOIN temp.before_nodes n ON n.id = e.source
-    ) SELECT file_path, MIN(id) AS first_id, MAX(id) AS last_id, COUNT(*) AS population
-      FROM ranked GROUP BY file_path, run ORDER BY first_id;
-    CREATE UNIQUE INDEX raw_edge_group_start ON raw_edge_groups(first_id);
-    CREATE INDEX raw_edge_group_file ON raw_edge_groups(file_path);
-    INSERT INTO raw_edge_group_meta
-      SELECT 1, (SELECT COALESCE(MAX(id), 0) FROM main.edges), (SELECT COALESCE(MAX(id), 0) FROM temp.before_edges)
-      WHERE (SELECT COUNT(*) FROM temp.before_edges) = (SELECT COALESCE(SUM(population), 0) FROM raw_edge_groups);`);
     for (const table of INVERSE_TABLES) {
       const fields = columns(db, table).filter((name) => name !== 'updated_at');
       const equal = fields.map((name) => `old.${name} IS n.${name}`).join(' AND ');

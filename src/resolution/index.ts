@@ -3844,7 +3844,7 @@ export class ReferenceResolver {
       if (referenceFeed?.readWindow) return referenceFeed.readWindow(after, batchSize, prereqs);
       const rows = referenceFeed ? referenceFeed.read(after, batchSize, prereqs)
         : this.queries.getUnresolvedReferencesBatchAfter(after, batchSize, prereqs);
-      return { rows, groups: [], population: rows.length, cursor: rows.at(-1)?.rowId ?? after };
+      return { rows, population: rows.length, cursor: rows.at(-1)?.rowId ?? after };
     };
     const readNextBatch = (): ReplayReferenceWindow => {
       let next = readReferences(afterRowId, prerequisites);
@@ -3978,7 +3978,7 @@ export class ReferenceResolver {
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
       const producerOrdinals: (number | undefined)[] | undefined =
-        this.resolutionProducers || this.referenceDependencies || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
+        this.resolutionProducers || this.referenceDependencies ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
       if (this.referenceDependencies && producerOrdinals) {
         this.referenceDependencies.outcomes.record(phase, freshBatch, result, this.deferredRowIds, edges, producerOrdinals);
@@ -4004,25 +4004,9 @@ export class ReferenceResolver {
         }
         edgeStart = end;
       };
-      let groupedFailed = window.retained?.failed ?? 0;
+      const groupedFailed = window.retained?.failed ?? 0;
       const groupedDeferred = window.retained?.deferred ?? 0;
-      let grouped = (window.retained?.resolved ?? 0) + groupedFailed + groupedDeferred;
-      for (const group of window.groups) {
-        if (group.batch !== freshBatch || !referenceFeed?.admit) {
-          throw new Error('A proven reference group reached the wrong linking batch');
-        }
-        // Parked-only groups do not occupy edge order. Flushing here would
-        // fragment a batch whenever exact producers alternate with misses.
-        if (group.edgeStart !== null) {
-          if (!producerOrdinals) throw new Error('A proven edge group has no producer order');
-          let split = edgeStart;
-          while (split < edges.length && (producerOrdinals[split] ?? Number.MAX_SAFE_INTEGER) < group.first) split++;
-          await insertThrough(split);
-        }
-        referenceFeed.admit(group);
-        grouped += group.population ?? group.last - group.first + 1;
-        groupedFailed += group.failed;
-      }
+      const grouped = (window.retained?.resolved ?? 0) + groupedFailed + groupedDeferred;
       await insertThrough(edges.length);
       lp('insertEdges', tLp);
       // An affected window's producer set depends on the edges just admitted.

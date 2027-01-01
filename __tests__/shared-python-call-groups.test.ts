@@ -37,9 +37,6 @@ it('preserves local and qualified Python calls while retargeting an edited alias
       WHERE e.kind = 'calls' AND s.name IN ('kept','edited','imported_call') ORDER BY s.name`).all();
     let untouchedCalls: unknown[];
     try {
-      expect(base.prepare(`SELECT DISTINCT path FROM reference_group
-        WHERE path IN ('aliased.py', 'builtin_name.py', 'kept.py') ORDER BY path`).all())
-        .toEqual([{ path: 'aliased.py' }, { path: 'kept.py' }]);
       const before = calls(base);
       expect(before).toMatchObject([
         { caller: 'edited', target: 'first.py' },

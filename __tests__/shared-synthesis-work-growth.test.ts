@@ -238,7 +238,6 @@ async function measureArm(directory: string, background: number, fanout: number)
   const exact = openPublished(whole, generation);
   const candidate = openPublished(keyed, generation);
   try {
-    expect(full.result.replayWork.grouped).toBe(false);
     expect(full.result.publication).toBeUndefined();
     expect(full.emitterScopes).toEqual([null]);
     expect([...new Set(full.emitterReads.filter(isBackground))].sort()).toEqual(before.files);

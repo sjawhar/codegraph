@@ -34,11 +34,9 @@ it.each([false, true])('admits raw extraction payload before final base payload 
     const sql = stage.getDb();
     attachImmutableBase(sql, basePath);
     sql.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
-    const work = createReplayWork(true);
+    const work = createReplayWork();
     const db = seedReplay(sql, ['one.ts'], new Set(), new Set(), work);
     sql.exec('DETACH DATABASE extracted');
-    expect(work.groupsAdmitted).toBeGreaterThan(0);
-    expect(work.edgeInsertAttempts).toBe(0);
     const visible = db.prepare('SELECT metadata FROM edges WHERE source = ?');
     expect(visible.all('caller')).toEqual([{ metadata: '{"pass":"raw"}' }]);
     const insert = db.prepare(`INSERT OR IGNORE INTO edges (source, target, kind, metadata) VALUES ('caller', 'target', 'calls', ?)`);
@@ -93,7 +91,7 @@ it('interleaves changed raw edges before later unchanged raw and derived edges',
     const sql = stage.getDb();
     attachImmutableBase(sql, basePath);
     sql.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
-    const db = seedReplay(sql, ['a.ts', 'b.ts', 'c.ts'], new Set(['b.ts']), new Set(), createReplayWork(true));
+    const db = seedReplay(sql, ['a.ts', 'b.ts', 'c.ts'], new Set(['b.ts']), new Set(), createReplayWork());
     sql.exec('DETACH DATABASE extracted');
     db.exec(`INSERT INTO edges (source, target, kind, metadata)
       VALUES ('a.tscaller', 'c.tstarget', 'calls', '"derived"');`);

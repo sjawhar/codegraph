@@ -14,7 +14,7 @@ import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 import { openSharedIndex } from '../src/shared/store';
 
-it.each(['none', 'old', 'new', 'unrelated'] as const)('streams Express mount changes and rejects a touched Go group contact (%s)', async (contact) => {
+it('streams Express mount changes', async () => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-express-'));
   const checkoutRoot = path.join(workArea, 'checkout');
   try {
@@ -44,20 +44,6 @@ export default routes;`);
     const base = createDatabase(baseDbPath).db;
     try {
       expect(base.prepare("SELECT name FROM nodes WHERE name = 'GET /old/item'").get()).toEqual({ name: 'GET /old/item' });
-      expect(base.prepare("SELECT population FROM reference_group WHERE path = 'call.go'").get()).toEqual({ population: 1 });
-      if (contact !== 'none') {
-        // Force the dependency classifier to consult a route in a third file.
-        // Go cannot spell the route label as a source identifier; this arm
-        // mutates only the reverse dependency, not the resolver or graph.
-        expect(base.prepare(`INSERT INTO reference_group_contact VALUES ('name', ?, 'call.go')`)
-          .run(`GET /${contact}/item`).changes).toBe(1);
-        expect(base.prepare(`INSERT INTO reference_group_contact_range
-          SELECT 'name', ?, path, first_raw, last_raw FROM reference_group WHERE path = 'call.go'`)
-          .run(`GET /${contact}/item`).changes).toBe(1);
-        // The insert invalidates the schedule. This fixture changes only the
-        // contact, so restore the marker to exercise sealed group admission.
-        expect(base.prepare('INSERT INTO reference_group_schedule VALUES (1)').run().changes).toBe(1);
-      }
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
     write('server.ts', mount('new'));

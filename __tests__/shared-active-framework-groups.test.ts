@@ -83,7 +83,6 @@ export const table = createBrowserRouter([{ path: '/table-old', Component: Scree
         .toEqual([{ name: '/table-old' }, { name: 'GET /old/item' }]);
       witness = base.prepare(`SELECT probes FROM reference_witness WHERE json_extract(key, '$[0]') = 'plain.ts'
         AND json_extract(key, '$[3]') = 'stableTarget'`).get();
-      expect(base.prepare("SELECT path FROM reference_group WHERE path IN ('middleware.ts', 'ui/router.tsx')").all()).toEqual([]);
       expect(base.prepare(`SELECT id FROM nodes WHERE kind = 'route' AND name = '/table-old'`).get()?.id)
         .not.toContain(':table:');
       base.pragma('journal_mode = DELETE');

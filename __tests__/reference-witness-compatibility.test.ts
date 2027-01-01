@@ -19,7 +19,6 @@ import { ReplayDependencyOutcomes } from '../src/shared/replay-dependency-outcom
 import { seekChangedReferenceDependencies } from '../src/shared/replay-dependency-selection';
 import { replayExtractionSelection } from '../src/shared/replay-extraction';
 import { createReplayWork } from '../src/shared/replay-facts';
-import { ReplayGroupAdmission } from '../src/shared/replay-reference-groups';
 import { seedReplay } from '../src/shared/replay-sparse';
 import { fingerprintReferenceProbe, ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
@@ -479,8 +478,7 @@ it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
       const sql = selectionDb.getDb();
       attachImmutableBase(sql, basePath);
       sql.prepare('ATTACH DATABASE ? AS extracted').run(extractionPath);
-      const work = createReplayWork(true);
-      seedReplay(sql, sources, new Set([unrelated]), new Set(), work, new ReplayGroupAdmission(work));
+      seedReplay(sql, sources, new Set([unrelated]), new Set(), createReplayWork());
       // The keyed route attaches its first predecessor, staged from the base, as prior_overlay.
       sql.exec("ATTACH DATABASE ':memory:' AS prior_overlay; CREATE TABLE prior_overlay.mask_path (path TEXT PRIMARY KEY)");
       const selection = seekChangedReferenceDependencies(sql, [unrelated], false,

@@ -41,10 +41,6 @@ it('retains the unrelated filtered TypeScript cohort when an ordinary target bec
       expect(base.prepare(`SELECT 1 FROM nodes WHERE kind = 'class' AND file_path = 'hidden.ts' AND name = 'OriginalHidden'`).get()).toBeDefined();
       expect(base.prepare(`SELECT COUNT(*) AS n FROM raw_unresolved_refs
         WHERE file_path = 'hidden.ts' AND reference_name = 'stableTarget' AND reference_kind = 'calls'`).get()?.n).toBe(2);
-      expect(base.prepare('SELECT path, population FROM reference_group ORDER BY path').all()).toEqual([
-        { path: 'affected-caller.ts', population: 1 },
-        { path: 'keep-caller.ts', population: 1 },
-      ]);
       kept = initial.calls[1]!;
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }

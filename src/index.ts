@@ -66,7 +66,7 @@ import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from
 import { observeSharedPhases } from './shared/phases';
 import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
 import { ReferenceWitnesses } from './shared/reference-witnesses';
-import { sealReferenceGroups } from './shared/reference-groups';
+import { sealPhaseReferenceProof } from './shared/phase-reference-proof';
 import { openBaseBuildProgress } from './shared/base-build-progress';
 
 // Re-export types for consumers
@@ -897,8 +897,10 @@ export class CodeGraph {
             finish?.();
           }
           if (options.captureReferenceWitnesses) {
-            const finish = baseProgress?.('group-seal');
-            await sealReferenceGroups(this.db.getDb());
+            const finish = baseProgress?.('phase-proof-seal');
+            const db = this.db.getDb();
+            sealPhaseReferenceProof(db);
+            db.exec('DROP TABLE temp.reference_group_occurrence');
             finish?.();
           }
         }

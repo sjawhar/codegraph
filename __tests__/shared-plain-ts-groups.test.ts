@@ -37,10 +37,6 @@ it('admits a plain TypeScript call group but rejects a previously absent candida
       expect(initial.calls).toMatchObject([{ source: 'kept', target: 'stableTarget' }]);
       expect(initial.refs).toContainEqual({ reference_name: 'laterTarget', status: 'failed', file_path: 'affected.ts' });
       original = initial.calls[0]!;
-      expect(base.prepare('SELECT path, population, failed FROM reference_group ORDER BY path').all()).toEqual([
-        { path: 'affected.ts', population: 1, failed: 1 },
-        { path: 'kept.ts', population: 1, failed: 0 },
-      ]);
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
 

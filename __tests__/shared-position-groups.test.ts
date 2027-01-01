@@ -7,7 +7,6 @@ import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
 import * as sharedPhases from '../src/shared/phases';
-import { witnessedGroupContacts } from '../src/shared/reference-group-dependencies';
 import { replayOverlay, type OverlayReplay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 
@@ -47,12 +46,6 @@ async function index(root: string, capture: boolean) {
     expect(await graph.indexAll({ captureRawFacts: capture, captureReferenceWitnesses: capture }))
       .toMatchObject({ success: true, filesErrored: 0 });
   } finally { graph.close(); }
-}
-
-function sealedGroups(db: SqliteDatabase) {
-  return db.prepare(`SELECT g.path, g.population, g.failed, r.reference_name,
-      g.first_raw = g.last_raw AS single_row, g.first_edge IS NOT NULL AS has_edges
-    FROM reference_group g JOIN raw_unresolved_refs r ON r.id = g.first_raw ORDER BY g.first_raw`).all();
 }
 
 async function fixture(source: string, check: (fixture: {
@@ -107,54 +100,45 @@ async function fixture(source: string, check: (fixture: {
   } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
 }
 
-it('seals a bare call beside an exact sibling at another column', async () => {
+it('replays a bare call beside an exact sibling at another column', async () => {
   await fixture(`class Endpoint { static perform() {} }
 function stableTarget() {}
 export function caller() {
   stableTarget(); Endpoint.perform();
 }
 `, async ({ baseDbPath, compare }) => {
-    const groups = readDb(baseDbPath, db => {
+    readDb(baseDbPath, db => {
       const raw = db.prepare(`SELECT s.name AS source, r.reference_name, r.line, r.col FROM raw_unresolved_refs r
         JOIN nodes s ON s.id = r.from_node_id ORDER BY r.id`).all();
       expect(raw).toEqual([
         { source: 'caller', reference_name: 'stableTarget', line: 4, col: 2 },
         { source: 'caller', reference_name: 'Endpoint.perform', line: 4, col: 18 },
       ]);
-      const witness = db.prepare(`SELECT probes FROM reference_witness WHERE json_extract(key, '$[3]') = 'stableTarget'`).get();
-      expect(witnessedGroupContacts(String(witness?.probes), 'typescript')).toContainEqual(['name', 'stableTarget']);
-      return sealedGroups(db);
     });
     const { shared, exact } = await compare('unrelated.ts', 'export const revision = 2;\n', [
       { caller: 'caller', target: 'stableTarget', line: 4, col: 2 },
       { caller: 'caller', target: 'Endpoint::perform', line: 4, col: 18 },
-    ]);
-    expect(groups).toEqual([
-      { path: 'caller.ts', population: 1, failed: 0, reference_name: 'stableTarget', single_row: 1, has_edges: 1 },
     ]);
     expect(shared.replayWork).toMatchObject({ rawReferencePopulation: 2 });
     expect(exact.replayWork).toMatchObject({ rawReferencePopulation: 2 });
   });
 });
 
-it('seals a parked member call until a candidate resolves it', async () => {
+it('keeps a parked member call failed until a candidate resolves it', async () => {
   await fixture(`function caller() {
   DeferredService.finishFixture();
 }
 `, async ({ baseDbPath, compare }) => {
-    const { groups, failed } = readDb(baseDbPath, db => {
+    const failed = readDb(baseDbPath, db => {
       const raw = db.prepare('SELECT * FROM raw_unresolved_refs').all();
       expect(raw).toMatchObject([{ file_path: 'caller.ts', language: 'typescript', status: 'pending',
         reference_name: 'DeferredService.finishFixture', reference_kind: 'calls', line: 2, col: 2 }]);
       const failed = db.prepare('SELECT * FROM unresolved_refs').all();
       expect(failed).toEqual([{ ...raw[0], status: 'failed', name_tail: 'finishFixture' }]);
-      const witness = db.prepare(`SELECT outcome, probes FROM reference_witness
+      const witness = db.prepare(`SELECT outcome FROM reference_witness
         WHERE json_extract(key, '$[3]') = 'DeferredService.finishFixture'`).get();
       expect(JSON.parse(String(witness?.outcome))).toMatchObject({ result: null });
-      expect(witnessedGroupContacts(String(witness?.probes), 'typescript', false)).toEqual(expect.arrayContaining([
-        ['name', 'DeferredService'], ['name', 'finishFixture'],
-      ]));
-      return { groups: sealedGroups(db), failed };
+      return failed;
     });
     const stable = await compare('unrelated.ts', 'const revision = 2;\n', []);
     expect(readDb(stable.shared.stageDbPath, db => db.prepare('SELECT * FROM unresolved_refs').all(), baseDbPath))
@@ -163,10 +147,6 @@ it('seals a parked member call until a candidate resolves it', async () => {
       { caller: 'caller', target: 'DeferredService::finishFixture', line: 2, col: 2 },
     ]);
     expect(readDb(changed.shared.stageDbPath, db => db.prepare('SELECT * FROM unresolved_refs').all(), baseDbPath)).toEqual([]);
-
-    expect(groups).toEqual([
-      { path: 'caller.ts', population: 1, failed: 1, reference_name: 'DeferredService.finishFixture', single_row: 1, has_edges: 0 },
-    ]);
     expect(stable.shared.replayWork).toMatchObject({ rawReferencePopulation: 1 });
   });
 });

@@ -119,7 +119,7 @@ async function fixture() {
         witnesses: [],
         referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
         referenceWrites: { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 },
-        replayWork: createReplayWork(false, false),
+        replayWork: createReplayWork(false),
         publication: { kind: 'patched', apply, validate, discardSnapshots() {}, work: patchWork(0) },
       };
     });

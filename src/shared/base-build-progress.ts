@@ -3,7 +3,7 @@ import { getHeapStatistics } from 'node:v8';
 
 export type BaseBuildStage = 'capture-raw-facts' | 'callback-synthesis' | 'deferred-edge-indexes' |
   'deferred-conformance' | 'deferred-this-members' | 'parameter-flow' |
-  'producer-seal' | 'group-seal' | 'raw-facts-seal' | 'maintenance' | 'read-statistics-seal';
+  'producer-seal' | 'phase-proof-seal' | 'raw-facts-seal' | 'maintenance' | 'read-statistics-seal';
 
 interface BaseBuildMeasurement {
   databasePageBytesAdded?: number;

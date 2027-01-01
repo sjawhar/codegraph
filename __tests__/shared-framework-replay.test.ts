@@ -98,12 +98,6 @@ it('streams the React route append with bounded pending work as unrelated calls 
       'padding.go': `package padding\nfunc goTarget() {}\nfunc goCaller() {\n${'goTarget()\n'.repeat(count)}}\n`,
       'padding.py': `def python_target():\n    return 1\n\ndef python_caller():\n${'    python_target()\n'.repeat(count)}`,
     });
-    const base = createDatabase(options.baseDbPath, { readOnly: true }).db;
-    try {
-      expect(base.prepare(`SELECT path, sum(population) AS population FROM reference_group
-        WHERE path IN ('padding.go', 'padding.py') GROUP BY path ORDER BY path`).all())
-        .toEqual([{ path: 'padding.go', population: count }, { path: 'padding.py', population: count }]);
-    } finally { base.close(); }
     for (const [file, source] of Object.entries(routeFiles)) fs.writeFileSync(path.join(options.checkoutRoot, file), source);
     const input = { ...options, added: ['routes.tsx', 'router.tsx'], changed: [], deleted: [],
       verificationInputs: snapshot(options.checkoutRoot).inputs, measureReplayWork: true };

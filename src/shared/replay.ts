@@ -8,6 +8,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import { replayInput } from '../resolution/input-reader';
+import type { UnresolvedRef } from '../resolution/types';
 import type { Language } from '../types';
 import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
@@ -184,7 +185,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     const digests = new Map(options.verificationInputs);
     const verify = verifySourceReads(checkoutRoot, digests);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
-    const work = createReplayWork(false, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
+    const work = createReplayWork(options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     if (fallbacks.sparsePublicationFallback !== undefined) work.sparsePublicationFallback = fallbacks.sparsePublicationFallback;
     // A sync's exact replay always reports its route and the reason it left the keyed route.
     const dependencyFallback = fallbacks.dependencyFallback ??
@@ -274,12 +275,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     let outcomes: ReplayDependencyOutcomes | undefined;
     if (dependencyCapture) {
       const exact = () => captureInitialOrder;
-      const producer = (ref: Parameters<ReplayReferences['overlayInput']>[0]) => {
-        if (exact()) return ref.rowId;
-        const input = references.overlayInput(ref);
-        // Local occurrence IDs live in the overlay's raw extraction table.
-        return input && (input.local ? -input.rawId : input.rawId);
-      };
+      const producer = (ref: UnresolvedRef) => exact() ? ref.rowId : undefined;
       // The seed records deferred producers (their reads, outcomes and attempts) as keyed replay does.
       outcomes = new ReplayDependencyOutcomes(logicalDb, producer, () => false, initialOrderEligible, exact);
       resolver.referenceDependencies = { capture: dependencyCapture, producer, exact, outcomes };
@@ -315,7 +311,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         if (suffix) {
           captureInitialOrder = true;
           // Every producer needs its exact outcome and reads to seed a predecessor.
-          const feed = references.prepare(true, undefined, appended);
+          const feed = references.prepare(true, appended);
           stageBaseFrameworkSuffix(db, suffix, feed?.postExtractStart);
           postExtractReferencesStreamed = feed !== undefined;
           return feed;
@@ -325,7 +321,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
             : canStream ? 'unsealed-exact-appended-references' : 'unsealed-exact-post-extract-scope';
         }
         // Keep the exact control physical when a hook mutates the pending set.
-        const feed = references.prepare(canStream && appended.length === 0, undefined, appended);
+        const feed = references.prepare(canStream && appended.length === 0, appended);
         postExtractReferencesStreamed = feed !== undefined;
         return feed;
       },
@@ -333,11 +329,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     finishReferences(undefined, { ...referenceWitnesses.stats, ...references.writes,
       ...(referenceBatchPopulation === undefined ? {} : { referenceBatchPopulation }),
       rawReferencePopulation: work.rawReferencePopulation,
-      groupReferencesAdmitted: work.groupReferencesAdmitted,
-      groupRejectedNoProof: work.groupRejections.noProof,
-      groupRejectedContactChanged: work.groupRejections.contactChanged,
-      groupRejectedBatchChanged: work.groupRejections.batchChanged,
-      groupRejectedProbeChanged: work.groupRejections.probeChanged,
       goFuncFieldReused: Number(work.goFuncField.result === 'reused'),
       goFuncFieldChecks: work.goFuncField.checks,
       goFuncFieldEdgeSeeks: work.goFuncField.edgeSeeks,

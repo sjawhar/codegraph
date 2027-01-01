@@ -195,7 +195,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requireIntact(fromBase || db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
       .get(BUNDLE_REFERENCE_ORDER_TABLES[3]), 'missing-predecessor-bundle-order');
     requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
-    const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
+    const work = createReplayWork(options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     if (!fromBase && !inputPaths.length && !changed.length && !moved.size) {
       // The unchanged route: the proven prior overlay is current, so the publication changes no row.

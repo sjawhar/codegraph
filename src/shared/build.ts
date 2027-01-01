@@ -13,7 +13,6 @@ import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readPublishedBuildManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
-import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { openBaseBuildMemory, openBaseBuildProgress } from './base-build-progress';
 import { sealBaseReadStatistics } from './base-read-statistics';
@@ -137,7 +136,6 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       try {
         sealBaseSynthesisEdgeSpan(db);
         sealBaseUnownedInputOperations(db, resolutionInputs, configInputs);
-        await sealReferenceSourceReceipts(db, source, new Map(before.inputs), admitSourceReads(source, before.inputs));
         after = snapshot(source);
         const changed = firstDifferentInput(before.inputs, after.inputs);
         if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);

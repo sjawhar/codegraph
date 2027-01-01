@@ -4,56 +4,42 @@ import { initializeMasks } from './attachment';
 import { installReplayEdges, sealReplayEdges } from './replay-edges';
 import { baseRawRows, columns, createReplayWork, type ReplayWork } from './replay-facts';
 import { seedReplayExtraction } from './replay-extraction';
-import { hasRawEdgeGroups, RawEdgeGroups } from './replay-edge-groups';
-import { replayGapTable, type ReplayGroupAdmission } from './replay-reference-groups';
 import { installReplayNodes, sealReplayNodes, seedReplayPaths } from './replay-nodes';
 
 export function seedReplay(
   sql: SqliteDatabase, scanned: readonly string[], changed: ReadonlySet<string>, deleted: ReadonlySet<string>,
-  work: ReplayWork = createReplayWork(true, false),
-  groups?: ReplayGroupAdmission,
+  work: ReplayWork = createReplayWork(false),
 ): SqliteDatabase {
   sql.pragma('foreign_keys = OFF');
   sql.pragma('temp_store = FILE');
   initializeMasks(sql);
   seedReplayPaths(sql, scanned, changed, deleted);
-  const raw = work.grouped && hasRawEdgeGroups(sql) ? new RawEdgeGroups(sql, work) : undefined;
-  if (raw) registerReplayFunction(sql, 'replay_changed_edge_start', (position: number) => raw.changedStart(position));
   if (work.measured) {
     registerReplayFunction(sql, 'replay_raw_reference_visit', (id: number) => { work.rawReferencesVisited++; return id; });
     registerReplayFunction(sql, 'replay_seal_reference_visit', () => ++work.sealReferencesVisited);
     registerReplayFunction(sql, 'replay_main_reference_write', () => ++work.mainReferencesWritten);
     registerReplayFunction(sql, 'replay_temp_reference_write', () => ++work.tempReferencesWritten);
   }
-  const rawEdges = raw ? undefined : baseRawRows(sql, 'edges');
+  const rawEdges = baseRawRows(sql, 'edges');
   // SQLite reparses indexes during a rename; graph views must not shadow the
   // physical names while it does so.
   sql.exec(`ALTER TABLE main.files RENAME TO replay_files;
     ALTER TABLE main.nodes RENAME TO replay_nodes;
     ALTER TABLE main.object_members RENAME TO replay_members;`);
-  const db = installReplayEdges(sql, (name, fn) => registerReplayFunction(sql, name, fn), work, raw, groups);
+  const db = installReplayEdges(sql, (name, fn) => registerReplayFunction(sql, name, fn), work);
   db.transaction(() => {
     installReplayNodes(db);
     seedReplayExtraction(db);
     const edgeFields = columns(db, 'replay_edges').filter((name) => name !== 'id');
     const edgeCsv = edgeFields.join(', ');
     const edgeSelect = edgeFields.map((name) => `r.${name}`).join(', ');
-    if (rawEdges) {
-      db.exec(`INSERT INTO edges (${edgeCsv}) SELECT ${edgeCsv} FROM (
-        SELECT ${edgeSelect}, r.raw_order, p.position FROM (${rawEdges}) r JOIN nodes n ON n.id = r.source
-          JOIN temp.replay_path p ON p.path = n.file_path WHERE p.changed = 0
-        UNION ALL
-        SELECT ${edgeSelect}, r.id AS raw_order, p.position FROM extracted.edges r JOIN extracted.nodes n ON n.id = r.source
-          JOIN temp.replay_path p ON p.path = n.file_path
-      ) ORDER BY position, raw_order`);
-    } else {
-      // Changed raw edges have no unchanged source owner and each extracted
-      // file already has unique edge keys, so they need no activation probe.
-      db.exec(`INSERT INTO main.replay_edges (id, ${edgeCsv})
-        SELECT replay_changed_edge_start(p.position) + row_number() OVER (PARTITION BY p.position ORDER BY r.id), ${edgeSelect}
-        FROM extracted.edges r JOIN extracted.nodes n ON n.id = r.source
-          JOIN temp.replay_path p ON p.path = n.file_path`);
-    }
+    db.exec(`INSERT INTO edges (${edgeCsv}) SELECT ${edgeCsv} FROM (
+      SELECT ${edgeSelect}, r.raw_order, p.position FROM (${rawEdges}) r JOIN nodes n ON n.id = r.source
+        JOIN temp.replay_path p ON p.path = n.file_path WHERE p.changed = 0
+      UNION ALL
+      SELECT ${edgeSelect}, r.id AS raw_order, p.position FROM extracted.edges r JOIN extracted.nodes n ON n.id = r.source
+        JOIN temp.replay_path p ON p.path = n.file_path
+    ) ORDER BY position, raw_order`);
     const insertSegment = db.prepare(`INSERT OR IGNORE INTO main.name_segment_vocab (segment, name)
       SELECT ?, ? WHERE NOT EXISTS (
         SELECT 1 FROM base.name_segment_vocab WHERE segment = ? AND name = ?
@@ -132,18 +118,13 @@ export function materializeCheckpointSearch(db: SqliteDatabase, memberRows: stri
   `);
 }
 
-export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork, groups?: ReplayGroupAdmission): void {
+export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork): void {
   const fields = columns(db, 'unresolved_refs').filter((name) => name !== 'id');
   const csv = fields.join(', ');
   const equal = fields.map((name) => `c.${name} IS b.${name}`).join(' AND ');
   const rank = `row_number() OVER (PARTITION BY ${csv} ORDER BY id) AS occurrence`;
   const baseRank = `row_number() OVER (PARTITION BY ${fields.map(name => `b.${name}`).join(', ')} ORDER BY b.id) AS occurrence`;
   const visit = work?.measured ? 'replay_seal_reference_visit() AND ' : '';
-  const gaps = replayGapTable(db, 'reference', groups?.referenceRanges() ?? []);
-  const fromBase = gaps ? `${gaps} g CROSS JOIN base.unresolved_refs b ON b.id BETWEEN g.first AND g.last` : 'base.unresolved_refs b';
-  const hasActivations = groups?.hasReferenceActivations();
-  const retained = hasActivations ? 'AND replay_base_reference_ordinal(b.id) = 0' : '';
-  const retainedInGap = groups?.hasIndividuallyRetainedReferences() ? 'AND replay_retained_reference_ordinal(b.id) = 0' : '';
   db.exec(`
     CREATE TEMP TABLE replay_matched_ref (base_id INTEGER PRIMARY KEY, current_id INTEGER NOT NULL UNIQUE);
     INSERT INTO temp.replay_matched_ref WITH current AS MATERIALIZED (
@@ -154,11 +135,10 @@ export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork, grou
     ), shared AS (
       SELECT b.*, ${baseRank} FROM keys k CROSS JOIN base.unresolved_refs b INDEXED BY idx_unresolved_from_name
         ON b.from_node_id = k.from_node_id AND b.reference_name = k.reference_name
-      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id) ${retained}
+      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
     ) SELECT b.id, c.id FROM shared b JOIN current c ON ${equal} AND c.occurrence = b.occurrence;
-    INSERT INTO main.mask_ref SELECT b.id FROM ${fromBase}
+    INSERT INTO main.mask_ref SELECT b.id FROM base.unresolved_refs b
       WHERE ${visit}NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
-        ${retainedInGap}
         AND NOT EXISTS (SELECT 1 FROM temp.replay_matched_ref m WHERE m.base_id = b.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id);
     DELETE FROM main.unresolved_refs WHERE id IN (SELECT current_id FROM temp.replay_matched_ref);
@@ -166,21 +146,17 @@ export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork, grou
       SELECT a.replay_id, ${fields.map(name => `b.${name}`).join(', ')}
       FROM temp.replay_retained_ref a JOIN base.unresolved_refs b ON b.id = a.base_id
       WHERE EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id);
-    ${hasActivations ? `INSERT INTO main.unresolved_refs (id, ${csv})
-      SELECT replay_base_reference_ordinal(b.id), ${fields.map(name => `b.${name}`).join(', ')}
-      FROM main.mask_node m CROSS JOIN base.unresolved_refs b INDEXED BY idx_unresolved_from_name ON b.from_node_id = m.node_id
-      WHERE replay_base_reference_ordinal(b.id) != 0 AND EXISTS (SELECT 1 FROM main.replay_nodes n WHERE n.id = m.node_id);` : ''}
     DROP VIEW temp.replay_visible_refs;
     DROP TABLE temp.replay_matched_ref;
     DROP TABLE temp.replay_retained_ref;
   `);
 }
 
-export function sealReplay(db: SqliteDatabase, work?: ReplayWork, groups?: ReplayGroupAdmission): void {
+export function sealReplay(db: SqliteDatabase, work?: ReplayWork): void {
   db.transaction(() => {
     sealReplayNodes(db);
     sealReplayEdges(db, work);
-    sealReplayReferences(db, work, groups);
+    sealReplayReferences(db, work);
     db.exec(`DROP INDEX IF EXISTS main.raw_unresolved_refs_prerequisite;
       DROP INDEX IF EXISTS main.raw_unresolved_refs_file;
       INSERT INTO main.mask_synthesis SELECT file_path FROM base.synthesis_inputs

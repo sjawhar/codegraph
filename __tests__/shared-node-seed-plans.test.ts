@@ -74,7 +74,7 @@ it('masks node and member rows without scanning untouched base rows', () => {
       },
     });
     const replay = seedReplay(observed, ['changed.ts', 'restored.ts', 'standalone.ts', 'untouched.ts'],
-      new Set(['changed.ts']), new Set(['removed.ts']), createReplayWork(true));
+      new Set(['changed.ts']), new Set(['removed.ts']), createReplayWork());
     const visible = replay.prepare('SELECT id, name FROM nodes ORDER BY id').all();
     expect(visible).toEqual(['restored', 'standalone', 'untouched'].map(id => ({ id, name: id })));
     expect(plans).not.toHaveLength(0);

@@ -6,13 +6,10 @@ import { expect, it } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
-import { sealReferenceSourceReceipts } from '../src/shared/reference-source-receipts';
-import { admitSourceReads, replayOverlay } from '../src/shared/replay';
+import { replayOverlay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 
-const receiptCases = ['no receipt table', 'forged package receipt', 'unrecognized receipt schema'] as const;
-
-it.each(receiptCases)('rechecks a changed Go package directory with %s', async (receipt) => {
+it('rechecks a changed Go package directory', async () => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-go-value-groups-'));
   const checkoutRoot = path.join(workArea, 'checkout');
   try {
@@ -50,23 +47,6 @@ ${'    steadyTarget()\n'.repeat(steadyCalls)}}
     try {
       original = base.prepare(valueTarget).get();
       expect(original).toMatchObject({ file: 'a/lib.go' });
-      expect(base.prepare(`SELECT r.reference_name FROM reference_group g JOIN raw_unresolved_refs r
-        ON r.file_path = g.path AND r.id BETWEEN g.first_raw AND g.last_raw
-        WHERE g.path = 'consumer.go' AND r.reference_kind = 'function_ref'`).all()).toEqual([{ reference_name: 'api.Handler' }]);
-      if (receipt !== 'no receipt table') {
-        const { inputs } = snapshot(checkoutRoot);
-        const digests = new Map(inputs);
-        await sealReferenceSourceReceipts(base, checkoutRoot, digests, admitSourceReads(checkoutRoot, inputs));
-        if (receipt === 'forged package receipt') {
-          const inserted = base.prepare(`INSERT INTO reference_group_source_receipts
-            SELECT probe, digest, 'consumer.go', ? FROM reference_group_check
-            WHERE path = 'consumer.go' AND json_extract(probe, '$[0]') = 'getGoPackageDir'`)
-            .run(digests.get('consumer.go'));
-          expect(inserted.changes).toBeGreaterThan(0);
-        } else {
-          base.exec('ALTER TABLE reference_group_source_receipts RENAME COLUMN input_digest TO unavailable');
-        }
-      }
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
     const steadyEdges = `SELECT e.line, e.col FROM edges e JOIN nodes s ON s.id = e.source
@@ -83,7 +63,7 @@ ${'    steadyTarget()\n'.repeat(steadyCalls)}}
     const unchanged = await run();
     expect(read(unchanged.stageDbPath, valueTarget)).toEqual([original]);
 
-    // Only package configuration changes; the grouped caller and both graph
+    // Only package configuration changes; the caller and both graph
     // endpoints retain their source files and IDs.
     write('a/go.mod', 'module example.com/other\n\ngo 1.22\n');
     write('b/go.mod', 'module example.com/lib\n\ngo 1.22\n');

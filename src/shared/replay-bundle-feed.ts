@@ -77,14 +77,14 @@ export function bundleReferenceFeed(
         linked = true;
         hooks.linked();
       }
-      return { rows: [], groups: [], population: 0, cursor: after };
+      return { rows: [], population: 0, cursor: after };
     }
     active = { phase, window: batch };
     positions[phase]++;
     completed[phase] = batch.index;
     hooks.beforeBatch?.(phase, batch.index);
     batch.rows.sort((a, b) => a.rawOrdinal - b.rawOrdinal);
-    return { rows: batch.rows.map(ref => referenceFromRow(ref.row)), groups: [],
+    return { rows: batch.rows.map(ref => referenceFromRow(ref.row)),
       population: batch.rows.length, cursor: position + 1, batch: batch.index };
   };
   return {
