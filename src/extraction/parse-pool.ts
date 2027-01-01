@@ -399,7 +399,9 @@ export class ParseWorkerPool {
       this.exited.add(w);
       this.loadSettled(w);
       this.retiring.get(w)?.leave();
-      if (code !== 0) this.onWorkerGone(w, `Worker exited with code ${code}`);
+      // Whatever its code: a worker that ends by itself while starting would
+      // otherwise stay registered as starting, with nothing left to replace it.
+      this.onWorkerGone(w, `Worker exited with code ${code}`);
     });
     // Load grammars; the worker replies 'grammars-loaded' and only then is idle.
     // Pre-read WASM bytes (when the orchestrator provided them) make this a
