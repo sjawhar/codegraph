@@ -28,7 +28,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
-import type { ExtractionOrchestrator } from '../src/extraction';
+import { ExtractionOrchestrator } from '../src/extraction';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import * as frameworks from '../src/resolution/frameworks';
 import * as packageDeps from '../src/resolution/frameworks/package-deps';
@@ -54,6 +54,12 @@ interface DetectionWork {
   detects: { framework: string; side: Side }[];
   detectFrameworks: Side[];
   declared: Side[];
+  /** Each whole file-list read a detection made through its context, with the rows it returned. */
+  fileLists: { side: Side; rows: number }[];
+  /** `ExtractionOrchestrator.indexAll` calls: a sync that makes none extracted no file. */
+  extractions: number;
+  /** `ExtractionOrchestrator.detectFrameworkNames` calls: the frameworks a replay stamps (part a, b52f5b30d). */
+  stamps: number;
 }
 
 function stackOf(): string {
@@ -81,7 +87,9 @@ function originOf(stack: string): Origin {
 /** Count detection work while a shared sync runs, by wrapping each reader; every wrapper returns the original answer. */
 function countDetectionWork(): DetectionWork {
   let open = 0;
-  const work: DetectionWork = { syncs: 0, scans: [], detects: [], detectFrameworks: [], declared: [] };
+  const work: DetectionWork = {
+    syncs: 0, scans: [], detects: [], detectFrameworks: [], declared: [], fileLists: [], extractions: 0, stamps: 0,
+  };
   for (const name of ['getAllFilePaths', 'getAllFiles'] as const) {
     const original = QueryBuilder.prototype[name] as (this: QueryBuilder) => unknown[];
     vi.spyOn(QueryBuilder.prototype, name).mockImplementation(function (this: QueryBuilder) {
@@ -102,13 +110,39 @@ function countDetectionWork(): DetectionWork {
   }
   const detectAll = frameworks.detectFrameworks;
   vi.spyOn(frameworks, 'detectFrameworks').mockImplementation(context => {
-    if (open > 0) work.detectFrameworks.push(sideOf(stackOf()));
-    return detectAll(context);
+    if (open === 0) return detectAll(context);
+    const side = sideOf(stackOf());
+    work.detectFrameworks.push(side);
+    // Every detector reads the file list through this context: count each whole-list read and its rows.
+    const listed = new Proxy(context, {
+      get(target, property, receiver) {
+        const value: unknown = Reflect.get(target, property, receiver);
+        if (property !== 'getAllFiles' || typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          const files = Reflect.apply(value, target, args) as readonly string[];
+          work.fileLists.push({ side, rows: files.length });
+          return files;
+        };
+      },
+    });
+    return detectAll(listed);
   });
   const declared = packageDeps.declaredDependencies;
   vi.spyOn(packageDeps, 'declaredDependencies').mockImplementation(context => {
     if (open > 0) work.declared.push(sideOf(stackOf()));
     return declared(context);
+  });
+  const indexAll = ExtractionOrchestrator.prototype.indexAll;
+  vi.spyOn(ExtractionOrchestrator.prototype, 'indexAll').mockImplementation(function (
+    this: ExtractionOrchestrator, ...args: Parameters<ExtractionOrchestrator['indexAll']>) {
+    if (open > 0) work.extractions++;
+    return indexAll.apply(this, args);
+  });
+  const detectFrameworkNames = ExtractionOrchestrator.prototype.detectFrameworkNames;
+  vi.spyOn(ExtractionOrchestrator.prototype, 'detectFrameworkNames').mockImplementation(function (
+    this: ExtractionOrchestrator, ...args: Parameters<ExtractionOrchestrator['detectFrameworkNames']>) {
+    if (open > 0) work.stamps++;
+    return detectFrameworkNames.apply(this, args);
   });
   const sync = init.syncShared;
   vi.spyOn(init, 'syncShared').mockImplementation(async (...args) => {
@@ -275,6 +309,7 @@ function log(check: string, label: string, run: CaseRun): void {
     scans: run.work.scans.map(({ name, origin, rows }) => ({ name, origin, rows })),
     detects: run.work.detects.length, detectSides: [...new Set(run.work.detects.map(d => d.side))],
     detectFrameworks: run.work.detectFrameworks, declared: run.work.declared,
+    fileLists: run.work.fileLists, extractions: run.work.extractions, stamps: run.work.stamps,
     baseFrameworks: run.baseFrameworks, targetFrameworks: run.target.frameworks, syncedFrameworks: run.synced.frameworks,
     baseRecord: run.baseRecord, syncedRecord: run.syncedRecord,
     calls: run.work.scans.filter(scan => scan.origin !== 'other').map(scan => `${scan.name} [${scan.origin}] < ${scan.stack}`),
@@ -366,6 +401,55 @@ describe.runIf(process.platform === 'linux')('control: forced exact replay reach
     expect(new Set(run.work.detects.map(d => d.side)), 'detectors ran on both sides').toEqual(new Set(['extraction', 'resolver']));
     expect(run.work.detectFrameworks).toEqual(expect.arrayContaining(['extraction', 'resolver']));
     expect(run.work.declared).toContain('extraction');
+    expectFreshParity(run);
+  }, 240_000);
+});
+
+/**
+ * A keyed sync whose change is a tracked file that is no source extracts no
+ * file, yet stamps the frameworks a fresh index writes (part a, b52f5b30d:
+ * `stampReplayMetadata` -> `ExtractionOrchestrator.detectFrameworkNames` over
+ * the scanned source list). When no detection input changed, that stamp takes
+ * the detection the sync reused (`useDetection`) instead of running every
+ * detector over the whole list, and the record it keeps is the reused one.
+ */
+const notes = (text: string) => ({ 'docs/notes.txt': `${text}\n` });
+const unextracted: Record<string, Case> = Object.fromEntries((['Django', 'Express'] as const).map(name => [name, {
+  files: { ...unrelated[name]!.files, ...notes('Release notes') },
+  change: notes('Release notes, second draft'),
+}]));
+const extractionPart = (record: string | null) => (JSON.parse(record ?? 'null') as { extraction?: unknown } | null)?.extraction;
+
+describe.runIf(process.platform === 'linux')('a keyed sync that extracts no file stamps the reused detection', () => {
+  test.each(Object.keys(unextracted))('a keyed %s sync of a non-source file runs no detector and keeps the reused record', async name => {
+    const run = await runCase(unextracted[name]!);
+    log('keyed-unextracted-detection', name, run);
+    expect(run.work.syncs, 'shared syncs inside the count').toBe(1);
+    expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual(['keyed']);
+    expect(run.work.extractions, 'extraction runs while the keyed sync ran (none: it extracts no file)').toBe(0);
+    expect(run.work.stamps, 'UNKNOWN: the sync never stamped frameworks through detectFrameworkNames').toBeGreaterThan(0);
+    expect.soft({
+      fileLists: run.work.fileLists,
+      detectionScans: detectionScans(run.work, 'detection'),
+      detects: run.work.detects.map(({ framework, side }) => `${side}:${framework}`),
+      detectFrameworks: run.work.detectFrameworks,
+      declared: run.work.declared,
+    }, 'detection work while the keyed sync ran').toEqual({
+      fileLists: [], detectionScans: [], detects: [], detectFrameworks: [], declared: [],
+    });
+    expect(extractionPart(run.baseRecord), "the base's extraction detection record").toBeTruthy();
+    expect(extractionPart(run.syncedRecord), 'the published extraction record against the one the sync reused')
+      .toEqual(extractionPart(run.baseRecord));
+    expectFreshParity(run);
+    expect(run.target.frameworks.resolver_frameworks_at_index, 'the fixture detects a framework').not.toBe('[]');
+  }, 240_000);
+
+  test.each(Object.keys(unextracted))('control: a forced exact %s sync of the same file reads the list in extraction detection', async name => {
+    const run = await runCase(unextracted[name]!, 'forced-exact');
+    log('forced-exact-unextracted-detection', name, run);
+    expect(run.work.syncs).toBe(1);
+    expect(run.work.fileLists.filter(list => list.side === 'extraction' && list.rows > 0).length,
+      "whole file-list reads by extraction's detection").toBeGreaterThan(0);
     expectFreshParity(run);
   }, 240_000);
 });
