@@ -360,8 +360,8 @@ const harnessDir = __dirname;
 // What cases.mjs declares: its boundary names (`export const BOUNDARIES = [...]`),
 // the clauses a case's state folds beside them (`export const CLAUSES = [...]`)
 // and its verdict words, the upper-case string literals it writes as states.
-// It is read as text, not imported: it loads node:sqlite, which prints a
-// warning on stderr. An unreadable declaration leaves all three empty.
+// They are read as text, so that a cases.mjs that does not load still shows
+// what it declares. An unreadable declaration leaves all three empty.
 function caseVocabulary() {
   let source = '';
   try {
@@ -387,7 +387,19 @@ async function harnessVocabulary() {
   for (const file of sources) {
     for (const word of readFileSync(file, 'utf8').match(/--?[A-Za-z][A-Za-z0-9_-]*|[A-Za-z][A-Za-z0-9_-]*/g) ?? []) words.add(word);
   }
-  return { declaredStages, words, cases: caseVocabulary() };
+  return { declaredStages, words, cases: { ...caseVocabulary(), judges: await caseJudges() } };
+}
+
+// The judges cases.mjs times a case by (judgeTiming and judgeTimingControl), or
+// null when it does not load or export them. Loading it loads node:sqlite, whose
+// warning, where Node prints one, goes to stderr, which the route keeps private.
+async function caseJudges() {
+  try {
+    const { judgeTiming, judgeTimingControl } = await import(pathToFileURL(join(harnessDir, 'cases.mjs')).href);
+    return typeof judgeTiming === 'function' && typeof judgeTimingControl === 'function' ? { judgeTiming, judgeTimingControl } : null;
+  } catch {
+    return null;
+  }
 }
 
 // The stage lists a part declares for the options a route run gives it. Every
@@ -659,26 +671,49 @@ const isRecord = value => value !== null && typeof value === 'object' && !Array.
 // A case's state as cases.mjs runCase folds it: FAIL when its shared sync
 // aborted, else combine over each boundary (BOUNDARIES) and clause (CLAUSES) it
 // declares, a part NOT_RUN counting as UNKNOWN. A part that is absent or has no
-// state is UNKNOWN here. The ratio clause's PASS or FAIL stands only as the
-// harness keeps it: on a measured timing (judgeTiming's two medians) and a 1.5x
-// red control that rejected its delayed shared sync, the control judged FAIL;
-// else it is UNKNOWN. The control's FAIL and the estimate stay informational.
-function foldCase(record, { boundaries, clauses }, reasons) {
+// state is UNKNOWN here. The ratio clause's PASS or FAIL stands only on the
+// evidence the harness judged it by, judged again by the harness's own judges:
+// its timed pairs by judgeTiming, MEASURED with the medians the record states,
+// and its 1.5x red control by judgeTimingControl from the stock and delayed
+// shared syncs' times and exits, rejected with the delay the record states. Else
+// it is UNKNOWN. When the pairs' verdict is not the stated one, both count. The
+// control's FAIL and the estimate stay informational.
+function foldCase(record, { boundaries, clauses, judges }, reasons) {
   const stateOf = (part, missing) => {
     if (isRecord(part) && typeof part.state === 'string') return part.state;
     reasons.add(missing);
     return 'UNKNOWN';
   };
-  const timingProved = () => record.timing?.state === 'MEASURED' && measured(record.timing.sharedMedianSeconds)
-    && measured(record.timing.stockMedianSeconds) && record.timingControl?.rejected === true
-    && record.timingControl.judged?.state === 'FAIL';
+  // The ratio clause's state as the harness's judges give it on the record's evidence, or null without that evidence.
+  const judgedRatio = () => {
+    const { timing, timingControl: control } = isRecord(record) ? record : {};
+    if (!judges || timing?.state !== 'MEASURED' || control?.rejected !== true || control.judged?.state !== 'FAIL') return null;
+    try {
+      const judged = judges.judgeTiming(timing.samples, true);
+      const red = judges.judgeTimingControl(timing.samples, { seconds: control.stockSeconds, status: control.exits?.stock },
+        { seconds: control.sharedSeconds, status: control.exits?.shared });
+      const proved = judged.timing.state === 'MEASURED' && judged.ratio.pairs.every(({ value }) => measured(value))
+        && judged.timing.sharedMedianSeconds === timing.sharedMedianSeconds
+        && judged.timing.stockMedianSeconds === timing.stockMedianSeconds
+        && red.rejected === true && red.delay === control.delay;
+      return proved ? judged.ratio.state : null;
+    } catch {
+      return null;
+    }
+  };
   const states = boundaries.map(name => stateOf(isRecord(record?.boundaries) ? record.boundaries[name] : undefined,
     'case-boundary-missing'));
   for (const name of clauses) {
     let state = stateOf(record?.[name], 'case-clause-missing');
-    if (name === 'ratio' && (state === 'PASS' || state === 'FAIL') && !timingProved()) {
-      reasons.add('case-timing-unproved');
-      state = 'UNKNOWN';
+    if (name === 'ratio' && (state === 'PASS' || state === 'FAIL')) {
+      const judged = judgedRatio();
+      if (judged === null) {
+        reasons.add('case-timing-unproved');
+        state = 'UNKNOWN';
+      } else if (judged !== state) {
+        reasons.add('case-state-disagrees');
+        states.push(judged);
+      }
     }
     states.push(state);
   }

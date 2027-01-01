@@ -326,6 +326,24 @@ export function judgeTiming(samples, stock) {
       : `every shared time is under ${RATIO_LIMIT} times its paired stock; ${medians}` } };
 }
 
+// The 1.5x clause's red control (M2 (a), the slice 3 harness's case.mjs 231-241):
+// a shared sync delayed to 1.5 times a fresh stock sync plus 1 s, judged by
+// judgeTiming in place of trial 1. It rejected the delayed sync only when both
+// syncs exited 0, the shared one took at least the delay and the clause FAILs
+// that pair. `stockRun` and `sharedRun` are each `{ seconds, status }`. The
+// record keeps what it returns; route-canary.cjs judges the record again with it.
+const timingControlDelay = stockSeconds => RATIO_LIMIT * stockSeconds + 1;
+export function judgeTimingControl(samples, stockRun, sharedRun) {
+  const delay = timingControlDelay(stockRun.seconds);
+  const control = samples.map((pair, i) => i > 0 ? pair : { ...pair,
+    arms: { shared: { ...pair.arms.shared, seconds: sharedRun.seconds }, stock: { ...pair.arms.stock, seconds: stockRun.seconds } } });
+  const judged = judgeTiming(control, true).ratio;
+  return { delay, stockSeconds: stockRun.seconds, sharedSeconds: sharedRun.seconds,
+    exits: { stock: stockRun.status, shared: sharedRun.status }, judged: { state: judged.state, pair: judged.pairs?.[0] ?? null },
+    rejected: stockRun.status === 0 && sharedRun.status === 0 && sharedRun.seconds >= delay && judged.state === 'FAIL'
+      && judged.pairs[0].value >= RATIO_LIMIT };
+}
+
 // Ruling 191a asks for a record of each timed shared sync. The engine names that
 // record's file with CODEGRAPH_SYNC_RECORD; a bundle without the name writes none.
 function engineNamesSyncRecord(dist) {
@@ -635,7 +653,7 @@ function runCase(ctx, entry, index) {
       reset(...seeded);
       apply();
       const stockRun = timedSync(stockCli, stock, `case ${index} timing control stock`);
-      const delay = RATIO_LIMIT * stockRun.seconds + 1;
+      const delay = timingControlDelay(stockRun.seconds);
       const delayed = env => {
         const options = { ...shared, env: { ...shared.env, ...env } };
         assert(!Object.keys(options.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
@@ -646,13 +664,7 @@ function runCase(ctx, entry, index) {
         return { ...result, pid: result.childPid ?? result.pid };
       };
       const sharedRun = ledger ? ledger.sync('timing-control', true, delayed) : delayed({});
-      const control = samples.map((pair, i) => i > 0 ? pair : { ...pair,
-        arms: { shared: { ...pair.arms.shared, seconds: sharedRun.seconds }, stock: { ...pair.arms.stock, seconds: stockRun.seconds } } });
-      const judged = judgeTiming(control, stockCli).ratio;
-      record.timingControl = { delay, stockSeconds: stockRun.seconds, sharedSeconds: sharedRun.seconds,
-        exits: { stock: stockRun.status, shared: sharedRun.status }, judged: { state: judged.state, pair: judged.pairs?.[0] ?? null },
-        rejected: stockRun.status === 0 && sharedRun.status === 0 && sharedRun.seconds >= delay && judged.state === 'FAIL'
-          && judged.pairs[0].value >= RATIO_LIMIT };
+      record.timingControl = judgeTimingControl(samples, stockRun, sharedRun);
       if (!record.timingControl.rejected) {
         record.ratio = { ...record.ratio, state: 'UNKNOWN', reason: `the 1.5x clause did not reject a shared sync delayed to ${delay.toFixed(3)} s `
           + `against stock ${stockRun.seconds.toFixed(3)} s; ${record.ratio.reason}` };

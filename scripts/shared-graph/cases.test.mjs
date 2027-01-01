@@ -651,6 +651,30 @@ test('each shared time must be under 1.5 times its paired stock, and a shared me
   }
 });
 
+// cases.mjs header: the 1.5x clause's red control is a shared sync delayed to 1.5 times a fresh stock sync plus 1 s,
+// judged by judgeTiming in place of trial 1, and it must FAIL.
+test('the 1.5x red control rejects its delayed shared sync only when both syncs exited 0 and the shared one took the delay', async () => {
+  const { judgeTimingControl } = await cases();
+  const stock = [10, 10, 10, 10, 10];
+  const samples = pairs([12, 13, 14, 11, 14.5], stock);
+  // A stock sync of 8 s sets a delay of 1.5 * 8 + 1 = 13 s.
+  const control = judgeTimingControl(samples, { seconds: 8, status: 0 }, { seconds: 13, status: 0 });
+  assert.equal(control.delay, 13);
+  assert.deepEqual([control.stockSeconds, control.sharedSeconds, control.exits], [8, 13, { stock: 0, shared: 0 }]);
+  assert.deepEqual([control.judged.state, control.judged.pair], ['FAIL', { trial: 1, value: 13 / 8 }]);
+  assert.equal(control.rejected, true);
+  const notRejected = [
+    ['the delayed shared sync exited 1', samples, { seconds: 8, status: 0 }, { seconds: 13, status: 1 }],
+    ['the stock sync exited 1', samples, { seconds: 8, status: 1 }, { seconds: 13, status: 0 }],
+    // 12.5 s is over 1.5 times 8 s, so the clause FAILs the pair, but short of the 13 s delay.
+    ['the shared sync ended before its delay', samples, { seconds: 8, status: 0 }, { seconds: 12.5, status: 0 }],
+    ['one timed pair fewer', samples.slice(1), { seconds: 8, status: 0 }, { seconds: 13, status: 0 }],
+    ['no stock time', samples, { status: 0 }, { seconds: 13, status: 0 }],
+  ].filter(([, pairsOf, stockRun, sharedRun]) => judgeTimingControl(pairsOf, stockRun, sharedRun).rejected !== false)
+    .map(([what]) => what);
+  assert.deepEqual(notRejected, []);
+});
+
 // cases.mjs cliUnanswered: a command's fresh result is an answer only when it exited 0 with output, or, for
 // `cycles --json`, exited 1 with its cycles (src/bin/codegraph.ts: `exits 1 when there are any`).
 test('a CLI command counts only when the fresh arm answered it: exit 0 with output, or cycles exit 1 with its cycles', async () => {
