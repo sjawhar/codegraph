@@ -13,7 +13,9 @@ import { columns } from './replay-facts';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS } from './replay-references';
-import { DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import {
+  DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, GO_MODULE_LAYOUT_PRODUCER, INPUT_OPERATION_POSTING_KIND,
+} from './resolution-dependencies';
 import { inputOperationKey } from './witnesses';
 
 export type { LookupAddress } from './dependency-selection';
@@ -102,6 +104,8 @@ export interface SchemaSelectionOptions {
   frameworks: readonly string[];
   /** A base producer with no raw row is a sealed framework reference; true while the stage keeps it live. */
   liveBaseFrameworkReference?: (id: number) => boolean;
+  /** As ChangeSet.goModulePath: this sync's resolver's goModulePathAt. */
+  goModulePath?: (directory: string) => string | null;
 }
 
 interface SchemaSelection {
@@ -125,7 +129,7 @@ export function schemaSelectionSource(db: SqliteDatabase, options: SchemaSelecti
 
 function openSchemaSelection(db: SqliteDatabase, {
   hasPrior, paths, bundles, inputPaths = paths, sourceOrderChanged = false, changedInputOperations = [], postExtractIds = [],
-  frameworks, liveBaseFrameworkReference,
+  frameworks, liveBaseFrameworkReference, goModulePath,
 }: SchemaSelectionOptions): SchemaSelection {
   if (dependencyReceipt(db, 'base') !== 'sealed') {
     return { source: refusedSelectionSource(new IncompatibleOrDamaged('damaged-dependency-receipt'), paths) };
@@ -278,6 +282,7 @@ function openSchemaSelection(db: SqliteDatabase, {
         changedPaths: paths, inputPaths, changedInputOperations, sourceOrderChanged, postExtractChanges,
         withdrawn: bundles.withdrawn, nodeFields: ANSWER_FACT_FIELDS,
         frameworks: { before: recordedResolverFrameworks(db, hasPrior ? 'prior_overlay' : 'base'), after: [...frameworks] },
+        goModulePath,
       },
     },
     detail: { before, after, rows },
@@ -294,7 +299,7 @@ function openSchemaSelection(db: SqliteDatabase, {
 export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: readonly string[],
   hasPrior: boolean, {
     bundles, inputPaths = paths, sourceOrderChanged = false,
-    changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [], frameworks, liveBaseFrameworkReference,
+    changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [], frameworks, liveBaseFrameworkReference, goModulePath,
   }: {
     bundles: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
@@ -303,10 +308,12 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
     /** As SchemaSelectionOptions.frameworks. */
     frameworks: readonly string[];
+    /** As SchemaSelectionOptions.goModulePath. */
+    goModulePath?: (directory: string) => string | null;
   }): DependencySelection | undefined {
   const { source, detail } = openSchemaSelection(db,
     { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds, frameworks,
-      liveBaseFrameworkReference });
+      liveBaseFrameworkReference, goModulePath });
   const result = selectChangedReaders(source.views, source.postings, source.change);
   // A typed refusal (D1) leaves the keyed route as itself: the caller routes damage or an older
   // receipt format to the rebuild from the base, never to a missing selection (an edit shape).
@@ -317,7 +324,8 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   for (const file of paths) existingFiles &&= detail.before(file).exists && detail.after(file).exists;
   // Every changed input operation needs an owned reader in the predecessor, and no
   // unowned one. Framework detection's read is proved by this sync's own detection
-  // (FRAMEWORK_DETECTION_PRODUCER). With bundles, a base posting whose raw reference is
+  // (FRAMEWORK_DETECTION_PRODUCER), and the resolver's go.mod read by the go-module-layout
+  // keys the selection touches for each changed go.mod (GO_MODULE_LAYOUT_PRODUCER). With bundles, a base posting whose raw reference is
   // gone is unowned; one the prior overlay masks or re-ran is not the predecessor's
   // reader (the prior overlay's own posting is, if it still reads the operation), so it
   // leaves nothing to re-run. A prior overlay posting needs its producer's record.
@@ -337,7 +345,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
       for (const operation of operationReaders.keys()) {
         for (const { producer } of read.iterate(INPUT_OPERATION_POSTING_KIND, operation)) {
-          if (producer === FRAMEWORK_DETECTION_PRODUCER) {
+          if (producer === FRAMEWORK_DETECTION_PRODUCER || producer === GO_MODULE_LAYOUT_PRODUCER) {
             if (operationReaders.get(operation) === 'missing-input-operation-reader') operationReaders.set(operation, null);
             continue;
           }

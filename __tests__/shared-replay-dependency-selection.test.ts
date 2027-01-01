@@ -13,7 +13,7 @@ import {
 } from '../src/shared/replay-dependency-selection';
 import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
 import { IncompatibleOrDamaged } from '../src/shared/replay-refusals';
-import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
+import { GO_MODULE_LAYOUT_PRODUCER, ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 import { inputOperationKey } from '../src/shared/witnesses';
 import { testContextReads } from './resolution-context-input';
 
@@ -22,7 +22,7 @@ type FileRows = Record<string, readonly Declaration[]>;
 
 function select({
   before, after, reads, rawAfter, inputPaths = Object.keys(after), changedInputOperations, onUnprovedInputOperation,
-  unownedInputOperation,
+  unownedInputOperation, goModuleOperation, goModulePath,
 }: {
   before: FileRows;
   after: Record<string, readonly Declaration[] | null>;
@@ -32,6 +32,9 @@ function select({
   changedInputOperations?: readonly string[];
   onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
   unownedInputOperation?: string;
+  /** An input operation posted as the resolver's go.mod read (GO_MODULE_LAYOUT_PRODUCER). */
+  goModuleOperation?: string;
+  goModulePath?: (directory: string) => string | null;
 }) {
   const { db } = createDatabase(':memory:');
   try {
@@ -105,6 +108,10 @@ function select({
       db.prepare('INSERT INTO main.resolution_dependency_posting VALUES (?, ?, 0, 0)')
         .run(INPUT_OPERATION_POSTING_KIND, unownedInputOperation);
     }
+    if (goModuleOperation !== undefined) {
+      db.prepare('INSERT INTO main.resolution_dependency_posting VALUES (?, ?, ?, 0)')
+        .run(INPUT_OPERATION_POSTING_KIND, goModuleOperation, GO_MODULE_LAYOUT_PRODUCER);
+    }
     capture.seal();
     db.exec(`CREATE TABLE base.resolution_dependency_posting AS SELECT * FROM main.resolution_dependency_posting;
       CREATE TABLE base.resolution_dependency_seal AS SELECT * FROM main.resolution_dependency_seal;`);
@@ -112,7 +119,7 @@ function select({
     db.exec(`CREATE TABLE base.project_metadata AS SELECT * FROM main.project_metadata WHERE 0;
       INSERT INTO base.project_metadata (key, value, updated_at) VALUES ('resolver_frameworks_at_index', '[]', 0);`);
     return seekChangedReferenceDependencies(db, Object.keys(after), false, {
-      inputPaths, changedInputOperations, onUnprovedInputOperation, frameworks: [],
+      inputPaths, changedInputOperations, onUnprovedInputOperation, frameworks: [], goModulePath,
       bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: reads.length },
     });
   } finally {
@@ -247,6 +254,19 @@ test.each([
     onUnprovedInputOperation: (failure, key) => failures.push([failure, key]),
   })).toBeUndefined();
   expect(failures).toEqual([[reason, operation]]);
+});
+
+// A go.mod that appears where the resolver read none is a changed inherited operation, whose
+// only reader is the resolver's go.mod read. The selection proves it through the go.mod's
+// go-module-layout keys, whether or not the sync's input paths list the go.mod.
+test('selects the go-module-layout readers of a go.mod that appears where the resolver read none', () => {
+  const operation = inputOperationKey({ op: 'readText', path: 'tools/go.mod', profile: 'resolver' });
+  const result = select({
+    before: {}, after: {}, inputPaths: [], changedInputOperations: [operation], goModuleOperation: operation,
+    reads: [['go-module-layout', JSON.stringify(['path', 'example.com/tooling'])], ['name', 'unrelated']],
+    goModulePath: dir => ({ '': 'example.com/fx', tools: 'example.com/tooling' })[dir] ?? null,
+  });
+  expect(result?.producers).toEqual([1]);
 });
 
 test('selects the reader of a third-file miss that gains a candidate', () => {

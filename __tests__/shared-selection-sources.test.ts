@@ -22,6 +22,7 @@ import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
+import { loadGoModule } from '../src/resolution/go-module';
 import * as inputReader from '../src/resolution/input-reader';
 import { clearNameMatcherMemos } from '../src/resolution/name-matcher';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
@@ -564,8 +565,10 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
           const producers = posted.all(operation).map(row => Number(row.producer));
           return producers.length > 0 && producers.every(producer => Number.isSafeInteger(producer) && producer > 0);
         });
-      const source = selection.parentBaseSelectionSource(db,
-        { changedPaths, inputPaths: written, targetFrameworks, changedInputOperations });
+      const source = selection.parentBaseSelectionSource(db, {
+        changedPaths, inputPaths: written, targetFrameworks, changedInputOperations,
+        goModulePath: dir => loadGoModule(path.join(targetRoot, dir))?.modulePath ?? null,
+      });
       const selectors = new Map<number, string[]>();
       return {
         result: selection.selectChangedReaders(source.views,

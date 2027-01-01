@@ -68,7 +68,9 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'rememberNode':
       case 'resolveImport':
       case 'resolveModuleFile':
-      case 'noteModuleConfigFile': break;
+      case 'noteModuleConfigFile':
+      // Posts its own go-module-layout keys on every call (ReferenceResolver createContext).
+      case 'getGoPackageDir': break;
       case 'getNodesByName': capture.read('name', first, empty); break;
       case 'isAbsentName': capture.read('name', first, answer === true); break;
       case 'getNodesByLowerName': capture.read('lower-name', first.replace(/[A-Z]/g, letter => letter.toLowerCase()), empty); break;
@@ -105,7 +107,6 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
         for (const name of (answer ?? []) as readonly string[]) capture.read('name', name, false);
         break;
       case 'getAmbientDeclaration': capture.read('ambient', 'declaration-files', empty); break;
-      case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
       case 'getWorkspacePackages': capture.read('workspace-set', '', empty); break;
       case 'getProjectAliases':
       case 'getNearestAliases': capture.read('alias-config', '', empty); break;
