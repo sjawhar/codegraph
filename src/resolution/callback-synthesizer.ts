@@ -4452,88 +4452,148 @@ function nixLeadingPlainSegments(name: string): string[] {
 }
 
 async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  type Rec = { id: string; filePath: string; startLine: number; endLine: number; segs: string[] };
-
-  // One streaming pass over nix bindings (variables + the odd function-valued
-  // option); memory stays O(bindings-kept), not O(all nodes) (#610).
-  const byFile = new Map<string, Rec[]>();
+  const channels = new Map<string, NixOptionSite[]>();
   let scanned = 0;
+  for (const file of nixOptionPathDomain(queries)) {
+    if ((++scanned & 15) === 0) await onYield();
+    for (const site of nixOptionPathFileSites(file, queries)) {
+      const sites = channels.get(site.channel);
+      if (sites) sites.push(site);
+      else channels.set(site.channel, [site]);
+    }
+  }
+  const edges: Edge[] = [];
+  for (const [channel, sites] of channels) {
+    for (const edge of nixOptionPathChannelEdges(channel, sites)) edges.push(edge);
+  }
+  return edges;
+}
+
+/** A nix binding nixOptionEdges reads: its node and the static segments of its name. */
+export interface NixOptionBinding {
+  id: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  segs: string[];
+}
+
+/**
+ * One site of nixOptionEdges in one file: a declaration of the option path
+ * `declares` (two segments or more), or a config write (`declares` absent).
+ * `channel` is the first two segments of the path (of a write's, after a leading
+ * `config`): every prefix a write can match starts with them, so a channel's sites
+ * decide its writes' edges alone.
+ */
+export interface NixOptionSite {
+  readonly channel: string;
+  readonly declares?: string;
+  readonly binding: NixOptionBinding;
+}
+
+/**
+ * The files of the nix bindings (variables, then the odd function-valued option),
+ * in the pass's order (each file where its first binding comes): nixOptionEdges's
+ * domain. One streaming pass over the bindings; memory stays O(files), not O(all
+ * nodes) (#610). The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per
+ * channel and finds a channel's files among the files its sites came from.
+ */
+export function nixOptionPathDomain(queries: QueryBuilder): string[] {
+  const files = new Set<string>();
   for (const kind of ['variable', 'function'] as NodeKind[]) {
-    for (const node of queries.iterateNodesByKindIn(kind, ['nix'])) {
-      if ((++scanned255 & 63) === 0) await onYield();
-      if ((++scanned & 0x3fff) === 0 && onYield) await onYield();
+    for (const node of queries.iterateNodesByKindIn(kind, ['nix'])) files.add(node.filePath);
+  }
+  return [...files];
+}
+
+/**
+ * The declarations and config writes of one nix file, each with its channel: the
+ * per-file site scan of nixOptionEdges. It reads that file's nodes only.
+ */
+export function nixOptionPathFileSites(file: string, queries: QueryBuilder): NixOptionSite[] {
+  // The file's bindings in the order the pass streams them: its variables by line
+  // (then id), then its functions.
+  const nodes = queries.getNodesByFile(file).filter((node) => node.language === 'nix');
+  const recs: NixOptionBinding[] = [];
+  for (const kind of ['variable', 'function'] as NodeKind[]) {
+    for (const node of nodes) {
+      if (node.kind !== kind) continue;
       const segs = nixLeadingPlainSegments(node.name);
       if (segs.length === 0) continue;
-      const rec: Rec = {
-        id: node.id,
-        filePath: node.filePath,
-        startLine: node.startLine,
-        endLine: node.endLine,
-        segs,
-      };
-      const arr = byFile.get(node.filePath);
-      if (arr) arr.push(rec);
-      else byFile.set(node.filePath, [rec]);
+      recs.push({ id: node.id, filePath: node.filePath, startLine: node.startLine, endLine: node.endLine, segs });
     }
   }
 
-  // Per file: walk bindings outermost-first with a stack of active option
-  // spans, composing nested declaration paths (`options = { services.foo = {
+  // Walk bindings outermost-first with a stack of active option spans,
+  // composing nested declaration paths (`options = { services.foo = {
   // enable = mkOption ...; }; }` registers services.foo AND services.foo.enable).
   // An `options` binding nested inside another option span is a SUBMODULE's
   // own namespace (`attrsOf (submodule { options = ...; })`) — its internals
   // are not globally addressable, so the sentinel blocks registration below it
   // while still excluding the region from write candidates.
   const SUBMODULE = '\u0000submodule';
-  const decls = new Map<string, Rec[]>();
-  const writes: Rec[] = [];
-  const register = (path: string[], rec: Rec) => {
+  const sites: NixOptionSite[] = [];
+  const register = (path: string[], rec: NixOptionBinding) => {
     if (path.length < 2 || path.includes(SUBMODULE)) return;
-    const key = path.join('.');
-    const arr = decls.get(key);
-    if (arr) arr.push(rec);
-    else decls.set(key, [rec]);
+    sites.push({ channel: path.slice(0, 2).join('.'), declares: path.join('.'), binding: rec });
   };
-  for (const recs of byFile.values()) {
-    recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
-    const stack: Array<{ start: number; end: number; prefix: string[] }> = [];
-    for (const rec of recs) {
-      while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
-      // Strict containment at line granularity: a one-line nested binding is
-      // indistinguishable from its container, so it stays unclassified (rare
-      // in module code, where option blocks are multi-line).
-      const enclosing =
-        stack.length > 0 &&
-        rec.startLine >= stack[stack.length - 1]!.start &&
-        rec.endLine <= stack[stack.length - 1]!.end &&
-        !(rec.startLine === stack[stack.length - 1]!.start && rec.endLine === stack[stack.length - 1]!.end)
-          ? stack[stack.length - 1]!
-          : null;
+  recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  const stack: Array<{ start: number; end: number; prefix: string[] }> = [];
+  for (const rec of recs) {
+    while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
+    // Strict containment at line granularity: a one-line nested binding is
+    // indistinguishable from its container, so it stays unclassified (rare
+    // in module code, where option blocks are multi-line).
+    const enclosing =
+      stack.length > 0 &&
+      rec.startLine >= stack[stack.length - 1]!.start &&
+      rec.endLine <= stack[stack.length - 1]!.end &&
+      !(rec.startLine === stack[stack.length - 1]!.start && rec.endLine === stack[stack.length - 1]!.end)
+        ? stack[stack.length - 1]!
+        : null;
 
-      if (rec.segs[0] === 'options') {
-        const ownPath = rec.segs.slice(1); // [] for the bare `options = { ... }` spelling
-        const prefix = enclosing ? [SUBMODULE] : ownPath;
-        register(prefix, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix });
-        continue;
-      }
-      if (enclosing) {
-        const composed = [...enclosing.prefix, ...rec.segs];
-        register(composed, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
-        continue;
-      }
-      if (rec.segs.length >= 2) {
-        writes.push(rec);
-      }
+    if (rec.segs[0] === 'options') {
+      const ownPath = rec.segs.slice(1); // [] for the bare `options = { ... }` spelling
+      const prefix = enclosing ? [SUBMODULE] : ownPath;
+      register(prefix, rec);
+      stack.push({ start: rec.startLine, end: rec.endLine, prefix });
+      continue;
+    }
+    if (enclosing) {
+      const composed = [...enclosing.prefix, ...rec.segs];
+      register(composed, rec);
+      stack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
+      continue;
+    }
+    // `config.services.x = ...` spells the same write with an explicit prefix.
+    const segs = rec.segs[0] === 'config' ? rec.segs.slice(1) : rec.segs;
+    if (rec.segs.length >= 2 && segs.length >= 2) {
+      sites.push({ channel: segs.slice(0, 2).join('.'), binding: rec });
     }
   }
-  if (decls.size === 0 || writes.length === 0) return [];
+  return sites;
+}
 
+/**
+ * nixOptionEdges for one channel: each config write → the option declaration whose
+ * path is its longest declared prefix, from the channel's sites in file order.
+ */
+export function nixOptionPathChannelEdges(channel: string, sites: readonly NixOptionSite[]): Edge[] {
+  const decls = new Map<string, NixOptionBinding[]>();
+  const writes: NixOptionBinding[] = [];
+  for (const site of sites) {
+    if (site.channel !== channel) continue;
+    if (site.declares === undefined) {
+      writes.push(site.binding);
+      continue;
+    }
+    const arr = decls.get(site.declares);
+    if (arr) arr.push(site.binding);
+    else decls.set(site.declares, [site.binding]);
+  }
   const edges: Edge[] = [];
+  if (decls.size === 0 || writes.length === 0) return edges;
   for (const w of writes) {
-    // `config.services.x = ...` spells the same write with an explicit prefix.
     const segs = w.segs[0] === 'config' ? w.segs.slice(1) : w.segs;
     if (segs.length < 2) continue;
     // Longest prefix wins; an ambiguous longest match does NOT fall back to a
