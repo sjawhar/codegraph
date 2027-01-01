@@ -1,19 +1,68 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { DatabaseConnection } from '../src/db';
+import { QueryBuilder } from '../src/db/queries';
 import { ReferenceResolver } from '../src/resolution';
 import type { ResolutionContext } from '../src/resolution/types';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { cppNamespaceAliases, cppNamespaceAliasWalk } from '../src/resolution/cpp-namespaces';
 import { cppTemplateArgumentEdges } from '../src/resolution/cpp-template-instantiations';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
+import { withoutObjectDataMembers } from '../src/resolution/object-members';
+import { attachBase, initializeMasks } from '../src/shared/attachment';
+import { OVERLAY_POST_EXTRACT_NODES } from '../src/shared/replay-storage-names';
 import type { SqliteDatabase } from '../src/db/sqlite-adapter';
 import type { Node } from '../src/types';
 
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
+
+/**
+ * Whether a statement's plan (EXPLAIN QUERY PLAN) reads every row of a file: a search by file_path
+ * alone, of `nodes` or of any shard under a shared view's `nodes`, or a scan of a table with a
+ * file_path column, or of one the plan names by an alias only. A scan of a view's or a subquery's own
+ * rows (a co-routine) reads only what its searches found, and a scan of a table without that column
+ * (a shared view's masks) reads none of a file's rows.
+ */
+function readsFileWide(prepare: SqliteDatabase['prepare'], details: string[]): boolean {
+  const derived = new Set(details.flatMap(detail => /^(?:CO-ROUTINE|MATERIALIZE) (\S+)/.exec(detail)?.[1] ?? []));
+  return details.some((detail) => {
+    if (/^SEARCH \S+ USING (?:COVERING )?INDEX \S+ \(file_path=\?\)$/.test(detail)) return true;
+    const scanned = /^SCAN (\S+)/.exec(detail)?.[1];
+    if (scanned === undefined || derived.has(scanned)) return false;
+    const [schema, table] = scanned.includes('.') ? scanned.split('.') as [string, string] : ['main', scanned];
+    try {
+      const columns = prepare(`PRAGMA ${schema}.table_info(${JSON.stringify(table)})`).all() as Array<{ name: string }>;
+      return columns.length === 0 || columns.some(column => column.name === 'file_path');
+    } catch {
+      return true;
+    }
+  });
+}
+
+/**
+ * Counts the whole-file reads of `queries`, and names the file of each in `files` when given. A vi spy
+ * keeps every answer, a file's nodes, for the rest of the run.
+ */
+function countWholeReads(queries: QueryBuilder, files?: string[]): () => number {
+  const read = queries.getNodesByFile.bind(queries);
+  let count = 0;
+  queries.getNodesByFile = (filePath: string) => {
+    count++;
+    files?.push(filePath);
+    return read(filePath);
+  };
+  return () => count;
+}
+
+/** Constants of one file, each its own name, a line each. */
+const constantsOf = (filePath: string, prefix: string, width: number): Node[] => Array.from({ length: width }, (_, i): Node => ({
+  id: `${prefix}${i}`, kind: 'constant', name: `${prefix}${i}`, qualifiedName: `${prefix}${i}`, filePath,
+  language: 'typescript', startLine: i + 1, endLine: i + 1, startColumn: 0, endColumn: 10, updatedAt: 0,
+}));
 
 describe('resolution file reads', () => {
   let root: string;
@@ -112,10 +161,10 @@ describe('resolution file reads', () => {
     // ANALYZE and plans each statement from its indexes' shapes alone. A statement it plans as a
     // search of `nodes` by file_path alone, or as a scan of the table, reads every row of the file:
     // a file-wide read. Each statement the queries run here is recorded and planned again (EXPLAIN
-    // QUERY PLAN) with its own parameters.
-    const FILE_WIDE_PLAN = /^(?:SCAN nodes\b.*|SEARCH nodes USING (?:COVERING )?INDEX \S+ \(file_path=\?\))$/;
+    // QUERY PLAN) with its own parameters (readsFileWide).
     let runs: Array<{ sql: string; params: unknown[] }>;
     let plan: (sql: string, params: unknown[]) => string[];
+    let fileWide: (details: string[]) => boolean;
     let statistics: () => number;
 
     beforeEach(() => {
@@ -124,6 +173,7 @@ describe('resolution file reads', () => {
       runs = [];
       plan = (sql, params) => (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
         .map(row => row.detail);
+      fileWide = details => readsFileWide(prepare, details);
       vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
         const statement = prepare(sql);
         for (const method of ['all', 'get', 'iterate'] as const) {
@@ -145,7 +195,7 @@ describe('resolution file reads', () => {
     function fileWideReads(from: number): number {
       expect(statistics(), 'SQLite statistics on nodes').toBe(0);
       return runs.slice(from).filter(({ sql, params }) =>
-        /^\s*(?:SELECT|WITH)\b/i.test(sql) && plan(sql, params).some(detail => FILE_WIDE_PLAN.test(detail))).length;
+        /^\s*(?:SELECT|WITH)\b/i.test(sql) && fileWide(plan(sql, params))).length;
     }
 
     const wideFile = (filePath: string, prefix: string, width = 65_537): Node[] => Array.from({ length: width }, (_, i): Node => ({
@@ -246,8 +296,10 @@ describe('resolution file reads', () => {
         .toEqual({ wholeReads: 0, fileWideReads: 0 });
     });
 
-    describe('three wide files asked by name in turn', () => {
-      // Two are kept whole, so one of the three is always out, and is asked one query at a time.
+describe('three wide files asked by name in turn', () => {
+      // Two are kept whole, so one of the three is always out. A wide file out of the kept ones is
+      // asked for a name through the name index: its rows of that name, never the file's rows, and it
+      // is read whole again only when asked for all of its nodes.
       const files = ['a.ts', 'b.ts', 'c.ts'];
       /** The file of each whole-file read, in order. */
       let wholeReads: string[];
@@ -258,19 +310,19 @@ describe('resolution file reads', () => {
       beforeEach(() => {
         cg.queries.insertNodes(files.flatMap(file => wideFile(file, file[0]!)));
         wholeReads = [];
-        const read = cg.queries.getNodesByFile.bind(cg.queries);
-        vi.spyOn(cg.queries, 'getNodesByFile').mockImplementation((filePath: string) => {
-          wholeReads.push(filePath);
-          return read(filePath);
-        });
+        countWholeReads(cg.queries, wholeReads);
       });
 
-      it('reads each whole a number of times that grows with the logarithm of its lookups, not with them', () => {
-        const rounds = 600;
-        for (let i = 0; i < rounds; i++) round(i);
-        expect(statistics(), 'SQLite statistics on nodes').toBe(0);
-        const most = Math.max(...files.map(file => wholeReads.filter(read => read === file).length));
-        expect(most, `whole-file reads of one file over ${rounds} lookups of it`).toBeLessThanOrEqual(Math.log2(rounds));
+      it('reads each whole once, and asks the one out of the kept ones for names without a file-wide read', () => {
+        for (let i = 0; i < 300; i++) round(i);
+        expect(files.map(file => wholeReads.filter(read => read === file).length), 'whole-file reads of each file')
+          .toEqual([1, 1, 1]);
+        const whole = wholeReads.length;
+        const more = runs.length;
+        for (let i = 300; i < 600; i++) round(i);
+        expect(runs.length - more, 'statements run for the file out of the kept ones').toBeGreaterThan(0);
+        expect({ wholeReads: wholeReads.slice(whole), fileWideReads: fileWideReads(more) }, 'reads over 300 more rounds')
+          .toEqual({ wholeReads: [], fileWideReads: 0 });
       }, 120_000);
 
       it('asks SQLite for each name of the file out of the kept ones once SQLite has statistics', () => {
@@ -288,7 +340,129 @@ describe('resolution file reads', () => {
       });
     });
 
-    it('posts a name lookup served from a kept wide file for every reader, as its query posted it', () => {
+    it('asks a wide file that a third pushed out of the kept ones for names without a file-wide read', () => {
+      // The routes shape, and a third wide file read whole every 200 routes after the controller: it
+      // pushes routes.php, the one used least recently, out of the two kept. A name lookup that read
+      // routes.php whole again after some count of queries pushed the third out in turn, and each
+      // query before it, on a first index, was a read of the whole of routes.php.
+      const routes = 'application/config/routes.php';
+      const controller = 'application/controllers/Big.php';
+      const third = 'application/controllers/Other.php';
+      cg.queries.insertNodes([...wideFile(routes, 'r'), ...wideFile(controller, 'c'), ...wideFile(third, 't')]);
+      const wholeReads = countWholeReads(cg.queries);
+      const round = (i: number): void => {
+        expect(idsNamed(routes, `r${i}`)).toEqual([`r${i}`]);
+        expect(context.getNodesInFile(controller)).toHaveLength(65_537);
+        if (i % 200 === 199) expect(context.getNodesInFile(third)).toHaveLength(65_537);
+      };
+      for (let i = 0; i < 1_500; i++) round(i);
+      const more = runs.length;
+      const whole = wholeReads();
+      for (let i = 1_500; i < 3_000; i++) round(i);
+      expect(runs.length - more, 'statements run for routes.php out of the kept ones').toBeGreaterThan(0);
+      expect({ wholeReads: wholeReads() - whole, fileWideReads: fileWideReads(more) }, 'reads for routes 1,500 to 3,000')
+        .toEqual({ wholeReads: 0, fileWideReads: 0 });
+    }, 120_000);
+
+    it('plans a name lookup of a wide file out of the kept ones on the name, with statistics or without', () => {
+      cg.queries.insertNodes(['a.ts', 'b.ts', 'c.ts'].flatMap(file => wideFile(file, file[0]!)));
+      for (const file of ['a.ts', 'b.ts', 'c.ts']) context.getNodesInFile(file);
+      const db = (cg.queries as unknown as { db: SqliteDatabase }).db;
+      const planned = (label: string): void => {
+        const start = runs.length;
+        expect(idsNamed('a.ts', 'a5')).toEqual(['a5']);
+        const ran = runs.slice(start);
+        expect(ran.map(({ sql }) => sql), `${label}: the statements of one lookup`).toHaveLength(1);
+        const details = plan(ran[0]!.sql, ran[0]!.params);
+        console.log(`L2PLAN plain ${label} ${JSON.stringify({ sqlite: db.prepare('SELECT sqlite_version() AS version').get(), sql: ran[0]!.sql, details })}`);
+        expect(fileWide(details), `${label}: ${details.join('; ')}`).toBe(false);
+        expect(details.filter(detail => /^SEARCH nodes USING (?:COVERING )?INDEX \S+ \(name=\?\)$/.test(detail)), `${label}: ${details.join('; ')}`)
+          .toHaveLength(1);
+      };
+      expect(statistics(), 'SQLite statistics on nodes').toBe(0);
+      planned('without statistics');
+      db.prepare('ANALYZE').run();
+      cg.queries.rebind(db);
+      expect(statistics(), 'SQLite statistics on nodes').toBeGreaterThan(0);
+      planned('with statistics');
+    });
+
+    it('answers a name lookup of a wide file out of the kept ones node for node as its query does', () => {
+      // Names repeated in the file and in the others, start lines several nodes share, ids out of
+      // insertion order, and TypeScript object data members (a `field`), which no lookup hands out,
+      // beside PHP fields, which it does. a.ts is read whole, then pushed out by b.ts and c.ts.
+      const mixed = (filePath: string, width: number): Node[] => Array.from({ length: width }, (_, i): Node => {
+        const language = i % 11 === 0 ? 'php' : i % 17 === 0 ? 'javascript' : 'typescript';
+        return {
+          id: `${filePath}-${String(width - i).padStart(6, '0')}`, kind: i % 7 === 0 ? 'field' : i % 3 === 0 ? 'function' : 'constant',
+          name: `n${i % 5_000}`, qualifiedName: `${filePath}::${i}`, filePath, language,
+          startLine: 1 + Math.floor(i / 5), endLine: 2 + Math.floor(i / 5), startColumn: i % 5, endColumn: 40, updatedAt: 0,
+          isExported: i % 4 === 0,
+        };
+      });
+      const sameNames = (nodes: Node[]): Node[] => nodes.map((node, i) => ({ ...node, name: `n${i % 5_000}` }));
+      cg.queries.insertNodes([...mixed('a.ts', 80_000), ...sameNames(wideFile('b.ts', 'b')), ...sameNames(wideFile('c.ts', 'c'))]);
+      for (const file of ['a.ts', 'b.ts', 'c.ts']) context.getNodesInFile(file);
+      const names = [...Array.from({ length: 50 }, (_, i) => `n${i * 97}`), 'n4999', 'missing'];
+      const wholeReads = countWholeReads(cg.queries);
+      const perFile = vi.spyOn(cg.queries, 'getNodesByFileAndName');
+      const served = names.map(name => context.getNodesInFileNamed!('a.ts', name));
+      expect({ wholeReads: wholeReads(), perFileQueries: perFile.mock.calls.length }, 'reads for the lookups')
+        .toEqual({ wholeReads: 0, perFileQueries: 0 });
+      expect(served).toEqual(names.map(name => withoutObjectDataMembers(cg.queries.getNodesByFileAndName('a.ts', name))));
+      expect(Math.max(...served.map(nodes => nodes.length)), 'most nodes of one name').toBeGreaterThan(1);
+      expect(served.flat().some(node => node.kind === 'field' && node.language === 'php'), 'a PHP field').toBe(true);
+      // Read whole again, and kept: the same answers from the kept nodes.
+      expect(context.getNodesInFile('a.ts').length).toBeGreaterThan(65_536);
+      expect(names.map(name => context.getNodesInFileNamed!('a.ts', name))).toEqual(served);
+    });
+
+    it.each([[40_000, 65_537, 65_537], [40_000, 40_000, 65_537]])(
+      'keeps three files of %i, %i and %i nodes read whole in turn, when one fits the node cache alone', (x, y, z) => {
+        // Two take the wide slots; the third, when it fits the node cache alone, waits there instead of
+        // pushing one of them out. Read in turn, each was read whole again at each turn (6b4b58dc: 40
+        // whole reads in 20 turns, the one slot's two files in turn).
+        cg.queries.insertNodes([...wideFile('x.ts', 'x', x), ...wideFile('y.ts', 'y', y), ...wideFile('z.ts', 'z', z)]);
+        const wholeReads = countWholeReads(cg.queries);
+        const turn = (): void => {
+          expect(context.getNodesInFile('x.ts')).toHaveLength(x);
+          expect(context.getNodesInFile('y.ts')).toHaveLength(y);
+          expect(context.getNodesInFile('z.ts')).toHaveLength(z);
+        };
+        turn();
+        turn();
+        const whole = wholeReads();
+        for (let i = 0; i < 20; i++) turn();
+        expect(wholeReads() - whole, 'whole-file reads over 20 more turns').toBe(0);
+      });
+
+    it('posts a name lookup of a wide file out of the kept ones for every reader, as its query posted it', () => {
+      // Ruling 190, for the lookup through the name index.
+      cg.queries.insertNodes(['wide.ts', 'b.ts', 'c.ts'].flatMap(file => wideFile(file, file[0]!)));
+      const posts: string[][] = [];
+      const reader = (who: string): ResolutionContext => observeResolutionContext(context, {
+        read: (kind: string, key: string, empty = false) => { posts.push([who, kind, key, String(empty)]); },
+        captureMemo: (_memo: object, _key: string, read: () => unknown) => read(),
+        replayMemo: () => undefined,
+        readHierarchy: () => undefined,
+      } as never);
+      const ask = (): string[][] => ['one', 'two'].flatMap((who) => {
+        const view = reader(who);
+        return ['w0', 'missing'].map(name => view.getNodesInFileNamed!('wide.ts', name).map(node => node.id));
+      });
+      const perFile = vi.spyOn(cg.queries, 'getNodesByFileAndName');
+      expect(ask()).toEqual([['w0'], [], ['w0'], []]);
+      expect(perFile, 'lookups by the per-file query').toHaveBeenCalledTimes(4);
+      const byQuery = posts.splice(0);
+      expect(byQuery.map(([who, , , empty]) => `${who} ${empty}`)).toEqual(['one false', 'one true', 'two false', 'two true']);
+      for (const file of ['wide.ts', 'b.ts', 'c.ts']) context.getNodesInFile(file);
+      perFile.mockClear();
+      expect(ask()).toEqual([['w0'], [], ['w0'], []]);
+      expect(perFile, 'lookups by the per-file query, once wide.ts is pushed out').not.toHaveBeenCalled();
+      expect(posts).toEqual(byQuery);
+    });
+
+        it('posts a name lookup served from a kept wide file for every reader, as its query posted it', () => {
       // Ruling 190: a read answered from a cache posts its dependency for each reader that asks.
       cg.queries.insertNodes(wideFile('wide.ts', 'w'));
       const posts: string[][] = [];
@@ -495,4 +669,115 @@ describe('resolution file reads', () => {
       expect.objectContaining({ kind: 'extends', target: repository!.id }),
     ]));
   });
+});
+
+describe('a wide file asked by name over a shared view whose overlay has no statistics', () => {
+  // The shared index reads `nodes` as an overlay's rows (main) over the base's (base), less the base
+  // rows the overlay masks (src/shared/attachment.ts), and after a post-extract pass less those the
+  // pass rewrote too. A replay's stage database is new at each shared sync, and nothing in src/shared
+  // runs ANALYZE, so the overlay has no statistics; the base may have them or not. a.ts, b.ts and
+  // c.ts are wide, in the base or, changed, in the overlay; asked by name in turn, one is always out
+  // of the two kept.
+  const files = ['a.ts', 'b.ts', 'c.ts'];
+  // Past the node cache's budget even with a node masked: the one pushed out of the two kept has to
+  // be asked through SQL (a file that fits the node cache alone waits there).
+  const width = 65_540;
+  const wide = (): Node[] => files.flatMap(file => constantsOf(file, file[0]!, width));
+  let dir: string;
+  const bases = new Map<string, string>();
+
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-resolution-read-shared-'));
+    for (const [name, nodes, analyze] of [
+      ['wide files, statistics', wide(), true],
+      ['wide files, no statistics', wide(), false],
+      ['no wide file', constantsOf('z.ts', 'z', 100), false],
+    ] as const) {
+      const file = path.join(dir, `${name.replace(/\W+/g, '-')}.db`);
+      const connection = DatabaseConnection.initialize(file);
+      const db = connection.getDb();
+      new QueryBuilder(db).insertNodes(nodes);
+      if (analyze) db.exec('ANALYZE');
+      db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+      db.pragma('journal_mode = DELETE');
+      connection.close();
+      bases.set(name, file);
+    }
+  }, 120_000);
+
+  afterAll(() => {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  const statisticsOf = (db: SqliteDatabase, schema: string): number =>
+    db.prepare(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'sqlite_stat1'`).get() === undefined
+      ? 0 : (db.prepare(`SELECT count(*) AS n FROM ${schema}.sqlite_stat1 WHERE tbl = 'nodes'`).get() as { n: number }).n;
+
+  it.each([
+    { base: 'wide files, statistics', masks: 'overlay masks' },
+    { base: 'wide files, no statistics', masks: 'overlay masks' },
+    { base: 'no wide file', masks: 'overlay masks' },
+    { base: 'wide files, statistics', masks: 'post-extract masks' },
+    { base: 'wide files, no statistics', masks: 'post-extract masks' },
+    { base: 'no wide file', masks: 'post-extract masks' },
+  ])('base: $base; $masks', ({ base, masks }) => {
+    const connection = DatabaseConnection.initialize(':memory:');
+    const db = connection.getDb();
+    try {
+      initializeMasks(db);
+      const overlay = new QueryBuilder(db);
+      overlay.insertNodes(constantsOf('o.ts', 'o', 500));
+      if (base === 'no wide file') overlay.insertNodes(wide());
+      const baseIds = base === 'no wide file' ? ['z0', 'z1'] : [`a${width - 1}`, `b${width - 1}`];
+      db.prepare('INSERT INTO mask_node VALUES (?)').run(baseIds[0]);
+      if (masks === 'post-extract masks') {
+        db.exec(`CREATE TABLE ${OVERLAY_POST_EXTRACT_NODES} (node_id TEXT PRIMARY KEY) WITHOUT ROWID`);
+        db.prepare(`INSERT INTO ${OVERLAY_POST_EXTRACT_NODES} VALUES (?)`).run(baseIds[1]);
+      }
+      attachBase(db, bases.get(base)!);
+      expect(statisticsOf(db, 'main'), 'SQLite statistics on the overlay').toBe(0);
+      expect(statisticsOf(db, 'base') > 0, 'SQLite statistics on the base').toBe(base === 'wide files, statistics');
+      const prepare = db.prepare.bind(db);
+      const runs: Array<{ sql: string; params: unknown[] }> = [];
+      vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+        const statement = prepare(sql);
+        for (const method of ['all', 'get', 'iterate'] as const) {
+          const run = statement[method].bind(statement) as (...params: unknown[]) => never;
+          statement[method] = (...params: unknown[]) => {
+            runs.push({ sql, params });
+            return run(...params);
+          };
+        }
+        return statement;
+      });
+      const queries = new QueryBuilder(db, true);
+      const context = new ReferenceResolver(dir, queries).getResolutionContext();
+      const wholeReads = countWholeReads(queries);
+      const rounds = (from: number, to: number): void => {
+        for (let i = from; i < to; i++) {
+          for (const file of files) {
+            expect(context.getNodesInFileNamed!(file, `${file[0]}${i}`).map(node => node.id)).toEqual([`${file[0]}${i}`]);
+          }
+        }
+      };
+      rounds(0, 100);
+      const more = runs.length;
+      const whole = wholeReads();
+      rounds(100, 300);
+      expect(runs.length - more, 'statements run for the file out of the kept ones').toBeGreaterThan(0);
+      const plans = new Map<string, string[]>();
+      const fileWide = runs.slice(more).filter(({ sql, params }) => {
+        if (!/^\s*(?:SELECT|WITH)\b/i.test(sql)) return false;
+        const details = (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>).map(row => row.detail);
+        plans.set(sql, details);
+        return readsFileWide(prepare, details);
+      }).length;
+      console.log(`L2PLAN shared ${JSON.stringify({ base, masks, plans: Object.fromEntries(plans) })}`);
+      expect({ wholeReads: wholeReads() - whole, fileWideReads: fileWide }, 'reads over 200 more rounds')
+        .toEqual({ wholeReads: 0, fileWideReads: 0 });
+    } finally {
+      vi.restoreAllMocks();
+      connection.close();
+    }
+  }, 120_000);
 });
