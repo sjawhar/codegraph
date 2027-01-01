@@ -16,7 +16,10 @@ export const pinned = {
 // CODEGRAPH_PRIVATE_PINS names, keyed by repository:
 //   {"REPO": {"from": SHA, "to": SHA,
 //     "manifest": {"base": SHA, "historySha256": SHA256, "sha256": SHA256, "old": {"base": SHA, "sha256": SHA256}}}}
-// `manifest` is the repository's entry in the form of samples/manifest.json.
+// `manifest` is the repository's entry in the form of samples/manifest.json. A repository public source marks as
+// privately pinned (Agent Infrastructure) needs it. Another repository that public source does not pin may give only
+// "from" and "to": the codegraph rehearsal pins its public canary commit this way (INFRA-6812 lead decision D8), and
+// asking for its c-r9 sample is a typed UNKNOWN.
 export const privatePinsVariable = 'CODEGRAPH_PRIVATE_PINS';
 const privatelyPinned = new Set(['github.com/theorem-labs/agent-infra']);
 
@@ -52,12 +55,14 @@ export function privatePins(env = process.env) {
       throw new PrivatePinsUnknown(`${privatePinsVariable} pins ${repo}, which public source already pins`);
     }
     const manifest = entry?.manifest;
-    if (!(hasKeys(entry, ['from', 'manifest', 'to']) && isCommit(entry.from) && isCommit(entry.to) &&
-      hasKeys(manifest, ['base', 'historySha256', 'old', 'sha256']) && isCommit(manifest.base) &&
+    const withManifest = privatelyPinned.has(repo) || (isRecord(entry) && Object.hasOwn(entry, 'manifest'));
+    if (!(hasKeys(entry, withManifest ? ['from', 'manifest', 'to'] : ['from', 'to']) && isCommit(entry.from) && isCommit(entry.to) &&
+      (!withManifest || (hasKeys(manifest, ['base', 'historySha256', 'old', 'sha256']) && isCommit(manifest.base) &&
       isDigest(manifest.historySha256) && isDigest(manifest.sha256) &&
-      hasKeys(manifest.old, ['base', 'sha256']) && isCommit(manifest.old.base) && isDigest(manifest.old.sha256))) {
+      hasKeys(manifest.old, ['base', 'sha256']) && isCommit(manifest.old.base) && isDigest(manifest.old.sha256))))) {
       throw new PrivatePinsUnknown(`${privatePinsVariable}: ${repo} needs only "from" and "to" (40-hex commits) and "manifest" `
-        + '{"base", "historySha256", "sha256", "old": {"base", "sha256"}} (40-hex commits, 64-hex digests)');
+        + '{"base", "historySha256", "sha256", "old": {"base", "sha256"}} (40-hex commits, 64-hex digests); '
+        + `"manifest" may be left out only for a repository other than ${[...privatelyPinned].join(', ')}`);
     }
   }
   return pins;
@@ -84,6 +89,9 @@ export function sampleManifestEntry(repo, publicEntries = {}, env = process.env)
   const isPublic = Object.hasOwn(publicEntries, repo);
   if (Object.hasOwn(pins, repo)) {
     if (isPublic) throw new PrivatePinsUnknown(`${privatePinsVariable} pins ${repo}, which samples/manifest.json already holds`);
+    if (!Object.hasOwn(pins[repo], 'manifest')) {
+      throw new PrivatePinsUnknown(`the file ${privatePinsVariable} names holds no c-r9 sample manifest for ${repo}`);
+    }
     return pins[repo].manifest;
   }
   if (isPublic) return publicEntries[repo];

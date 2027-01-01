@@ -281,3 +281,40 @@ test('the harness pin check for Legion is unchanged with and without private pin
   assert.equal(await pinCheck(t, { repo: legion, from }), 'accepted');
   assert.equal(await pinCheck(t, { repo: legion, from, to }), 'accepted');
 });
+
+// INFRA-6812 lead decision D8: the codegraph rehearsal passes its public canary commit through the same pins file,
+// keyed by its own repository, with "from" = "to" and no c-r9 sample manifest (it runs the seal part only).
+const rehearsal = 'github.com/sjawhar/codegraph';
+
+test('the loader admits a from and to entry for a repository public source does not pin, and no c-r9 sample from it', (t) => {
+  const dir = scratch(t, 'rehearsal');
+  const from = commit();
+  const env = { [variable]: pinsFile(dir, { [rehearsal]: { from, to: from } }) };
+  assert.deepEqual(fixtures.privatePins(env), { [rehearsal]: { from, to: from } });
+  assert.deepEqual(fixtures.pinnedPair(rehearsal, env), [from, from]);
+  // Asking that entry for a sample is the typed UNKNOWN, with no value in it.
+  assert.throws(() => fixtures.sampleManifestEntry(rehearsal, {}, env), refusedWithout(from));
+  // Agent Infrastructure still needs its whole entry: the same short entry is refused for it.
+  assert.throws(() => fixtures.privatePins({ [variable]: pinsFile(dir, { [agentInfra]: { from, to: commit() } }, 'short.json') }),
+    refusedWithout(from));
+  // The short entry keeps the value checks; an entry that gives a manifest keeps the manifest checks.
+  for (const [name, entry] of Object.entries({
+    'from short': { from: from.slice(1), to: from },
+    'to upper case': { from, to: from.toUpperCase() },
+    'to missing': { from },
+    'extra key': { from, to: from, note: from },
+    'manifest not whole': { from, to: from, manifest: { base: from } },
+  })) {
+    assert.throws(() => fixtures.privatePins({ [variable]: pinsFile(dir, { [rehearsal]: entry }, `${name.replaceAll(' ', '-')}.json`) }),
+      refusedWithout(from), name);
+  }
+});
+
+test('the harness seal pin check admits the rehearsal commit from the pins file and only that repository and commit', async (t) => {
+  const from = commit();
+  withEnv(t, pinsFile(scratch(t, 'rehearsal-file'), { [rehearsal]: { from, to: from } }));
+  assert.equal(await pinCheck(t, { repo: rehearsal, from }), 'accepted');
+  for (const [repo, commitId] of [[rehearsal, commit()], ['github.com/example/codegraph', from]]) {
+    assert.match((await pinCheck(t, { repo, from: commitId }))?.message ?? '', /not one of the full pinned repository pairs/);
+  }
+});
