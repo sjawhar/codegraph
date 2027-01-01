@@ -63,13 +63,28 @@ function isSvelteKitPage(node: Node): boolean {
  * True for a page the table holds. `[...rest]` becomes `*rest`, which matches
  * anything — never an answer.
  */
-function inSvelteKitTable(node: Node): boolean {
+export function inSvelteKitTable(node: Node): boolean {
   return isSvelteKitPage(node) && node.name.startsWith('/') && !node.name.includes('*');
 }
 
 /** `:id?` — a parameter SvelteKit serves the route with or without. */
 function isOptionalParam(seg: string): boolean {
   return seg.startsWith(':') && seg.endsWith('?');
+}
+
+/**
+ * The addresses a table route is filed under, in filing order: its name, then
+ * each shortening by a trailing `[[optional]]` (`:x?`), since the route serves
+ * the path with and without it. A shortening is filed only while it is free.
+ */
+export function svelteKitRouteAddresses(name: string): string[] {
+  const addresses = [name];
+  let segs = name.split('/').slice(1);
+  while (segs.length > 1 && isOptionalParam(segs[segs.length - 1]!)) {
+    segs = segs.slice(0, -1);
+    addresses.push('/' + segs.join('/'));
+  }
+  return addresses;
 }
 
 const tables = new WeakMap<ResolutionContext, SvelteKitTable>();
@@ -88,13 +103,9 @@ export function svelteKitTable(context: ResolutionContext): SvelteKitTable {
   for (const node of all) {
     if (!inSvelteKitTable(node)) continue;
     const root = appRootFor(node.filePath);
-    addRouteTo(tableAt(root), node.name, node);
-    // `[[optional]]` is `:x?`: the route serves the path with and without it.
-    let segs = node.name.split('/').slice(1);
-    while (segs.length > 1 && isOptionalParam(segs[segs.length - 1]!)) {
-      segs = segs.slice(0, -1);
-      shortened.push({ root, path: '/' + segs.join('/'), node });
-    }
+    const [name, ...shortenings] = svelteKitRouteAddresses(node.name);
+    addRouteTo(tableAt(root), name!, node);
+    for (const path of shortenings) shortened.push({ root, path, node });
   }
   for (const s of shortened) {
     const t = byRoot.get(s.root);
