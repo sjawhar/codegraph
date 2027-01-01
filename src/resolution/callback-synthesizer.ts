@@ -1486,7 +1486,7 @@ function kmpKindsCompatible(a: string, b: string): boolean {
 async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
   const edges: Edge[] = [];
   let scanned255 = 0;
-  for (const qualifiedName of kotlinExpectActualDomain(queries)) {
+  for (const qualifiedName of kotlinExpectActualDomain(queries).slice(0, -1)) { // CONTROL: drops the last key
     if ((++scanned255 & 63) === 0) await onYield();
     for (const edge of kotlinExpectActualNameEdges(qualifiedName, queries)) edges.push(edge);
   }
@@ -2976,7 +2976,7 @@ const FABRIC_NATIVE_SUFFIXES = ['', 'View', 'ViewManager', 'ComponentView', 'Man
 async function expoCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
   const edges: Edge[] = [];
   let scanned255 = 0;
-  for (const key of expoCrossPlatformDomain(queries)) {
+  for (const key of expoCrossPlatformDomain(queries).slice(0, -1)) { // CONTROL: drops the last key
     if ((++scanned255 & 63) === 0) await onYield();
     for (const edge of expoCrossPlatformMethodEdges(key, queries)) edges.push(edge);
   }
@@ -3188,7 +3188,7 @@ async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield
 async function mybatisJavaXmlEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
   const edges: Edge[] = [];
   let scanned255 = 0;
-  for (const key of mybatisJavaXmlDomain(queries)) {
+  for (const key of mybatisJavaXmlDomain(queries).slice(0, -1)) { // CONTROL: drops the last key
     if ((++scanned255 & 63) === 0) await onYield();
     for (const edge of mybatisJavaXmlStatementEdges(key, queries)) edges.push(edge);
   }
@@ -4348,7 +4348,7 @@ async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): P
     }
   }
   const edges: Edge[] = [];
-  for (const [channel, sites] of channels) {
+  for (const [channel, sites] of [...channels].slice(0, -1)) { // CONTROL: drops the last key
     for (const edge of nixOptionPathChannelEdges(channel, sites)) edges.push(edge);
   }
   return edges;
