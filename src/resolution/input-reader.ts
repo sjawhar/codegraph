@@ -7,6 +7,7 @@ import type { ResolutionDependencyCapture } from '../shared/resolution-dependenc
 import { escapesRoot, lexicalPathWithinRoot, normalizePath, validatePathWithinRoot } from '../utils';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic } from './import-resolver';
+import { readerState } from './input-reader-state';
 import { csharpProjectSettings } from './name-matcher';
 import type { ResolutionContext, VbProjectInfo } from './types';
 import { vbProjectSettings } from './vbnet-receivers';
@@ -59,7 +60,7 @@ interface ReaderOptions {
   replayed?: true;
 }
 
-interface ReaderState {
+export interface ReaderState {
   root: string;
   discovery?: ManifestDiscovery | null;
   dependencies?: ReaderOptions['dependencies'];
@@ -67,7 +68,6 @@ interface ReaderState {
   kind: (file: string, options?: Parameters<InputReader['kind']>[1], checkoutAbsolute?: boolean) => InputKind;
   realPath: (file: string) => string | null;
 }
-const readerState = new WeakMap<InputReader, ReaderState>();
 let sequence = 0;
 
 const HARNESS_INPUT_OPERATION = Symbol.for('codegraph.harness.input-operation');

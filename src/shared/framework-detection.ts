@@ -16,6 +16,7 @@
  */
 import { posix } from 'node:path';
 import type { InputReader } from '../resolution/input-reader';
+import { wrapInputReader } from '../resolution/input-reader-state';
 import type { ResolutionContext } from '../resolution/types';
 
 /** project_metadata key of the {@link SharedDetectionRecord}. */
@@ -131,8 +132,13 @@ const CONSTANT_GRAPH_READS: Partial<Record<keyof ResolutionContext, true>> = {
   getNodesByLowerName: true, getImportMappings: true, getNodeNamesOfKinds: true,
 };
 
+/**
+ * `input`, recording each read into `reads`. The wrapper keeps `input`'s
+ * state (wrapInputReader), so a read through the state answers and is
+ * recorded as the wrapper's own reads are.
+ */
 function recordInput(input: InputReader, reads: DetectionReads): InputReader {
-  return {
+  return wrapInputReader(input, {
     readText: (file, options) => { reads.path(file); return input.readText(file, options); },
     kind: (file, options) => { reads.path(file); return input.kind(file, options); },
     list: (dir, options) => { reads.directory(dir); return input.list(dir, options); },
@@ -141,7 +147,7 @@ function recordInput(input: InputReader, reads: DetectionReads): InputReader {
       reads.opaque = true;
       return Reflect.apply(input.derived, input, args);
     }) as unknown as InputReader['derived'],
-  };
+  }, file => reads.path(file));
 }
 
 /**
