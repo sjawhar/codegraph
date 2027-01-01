@@ -43,11 +43,22 @@ refuses self-updates; install a new release by changing that pin.
 
 ## Parser trace
 
-Set `CODEGRAPH_TRACE_PARSE` to an absolute file path before indexing. Each
-parser entry appends one checkout-relative path, followed by a newline.
-This includes files parsed only by a framework, such as route and Spring
-configuration files, but not files that CodeGraph tracks without parsing.
-Percent signs and line breaks in a path are percent-encoded. Clear the file
-before a new measurement if you only want that run's entries.
-If a trace write fails, CodeGraph reports the incomplete trace on standard
-error and continues indexing. Do not use that trace to count parses.
+Set `CODEGRAPH_TRACE_PARSE` to the absolute path of a file outside the
+checkout before indexing. A trace file the checkout can read would itself be
+indexed, so CodeGraph checks the file again at the start of each run and
+writes to it only if it is a regular file with one name, outside the checkout,
+that no link in the checkout reaches. Otherwise it writes nothing to the file
+and does not index it: this refuses a name in the checkout, a link to the
+checkout or into it, a hard link, a link to a file that does not exist, and a
+named pipe or other file that is not a regular file. A trace file that does
+not exist yet is created by the first line, so a run that parses nothing
+creates none. Each parser entry appends one checkout-relative path, followed
+by a newline. This includes files parsed only by a framework, such as route
+and Spring configuration files, but not files that CodeGraph tracks without
+parsing, or files whose parser is not available, such as a grammar that
+failed to load. Percent signs and line breaks in a path are percent-encoded.
+Clear the file before a new measurement if you only want that run's entries.
+If CodeGraph refuses the trace file or a write to it fails, it reports the
+incomplete trace on standard error, starting with
+`CODEGRAPH_TRACE_PARSE is incomplete:`, and continues indexing. Do not use
+that trace to count parses.

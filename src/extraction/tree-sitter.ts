@@ -1149,6 +1149,8 @@ export class TreeSitterExtractor {
         durationMs: Date.now() - startTime,
       };
     }
+    // Traced before preParse, so a file whose preParse never ends is the trace's last line.
+    traceParserEntry();
 
     try {
       // Optional pre-parse source transform (offset-preserving) to work around

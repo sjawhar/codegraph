@@ -25,7 +25,7 @@ interface RunResult {
 }
 
 /** Run the CLI with stdin closed — a prompt that blocks would hang / fail here. */
-function runCodegraph(args: string[], cwd: string, env?: NodeJS.ProcessEnv): RunResult {
+function runCodegraph(args: string[], cwd: string, env?: NodeJS.ProcessEnv, timeout = 120_000): RunResult {
   const result = spawnSync(process.execPath, [BIN, ...args], {
     cwd,
     encoding: 'utf-8',
@@ -38,7 +38,7 @@ function runCodegraph(args: string[], cwd: string, env?: NodeJS.ProcessEnv): Run
       NO_COLOR: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 120_000,
+    timeout,
   });
   return {
     status: result.status ?? -1,
@@ -200,6 +200,20 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     expect(JSON.parse(files.stdout).map((entry: { path: string }) => entry.path)).toEqual(['a.ts']);
     expect(fs.existsSync(trace)).toBe(false);
     expect(init.stderr).toContain(`CODEGRAPH_TRACE_PARSE is incomplete: ${trace} is inside the project`);
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses a named pipe as the trace without waiting for a reader, even with nothing to parse', () => {
+    fs.rmSync(path.join(tempDir, 'a.ts'));
+    const fifo = path.join(traceDir, 'trace.pipe');
+    const made = spawnSync('mkfifo', [fifo]);
+    expect(made.status, String(made.stderr ?? made.error)).toBe(0);
+
+    // A blocking open of a pipe with no reader never returns: the run would end only at this timeout.
+    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, { CODEGRAPH_TRACE_PARSE: fifo }, 30_000);
+
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr.match(/CODEGRAPH_TRACE_PARSE is incomplete/g), r.stderr).toHaveLength(1);
+    expect(r.stderr).toContain(`CODEGRAPH_TRACE_PARSE is incomplete: ${fifo} is not a regular file`);
   });
 
   it('documents the new flags in --help', () => {

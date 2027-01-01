@@ -296,12 +296,12 @@ export function tryKernelExtractRaw(
   if (!kernel) return null;
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
   if (takeTimedOut(filePath, source, language) !== null) return null; // already timed out
+  onParse?.(); // before the hook, as tryKernelExtract
   const pre = preParsedSource(filePath, source, language);
   // Its signatures come from the source as written, which needs the decoded path.
   if (keepsReExportsAsWritten(source, pre, language)) return null;
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    onParse?.();
     const buffers = kernel.extractFile(filePath, pre, language, budgetMs);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
@@ -388,11 +388,12 @@ export function tryKernelExtract(
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
   const timedOut = takeTimedOut(filePath, source, language);
   if (timedOut !== null) return parseTimeoutResult(filePath, timedOut);
+  // Before the hook, as the reference extractor traces (tree-sitter.ts).
+  traceParserEntry();
   const t0 = Date.now();
   const pre = preParsedSource(filePath, source, language);
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    traceParserEntry();
     const buffers = kernel.extractFile(filePath, pre, language, budgetMs);
     if (storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, pre };
