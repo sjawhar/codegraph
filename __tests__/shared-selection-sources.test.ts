@@ -1227,20 +1227,23 @@ const hierarchyCases: Record<string, SelectionCase> = {
 const hierarchyThroughRows: Record<string, KindRow> = {
   extends: { kind: 'extends', ...hierarchyCases['extends target through a re-export']! },
   'hierarchy-visibility': { kind: 'hierarchy-visibility', ...hierarchyCases['extends target through a re-export']! },
-  // A Java class's base changes; the inherited call in a subclass in a third file walks the class's
-  // supertypes. The C++ row this replaces never changed its answer: with the C++ edge passes off
-  // (with them on the sync leaves the keyed patch, c3), its `b.m` call is a failed reference in P
-  // and in T (b2-iface4-probe8-1, b2-iface4-probe10-1), so its control could not fail.
+  // A Java class's base changes; a call on a parameter typed B, in a file the edit leaves alone,
+  // finds no m on B and walks B's supertypes: resolveMethodOnType asks jvmSupertypeChains
+  // (name-matcher.ts:18982), which reads getSupertypeNodes(B) (name-matcher.ts:18878), and the
+  // capture posts that read as `supertype|<B>` (dependency-reads.ts:98-100). The answer moves from
+  // A.m to A2.m. (`super.m()` in a subclass reads B's source and `name|B` and posts no supertype
+  // address: b2l4-select-javast-probe1, b2l4-super-probe1. The C++ row before it never changed its
+  // answer: `b.m` is a failed reference in P and in T, b2-iface4-probe8-1, b2l4-super-probe1.)
   supertype: {
     kind: 'supertype',
     before: {
       'p/A.java': 'package p;\n\npublic class A {\n  public int m() { return 1; }\n}\n',
       'p/A2.java': 'package p;\n\npublic class A2 {\n  public int m() { return 2; }\n}\n',
       'p/B.java': 'package p;\n\npublic class B extends A {}\n',
-      'p/C.java': 'package p;\n\npublic class C extends B {\n  int f() { return super.m(); }\n}\n',
+      'p/D.java': 'package p;\n\npublic class D {\n  int f(B b) { return b.m(); }\n}\n',
     },
     change: { 'p/B.java': 'package p;\n\npublic class B extends A2 {}\n' },
-    readers: [{ file: 'p/C.java', kind: 'calls', name: 'm' }],
+    readers: [{ file: 'p/D.java', kind: 'calls', name: 'b.m' }],
     disabledPasses: JAVA_SYNTHESIS_PASSES,
   },
 };
