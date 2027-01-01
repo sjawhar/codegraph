@@ -101,9 +101,6 @@ function c3Entries(): ExpectedRedTable {
     // A scoped writer keeps its base reads and arm (i), but the meeting edit (a new
     // <Link to>) asks for the pass's proof, which has no partitioner yet.
     [ROWS.armII('reactRouterLinkEdges')]: refusedII,
-    // The JSX settler throws on the edited Home.jsx, which has no import: its capture reads an empty import
-    // list as an unreadable source (C3PartG1, Job c3-g1-diag2), before vueRouterLinkEdges settles.
-    [ROWS.armII('vueRouterLinkEdges')]: c3(/^failed-derived-edge-synthesis; arm \(ii\) routes /),
   };
 }
 
