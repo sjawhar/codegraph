@@ -22,6 +22,7 @@ import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as affectedReferences from '../src/shared/replay-affected-references';
 import * as bundleCoordinates from '../src/shared/replay-bundle-coordinates';
+import * as dependencyPatch from '../src/shared/replay-dependency-patch';
 import * as predecessorProof from '../src/shared/replay-predecessor-proof';
 import * as transitiveReferences from '../src/shared/replay-transitive-references';
 import * as resolutionDependencies from '../src/shared/resolution-dependencies';
@@ -175,8 +176,8 @@ function evidence(runs: readonly ReplayRun[], outcome: unknown): string {
 
 // A Go-only checkout whose established overlay is not WAL: a runtime without
 // SQLite backup publishes it so (M8). An in-place keyed patch needs WAL, so the
-// next edit leaves the keyed route (unproved-prior-overlay) for the old builder,
-// which plans the dependency feed over the covered prior overlay.
+// next edit leaves the keyed route (unproved-prior-overlay). The overlay is
+// covered, so that sync rebuilds it from the base (finding F10).
 const goFiles = {
   'go.mod': 'module example.com/affected\n\ngo 1.22\n',
   'reader.go': 'package affected\nfunc reader() { editedTarget() }\n',
@@ -249,11 +250,15 @@ linuxTest('a TypeError in the old builder dependency feed propagates', async () 
   // The provider the prior overlay added gains a declaration (the edit of the M8 test in
   // shared-predecessor-proof.test.ts): a complete selection with no changed occurrence.
   write(root, 'provider.go', `${goProvider}func otherTarget() {}\n`);
+  // Since F10 the old builder plans the feed over a covered prior only when the keyed route
+  // returns no patch for it (an unaligned prior without bundle order); stand in for that route.
+  const keyed = vi.spyOn(dependencyPatch, 'tryDependencyPatch').mockResolvedValue(undefined);
   const runs = observeReplays();
   const defect = new TypeError('injected dependency feed defect');
   // planDependencyFeed's catch guards its private plan(); its first read is the base receipt.
   const injected = injectAt(resolutionDependencies, 'dependencyReceipt', /planDependencyFeed/, defect);
   const outcome = await settle(syncShared(checkout));
+  expect(keyed, 'the keyed route was asked first').toHaveBeenCalled();
   expect(injected.fired, evidence(runs, outcome)).toBe(1);
   expect(outcome).toBe(defect);
 }, 120_000);
