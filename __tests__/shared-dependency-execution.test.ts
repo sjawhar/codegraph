@@ -1788,9 +1788,13 @@ test.runIf(process.platform === 'linux')('detinput: a package.json that starts d
   expect(routes.map(({ path }) => path)).toEqual(['apps/api/server.ts', 'apps/other/server.ts']);
 }, 60_000);
 
-// The gate itself: with no manifest naming nuxt, nuxt.config.ts detects Nuxt and every page is its
-// app's. A new apps/site/package.json that declares nuxt gates Nuxt, so the root page, outside that
-// directory, loses its route although nothing under its directory changed.
+// The gate itself, with no framework entering or leaving the set: the root package.json declares
+// vue-router (detected and gated), and nuxt.config.ts detects Nuxt, which no manifest names, so every
+// page is Nuxt's app's. A new apps/site/package.json that declares nuxt gates Nuxt; the root page's
+// nearest manifest naming a gated framework is then the root one, which names vue-router and not
+// nuxt, so that page loses its route although nothing under its directory changed (the stop rule of
+// ExtractionOrchestrator.frameworkAppliesIn, which the Next rows below do not reach: their root has
+// no manifest). Nuxt, Vue and Vue Router are detected before and after, so only the gate shows it.
 const detVuePage = '<template>\n  <div />\n</template>\n';
 // Removing that manifest again takes Nuxt out of the gate: the next sync reads the gate the prior
 // overlay recorded (app_gated_frameworks_at_index), and the root page gets its route back. The Vue
@@ -1798,7 +1802,8 @@ const detVuePage = '<template>\n  <div />\n</template>\n';
 test.runIf(process.platform === 'linux')('detinput: a manifest that gates nuxt, then stops, re-extracts pages outside its directory and stays keyed', async () => {
   const restore = detPassesOff(['vueEdges', 'vueRouterLinkEdges']);
   onTestFinished(restore);
-  const { checkout, generation, directory } = await fixture(0, false, {
+  const { checkout, generation, directory, base } = await fixture(0, false, {
+    'package.json': JSON.stringify({ name: 'root', dependencies: { 'vue-router': '4.0.0' } }),
     'nuxt.config.ts': 'export default {};\n',
     'pages/index.vue': detVuePage,
     'apps/site/pages/about.vue': detVuePage,
@@ -1807,14 +1812,26 @@ test.runIf(process.platform === 'linux')('detinput: a manifest that gates nuxt, 
   let routesBefore: string[];
   try { routesBefore = detRoutes(before.getDb()).map(({ path }) => path); } finally { before.close(); }
   expect(routesBefore, 'the base runs Nuxt on every page').toEqual(['apps/site/pages/about.vue', 'pages/index.vue']);
+  const frameworks = (db: SqliteDatabase) => db.prepare(`SELECT value FROM main.project_metadata WHERE key = 'frameworks_at_index'`).get()?.value;
+  const baseDb = createDatabase(base, { readOnly: true }).db;
+  let detected: unknown;
+  try { detected = frameworks(baseDb); } finally { baseDb.close(); }
+  expect(detected, 'the base detects Nuxt, Vue and Vue Router').toEqual(expect.stringMatching(/nuxt.*vue-router/));
+  const expectSameSet = (label: string) => {
+    const published = openPublished(checkout, generation);
+    try { expect(frameworks(published.getDb()), `${label}: no framework entered or left the set`).toEqual(detected); }
+    finally { published.close(); }
+  };
   // kept.py stays changed in both syncs, so the second one does not return the checkout to the base.
   write(checkout.root, 'kept.py', 'def kept():\n    return 1\n');
   write(checkout.root, 'apps/site/package.json', JSON.stringify({ name: 'site', dependencies: { nuxt: '3.0.0' } }));
   const routes = await detSyncKeyed('gate-set', checkout, generation, directory);
   expect(routes.map(({ path }) => path)).toEqual(['apps/site/pages/about.vue']);
+  expectSameSet('gate-set');
   fs.unlinkSync(path.join(checkout.root, 'apps/site/package.json'));
   const after = await detSyncKeyed('gate-unset', checkout, generation, directory);
   expect(after.map(({ path }) => path)).toEqual(['apps/site/pages/about.vue', 'pages/index.vue']);
+  expectSameSet('gate-unset');
 }, 120_000);
 
 // A framework with no `extract` enters the set with no manifest change: swift-objc-bridge is detected
