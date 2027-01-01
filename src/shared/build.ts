@@ -333,7 +333,8 @@ async function indexGeneration(
           },
           prepareBaseResolution: parent && delta ? db => {
             if (!reuse) throw new Error('Base update did not capture its extraction reuse');
-            attachImmutableBase(db, parent.database);
+            // The scope's reads of the parent attach it under the same withdrawal guard as its reuse.
+            attachImmutableBase(db, parent.database, parent.guard);
             const close = () => db.exec('DETACH DATABASE base');
             try {
               // The selection reads each changed path's target nodes from the extraction's
