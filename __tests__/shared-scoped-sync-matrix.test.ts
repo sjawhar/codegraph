@@ -63,17 +63,13 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // logical order, 2.5's 20 zero-work cells and 13 ordered-reference cells are green
 // and have no entry.
 const INITIAL_EXACT_REPLAY = /^file-(addition|deletion) clean first route and work: route: fallback \(initial-exact-replay\) \{"route":"fallback","reason":"initial-exact-replay"[^\n]*\} sync=\{[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
-const MANIFEST_EVALUATOR = /^unindexed-manifest-edit (clean|overlay) [a-z-]+ route and work: work: the unindexed manifest edit ran the EventEmitter evaluator \d+ time\(s\) sync=\{[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
+// c3 skips the scoped emitter when it selects no channel; the clean first edit still takes
+// the initial exact replay, whose whole-graph synthesis runs the evaluator (b2, D2 seeds).
+const MANIFEST_INITIAL_EXACT = /^unindexed-manifest-edit clean first route and work: work: the unindexed manifest edit ran the EventEmitter evaluator 1 time\(s\) sync=\{[^\n]*"dependency":\{"route":"fallback","reason":"initial-exact-replay"[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
 const EXPECTED_RED: ExpectedRedTable = {
   'file-addition clean first: keyed incremental completion': { pr: 'b2', reason: INITIAL_EXACT_REPLAY },
   'file-deletion clean first: keyed incremental completion': { pr: 'b2', reason: INITIAL_EXACT_REPLAY },
-  'unindexed-manifest-edit clean first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit clean second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit clean revert-second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay revert-second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay revert-first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+  'unindexed-manifest-edit clean first: keyed incremental completion': { pr: 'b2', reason: MANIFEST_INITIAL_EXACT },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
