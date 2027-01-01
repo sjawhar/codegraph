@@ -2,12 +2,14 @@
  * R9 (INFRA-6812, PR b2), review finding 7: the exact replay seed's synthesis step holds no
  * result set that grows with the repository, only with the change.
  *
- * An exact rebuild reads the whole tree, but the overlay keeps only its difference from the
- * base (replay-initial-synthesis.ts). So the seed's JavaScript work between `prepare()` and
- * `publish()` needs only the changed pairs and partitions. Two repositories with the same
- * one-file change, one with N events and one with 4N, must materialize the same amount:
- * the largest `.all()` result of each statement, the proposals the receipt seeks return,
- * the owners the seed computes, and the unchanged partitions it visits one by one.
+ * An exact rebuild reads the whole tree, so its work grows with the repository; but the overlay
+ * keeps only its difference from the base (replay-initial-synthesis.ts), so the seed needs to
+ * hold only the changed pairs and partitions in memory. Two repositories with the same one-file
+ * change, one with N events and one with 4N, must materialize the same amount during `prepare()`
+ * and `publish()`: the largest `.all()` result of each statement and the proposals the receipt
+ * seeks return as arrays. What the seed keeps from `prepare()` to `publish()` (its owners and
+ * its unchanged partitions) shows only in the heap, so the retained heap may grow by at most
+ * RETAINED_BYTES_PER_EVENT for each event the wide repository adds.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -45,8 +47,10 @@ const gc = vm.runInNewContext('gc') as () => void;
 const repo = 'github.com/example/initial-synthesis-memory';
 const directories: string[] = [];
 const KEYED_RECEIPTS = ['overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage', 'resolution_dependency_seal'];
-const EVENTS_PER_FILE = 25;
-const FILES = { narrow: 2, wide: 8 } as const;
+const EVENTS_PER_FILE = 50;
+const FILES = { narrow: 8, wide: 32 } as const;
+// At 70d00f18 the seed kept about 280 bytes per event (Job 0132b322: 186 KB at 50 events, 228 KB at 200).
+const RETAINED_BYTES_PER_EVENT = 128;
 type Size = keyof typeof FILES;
 
 beforeEach(() => {
@@ -130,10 +134,10 @@ function heapUsed(): number {
 function measureSeed() {
   const facts = {
     prepared: 0, published: 0, unsealed: null as string | null,
-    largest: new Map<string, number>(), seekProposals: 0, ownerCalls: 0, unchangedDeletes: 0,
+    largest: new Map<string, number>(), seekProposals: 0, ownerCalls: { prepare: 0, publish: 0 }, unchangedDeletes: 0,
     heap: { beforePrepare: 0, afterPrepare: 0, afterPublish: 0 },
   };
-  let measuring = false;
+  let measuring: 'prepare' | 'publish' | undefined;
   const all = StatementSync.prototype.all;
   StatementSync.prototype.all = function materialized(this: SqliteStatement, ...params: unknown[]) {
     const rows = all.apply(this, params);
@@ -158,7 +162,7 @@ function measureSeed() {
   spies.push(vi.spyOn(edgeOrder, 'openSynthesisEdgeOrder').mockImplementation(db => {
     const order = openOrder(db);
     return order && { ...order, owner: (phase, proposal) => {
-      if (measuring) facts.ownerCalls++;
+      if (measuring) facts.ownerCalls[measuring]++;
       return order.owner(phase, proposal);
     } };
   }));
@@ -172,9 +176,9 @@ function measureSeed() {
     const inner = capture(db);
     return { ...inner, prepare() {
       facts.heap.beforePrepare = heapUsed();
-      measuring = true;
+      measuring = 'prepare';
       let seed: ReturnType<typeof inner.prepare>;
-      try { seed = inner.prepare(); } finally { measuring = false; }
+      try { seed = inner.prepare(); } finally { measuring = undefined; }
       facts.prepared++;
       if ('unsealed' in seed) {
         facts.unsealed = seed.unsealed;
@@ -183,9 +187,9 @@ function measureSeed() {
       facts.heap.afterPrepare = heapUsed();
       const prepared = seed;
       return { publish() {
-        measuring = true;
+        measuring = 'publish';
         try { return prepared.publish(); } finally {
-          measuring = false;
+          measuring = undefined;
           facts.published++;
           facts.heap.afterPublish = heapUsed();
         }
@@ -263,23 +267,24 @@ test.runIf(process.platform === 'linux')(
   'the exact rebuild synthesis seed holds no work that grows with the repository', async ({ task }) => {
     const narrow = await seedWork('narrow');
     const wide = await seedWork('wide');
-    const counts = (facts: typeof narrow) => ({ seekProposals: facts.seekProposals, ownerCalls: facts.ownerCalls, unchangedDeletes: facts.unchangedDeletes });
     const top = (largest: Map<string, number>) => [...largest].sort((a, b) => b[1] - a[1]).slice(0, 8);
-    const heap = (facts: typeof narrow) => ({ retainedByPrepare: facts.heap.afterPrepare - facts.heap.beforePrepare,
-      afterPublish: facts.heap.afterPublish - facts.heap.beforePrepare });
-    const facts = {
-      narrow: { events: FILES.narrow * EVENTS_PER_FILE, ...counts(narrow), heap: heap(narrow), top: top(narrow.largest) },
-      wide: { events: FILES.wide * EVENTS_PER_FILE, ...counts(wide), heap: heap(wide), top: top(wide.largest) },
-    };
+    const retained = (facts: typeof narrow) => facts.heap.afterPrepare - facts.heap.beforePrepare;
+    const report = (size: Size, facts: typeof narrow) => ({ events: FILES[size] * EVENTS_PER_FILE, seekProposals: facts.seekProposals,
+      retainedByPrepare: retained(facts), afterPublish: facts.heap.afterPublish - facts.heap.beforePrepare,
+      // Work, not memory: an exact rebuild proves every owner and drops every unchanged partition.
+      ownerCalls: facts.ownerCalls, unchangedDeletes: facts.unchangedDeletes, top: top(facts.largest) });
+    const facts = { narrow: report('narrow', narrow), wide: report('wide', wide) };
     (task.meta as Record<string, unknown>).initialSynthesisMemory = facts;
     console.log(`INITIAL-SYNTHESIS-MEMORY ${JSON.stringify(facts)}`);
-    // Work that grows with the repository: the wide repository has four times the events of the narrow one.
+    // The wide repository has four times the events of the narrow one.
+    const added = facts.wide.events - facts.narrow.events;
     const grown = [
-      ...Object.entries(counts(wide)).filter(([name, value]) => value > 2 * counts(narrow)[name as keyof ReturnType<typeof counts>] + 16)
-        .map(([name, value]) => `${name} ${value} (narrow: ${counts(narrow)[name as keyof ReturnType<typeof counts>]})`),
+      ...(wide.seekProposals > 2 * narrow.seekProposals + 16 ? [`seekProposals ${wide.seekProposals} (narrow: ${narrow.seekProposals})`] : []),
       ...[...wide.largest].filter(([sql, rows]) => rows > 2 * (narrow.largest.get(sql) ?? 0) + 64)
         .map(([sql, rows]) => `${rows} rows (narrow: ${narrow.largest.get(sql) ?? 0}) from ${sql}`),
+      ...(retained(wide) - retained(narrow) > RETAINED_BYTES_PER_EVENT * added
+        ? [`retained heap ${retained(wide)} bytes (narrow: ${retained(narrow)}) for ${added} more events`] : []),
     ];
     expect(grown, `the synthesis seed materializes work that grows with the repository: ${grown.join('; ')}`).toEqual([]);
-  }, 300_000,
+  }, 900_000,
 );
