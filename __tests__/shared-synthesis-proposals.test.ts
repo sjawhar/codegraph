@@ -9,7 +9,6 @@ import { attachImmutableBase } from '../src/shared/attachment';
 import { settleBundleSynthesis } from '../src/shared/replay-bundle-synthesis';
 import { priorDerivedReads, publishDerivedPartitions } from '../src/shared/replay-derived-dependencies';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
-import { planScopedTierSynthesis } from '../src/shared/scoped-tier-synthesis';
 import { planGoFuncFieldSynthesis, type GoFuncFieldChangedInput } from '../src/shared/synthesis-dependencies';
 import { openSynthesisProposalReceipt } from '../src/shared/synthesis-proposals';
 
@@ -150,9 +149,9 @@ async def orders():
     expect(routeFact()).toMatchObject({ kind: 'route', site: { method: 'GET', segs: ['orders', 'old'] } });
     const context = after['resolver'].getResolutionContext();
     const languages = new Set(['python']);
-    const baseTier = openSynthesisProposalReceipt(stage, SYNTH_PASSES.map(pass => pass.name))?.scopedTier;
-    expect(baseTier).toBe(true);
-    const settle = (useBaseTier: boolean) => settleBundleSynthesis(stage, after['queries'], context, {
+    // The tier pass is gated off in both views; its settler adapter still keeps the
+    // changed file's route membership current (the changed file is its candidate).
+    const result = await settleBundleSynthesis(stage, after['queries'], context, {
       changedFiles: ['main.py'], changedNodes: [], changedLookups: [],
       previousContext: before['resolver'].getResolutionContext(), previousLanguages: languages, nextLanguages: languages,
       onYield: () => undefined,
@@ -160,14 +159,9 @@ async def orders():
         expect(pairs).toEqual([]);
         return { writes: 0 };
       },
-      settleRegistry: input => planScopedTierSynthesis({
-        ...input, prior: useBaseTier ? { ...input.prior, scopedTier: baseTier } : input.prior, tierActive: false,
-      }),
     });
-    // Exercise the inactive pass guard before checking receipt flag forwarding.
-    const withBaseTier = await settle(true);
-    const result = await settle(false);
-    expect(result.derivedPartitions).toEqual(withBaseTier.derivedPartitions);
+    expect(result.derivedPartitions.some(update => update.pass === TIER_PASS && update.boundary === TIER_FILE_BOUNDARY &&
+      update.partition === 'main.py')).toBe(true);
     expect(result.proposalReplacements).toEqual([]);
     overlay.transaction(() => {
       overlay.exec('DELETE FROM resolution_dependency_seal');

@@ -22,7 +22,7 @@ import { reactRenderSettler } from '../shared/scoped-react-render-synthesis';
 import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import { createInterfaceOverrideCapture, interfaceOverrideSettler } from '../shared/scoped-interface-override';
 import { JSX_SYNTHESIS_PASS } from '../shared/scoped-jsx-synthesis';
-import { captureTierSynthesis } from '../shared/scoped-tier-synthesis';
+import { captureTierSynthesis, tierSettler } from '../shared/scoped-tier-synthesis';
 import {
   compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalOrder, type SynthesisProposalReplacement,
 } from '../shared/synthesis-proposals';
@@ -439,6 +439,7 @@ export function ownSynthPassSettlers(): Readonly<Record<string, SynthPassSettler
   return settlerTable ??= Object.freeze({
     [REACT_RENDER_PASS]: reactRenderSettler(MAX_CALLBACKS_PER_CHANNEL),
     [IFACE_OVERRIDE_PASS]: interfaceOverrideSettler(),
+    [TIER_PASS]: tierSettler(),
   });
 }
 

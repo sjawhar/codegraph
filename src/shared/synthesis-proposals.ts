@@ -70,7 +70,6 @@ export function synthesisProposalPartition(proposal: SynthesisProposal): string 
 
 export interface SynthesisProposalReceipt {
   readonly scopedEmitter: boolean;
-  readonly scopedTier?: boolean;
   /** Undefined requests exact synthesis. An empty array is a certified miss. */
   seek(source: string, target: string): SynthesisProposal[] | undefined;
   /** Structural attempts already passed through separate ordered graph inserts. */
@@ -267,7 +266,6 @@ export function openSynthesisProposalReceipt(
     };
     return {
       scopedEmitter: true,
-      scopedTier: true,
       seek: prepareSeek('synthesis_proposals', registry),
       seekGoStructural: prepareSeek('synthesis_go_structural', GO_STRUCTURAL_PASSES),
     };

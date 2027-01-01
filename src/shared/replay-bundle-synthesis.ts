@@ -4,7 +4,6 @@ import { SYNTH_PASSES } from '../resolution/callback-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import { C_FN_PTR_PASS } from '../resolution/c-fnptr-synthesizer';
 import { GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer';
-import { TIER_PASS } from '../resolution/tier-synthesizer';
 import { VUEX_DISPATCH_PASS } from '../resolution/vuex-dispatch-synthesizer';
 import { EMITTER_PASS } from '../resolution/event-emitter-synthesizer';
 import { DOMAIN_PARTITION, RECEIPT_PARTITION } from '../resolution/synthesis-pass-evaluators';
@@ -160,7 +159,7 @@ export async function settleBundleSynthesis(
     affect(result.changedLookups ?? [], result.competingPairs ?? []);
   }
 
-  function record(output: ProviderOutput, passes: ReadonlySet<string>, allowPassiveTierMembership = false): void {
+  function record(output: ProviderOutput, passes: ReadonlySet<string>): void {
     for (const pass of passes) if (!remaining.has(pass)) throw new Error('Synthesis provider settled an inactive or duplicate pass');
     for (const pass of output.globalPasses ?? []) {
       if (!passes.has(pass)) throw new Error('Synthesis provider reported a global read in a pass it did not settle');
@@ -170,8 +169,7 @@ export async function settleBundleSynthesis(
       const passAdmission = partition.boundary === SYNTHESIS_ADMISSION_BOUNDARY && registry.includes(partition.pass);
       const passiveProvider = !remaining.has(partition.pass) &&
         (partition.pass === JSX_SYNTHESIS_PASS ||
-          partition.pass === VUEX_DISPATCH_PASS || partition.pass === C_FN_PTR_PASS ||
-          (allowPassiveTierMembership && partition.pass === TIER_PASS));
+          partition.pass === VUEX_DISPATCH_PASS || partition.pass === C_FN_PTR_PASS);
       if (!passes.has(partition.pass) && !passAdmission && !passiveProvider) {
         throw new Error('Synthesis provider wrote a partition in a pass it did not settle');
       }
@@ -240,9 +238,7 @@ export async function settleBundleSynthesis(
     if (passes.has('goImplements')) throw new Error('Registry synthesis cannot settle the earlier Go interfaces pass');
     const updates = [...registryOutput.registryUpdates];
     if (updates.some(update => !passes.has(update.pass))) throw new Error('Synthesis provider returned a pair in a pass it did not settle');
-    // Keep route membership current while both views have the tier pass gated off.
-    const passiveTier = prior.scopedTier === true && !remaining.has(TIER_PASS);
-    record(registryOutput, passes, passiveTier);
+    record(registryOutput, passes);
     registryUpdates = [...updates, ...partitioned.registryUpdates];
   }
   const emitter = await planScopedEmitterSynthesis(queries, context, {
