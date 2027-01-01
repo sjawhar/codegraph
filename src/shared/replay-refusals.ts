@@ -78,6 +78,17 @@ const INTACT_REASONS = {
   'damaged-overlay-reference-proof': 'receipt-format',
   /** A stored Ruby parameter-flow input, write or output order receipt has a shape its only writer never stores. */
   'damaged-ruby-flow-receipt': 'verified-corruption',
+  /**
+   * A Ruby flow input receipt names an ordinary winner (a prior overlay attempt row, a base admission, or a
+   * prior edge order winner) that the predecessor does not hold with the receipt's payload; the flow pass records
+   * the owner and the payload's fingerprint from that row, and no later publication changes one without the other.
+   */
+  'damaged-ruby-flow-ordinary-winner': 'verified-corruption',
+  /**
+   * A published Ruby flow edge or marked failure (the prior overlay's or the base's) has no single stored output
+   * order; the flow pass stores each output with its order.
+   */
+  'unproved-ruby-flow-output-order': 'verified-corruption',
   /** A stored hierarchy visibility posting is not one a writer stores: a contribution (producer 0) whose key starts with a producer raw ID, or a reader (producer > 0). */
   'damaged-hierarchy-visibility-receipt': 'verified-corruption',
   /** The Go patch donor kept its proof or batch row after a write that its guard triggers clear them on. */

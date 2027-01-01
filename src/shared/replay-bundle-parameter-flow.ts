@@ -6,7 +6,7 @@ import type { Edge } from '../types';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
-import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
+import { PATCH_EDGE_FIELDS } from './replay-patch-storage';
 import { requireIntact } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 import { DEFERRED_PRODUCERS, prepareResolutionEdgeCandidateLookup } from './resolution-producers';
@@ -132,7 +132,8 @@ function changedRubyCalls(db: SqliteDatabase, scope: ReplayParameterFlowScope): 
   };
 
   for (const id of oldIds) {
-    requirePatch(Number.isSafeInteger(id) && id > 0, 'invalid-ruby-predecessor-producer-key');
+    // The bundle's withdrawn producers are raw reference row IDs.
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`Ruby flow settlement got producer key ${id}`);
     const call = (oldOverlayRaw.get(id) ?? oldBaseRaw.get(id)) as RawCall | undefined;
     if (!call || call.language !== 'ruby' || call.reference_kind !== 'calls') continue;
     // Producer rows may have moved into an overlay while their raw input still lives in the base.
@@ -147,13 +148,16 @@ function changedRubyCalls(db: SqliteDatabase, scope: ReplayParameterFlowScope): 
   }
   for (const id of selected) {
     const call = nextRaw.get(id) as RawCall | undefined;
-    requirePatch(call, 'missing-ruby-settlement-current-producer');
+    // The bundle selected these producers from the staged raw references; its settlement resolved each one.
+    if (!call) throw new Error(`Ruby flow settlement lost selected producer ${id}`);
     if (call.language !== 'ruby' || call.reference_kind !== 'calls') continue;
     const ordinary = nextOutcome.get(id);
-    requirePatch(ordinary, 'missing-ruby-staged-ordinary-outcome');
+    if (!ordinary) throw new Error(`Selected producer ${id} has no staged outcome`);
     const failure = nextFailure.get(id);
     if (failure?.status === 'failed') result.push(failedInput({ ...call, candidates: failure.candidates }, 'after'));
-    else requirePatch(ordinary.outcome === 'resolved' || ordinary.outcome === 'deferred' && !failure, 'unsettled-ruby-staged-ordinary-outcome');
+    else if (ordinary.outcome !== 'resolved' && (ordinary.outcome !== 'deferred' || failure)) {
+      throw new Error(`Selected producer ${id} is unsettled after both deferred passes`);
+    }
     for (const row of nextAttempts.iterate(id) as Iterable<CallAttempt>) markIdentity(row);
   }
   if (!identities.size) return result;
@@ -211,17 +215,18 @@ function openOrdinaryEdgeOwners(db: SqliteDatabase, scope: ReplayParameterFlowSc
   return (id: number): SharedFlowOrdinaryEdgeOwner => {
     const staged = scope.stagedOrdinaryEdgeOwner(id);
     if (staged) {
-      requirePatch('rawId' in staged, 'missing-ruby-staged-reference-edge-owner');
+      // This sync staged the edge from a producer's attempt, which names its reference.
+      if (!('rawId' in staged)) throw new Error(`Staged call edge ${id} has no reference owner`);
       return staged;
     }
     const old = prior && prior.get(id);
     if (old) {
-      requirePatch(old.rawId !== null, 'missing-ruby-prior-reference-edge-owner');
+      requireIntact(old.rawId !== null, 'damaged-ruby-flow-ordinary-winner');
       return old as SharedFlowOrdinaryEdgeOwner;
     }
     const admitted = id < 0 ? base.all(-id) : [];
     const winner = admitted[0];
-    requirePatch(admitted.length === 1 && winner.rawId !== null, 'missing-ruby-base-reference-edge-owner');
+    requireIntact(admitted.length === 1 && winner.rawId !== null, 'damaged-ruby-flow-ordinary-winner');
     return { phase: winner.phase, rawId: winner.rawId,
       attempt: localAttempt.get(winner.rawId, winner.phase, winner.batch, winner.attempt).ordinal };
   };
