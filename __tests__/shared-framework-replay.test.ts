@@ -6,6 +6,7 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
+import { ReferenceResolver } from '../src/resolution';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
@@ -833,3 +834,126 @@ public class UsersController : BaseApiController
     }
   } finally { oracle.close(); published.close(); }
 }, 120_000);
+
+// Repair plan 4.3 (D2, ruling 191 item 4): a legitimate rebuild seals keyed receipts, so an exact
+// rebuild that a sync publishes is a keyed predecessor, and the edit after it equals a fresh index,
+// edges and references in their logical order. Each arm makes one keyed edit (an overlay with a
+// delta), one edit that the sync rebuilds through exact replay with that overlay as its prior
+// (forceExactReplay, as b2's exact-rebuild seal rows take it, so the arm does not depend on which
+// exit sends an edit there), then an edit that keyed replay settles from the rebuilt overlay, and an
+// unchanged sync. `probe` is a file whose facts the rebuilt edit changes in a fresh index: the arm
+// sees a rebuild that kept the base's view only if they change.
+const SEALED_RECEIPTS = ['overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage', 'resolution_dependency_seal'];
+const nextjsSite = {
+  'web/package.json': '{"name":"web","dependencies":{"next":"14.0.0"}}', 'web/index.ts': 'export const web = 1;\n',
+  'docs/package.json': '{"name":"docs"}', 'docs/app/api/ping/route.ts': 'export async function GET() { return 1; }\n',
+  'other.ts': 'export function other(): number { return 1; }\n',
+};
+/** A file's nodes, its edges with each target's file, and its references. */
+const probeFacts = (db: SqliteDatabase, file: string) => ({
+  nodes: db.prepare('SELECT kind, name, qualified_name FROM nodes WHERE file_path = ? ORDER BY id').all(file),
+  edges: db.prepare(`SELECT s.name AS source, t.name AS target, t.file_path AS targetFile, e.kind AS kind FROM edges e
+    JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target WHERE s.file_path = ? ORDER BY 1, 2, 3, 4`).all(file),
+  refs: db.prepare(`SELECT reference_name AS name, reference_kind AS kind, status FROM unresolved_refs
+    WHERE file_path = ? ORDER BY reference_name, reference_kind`).all(file),
+});
+test.runIf(process.platform === 'linux').each<{
+  arm: string; files: Record<string, string>; keyed: Record<string, string>; rebuilt: Record<string, string>;
+  next: Record<string, string>; probe: string; frameworksChange: boolean;
+}>([
+  {
+    // No framework or extraction-signature change. The rebuilt overlay holds other.ts and web/index.ts
+    // as local files, and the next edit replaces other.ts's contains edge, which a fresh index orders
+    // before web/index.ts's. Without an edge order receipt from the rebuild, the keyed successor
+    // publishes in physical order and puts the new edge last.
+    arm: 'an ordinary edit', frameworksChange: false, probe: 'web/index.ts',
+    files: nextjsSite,
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'web/index.ts': 'export const web = 1;\nexport function page(): number { return 1; }\n' },
+    next: { 'other.ts': 'export function other(): number { return 3; }\n' },
+  },
+])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange }) => {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const { root, checkout } = await sharedFixture(files);
+  const original = replay.replayOverlay;
+  let exact = false;
+  const runs: { route?: string; reason?: string; prior: boolean }[] = [];
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true,
+      ...(exact ? { forceExactReplay: true, sparsePublicationFallback: 'edit-shape-exit' } : {}) });
+    const execution = result.replayWork.dependencyExecution;
+    runs.push({ route: execution?.route, reason: execution?.reason, prior: options.previousOverlayPath !== undefined });
+    return result;
+  });
+  const resolveOne = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
+  const sync = async (edit: Record<string, string>, force = false) => {
+    for (const [file, source] of Object.entries(edit)) fs.writeFileSync(path.join(root, file), source);
+    exact = force;
+    const from = runs.length;
+    const calls = resolveOne.mock.calls.length;
+    const outcome = await syncShared(checkout).then(
+      published => ({ kind: 'ready', published }),
+      (error: unknown) => ({ kind: 'refused', error: error instanceof Error ? error.message : String(error) }));
+    return { outcome, runs: runs.slice(from), attempts: resolveOne.mock.calls.length - calls };
+  };
+  const read = (label: string) => {
+    const { connection, status } = openSharedIndex(checkout);
+    if (!connection) throw new Error(`${label}: the shared index did not open (${status.state}: ${status.refusal ?? ''})`);
+    try {
+      const db = connection.getDb();
+      const metadata = (schema: string, key: string) =>
+        db.prepare(`SELECT value FROM ${schema}.project_metadata WHERE key = ?`).get(key)?.value ?? null;
+      return {
+        receipts: db.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name IN (${SEALED_RECEIPTS.map(() => '?').join(', ')})
+          ORDER BY name`).all(...SEALED_RECEIPTS).map(row => row.name as string),
+        recordedReason: metadata('main', 'overlay_unordered_reason'),
+        frameworks: metadata('main', 'resolver_frameworks_at_index'),
+        baseFrameworks: metadata('base', 'resolver_frameworks_at_index'),
+        probe: probeFacts(db, probe),
+      };
+    } finally { connection.close(); }
+  };
+  const parity = async (label: string) => {
+    const fresh = path.join(path.dirname(root), `fresh-${label}`);
+    git(path.dirname(root), ['clone', '-q', '--no-hardlinks', root, fresh]);
+    for (const file of Object.keys({ ...files, ...keyed, ...rebuilt, ...next })) fs.copyFileSync(path.join(root, file), path.join(fresh, file));
+    const graph = await CodeGraph.init(fresh);
+    try { expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); } finally { graph.close(); }
+    const published = openSharedIndex(checkout).connection!;
+    const oracle = createDatabase(getDatabasePath(fresh), { readOnly: true }).db;
+    try {
+      const trace = JSON.stringify({ published: probeFacts(published.getDb(), probe), oracle: probeFacts(oracle, probe) });
+      const nodeRows = (db: SqliteDatabase) => db.prepare('SELECT id, kind, name, qualified_name, file_path FROM nodes ORDER BY id').all();
+      expect(nodeRows(published.getDb()), `${label}: nodes against a fresh index ${trace}`).toEqual(nodeRows(oracle));
+      for (const table of ['edges', 'unresolved_refs'] as const) {
+        expect(orderedPayload(published.getDb(), table), `${label}: ${table} against a fresh index ${trace}`)
+          .toEqual(orderedPayload(oracle, table));
+      }
+    } finally { oracle.close(); published.close(); }
+  };
+  const before = read('base');
+  const keyedStep = await sync(keyed);
+  const rebuiltStep = await sync(rebuilt, true);
+  const evidence = (extra: object = {}) => JSON.stringify({ keyedStep, rebuiltStep, before, ...extra });
+  // Live-route control: the rebuild ran exact replay with the established overlay as its prior.
+  expect(keyedStep, evidence()).toMatchObject({ outcome: { kind: 'ready' }, runs: [{ route: 'keyed' }] });
+  expect(rebuiltStep, `the exact rebuild did not publish: ${evidence()}`)
+    .toMatchObject({ outcome: { kind: 'ready' }, runs: [{ prior: true, route: 'fallback', reason: 'edit-shape-exit' }] });
+  const sealed = read('rebuilt');
+  // The arm's change is the one it names, and the rebuild changed the probe file.
+  expect(sealed.frameworks !== sealed.baseFrameworks, `the rebuild's framework set against the base's: ${evidence({ sealed })}`)
+    .toBe(frameworksChange);
+  expect(JSON.stringify(sealed.probe) !== JSON.stringify(before.probe), `the rebuild changes the probe file: ${evidence({ sealed })}`)
+    .toBe(true);
+  expect({ receipts: sealed.receipts, recordedReason: sealed.recordedReason }, `the exact rebuild published no keyed receipts: ${evidence({ sealed })}`)
+    .toEqual({ receipts: SEALED_RECEIPTS, recordedReason: null });
+  await parity('rebuilt');
+  const nextStep = await sync(next);
+  const unchanged = await sync({});
+  const record = evidence({ sealed, nextStep, unchanged });
+  expect(nextStep, `the next edit after the exact rebuild is not keyed: ${record}`)
+    .toMatchObject({ outcome: { kind: 'ready' }, runs: [{ route: 'keyed' }] });
+  expect({ runs: unchanged.runs.length, attempts: unchanged.attempts }, `the unchanged sync did not keep the overlay: ${record}`)
+    .toEqual({ runs: 0, attempts: 0 });
+  await parity('next');
+}, 180_000);
