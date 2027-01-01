@@ -10,7 +10,8 @@ import { fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
 
-test('its origin oracle detects an absent base parent without correlated scans', () => {
+test('its origin oracle detects an absent base parent without correlated scans', async () => {
+  const { expectCheckFailure } = await import('./check-failure.mjs');
   const db = new DatabaseSync(':memory:');
   try {
     db.exec(`
@@ -35,7 +36,9 @@ test('its origin oracle detects an absent base parent without correlated scans',
       return db.prepare(sql);
     } }, 'temp', 'origin control');
     db.exec("UPDATE main.edges SET target = 'absent'");
-    assert.throws(() => checkOrigins(db, 'temp', 'origin control'), /edges.target has an invisible nodes origin/);
+    const failure = expectCheckFailure(() => checkOrigins(db, 'temp', 'origin control'),
+      'ROW_MISMATCH', { check: 'rows.origins' });
+    assert.deepEqual(failure.detail, { table: 'edges', subject: 'target' });
     assert(plans.length > 0);
     assert.deepEqual(plans.filter(line => line.includes('CORRELATED')), []);
   } finally { db.close(); }
