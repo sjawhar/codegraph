@@ -222,6 +222,9 @@ const ARMS: Record<string, Arm> = {
   'a TypeScript importer body edit': {
     apply: root => edit(root, 'packages/app/src/f0.ts', "'v0'", "'w0'"), untouched: /^(?:packages\/app\/src\/f[1-9]\d*\.ts|app\/main\.py|api\/api\.go):/,
   },
+  'a body edit of a TypeScript module that every importer imports': {
+    apply: root => edit(root, 'packages/lib/src/index.ts', 'return value.length;', 'return value.length + 1;'), untouched: unrelated,
+  },
   'a body edit of a file with a class expression': {
     apply: root => edit(root, 'packages/app/src/klass.ts', 'return 1;', 'return 2;'), untouched: unrelated,
   },
