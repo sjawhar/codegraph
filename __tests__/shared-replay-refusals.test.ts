@@ -113,6 +113,21 @@ test('RetryOrRefuse takes only reasons from its own list', () => {
   ])).toEqual(['4: TS2345', '5: TS2345', '6: TS2345', '7: TS2322', '8: TS2322']);
 });
 
+// The two tests above cross sampled reasons. This one reads both whole lists: a reason on both
+// makes their intersection that reason, not never.
+test('no reason is on both lists', () => {
+  expect(diagnostics([
+    'export const disjoint: [IntactReason & StableReason] extends [never] ? true : false = true;',
+    // The controls: the same check holds for two local lists that share no member and fails for two that share one.
+    "type ApartLeft = 'left-only';",
+    "type ApartRight = 'right-only';",
+    'export const apart: [ApartLeft & ApartRight] extends [never] ? true : false = true;',
+    "type SharedLeft = 'left-only' | 'on-both';",
+    "type SharedRight = 'right-only' | 'on-both';",
+    'export const shared: [SharedLeft & SharedRight] extends [never] ? true : false = true;',
+  ])).toEqual(['7: TS2322']);
+});
+
 test('requireIntact and requireStable narrow the value they check', () => {
   expect(diagnostics([
     'declare const intact: string | undefined;',
