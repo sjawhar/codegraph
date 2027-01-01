@@ -613,6 +613,14 @@ export class ReferenceResolver {
   private namedInFile = new WeakMap<Node[], Map<string, Node[]>>();
   /** How often each file outside nodeCache was asked for a name's nodes since the caches were cleared. */
   private namedLookups = new Map<string, number>();
+  /**
+   * The last file read whole whose nodes are more than nodeCache keeps: one list, not a cache of
+   * them. References are resolved file by file, and each one of a run can read the same wide file
+   * whole: each of the 37,008 routes of a 1.2 MB CodeIgniter routes.php reads its controller of
+   * 74,018 nodes. Kept, it is read once, and the indexes built on its array (nodesNamedLower,
+   * nodesUnder) serve every route; dropped, each read is the whole file again.
+   */
+  private wideFileNodes: { filePath: string; nodes: Node[] } | null = null;
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
@@ -1094,6 +1102,7 @@ export class ReferenceResolver {
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
     this.namedLookups.clear();
+    this.wideFileNodes = null;
     this.fileCache.clear();
     this.importMappingCache.clear();
     this.reExportCache.clear();
@@ -1369,8 +1378,10 @@ export class ReferenceResolver {
       getNodesInFile: (filePath: string) => {
         const cached = this.nodeCache.get(filePath);
         if (cached !== undefined) return cached;
+        if (this.wideFileNodes?.filePath === filePath) return this.wideFileNodes.nodes;
         const nodes = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
-        this.nodeCache.set(filePath, nodes);
+        if (nodes.length > FILE_NODE_CACHE_BUDGET.max) this.wideFileNodes = { filePath, nodes };
+        else this.nodeCache.set(filePath, nodes);
         return nodes;
       },
 
@@ -1636,7 +1647,9 @@ export class ReferenceResolver {
         return captureInputMemo(this.input, this.importMappingCache, filePath, () => {
           const content = this.context.readFile(filePath);
           const mappings = content ? extractImportMappings(filePath, content, language) : [];
-          if (language === 'python' && this.referenceWitnesses) {
+          // Every reference in the file observes this array through its witness
+          // view; a frozen one is digested once, not once per observation.
+          if (this.referenceWitnesses) {
             for (const mapping of mappings) Object.freeze(mapping);
             Object.freeze(mappings);
           }

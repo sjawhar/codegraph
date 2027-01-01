@@ -6,6 +6,7 @@ import { LRUCache } from '../resolution/lru-cache';
 import { isPythonLookupProbe, observeResolutionView, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
+import { ownedString } from './resolution-dependencies';
 
 const LEGACY_VERSION = 5;
 const LEGACY_PYTHON_LAYOUT_VERSION = 6;
@@ -22,6 +23,7 @@ const MAX_GRAPH_DIGEST_BYTES = 64 * 1024 * 1024;
 const MAX_GRAPH_SNAPSHOT_DEPTH = 32;
 const MAX_GRAPH_SNAPSHOT_ROWS = 65_536;
 const SNAPSHOT_VALUE_BYTES = 32;
+const MAX_PROBE_KEYS = 32_768;
 
 const CONTEXT_PROBES: Readonly<Record<string, true>> = {
   getNodesInFile: true, getNodesInFileNamed: true, getNodesByName: true, getNodesByLowerName: true,
@@ -228,6 +230,11 @@ export class ReferenceWitnesses {
     max: MAX_GRAPH_DIGEST_BYTES,
     measure: ([recent, older]) => recent.estimatedBytes + (older?.estimatedBytes ?? 0),
   });
+  /** Keys of probes with no argument by method, with one string argument by method and argument, and with two. */
+  private readonly bareProbeKeys = new Map<string, string>();
+  private readonly probeKeys = new Map<string, Map<string, string>>();
+  private readonly pairProbeKeys = new Map<string, Map<string, Map<string, string>>>();
+  private probeKeyCount = 0;
   private readonly rows: Array<[key: string, outcome: string, probes: string, groupOrdinal?: number]> = [];
   private readonly put?: SqliteStatement;
   private readonly putGroupOccurrence?: SqliteStatement;
@@ -369,10 +376,52 @@ export class ReferenceWitnesses {
     return undefined;
   }
 
+  /**
+   * A probe's key, `JSON.stringify([method, args])`. Most probes repeat with
+   * no argument or the same one or two strings, so their key is serialized once.
+   * The store keeps copies of the arguments: a name read from a file's text is
+   * a slice that holds the whole text, for as long as the build runs.
+   */
+  private probeKey(method: string, args: unknown[]): string {
+    const [first, second] = args;
+    if (args.length > 2 || (args.length > 0 && typeof first !== 'string') || (args.length === 2 && typeof second !== 'string')) {
+      return JSON.stringify([method, args]);
+    }
+    let keys: Map<string, string> | undefined;
+    let at = '';
+    if (args.length === 0) {
+      keys = this.bareProbeKeys;
+      at = method;
+    } else if (args.length === 1) {
+      keys = this.probeKeys.get(method);
+      if (!keys) this.probeKeys.set(method, (keys = new Map()));
+      at = first as string;
+    } else {
+      let byFirst = this.pairProbeKeys.get(method);
+      if (!byFirst) this.pairProbeKeys.set(method, (byFirst = new Map()));
+      keys = byFirst.get(first as string);
+      if (!keys) byFirst.set(ownedString(first as string), (keys = new Map()));
+      at = second as string;
+    }
+    const saved = keys.get(at);
+    if (saved !== undefined) return saved;
+    const key = JSON.stringify([method, args]);
+    if (this.probeKeyCount >= MAX_PROBE_KEYS) {
+      this.bareProbeKeys.clear();
+      this.probeKeys.clear();
+      this.pairProbeKeys.clear();
+      this.probeKeyCount = 0;
+    } else {
+      this.probeKeyCount++;
+      keys.set(ownedString(at), key);
+    }
+    return key;
+  }
+
   observe(method: string, args: unknown[], answer: unknown): void {
     const current = this.active;
     if (!current?.complete) return;
-    const key = JSON.stringify([method, args]);
+    const key = this.probeKey(method, args);
     const digest = this.digestAnswer(method, answer);
     const previous = current.probes.get(key);
     if ((previous !== undefined && previous !== digest) || current.probes.size >= MAX_REF_PROBES) {
