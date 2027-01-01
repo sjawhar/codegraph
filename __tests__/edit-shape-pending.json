@@ -340,5 +340,17 @@
     "testFile": "__tests__/shared-verification-pending.test.ts",
     "testName": "a sync after a stopped writer finishes verification and clears the pending record",
     "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-initial-go-ownership-order",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: Go method ownership added",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-initial-go-ownership-order",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: Go method ownership shifted",
+    "closedBy": "c3"
   }
 ]

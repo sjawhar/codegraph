@@ -24,6 +24,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as edgeOrder from '../src/shared/replay-synthesis-edge-order';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
@@ -36,6 +37,18 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^the next edit took a foreign recorded cause for an edit shape: .*EditShapeFallback: not-a-recorded-cause/s },
   'a rebuild over a damaged synthesis span records damage': { pr: 'b2',
     reason: /^the next edit after the rebuild over a damaged synthesis span is no damage exit: .*EditShapeFallback: unproved-initial-synthesis-span/s },
+  // Ruling 211 (R9Lead-7): c3 stores goMethodContains's derived pair reads, and b2's synthesis seed then seals a
+  // changed Go method-ownership partition. Until then the rebuild records `unproved-initial-go-ownership-order`.
+  '4.3 exact rebuild seals keyed receipts: Go method ownership added': { pr: 'c3',
+    reason: /^the exact rebuild published no keyed receipts: .*"recordedReason":"unproved-initial-go-ownership-order"/s },
+  '4.3 exact rebuild seals keyed receipts: Go method ownership shifted': { pr: 'c3',
+    reason: /^the exact rebuild published no keyed receipts: .*"recordedReason":"unproved-initial-go-ownership-order"/s },
+  // Review2 finding 4: a base that records no synthesis span is an older format, not an edit shape.
+  'a rebuild over a base that records no synthesis span leaves for its format': { pr: 'b2',
+    reason: /^the next edit after the rebuild over a base without a synthesis span is no format exit: .*EditShapeFallback: unproved-initial-synthesis-span/s },
+  // Review2 finding 5 (b1's M5 condition): a bare catch turned every error ordering the seed's owners into a cause.
+  'a TypeError ordering the synthesis seed\'s owners propagates': { pr: 'b2',
+    reason: /^the exact rebuild did not reject with the injected defect: .*"kind":"ready"/s },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -108,7 +121,7 @@ async function observeSync(checkout: SharedCheckout, exact = false) {
   try {
     const outcome = await syncShared(checkout).then(
       generation => ({ kind: 'ready' as const, generation }),
-      (error: unknown) => ({ kind: 'refused' as const, error: String(error instanceof Error ? error.message : error) }),
+      (error: unknown) => ({ kind: 'refused' as const, error: String(error instanceof Error ? error.message : error), thrown: error }),
     );
     return { outcome, runs, attempts: resolve.mock.calls.length };
   } finally { resolve.mockRestore(); observed.mockRestore(); }
@@ -195,6 +208,12 @@ const deferredReader = "import { Subject0 } from './subject0';\nexport function 
 const extraTs: Edit = ['extra.ts', 'export function extra(): number { return 1; }\n'];
 const extraPy: Edit = ['extra.py', 'def extra():\n    return 1\n'];
 
+const goMod = 'module example.com/p\n\ngo 1.22\n';
+const otherGo = (n: number): Edit => ['other.go', `package p\n\nfunc other() int { return ${n} }\n`];
+const goOwnership = { 'go.mod': goMod, 't.go': 'package p\n\ntype T struct{}\n', 'm.go': 'package p\n\nfunc (T) M() {}\n',
+  'other.go': otherGo(1)[1] };
+const extraGo: Edit = ['extra.go', 'package p\n\nfunc extra() int { return 1 }\n'];
+
 const ROWS: Record<string, Row> = {
   'python and go': { files: pyGo, keyed: ['provider.py', 'def action():\n    return 2\n'],
     rebuilt: ['provider.py', 'def action():\n    return 3\n\ndef other():\n    return 4\n'], next: extraPy },
@@ -244,6 +263,11 @@ const ROWS: Record<string, Row> = {
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'],
     next: ['parent0.ts', 'export class Base0 {}\n'] },
+  // goMethodContains links a method to its struct across files: the rebuild changes that partition.
+  'Go method ownership added': { files: goOwnership, keyed: otherGo(2),
+    rebuilt: ['m2.go', 'package p\n\nfunc (T) N() {}\n'], next: extraGo },
+  'Go method ownership shifted': { files: goOwnership, keyed: otherGo(2),
+    rebuilt: ['m.go', 'package p\n\n// shifted\nfunc (T) M() {}\n'], next: extraGo },
 };
 
 // Repair plan 4.3 through exact replay: the exact rebuild seals the keyed receipts, the next edit is
@@ -302,11 +326,11 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('an unsealed ex
 }, 180_000);
 
 /** One sync with the sync record on: the observation and the record it wrote (ruling 136 §5 exits name their class there). */
-async function recordedSync(checkout: SharedCheckout, directory: string) {
+async function recordedSync(checkout: SharedCheckout, directory: string, exact = false) {
   const file = path.join(fs.mkdtempSync(path.join(directory, 'record-')), 'sync-record.json');
   vi.stubEnv('CODEGRAPH_SYNC_RECORD', file);
   try {
-    const observed = await observeSync(checkout);
+    const observed = await observeSync(checkout, exact);
     const record = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) as { route?: string; reason?: string } : null;
     return { ...observed, record };
   } finally { vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined); }
@@ -355,16 +379,8 @@ test.runIf(process.platform === 'linux')('a rebuild over a damaged synthesis spa
   write(checkout.root, 'reader.py', spanReader('intermediate_action'));
   const keyed = await observeSync(checkout);
   expect(keyed.runs.map(run => run.route), JSON.stringify(keyed)).toMatchObject([{ route: 'keyed' }]);
-  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
-  const mode = fs.statSync(base).mode & 0o777;
-  fs.chmodSync(base, mode | 0o200);
-  try {
-    const db = createDatabase(base).db;
-    try {
-      expect(db.prepare('UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1').run().changes).toBe(1);
-      db.pragma('journal_mode = DELETE');
-    } finally { db.close(); }
-  } finally { fs.chmodSync(base, mode); }
+  mutateBase(checkout, generation, db =>
+    expect(db.prepare('UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1').run().changes).toBe(1));
   write(checkout.root, 'reader.py', spanReader('alternate_action'));
   const damaged = await recordedSync(checkout, directory);
   const published = damaged.outcome.kind === 'ready' ? publishedReceipts(checkout, generation) : null;
@@ -381,6 +397,76 @@ test.runIf(process.platform === 'linux')('a rebuild over a damaged synthesis spa
   expect(next.runs.length, `the next edit replayed nothing: ${evidence}`).toBe(1);
   expect(next.record?.route, `the next edit does not leave for the damage the keyed route found: ${evidence}`).toBe(damaged.record?.route);
   await expectFreshParity(checkout, generation, directory, 'after a damaged synthesis span');
+}, 180_000);
+
+/** Change the published base in place (a damaged or older base), as the base's writer never does. */
+function mutateBase(checkout: SharedCheckout, generation: string, change: (db: SqliteDatabase) => void): void {
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const mode = fs.statSync(base).mode & 0o777;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const db = createDatabase(base).db;
+    try {
+      change(db);
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
+}
+
+// Review2 finding 4: a base whose schedule records no synthesis span (an engine older than the span seal, whose
+// span row stays open) certifies no span, so the seed cannot seal over it. That is the base's format, not the
+// edit's shape: the next edit leaves as IncompatibleOrDamaged (its sync record says `rebuild:`) and rebuilds from
+// the base, never as an edit-shape exit.
+test.runIf(process.platform === 'linux')('a rebuild over a base that records no synthesis span leaves for its format', async () => {
+  const { checkout, generation, directory } = await fixture(spanFiles);
+  write(checkout.root, 'reader.py', spanReader('intermediate_action'));
+  const keyed = await observeSync(checkout);
+  expect(keyed.runs.map(run => run.route), JSON.stringify(keyed)).toMatchObject([{ route: 'keyed' }]);
+  mutateBase(checkout, generation, db => {
+    expect(db.prepare('UPDATE resolution_dependency_schedule SET synthesis_span = NULL WHERE synthesis_span IS NOT NULL').run().changes).toBe(1);
+    expect(db.prepare('UPDATE synthesis_edge_span SET closed = 0 WHERE closed = 1').run().changes).toBe(1);
+  });
+  write(checkout.root, 'reader.py', spanReader('alternate_action'));
+  const rebuilt = await recordedSync(checkout, directory, true);
+  const published = rebuilt.outcome.kind === 'ready' ? publishedReceipts(checkout, generation) : null;
+  write(checkout.root, 'reader.py', spanReader('intermediate_action'));
+  const next = await recordedSync(checkout, directory);
+  const evidence = JSON.stringify({ keyed, rebuilt, published, next });
+  console.log(`R9_B2_SPANLESS_BASE ${evidence}`);
+  // Live-route control: the rebuild ran exact replay and published the exact graph without keyed receipts.
+  expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
+  expect(published?.receipts, evidence).toEqual([]);
+  expect(next.outcome, `the next edit after the rebuild over a base without a synthesis span is no format exit: ${evidence}`)
+    .toMatchObject({ kind: 'ready' });
+  expect(next.runs.length, `the next edit replayed nothing: ${evidence}`).toBe(1);
+  expect(next.record?.route, `the next edit does not leave as IncompatibleOrDamaged: ${evidence}`).toMatch(/^rebuild:/);
+  await expectFreshParity(checkout, generation, directory, 'after a base without a synthesis span');
+}, 180_000);
+
+// Review2 finding 5 (b1's M5 condition): ordering the synthesized edges of an exact rebuild (synthesisOwners) tests
+// the one case it cannot order; any other error is a defect, and the sync rejects with it. The injection fires
+// in that function only, and the test first shows it fired.
+test.runIf(process.platform === 'linux')('a TypeError ordering the synthesis seed\'s owners propagates', async () => {
+  const row = ROWS['callback synthesis (EventEmitter)']!;
+  const { checkout } = await fixture(row.files);
+  write(checkout.root, ...row.keyed);
+  expect((await observeSync(checkout)).runs.map(run => run.route)).toMatchObject([{ route: 'keyed' }]);
+  const defect = new TypeError('injected synthesis owner defect');
+  const injected = { fired: 0 };
+  const original = edgeOrder.synthesisEdgePhase;
+  vi.spyOn(edgeOrder, 'synthesisEdgePhase').mockImplementation((...args: Parameters<typeof original>) => {
+    if (injected.fired === 0 && /synthesisOwners/.test(new Error().stack ?? '')) {
+      injected.fired++;
+      throw defect;
+    }
+    return original(...args);
+  });
+  write(checkout.root, ...row.rebuilt);
+  const rebuilt = await observeSync(checkout, true);
+  const evidence = JSON.stringify({ fired: injected.fired, rebuilt });
+  expect(injected.fired, `the injection did not fire: ${evidence}`).toBe(1);
+  expect(rebuilt.outcome.kind === 'refused' ? rebuilt.outcome.thrown : rebuilt.outcome,
+    `the exact rebuild did not reject with the injected defect: ${evidence}`).toBe(defect);
 }, 180_000);
 
 // S-e (repair plan 1.3 D3): a base without the raw reference bundle index has an older format. The
