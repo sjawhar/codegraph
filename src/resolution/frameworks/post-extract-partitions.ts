@@ -33,6 +33,14 @@ export interface PostExtractScope {
    */
   enteredOrLeftPaths?: readonly string[];
   /**
+   * Whether the change can move the Python root set (ruling 202): the keyed patch's decision, a root
+   * input changed (changesPythonRootInput) or a folder gained its first Python source or lost its last
+   * (the selection's probe, replay-dependency-selection.ts movesPythonFolders), the test by which it
+   * stages the roots before this pass (C2Review3 finding 1). Absent: a root input changed, or any
+   * Python source entered or left.
+   */
+  pythonRootsMayMove?: boolean;
+  /**
    * The content classes (resolution/content-classes.ts) a changed source indexed now is in, as the
    * reference selection touches ('content-class', id). Absent: read from each changed source's text.
    */
@@ -413,9 +421,11 @@ export class PostExtractPartitions {
     for (const dir of listed) for (const read of this.lookup('directory-files', dir === '.' ? '' : dir)) selected.add(read.partition);
     // The Python root set (ruling 202) can move when a root input changes (a config by its text, an
     // `__init__.py` or `setup.py` by entering or leaving the list), or when a folder gains or loses
-    // its first Python file, which only a Python source entering or leaving can do.
+    // its first Python file, which only a Python source entering or leaving can do. The keyed patch
+    // tells which, by the selection's probe; without it, any Python source that entered or left.
     const sources = [...(this.scope?.changedPaths ?? []), ...(this.scope?.changedInputPaths ?? [])];
-    if (changesPythonRootInput(sources, enteredOrLeft) || enteredOrLeft.some(file => file.endsWith('.py'))) {
+    if (this.scope?.pythonRootsMayMove ??
+      (changesPythonRootInput(sources, enteredOrLeft) || enteredOrLeft.some(file => file.endsWith('.py')))) {
       for (const read of this.lookup('pythonSearchRoots', '')) selected.add(read.partition);
     }
     for (const [kind, keys] of this.touchedNodeKeys()) {

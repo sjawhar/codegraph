@@ -33,7 +33,7 @@ import { dependencyPublication } from './replay-dependency-publication';
 import { stageGoReferenceReceipts, type StagedGoReferenceReceipts } from './replay-dependency-go-receipts';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
-import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
+import { matchingBaseReferencePopulation, movesPythonFolders, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
   writeDependencySnapshot } from './replay-dependency-stage';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -273,22 +273,23 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     // The Python root set (ruling 202), staged when this change cannot move a
     // root, before any reference is resolved: no root input changed (a config
     // by its text, an `__init__.py` or `setup.py` by entering or leaving the
-    // list), and the selection left ('python-root-set','') untouched. The
-    // bundle path's selection comes after scoped post-extract has run
-    // (resolveScopedExtraction), so there the set is staged up front when no
-    // Python source entered or left the list either, which a folder's first
-    // or last Python file needs; the selection must then leave it untouched.
+    // list), no folder gained its first Python source or lost its last (the
+    // selection's own probe, movesPythonFolders), and the selection left
+    // ('python-root-set','') untouched. The bundle path's selection comes
+    // after scoped post-extract has run (resolveScopedExtraction), so there
+    // the set is staged up front on the first two tests, and the selection
+    // must then leave it untouched (C2Review3 finding 1).
     let pythonRoots: PythonRoots | undefined;
     const rootInputChanged = changesPythonRootInput([...changed, ...inputPaths], enteredOrLeft);
+    const rootsMayMove = rootInputChanged || movesPythonFolders(db, enteredOrLeft, !fromBase);
     const touchesRoots = (selection: NonNullable<typeof work.dependencySelection>) =>
       selection.changedLookups.some(([kind]) => kind === 'python-root-set');
     const stagePythonRoots = () => {
       pythonRoots = stageReplayPythonRoots(db, fromBase ? 'base' : 'prior_overlay');
       if (pythonRoots) resolver.setReplayPythonRoots(pythonRoots);
     };
-    const rootsStagedFirst = !rootInputChanged && (stage.bundles
-      ? !enteredOrLeft.some(file => file.endsWith('.py'))
-      : !!work.dependencySelection && !touchesRoots(work.dependencySelection));
+    const rootsStagedFirst = !rootsMayMove && (!!stage.bundles ||
+      (!!work.dependencySelection && !touchesRoots(work.dependencySelection)));
     if (rootsStagedFirst) stagePythonRoots();
     if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
@@ -485,6 +486,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         previousFrameworks: JSON.parse(frameworks),
         sourceOrderChanged: moved.size > 0 || enteredOrLeft.length > 0,
         enteredOrLeftPaths: enteredOrLeft,
+        pythonRootsMayMove: rootsMayMove,
         // The classes each changed source indexed now is in (ruling 199), read as the selection reads them.
         changedContentClasses: [...new Set(changed.filter(file => offsets.has(file)).flatMap(file => contentClassesOf(file)))],
         readRawNodes: stage.readRawNodes,

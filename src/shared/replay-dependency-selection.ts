@@ -511,6 +511,48 @@ function compareFilePresence(db: SqliteDatabase, hasPrior: boolean, filter: stri
   };
 }
 
+const PATH_RANGE = 'path >= @start AND path < @end';
+
+/**
+ * Whether an indexed `.py` file lies below a folder, before and after the change: the folders of the
+ * Python module index (import-resolver.ts buildPythonModuleIndex `dirs`), one range probe of each view.
+ */
+function pythonFolderPresence(db: SqliteDatabase, hasPrior: boolean) {
+  const python = compareFilePresence(db, hasPrior, `${PATH_RANGE} AND substr(path, -3) = '.py'`);
+  return (dir: string) => python({ start: `${dir}/`, end: `${dir}0` });
+}
+
+/** The folders above each Python source of `paths`, the top ('') left out, which always holds Python. */
+function pythonSourceFolders(paths: Iterable<string>): Set<string> {
+  const directories = new Set<string>();
+  for (const path of paths) {
+    if (!path.endsWith('.py')) continue;
+    for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) directories.add(path.slice(0, end));
+  }
+  return directories;
+}
+
+/**
+ * Whether the sources that entered or left the indexed list change which folders hold Python: a folder
+ * above one gained its first indexed `.py` file or lost its last. The Python root set reads the other
+ * Python sources only for that (ruling 202), so with changesPythonRootInput (a config by its text, an
+ * `__init__.py` or `setup.py` by entering or leaving) it is every way a change can move a root. It is
+ * the probe with which the keyed selection touches ('python-root-set','') (addPythonMembershipContacts),
+ * and it needs no bundles, so the keyed patch decides with it, before scoped post-extract, whether the
+ * roots can be staged up front (C2Review3 finding 1). Runs on the stage: `base`, `prior_overlay` and
+ * `temp.files`.
+ */
+export function movesPythonFolders(db: SqliteDatabase, enteredOrLeft: readonly string[], hasPrior: boolean): boolean {
+  const directories = pythonSourceFolders(enteredOrLeft);
+  if (directories.size === 0) return false;
+  const presence = pythonFolderPresence(db, hasPrior);
+  for (const dir of directories) {
+    const [before, after] = presence(dir);
+    if (before !== after) return true;
+  }
+  return false;
+}
+
 /** The Python import memo records the concrete probes made from its importer. */
 function addPythonMembershipContacts(
   db: SqliteDatabase, contacts: Map<string, [kind: string, key: string]>,
@@ -518,7 +560,7 @@ function addPythonMembershipContacts(
 ): number {
   if (changes.size === 0) return 0;
   let visited = 0;
-  const directories = new Set<string>();
+  const directories = pythonSourceFolders(changes.keys());
   const suffixes = new Map<string, { sides: number; paths: Set<string> }>();
   for (const [path, added] of changes) {
     const python = path.endsWith('.py');
@@ -534,7 +576,6 @@ function addPythonMembershipContacts(
     }
     for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
       const directory = path.slice(0, end);
-      if (python) directories.add(directory);
       for (let start = 0; start < directory.length;) {
         const suffix = directory.slice(start);
         let seen = suffixes.get(suffix);
@@ -549,16 +590,16 @@ function addPythonMembershipContacts(
   }
   // A directory's path range is indexed on both views. A suffix only admits
   // a positive witness from a concrete directory above a changed file.
-  const range = 'path >= @start AND path < @end';
   const presence = (probe: (args: Record<string, string>) => readonly [boolean, boolean], dir: string) => {
     const [before, after] = probe({ start: `${dir}/`, end: `${dir}0` });
     visited += Number(before) + Number(after);
     return [before, after] as const;
   };
   if (directories.size > 0) {
-    const python = compareFilePresence(db, hasPrior, `${range} AND substr(path, -3) = '.py'`);
+    const python = pythonFolderPresence(db, hasPrior);
     for (const dir of directories) {
-      const [before, after] = presence(python, dir);
+      const [before, after] = python(dir);
+      visited += Number(before) + Number(after);
       if (before === after) continue;
       contacts.set(`python-module-dir\0${dir}`, ['python-module-dir', dir]);
       const head = dir.slice(dir.lastIndexOf('/') + 1);
@@ -568,7 +609,7 @@ function addPythonMembershipContacts(
     }
   }
   if (suffixes.size > 0) {
-    const exists = compareFilePresence(db, hasPrior, range);
+    const exists = compareFilePresence(db, hasPrior, PATH_RANGE);
     for (const [suffix, { sides, paths }] of suffixes) {
       if (sides === 3 || [...paths].some(dir => presence(exists, dir).every(Boolean))) continue;
       contacts.set(`python-folder-suffix\0${suffix}`, ['python-folder-suffix', suffix]);
