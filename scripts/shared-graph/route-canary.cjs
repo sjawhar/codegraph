@@ -367,29 +367,46 @@ async function harnessVocabulary() {
   return { declaredStages, words };
 }
 
-// The stage names a part may report: every name of its declared lists, over the
-// options that change them. A pull request's stage carries its number, so the
-// list is asked for with a placeholder number that becomes a digit pattern.
-function stageNames(declaredStages, part) {
+// The stage lists a part declares for the options a route run gives it. Every
+// command cluster-job.cjs emits passes `--fixture full`, so run.mjs asks for the
+// full lists; the historical control is added only for Agent Infrastructure's
+// c-r2, and the summary accepts a list with or without it. A pull request's
+// stage carries its number, so each list is asked for with a placeholder number
+// that becomes a digit pattern. Null for a part that declares no stages. Else
+// `allowed(name)`: the name is in some declared list; and `complete(names)`: the
+// names are one declared list, in order, where a pull request's entry stands for
+// each of the scenario's pull requests, none or many, each number once. The
+// harness writes every declared stage into its ledger before the first one runs,
+// so a finished ledger of any outcome is complete.
+function declaredLedger(declaredStages, part) {
   const placeholder = '987654321987';
-  const exact = new Set();
-  const patterns = [];
-  let known = false;
-  for (const full of [false, true]) {
-    for (const historical of [false, true]) {
-      const names = declaredStages(part, { full, historical, pullRequests: [{ number: Number(placeholder) }] });
-      if (!names) continue;
-      known = true;
-      for (const name of names) {
-        if (!name.includes(placeholder)) exact.add(name);
-        else {
-          const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(placeholder, '[1-9][0-9]{0,9}');
-          patterns.push(new RegExp(`^${escaped}$`));
-        }
+  const lists = [];
+  for (const historical of [false, true]) {
+    const names = declaredStages(part, { full: true, historical, pullRequests: [{ number: Number(placeholder) }] });
+    if (!names) continue;
+    lists.push(names.map(name => {
+      if (!name.includes(placeholder)) return name;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(placeholder, '[1-9][0-9]{0,9}');
+      return new RegExp(`^${escaped}$`);
+    }));
+  }
+  if (!lists.length) return null;
+  const fits = (entry, name) => typeof name === 'string' && (typeof entry === 'string' ? entry === name : entry.test(name));
+  const allowed = name => lists.some(list => list.some(entry => fits(entry, name)));
+  const complete = names => lists.some(list => {
+    let at = 0;
+    for (const entry of list) {
+      if (typeof entry === 'string') {
+        if (!fits(entry, names[at])) return false;
+        at += 1;
+      } else {
+        const numbered = new Set();
+        while (at < names.length && fits(entry, names[at]) && !numbered.has(names[at])) numbered.add(names[at++]);
       }
     }
-  }
-  return known ? name => exact.has(name) || patterns.some(pattern => pattern.test(name)) : null;
+    return at === names.length;
+  });
+  return { allowed, complete };
 }
 
 // Members of a gzip'd tar, read in memory: nothing private is written to disk.
@@ -424,6 +441,26 @@ function tarMembers(archive) {
   return members;
 }
 
+// The harness parts each route mode runs, in order: the `--part` arguments of the
+// command cluster-job.cjs emits for it. graph is the full-tree graph comparison;
+// performance and measure-first pass --performance and no --part; c-r3 seals a
+// store with --part seal and then measures --part init on it.
+const MODE_PARTS = {
+  graph: ['graph'], performance: [], 'measure-first': [],
+  'c-r2': ['c-r2'], allocation: ['allocation'], 'read-timing': ['read-timing'], seal: ['seal'], 'c-r3': ['seal', 'init'],
+};
+// The comparison a mode makes beyond its stage ledgers, by where the summary
+// reads its population: the graph part's row parity line in run.log, the c-r9
+// verdict lines in run.log, the measure-first records, and the read-timing cases.
+const MODE_COMPARISON = {
+  graph: 'row-parity', performance: 'c-r9', 'measure-first': 'measure-first-summary.json',
+  'read-timing': 'r6-timing.result.json',
+};
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const measured = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const scored = list => Array.isArray(list) && list.length > 0 && list.every(item => Number.isFinite(item?.p95));
+
+// The shape of the harness result files the summary reads.
 const RESULT_FILE = /^(?:[a-z0-9][a-z0-9-]*-stages\.json|seal-stage\.json|r6-timing\.result\.json|measure-first-summary\.json)$/;
 
 // Result files by basename, from plain files under the results directory and
@@ -568,8 +605,22 @@ async function buildSummary({ mode, results }) {
     if (receipt.failedStep !== null && receipt.failedStep !== undefined) statuses.push('ERROR');
   }
 
+  // The mode's parts and the stage ledger each declared part writes. A mode this
+  // file does not know has no evidence, so its summary is never PASS.
+  const parts = Object.hasOwn(MODE_PARTS, mode) ? MODE_PARTS[mode] : null;
+  if (!parts) reasons.add('mode-unknown');
+  const declared = new Map();
+  for (const part of parts ?? []) {
+    const ledger = declaredLedger(vocabulary.declaredStages, part);
+    if (ledger) declared.set(part, ledger);
+  }
   const files = collectResultFiles(results, reasons);
+  // Ruling 112 and D1: a comparison of empty populations is UNKNOWN, and a zero
+  // exit in the receipt is not evidence. A summary is PASS only with every ledger
+  // its mode's parts declare, each complete, and the population of the comparison
+  // its mode makes (MODE_COMPARISON), read from the harness's own output.
   const ledgers = new Set();
+  const populations = new Map();
   for (const [name, body] of [...files].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const value = readJson(body);
     if (value === undefined) {
@@ -578,17 +629,20 @@ async function buildSummary({ mode, results }) {
     }
     const ledger = /^(.+)-stages\.json$/.exec(name);
     if (ledger) {
-      const allowed = stageNames(vocabulary.declaredStages, ledger[1]);
-      if (!allowed || value?.part !== ledger[1] || !Array.isArray(value.stages)) {
+      const part = ledger[1];
+      // A part this mode does not declare writes no ledger.
+      const stageList = declared.get(part);
+      if (!stageList || value?.part !== part || !Array.isArray(value.stages)) {
         drop(name, 'part');
         reasons.add('stage-ledger-invalid');
         continue;
       }
       for (const key of Object.keys(value)) if (key !== 'part' && key !== 'stages') drop(name, key);
+      if (!stageList.complete(value.stages.map(stage => stage?.name))) reasons.add('stage-ledger-incomplete');
       const stages = [];
       for (const stage of value.stages) {
         for (const key of Object.keys(stage ?? {})) if (key !== 'name' && key !== 'status') drop(name, key);
-        if (typeof stage?.name !== 'string' || !allowed(stage.name)) {
+        if (!stageList.allowed(stage?.name)) {
           drop(name, 'name');
           reasons.add('undeclared-stage');
           continue;
@@ -603,20 +657,24 @@ async function buildSummary({ mode, results }) {
         stages.push({ name: stage.name, status });
         statuses.push(status);
       }
-      summary.parts.push({ part: ledger[1], stages });
-      ledgers.add(ledger[1]);
+      summary.parts.push({ part, stages });
+      ledgers.add(part);
     } else if (name === 'seal-stage.json') {
       pick(name, value, fields({ wallMs: num }), 'seal-stage', name);
     } else if (name === 'r6-timing.result.json') {
       pick(name, value, READ_TIMING_RESULT, 'r6-timing.result', name);
+      // test-shared-graph.mjs timeReads: caseCount cases, scored by action and pooled.
+      populations.set(name, positive(value?.caseCount) && scored(value?.actions) && scored(value?.nativePooled));
     } else if (name === 'measure-first-summary.json') {
       pick(name, value, { items: PERFORMANCE_RECORD }, 'measure-first-summary', name);
+      populations.set(name, Array.isArray(value) && value.some(record => measured(record?.sharedSeconds)
+        && measured(record?.stockSeconds)));
     }
   }
-  // A per-check mode declares its stages; its ledger must be there.
-  if (stageNames(vocabulary.declaredStages, mode) && !ledgers.has(mode)) reasons.add('stage-ledger-missing');
+  for (const part of declared.keys()) if (!ledgers.has(part)) reasons.add('stage-ledger-missing');
 
-  // run.log: only the c-r9 verdict lines and the performance summary line.
+  // run.log: only the c-r9 verdict lines and the performance summary line, and,
+  // never copied, the graph comparison's row counts.
   let runLog = '';
   try {
     runLog = readFileSync(join(results, 'run.log'), 'utf8');
@@ -627,19 +685,31 @@ async function buildSummary({ mode, results }) {
   let performanceSummary = null;
   for (const line of runLog.split('\n')) {
     const verdict = /^c-r9 (.{1,200}): (\{.*\})$/.exec(line);
+    const rows = /^Logical row parity: (\{.*\})$/.exec(line);
     if (verdict) {
       const parsed = readJson(Buffer.from(verdict[2]));
       pick('run.log', parsed, CR9_LINE, `c-r9[${cr9}]`, 'c-r9');
       pick('run.log', verdict[1], label, `c-r9[${cr9}]`, 'label');
       cr9 += 1;
+      // performance.mjs prints a c-r9 verdict (syncBudget's medians) for each timed sample that passed.
+      if (measured(parsed?.stockMedian) && measured(parsed?.sharedMedian)) populations.set('c-r9', true);
     } else if (line.startsWith('performance summary ')) {
       performanceSummary = line.slice('performance summary '.length);
+    } else if (rows) {
+      // run.mjs: the shared graph's rows compared with a fresh index; its files, nodes and edges are the
+      // counts the harness checks against the shared status.
+      const counts = readJson(Buffer.from(rows[1]));
+      const compared = positive(counts?.files) && positive(counts?.nodes) && positive(counts?.edges);
+      populations.set('row-parity', (populations.get('row-parity') ?? true) && compared);
     }
   }
   if (performanceSummary !== null) {
     pick('run.log', readJson(Buffer.from(performanceSummary)), { items: PERFORMANCE_RECORD }, 'performance-summary',
       'performance summary');
   }
+  const comparison = Object.hasOwn(MODE_COMPARISON, mode) ? MODE_COMPARISON[mode] : null;
+  if (comparison && !populations.has(comparison)) reasons.add('comparison-evidence-missing');
+  else if (comparison && !populations.get(comparison)) reasons.add('comparison-population-empty');
 
   summary.reasons = [...reasons].sort();
   if (reasons.size) statuses.push('UNKNOWN');
@@ -702,7 +772,7 @@ async function main(argv, stdout = process.stdout) {
   }
 }
 
-module.exports = { CANARY, FORM_NAMES, ROUTE, buildSummary, tarMembers, MIN_SENTINEL_BYTES, RouteCanaryError, assertPrivateDirectory, canaryCheck,
+module.exports = { CANARY, FORM_NAMES, MODE_PARTS, ROUTE, buildSummary, tarMembers, MIN_SENTINEL_BYTES, RouteCanaryError, assertPrivateDirectory, canaryCheck,
   chooseSentinels, main, needleForms, newCanary, readManifest, readSentinels, stableBase64, trackedPaths, writeSentinels };
 
 if (require.main === module) {

@@ -2,7 +2,7 @@
 // of the private data route (INFRA-6812 t2b; rulings 102, 112, 145). Every
 // input here is generated public data; nothing private runs.
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
 const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
@@ -302,7 +302,8 @@ const receipt = (mode, harnessExit = 0, extra = {}) => ({ route: 't2b-private-ro
   input: { object: 'in/infra/run-1/0f1e/inputs.p7m', generation: '1', sha256: 'b'.repeat(64), plainSha256: 'c'.repeat(64) },
   harnessExit, failedStep: null, files: {}, ...extra });
 // Stage and action names come from the harness's own exports (stages.mjs declaredStages, read-timing.mjs
-// timingAction and pooledAction), never from a list copied into this test (D1).
+// timingAction and pooledAction), never from a list copied into this test (D1). The options are a route run's:
+// every command cluster-job.cjs emits passes `--fixture full` (asserted below against the generator).
 let sealStages;
 let readTimingStages;
 let timingAction;
@@ -312,7 +313,7 @@ test.before(async () => {
   const { declaredStages } = await import(pathToFileURL(join(__dirname, 'stages.mjs')).href);
   ({ timingAction, pooledAction } = await import(pathToFileURL(join(__dirname, 'read-timing.mjs')).href));
   sealStages = declaredStages('seal');
-  readTimingStages = declaredStages('read-timing');
+  readTimingStages = declaredStages('read-timing', { full: true });
   assert(sealStages.length > 0 && readTimingStages.length > 0, 'the harness declares no seal or read-timing stages');
 });
 const privatePath = 'src/private/leaked-file-name.ts';
@@ -487,8 +488,9 @@ test('summary is UNKNOWN without a receipt, with another mode, or without the mo
   assert.equal(otherMode.summary.status, 'UNKNOWN');
   const noLedger = summarize('seal', resultsDir(t, { top: { 'receipt.json': receipt('seal') } }));
   assert.equal(noLedger.summary.status, 'UNKNOWN');
+  // A zero exit in the receipt is not evidence: a receipt alone is UNKNOWN in every mode.
   const exitOnly = summarize('graph', resultsDir(t, { top: { 'receipt.json': receipt('graph', 0) } }));
-  assert.equal(exitOnly.summary.status, 'PASS');
+  assert.equal(exitOnly.summary.status, 'UNKNOWN');
 });
 
 test('a summary with the canary copied in makes canary-check FAIL (receipt-leak control)', (t) => {
@@ -532,4 +534,255 @@ test('canary-check finds a sentinel escaped twice, in a JSON line inside a log e
   const result = check(scratch(t), [...cleanSources(), { id: 'twice', kind: 'cloud-logging', marker, body: dump }]);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert(result.verdict.findings.some(hit => hit.source === 'twice' && hit.needle === 'sentinel#0' && hit.form === 'raw'));
+});
+
+// ---------------------------------------------------------------- summary evidence and artifact names
+// Every expected value below comes from the job generator (cluster-job.cjs, run for each mode as the route runs
+// it), from the harness's own ledger writer (stages.mjs stageLedger) and from harness functions and output
+// formats (file and line cited), never from a table in route-canary.cjs.
+const generator = join(__dirname, 'cluster-job.cjs');
+const jobHead = 'abcdef01'.repeat(5);
+// The smallest Job template the generator accepts on stdin.
+const jobTemplate = JSON.stringify({ kind: 'Job', metadata: { namespace: 'builds', annotations: { 'theorem.dev/head': jobHead },
+  labels: { 'theorem.dev/omp-session': '12345678-0000-0000-0000-000000000000' } },
+  spec: { template: { metadata: { labels: {}, annotations: {} }, spec: { containers: [{ name: 'build', command: ['/bin/bash', '-c'] }],
+    volumes: [{ name: 'scratch', ephemeral: { volumeClaimTemplate: { spec: { resources: { requests: { storage: '1Gi' } } } } } }] } } } });
+
+// The harness arguments of the command the generator emits for the Legion target and a mode, or null when the
+// generator refuses the mode.
+function generatedJob(mode) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [generator, 'legion', mode, jobHead, 'a'.repeat(64), '16'],
+      { env: { PATH: '/nonexistent' } });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.resume();
+    child.stdin.on('error', () => {});
+    child.stdin.end(jobTemplate);
+    child.on('error', reject);
+    child.on('close', status => {
+      if (status !== 0) return resolve(null);
+      const command = JSON.parse(stdout).spec.template.spec.containers[0].args[0].replace(/\\\n\s*/g, ' ');
+      const values = name => [...command.matchAll(new RegExp(` --${name} (\\S+)`, 'g'))].map(match => match[1]);
+      resolve({ parts: values('part'), fixtures: values('fixture'), performance: / --performance\b/.test(command),
+        measureFirst: / --measure-first\b/.test(command) });
+    });
+  });
+}
+
+// The generator's modes: each string literal or object key of its source that it accepts as a mode (it checks
+// the mode before it reads the template).
+let generatorModes;
+async function routeModes() {
+  if (generatorModes) return generatorModes;
+  const candidates = [...new Set([...readFileSync(generator, 'utf8')
+    .matchAll(/'([a-z][a-z0-9-]{0,30})'|^\s*([a-z][a-z0-9-]{0,30}):/gm)].map(match => match[1] ?? match[2]))];
+  const jobs = [];
+  for (let at = 0; at < candidates.length; at += 8) jobs.push(...await Promise.all(candidates.slice(at, at + 8).map(generatedJob)));
+  generatorModes = new Map(candidates.map((mode, index) => [mode, jobs[index]]).filter(([, job]) => job));
+  assert(generatorModes.size > 0 && generatorModes.size < candidates.length,
+    `UNKNOWN: the generator accepted ${generatorModes.size} of ${candidates.length} candidate modes`);
+  return generatorModes;
+}
+
+let harnessStages;
+let harnessStageLedger;
+let syncBudget;
+let scoreReadTiming;
+let nearestRankP95;
+test.before(async () => {
+  const { pathToFileURL } = require('node:url');
+  ({ declaredStages: harnessStages, stageLedger: harnessStageLedger } = await import(pathToFileURL(join(__dirname, 'stages.mjs')).href));
+  ({ syncBudget } = await import(pathToFileURL(join(__dirname, 'performance.mjs')).href));
+  ({ scoreReadTiming, nearestRankP95 } = await import(pathToFileURL(join(__dirname, 'read-timing.mjs')).href));
+});
+
+// run.mjs:202-205: a part's ledger lists its declared stages for the fixture, the historical control (Agent
+// Infrastructure only) and the scenario's pull requests.
+const scenarioPullRequests = [{ number: 7 }, { number: 4242 }];
+const routeFull = job => job.fixtures.length > 0 && job.fixtures.every(fixture => fixture === 'full');
+
+// A ledger as the harness's stageLedger writes it after every listed stage ran: the declared list, or that list
+// without the stages at `omit`, or reordered by `order`.
+function harnessLedger(t, part, { full = true, pullRequests = scenarioPullRequests, omit = [], order } = {}) {
+  const names = harnessStages(part, { full, historical: false, pullRequests });
+  if (!names) return null;
+  let listed = names.filter((_, index) => !omit.includes(index));
+  if (order) listed = order(listed);
+  const file = join(scratch(t), `${part}-stages.json`);
+  const ledger = harnessStageLedger(part, listed, { file, log: () => {} });
+  for (const name of listed) ledger.enter(name);
+  ledger.complete();
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+// test-shared-graph.mjs:455-466: cases scored by read-timing.mjs scoreReadTiming and pooled by pooledAction with a
+// nearest-rank p95.
+function readTimingReport(change = {}) {
+  const cases = [
+    { args: ['query', 'publicSymbol', '--json'], pairs: [[1, 1.1], [1, 1.2], [1, 1], [1, 1.05], [1, 0.9]] },
+    { args: ['impact', 'publicSymbol', '--json'], pairs: [[2, 2.1], [2, 2.2], [2, 2], [2, 1.9], [2, 2.05]] },
+  ];
+  const pooled = new Map();
+  for (const { args, pairs } of cases) {
+    pooled.set(pooledAction(args), [...(pooled.get(pooledAction(args)) ?? []), ...pairs.map(([fresh, shared]) => shared / fresh)]);
+  }
+  return { stage: 'read-timing', event: 'complete', fixture: 'full', limit: 1.5, caseCount: cases.length,
+    pairCount: 5 * cases.length, rawSha256: 'd'.repeat(64), actions: scoreReadTiming(cases),
+    nativePooled: [...pooled].map(([action, ratios]) => ({ action, p95: nearestRankP95(ratios) })), ...change };
+}
+
+// run.mjs:549 prints rows.mjs compareRows's counts; run.mjs:542-543 checks its files, nodes and edges.
+const rowParity = counts => `Logical row parity: ${JSON.stringify({ searchRowsByShard: {}, files: 12, nodes: 340, edges: 512,
+  unresolved_refs: 4, ...counts })}`;
+
+// performance.mjs --performance: the trial samples (:487), the delay control (:490, :493), the summary (:502) and,
+// after it, one verdict per threshold from syncBudget (:507; label from :426).
+const trialTimes = { stock: [3, 2, 4, 5, 6], shared: [1, 1, 2, 1, 1] };
+const performanceLines = ({ verdict = true } = {}) => [
+  `c-r9 newest 1: ${JSON.stringify(trialTimes)}`,
+  `c-r9 newest 1 measured delay control: ${JSON.stringify({ delaySeconds: 4, stock: [7, 6, 8, 9, 10], shared: [5, 5, 6, 5, 5] })}`,
+  'c-r9 newest 1: measured added-stock-median control rejected',
+  `performance summary ${JSON.stringify([{ repo: 'github.com/sjawhar/legion', base: 'e'.repeat(40), kind: 'newest',
+    trialsPerArm: 5, ...syncBudget(trialTimes.stock, trialTimes.shared, 5), bySize: {} }])}`,
+  ...(verdict ? [`c-r9 newest 1: ${JSON.stringify(syncBudget(trialTimes.stock, trialTimes.shared, 5))}`] : []),
+];
+
+// performance.mjs --measure-first records: main-15m (:395-396), each n-file edit (:421) and the age witness
+// (:207), written to measure-first-summary.json (:283); no c-r9 verdict follows (:503).
+const ageWitness = { repo: 'github.com/sjawhar/legion', base: 'e'.repeat(40), kind: 'newest', ageWitness: { qualifies: true } };
+const measureFirstRecords = () => [ageWitness,
+  { repo: 'github.com/sjawhar/legion', base: 'e'.repeat(40), kind: 'main-15m', from: 'e'.repeat(40), to: 'f'.repeat(40),
+    changed: 3, effectiveDifferenceCount: 2, sharedSeconds: 900.5, stockSeconds: 1500.25, overThirtyMinutes: false },
+  { repo: 'github.com/sjawhar/legion', base: 'e'.repeat(40), kind: '1-file', edited: ['src/a.ts'], sharedSeconds: 3.5,
+    stockSeconds: 9.25, effectiveDifferenceCount: 1, referenceReuse: null, slowerThanStock: false }];
+
+// What a generated command's harness run leaves beyond the receipt: the ledger of each part, seal.mjs:107
+// seal-stage.json (--part seal), test-shared-graph.mjs:466 r6-timing.result.json (--part read-timing), the row
+// parity line (--part graph), the c-r9 lines (--performance) and measure-first-summary.json (--measure-first).
+function harnessRun(t, job) {
+  const packed = {};
+  const log = ['harness log'];
+  for (const part of job.parts) {
+    const ledger = harnessLedger(t, part, { full: routeFull(job) });
+    if (ledger) packed[`${part}-stages.json`] = ledger;
+  }
+  if (job.parts.includes('seal')) packed['seal-stage.json'] = { stage: 'read-statistics-seal', wallMs: 16899.5 };
+  if (job.parts.includes('read-timing')) packed['r6-timing.result.json'] = readTimingReport();
+  if (job.parts.includes('graph')) log.push(rowParity({}));
+  if (job.performance && !job.measureFirst) log.push(...performanceLines());
+  if (job.measureFirst) {
+    packed['measure-first-summary.json'] = measureFirstRecords();
+    log.push(`performance summary ${JSON.stringify(measureFirstRecords())}`);
+  }
+  return { packed, runLog: `${log.join('\n')}\n` };
+}
+const withPacked = (run, name, value) => {
+  const packed = { ...run.packed };
+  if (value === undefined) delete packed[name];
+  else packed[name] = value;
+  return { ...run, packed };
+};
+
+async function summaryOf(t, mode, { packed = {}, runLog = 'harness log\n' } = {}) {
+  const dir = resultsDir(t, { top: { 'receipt.json': receipt(mode) }, packed, runLog });
+  return require(script).buildSummary({ mode, results: dir });
+}
+
+// Checks many summaries and lists every one whose status differs, so a failure names each case it breaks.
+function statusCases(t) {
+  const problems = [];
+  const expect = async (mode, changed, status, what) => {
+    const summary = await summaryOf(t, mode, changed);
+    if (summary.status !== status) problems.push(`${mode} ${what}: ${summary.status} [${summary.reasons}]`);
+  };
+  return { expect, problems };
+}
+
+test('summary modes and parts are the ones the job generator emits, each run with --fixture full', async () => {
+  assert.equal(await generatedJob('not-a-route-mode'), null, 'the generator accepts any mode, so the probe is blind');
+  const modes = await routeModes();
+  const { MODE_PARTS } = require(script);
+  assert.deepEqual(MODE_PARTS, Object.fromEntries([...modes].map(([mode, job]) => [mode, job.parts])));
+  for (const [mode, job] of modes) assert(routeFull(job), `${mode} does not run --fixture full`);
+});
+
+test('summary is PASS only with every ledger the generated command writes, each complete', async (t) => {
+  const { expect, problems } = statusCases(t);
+  let ledgersChecked = 0;
+  for (const [mode, job] of await routeModes()) {
+    const run = harnessRun(t, job);
+    await expect(mode, run, 'PASS', 'with the harness output');
+    await expect(mode, {}, 'UNKNOWN', 'with the receipt alone');
+    for (const part of job.parts) {
+      const name = `${part}-stages.json`;
+      const ledger = run.packed[name];
+      if (!ledger) continue;
+      ledgersChecked += 1;
+      await expect(mode, withPacked(run, name, undefined), 'UNKNOWN', `without ${name}`);
+      await expect(mode, withPacked(run, name, { part, stages: [] }), 'UNKNOWN', `${name} with no stages`);
+      await expect(mode, withPacked(run, name, harnessLedger(t, part, { order: list => list.toReversed() })), 'UNKNOWN',
+        `${name} reversed`);
+      // Each stage that is not a pull request's (the scenario's own list; the summary cannot know it).
+      const withoutPullRequests = harnessStages(part, { full: true, historical: false, pullRequests: [] });
+      for (const [index, stage] of ledger.stages.entries()) {
+        if (!withoutPullRequests.includes(stage.name)) continue;
+        await expect(mode, withPacked(run, name, harnessLedger(t, part, { omit: [index] })), 'UNKNOWN',
+          `${name} without ${stage.name}`);
+      }
+      const sparse = harnessLedger(t, part, { full: false });
+      if (JSON.stringify(sparse.stages) !== JSON.stringify(ledger.stages)) {
+        await expect(mode, withPacked(run, name, sparse), 'UNKNOWN', `${name} of a --fixture sparse run`);
+      }
+    }
+  }
+  assert(ledgersChecked > 1, `UNKNOWN: only ${ledgersChecked} generated ledgers were checked`);
+  assert.deepEqual(problems, []);
+});
+
+test('summary is UNKNOWN when the comparison the generated command makes has no population', async (t) => {
+  const modes = [...await routeModes()];
+  const runs = predicate => {
+    const found = modes.filter(([, job]) => predicate(job));
+    assert(found.length > 0, 'UNKNOWN: no generated command makes this comparison');
+    return found;
+  };
+  const { expect, problems } = statusCases(t);
+  for (const [mode, job] of runs(job => job.parts.includes('read-timing'))) {
+    const run = harnessRun(t, job);
+    await expect(mode, run, 'PASS', 'with the scored cases');
+    for (const [change, what] of [[{ caseCount: 0 }, 'caseCount 0'], [{ caseCount: undefined }, 'no caseCount'],
+      [{ actions: [] }, 'no scored action'], [{ nativePooled: [] }, 'no pooled action']]) {
+      await expect(mode, withPacked(run, 'r6-timing.result.json', readTimingReport(change)), 'UNKNOWN', what);
+    }
+  }
+  for (const [mode, job] of runs(job => job.parts.includes('graph'))) {
+    const run = harnessRun(t, job);
+    await expect(mode, run, 'PASS', 'with the row parity line');
+    await expect(mode, { ...run, runLog: 'harness log\n' }, 'UNKNOWN', 'without the row parity line');
+    await expect(mode, { ...run, runLog: `${rowParity({ files: 0, nodes: 0, edges: 0 })}\n` }, 'UNKNOWN', 'with zero rows');
+    await expect(mode, { ...run, runLog: `${rowParity({ edges: 0 })}\n` }, 'UNKNOWN', 'with zero edges');
+  }
+  for (const [mode, job] of runs(job => job.performance && !job.measureFirst)) {
+    const run = harnessRun(t, job);
+    await expect(mode, run, 'PASS', 'with a c-r9 verdict');
+    await expect(mode, { ...run, runLog: `${performanceLines({ verdict: false }).join('\n')}\n` }, 'UNKNOWN',
+      'with trial and control lines but no verdict');
+  }
+  for (const [mode, job] of runs(job => job.measureFirst)) {
+    const run = harnessRun(t, job);
+    await expect(mode, run, 'PASS', 'with measured records');
+    await expect(mode, withPacked(run, 'measure-first-summary.json', []), 'UNKNOWN', 'with no record');
+    await expect(mode, withPacked(run, 'measure-first-summary.json', [ageWitness]), 'UNKNOWN', 'with no measured record');
+    await expect(mode, withPacked(run, 'measure-first-summary.json', undefined), 'UNKNOWN', 'without the summary file');
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('summary of a mode the generator refuses is UNKNOWN, with or without harness output', async (t) => {
+  const mode = 'not-a-route-mode';
+  assert.equal(await generatedJob(mode), null, 'the generator accepts the mode');
+  assert.equal((await summaryOf(t, mode)).status, 'UNKNOWN');
+  const [, sealJob] = [...await routeModes()].find(([, job]) => job.parts.includes('seal'));
+  assert.equal((await summaryOf(t, mode, harnessRun(t, sealJob))).status, 'UNKNOWN');
 });

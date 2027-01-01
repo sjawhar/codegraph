@@ -428,7 +428,11 @@ The steps of `run`, in order:
 - `delete`: the staged input generation is deleted and proven 404. A 403 is
   UNKNOWN, never absent.
 - `summary`: the only content that leaves the route. It keeps stage words that
-  the harness declares, timings, statuses and the case count.
+  the harness declares, timings, statuses and the case count. It is PASS only
+  when each part the mode runs left a complete ledger (every stage that a
+  `--fixture full` run declares, in order) and the comparison the mode makes
+  has a population: graph row parity, c-r9 verdicts, measure-first records or
+  read-timing cases. A receipt alone is UNKNOWN.
 - `canary-check`: every route pod's log and Cloud Logging entries, the Job and
   pod objects and their events, the session receipts and the object names
   under both prefixes, searched in raw, case, base64, hex and URL-encoded
