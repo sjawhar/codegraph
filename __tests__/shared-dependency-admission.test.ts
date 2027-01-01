@@ -34,7 +34,7 @@ function expectedEdge(binding: string) {
     metadata: JSON.stringify({ binding }) }];
 }
 
-function buildFixture(filename: string, { keepWinner = true, secondFile = 'reader.ts' } = {}) {
+function buildFixture(filename: string, { keepWinner = true, secondFile = 'reader.ts', unproduced = undefined as object | undefined } = {}) {
   const base = DatabaseConnection.initialize(filename);
   try {
     const db = base.getDb();
@@ -62,6 +62,9 @@ function buildFixture(filename: string, { keepWinner = true, secondFile = 'reade
     producers.dependencies.end(true);
     producers.recordEdges('dependent', 0, keepWinner ? [1, 2] : [2], keepWinner ? [preferred, alternate] : [alternate], queries);
     producers.recordReferences('dependent', 0, keepWinner ? [1, 2] : [2], keepWinner ? [] : [1], new Set());
+    // An edge no reference produced: a synthesis pass's or a post-extract framework's (its metadata says which).
+    if (unproduced) db.prepare(`INSERT INTO edges (source, target, kind, line, col, provenance, metadata)
+      VALUES ('caller', 'target', 'references', 1, 0, 'heuristic', ?)`).run(JSON.stringify(unproduced));
     db.exec(keepWinner ? 'DELETE FROM unresolved_refs'
       : "DELETE FROM unresolved_refs WHERE id = 2; UPDATE unresolved_refs SET status = 'failed' WHERE id = 1;");
     producers.seal();
@@ -160,6 +163,69 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
       expect(ranks?.coordinate(3).coordinate.rawOrdinal).toBe(1);
       expect(ranks?.coordinate(2).coordinate.rawOrdinal).toBe(2);
     } finally { reopened.close(); }
+  } finally {
+    stage.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// B2Review LOW-5: the D3 carry keeps a base edge into a touched node whose answer is unchanged, and re-publishes it with
+// its reference winner. An edge with no winner leaves the keyed route. A synthesis pass's edge (metadata.synthesizedBy)
+// leaves under its own reason, which c3 closes (C3Lead4, 2027-01-01: the pass's settlement keeps or replaces it, repair
+// plan section 3 step 3); a post-extract framework edge keeps the post-extract reason, which b3 closes (D5).
+test.each([
+  ['a synthesized edge', { synthesizedBy: 'callback', registeredAt: 'owner.ts:1' }, 'unselected-synthesis-incident-edge'],
+  ['a post-extract edge', { framework: 'express' }, 'unselected-post-extract-incident-edge'],
+])('the carry of %s into a touched node leaves under its own reason', (_label, unproduced, reason) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-carry-unproduced-'));
+  const basePath = path.join(root, 'base.db');
+  const priorPath = path.join(root, 'prior.db');
+  const extractedPath = path.join(root, 'extracted.db');
+  const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
+  const file = 'target.ts';
+  const paths = [...sourcePaths].sort();
+  try {
+    buildFixture(basePath, { unproduced });
+    const prior = DatabaseConnection.initialize(priorPath);
+    try {
+      const db = prior.getDb();
+      attachImmutableBase(db, basePath);
+      initializeMasks(db);
+      seedReplayExtraction(db, 'main');
+      const capture = new ResolutionDependencyCapture(db);
+      new ReplayDependencyOutcomes(db, () => undefined, () => false);
+      sealInitialOverlayDependencySchedule(db, paths);
+      capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
+    } finally { prior.close(); }
+
+    // The edit re-extracts target.ts with the same node: its answer facts do not change.
+    const extracted = DatabaseConnection.initialize(extractedPath);
+    try {
+      const db = extracted.getDb();
+      attachImmutableBase(db, basePath);
+      const extract = replayExtractionSelection(db, new Set([file]), new Map([[file, 'edited']]), () => 'typescript');
+      db.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(file);
+      db.exec('PRAGMA foreign_keys = OFF');
+      expect(db.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(file).changes).toBe(1);
+      extract.onFileStored!(file, 'typescript');
+    } finally { extracted.close(); }
+
+    const db = stage.getDb();
+    attachImmutableBase(db, basePath);
+    attachPriorOverlay(db, priorPath);
+    db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
+    const replacement = installDependencyStage(db, [file], new Set([file]));
+    db.exec('DETACH DATABASE extracted');
+    const selection = seekChangedReferenceDependencies(db, [file], true, { bundles: replacement.bundles, frameworks: [] })!;
+    // The stage's capture and outcome tables, as the keyed route creates them before it settles.
+    new ResolutionDependencyCapture(db);
+    new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
+    const writes = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
+    const settled = prepareBundleSettlement(db, replacement, selection, new Map(paths.map((p, i) => [p, i])), 5000, writes);
+    const publish = () => dependencyPublication(db, [file], patchWork(0, 'in-place'), {
+      bundles: settled.bundles, orderPatch: settled.orderPatch, derivedPartitions: [], settledEdges: settled.settledEdges,
+    });
+    expect(publish).toThrow(new RegExp(`^${reason}$`));
   } finally {
     stage.close();
     fs.rmSync(root, { recursive: true, force: true });
