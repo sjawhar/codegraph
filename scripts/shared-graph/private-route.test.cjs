@@ -1969,7 +1969,7 @@ async function runWorld(storage, {
 // only adds its interval to world.clock and yields, until MultiKueue removed the harness pod (the collect pod is a real
 // script, which needs time).
 const runCaseFrom = '426559e2'.padEnd(40, '0');
-async function runCase(storage, { world: options = {}, deleteJobs = false, polls: given = {}, mode = 'seal', extraFiles = [], onUpload = null, plant = null, fast = false } = {}) {
+async function runCase(storage, { world: options = {}, deleteJobs = false, polls: given = {}, mode = 'seal', extraFiles = [], onUpload = null, plant = null, sessionPlant = null, fast = false } = {}) {
   const polls = { collect: [5_000, 1_500], collectEnd: [5_000, 1_500], ...given };
   const world = await runWorld(storage, options);
   const data = inputs();
@@ -1977,6 +1977,8 @@ async function runCase(storage, { world: options = {}, deleteJobs = false, polls
   plant?.(world.privateDir);
   world.canaryValue = data.canaryValue;
   const session = plainDir('session');
+  // sessionPlant(session, data) puts files of the caller's into the session dir before the run.
+  sessionPlant?.(session, data);
   // onUpload sees the bytes of each file the session uploads (the staged envelope), before the fake server takes it.
   const client = storage.client();
   if (onUpload) {
@@ -2690,6 +2692,44 @@ test('a run whose stage refuses an input records only the fixed code in run.json
   assert.equal(runJson.includes(plantedName), false);
   for (const [file, bytes] of treeBytes(session)) assert.equal(bytes.includes(plantedName), false, file);
   assert.equal(JSON.parse(fs.readFileSync(path.join(world.privateDir, 'stage-refusal.json'), 'utf8')).input, plantedName);
+}));
+
+// Review 2 finding 4 (round-1 review 6): the caller chooses --session-dir, so a file there that run did not write has a
+// name the route does not own. It is still a canary source, under a fixed id (receipt-other-<n>), and its name (here a
+// synthetic canary basename) reaches no output: not the run CLI's lines, run.json, the canary verdict, nor the canary
+// dir. The route's own receipts keep their fixed ids. One planted file is empty (UNKNOWN_SOURCE), one holds the canary.
+test('a session-dir file that run did not write is a canary source under a fixed id, and its name reaches no output (review 2 finding 4)', () => withStorage(async (storage) => {
+  const emptyName = `cgcanary-${randomBytes(16).toString('hex')}`;
+  const leakName = `cgcanary-${randomBytes(16).toString('hex')}`;
+  const { world, record, session } = await runCase(storage, { sessionPlant: (dir, data) => {
+    fs.writeFileSync(path.join(dir, emptyName), '');
+    fs.writeFileSync(path.join(dir, leakName), `note ${data.canaryValue}\n`);
+  } });
+  const other = /^receipt-other-[0-9]+$/;
+  // The contents are still read: the empty file is UNKNOWN (empty), the other one FOUND with the canary.
+  const unknown = record.canaryCheck.unknown.filter((u) => other.test(u.source));
+  const found = record.canaryCheck.found.filter((f) => other.test(f.source) && f.needle === 'canary');
+  assert.deepEqual([unknown.length, unknown[0]?.reason, found.length], [1, 'empty', 1], JSON.stringify(record.canaryCheck));
+  assert.notEqual(unknown[0].source, found[0].source);
+  assert.equal(record.status, 'FAIL');
+  // The route's own receipts keep their fixed ids; the two planted files are the only others.
+  const receipts = world.manifest.sources.filter((s) => s.kind === 'receipt').map((s) => s.id).sort();
+  assert.deepEqual(receipts, ['receipt-cleanup.json', 'receipt-collect-job.json', 'receipt-collect.json', 'receipt-harness-job.json', 'receipt-input.pem',
+    'receipt-jobs.json', 'receipt-other-1', 'receipt-other-2', 'receipt-pod-cert.json', 'receipt-result.json', 'receipt-stage.json', 'receipt-summary.json']);
+  // Neither name is in the run CLI's lines, in any session file's bytes (run.json and canary-verdict.json among them),
+  // nor in the canary dir's file names or bytes.
+  const lines = lib().runLines(record).join('\n');
+  const canaryDir = path.join(world.privateDir, 'canary');
+  for (const name of [emptyName, leakName]) {
+    assert.equal(lines.includes(name), false, 'run lines');
+    for (const [file, bytes] of treeBytes(session)) assert.equal(bytes.includes(name), false, path.basename(file));
+    assert.equal(fs.readdirSync(canaryDir).some((file) => file.includes(name)), false, 'canary dir names');
+    for (const [file, bytes] of treeBytes(canaryDir)) assert.equal(bytes.includes(name), false, path.basename(file));
+  }
+  // Control: the verdict file and run.json were written, and they name the planted files by their fixed ids.
+  const verdict = verdictOf(session);
+  assert.deepEqual([unknown[0].source, found[0].source].map((id) => typeof verdict[id]), ['string', 'string']);
+  assert.ok(fs.readFileSync(path.join(session, 'run.json'), 'utf8').includes(`"${found[0].source}"`));
 }));
 
 // High 2 (review finding 2): the wait covers the harness Job's own activeDeadlineSeconds, as the generated Job carries

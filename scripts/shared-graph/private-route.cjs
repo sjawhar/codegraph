@@ -1373,6 +1373,10 @@ function loggingMarked(answer, markers) {
   return markers.every((marker) => lines.some((line) => line.startsWith(marker)));
 }
 
+// The files run writes to the session dir (the last two after the canary check).
+const SESSION_RECEIPTS = ['harness-job.json', 'jobs.json', 'input.pem', 'pod-cert.json', 'stage.json', 'result.json', 'collect-job.json',
+  'collect.json', 'cleanup.json', 'summary.json', 'canary-verdict.json', 'run.json'];
+
 // The canary check's sources (contract, Session side canary-check), all kept in <private>/canary.
 async function canarySources({
   dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false }, early = [], logging = [10_000, 12], pause = sleep,
@@ -1440,10 +1444,15 @@ async function canarySources({
     if (answer.status !== 0) sources.push({ id, kind: 'k8s-object', file: `${id}.txt` });
     else save(id, 'k8s-object', answer.stdout, eventCount > 0 ? { allowEmpty: true } : {});
   }
+  // Review 2 finding 4 (round-1 review 6): each file run writes to the session dir is a source under its own fixed
+  // name. The caller chose the dir, so any other regular file there is still a source (its contents are read) under
+  // the fixed id receipt-other-<n>, which holds no part of its name.
+  let others = 0;
   for (const name of fs.readdirSync(session).sort()) {
     if (!fs.lstatSync(path.join(session, name)).isFile()) continue;
-    fs.copyFileSync(path.join(session, name), path.join(out, `receipt-${name}`));
-    sources.push({ id: `receipt-${name}`, kind: 'receipt', file: `receipt-${name}` });
+    const id = SESSION_RECEIPTS.includes(name) ? `receipt-${name}` : `receipt-other-${others += 1}`;
+    fs.copyFileSync(path.join(session, name), path.join(out, id));
+    sources.push({ id, kind: 'receipt', file: id });
   }
   // A prefix that cannot be listed stays a source with no allowEmpty: UNKNOWN, never PASS.
   // The names are a JSON array: an empty listing is `[]`, which route-canary reads as a listing with no
