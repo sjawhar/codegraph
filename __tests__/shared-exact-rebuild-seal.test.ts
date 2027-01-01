@@ -31,6 +31,9 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  // Review MEDIUM-1 (D2 family 2): the seed records hidden base deferred outputs instead of sealing them.
+  '4.3 exact rebuild seals keyed receipts: rebuild edits a failed deferred reader': { pr: 'b2', reason: /^the exact rebuild published no keyed receipts: .*"recordedReason":"unsealed-exact-hidden-deferred-outputs".*"next":\{"outcome":\{"kind":"refused","error":"EditShapeFallback: unsealed-exact-hidden-deferred-outputs / },
+  '4.3 exact rebuild seals keyed receipts: rebuild edits a resolved deferred reader': { pr: 'b2', reason: /^the exact rebuild published no keyed receipts: .*"recordedReason":"unsealed-exact-hidden-deferred-outputs".*"next":\{"outcome":\{"kind":"refused","error":"EditShapeFallback: unsealed-exact-hidden-deferred-outputs / },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -188,6 +191,15 @@ const subjectFiles = {
 // The conformance pass defers `new Subject0().draw0()`: draw0 is on no supertype of Subject0.
 const deferredReader = "import { Subject0 } from './subject0';\nexport function cold0() { new Subject0().draw0(); }\n";
 const extraTs: Edit = ['extra.ts', 'export function extra(): number { return 1; }\n'];
+// `register(this.inherited)`: inherited is on no member of Listener, so the this-member pass resolves it.
+const memberFiles = {
+  'base.ts': 'export class Base { inherited(): void {} }\n', 'parent.ts': "export { Base } from './base';\n",
+  'other.ts': 'export function other(): number { return 1; }\n',
+};
+const listener = "import { Base } from './parent';\nfunction register(cb: () => void): void {}\n" +
+  'export class Listener extends Base { run(): void { register(this.inherited); } }\n';
+const ownBase: Edit = ['parent.ts', 'export class Base {}\n'];
+const moreTs = 'export function more(): number { return 1; }\n';
 const extraPy: Edit = ['extra.py', 'def extra():\n    return 1\n'];
 
 const ROWS: Record<string, Row> = {
@@ -228,17 +240,28 @@ const ROWS: Record<string, Row> = {
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'],
     next: ['base0.ts', 'export class Base0 { draw0(): void {} }\n'] },
-  // Conformance resolves the deferred call to Decoy0::draw0 through the re-exported supertype. The next
-  // edit makes Base0 its own class, so keyed replay must withdraw that edge by the seeded deferred attempt.
+  // The this-member pass resolves `this.inherited` (deferred by the dependent pass) to Base::inherited in
+  // base.ts, through the Base that parent.ts re-exports. The next edit makes parent.ts declare its own
+  // Base, so keyed replay must withdraw that edge by the deferred attempt the exact rebuild seeded.
   'the next edit withdraws a resolved deferred edge': {
-    files: {
-      'decoy0.ts': 'export class Decoy0 { draw0(): void {} }\n', 'parent0.ts': "export { Decoy0 as Base0 } from './decoy0';\n",
-      'subject0.ts': "import { Base0 } from './parent0';\nexport class Subject0 extends Base0 {}\n",
-      'other.ts': 'export function other(): number { return 1; }\n', 'reader0.ts': deferredReader,
-    },
+    files: { ...memberFiles, 'listener.ts': listener },
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
-    rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'],
-    next: ['parent0.ts', 'export class Base0 {}\n'] },
+    rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'], next: ownBase },
+  // The edit adds a deferred producer that resolves: the seed proves its edge by the deferred attempt it
+  // records, and the next edit withdraws that edge.
+  'a resolved deferred producer added by the edit': {
+    files: memberFiles, keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['listener.ts', listener], next: ownBase },
+  // Review MEDIUM-1: the rebuild edits a base file that holds a deferred reference (failed, then resolved),
+  // so the exact replay hides the base's deferred outputs (failure row, source node, edge) behind its own.
+  'rebuild edits a failed deferred reader': {
+    files: { ...subjectFiles, 'reader0.ts': deferredReader },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['reader0.ts', `${deferredReader}${moreTs}`], next: extraTs },
+  'rebuild edits a resolved deferred reader': {
+    files: { ...memberFiles, 'listener.ts': listener },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['listener.ts', `${listener}${moreTs}`], next: ownBase },
 };
 
 // Repair plan 4.3 through exact replay: the exact rebuild seals the keyed receipts, the next edit is
