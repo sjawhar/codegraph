@@ -57,3 +57,5 @@ describeTailPassCapture('arkuiStateEdges', {
     ),
   },
 });
+
+describeTailPassCapture('cppEdges');
