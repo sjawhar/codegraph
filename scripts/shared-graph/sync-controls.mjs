@@ -56,7 +56,6 @@ const stopped = defineCheck('sync.failed-marker-write', 'STALE_READ');
 const beforePublish = defineCheck('sync.previous-reader', 'FALSE_REFUSAL');
 const unchangedGraph = defineCheck('sync.previous-graph', 'ROW_MISMATCH');
 const recovery = defineCheck('sync.retry', 'FALSE_REFUSAL');
-const recoveredGraph = defineCheck('sync.retry-graph', 'ROW_MISMATCH');
 const older = defineCheck('sync.older-reader', 'STALE_READ');
 
 const CASES = Object.freeze({
@@ -349,7 +348,7 @@ function assertSibling(read, sibling, expected, when, detail) {
 
 const sameStreams = (a, b) => a.status === b.status && a.stdout === b.stdout && a.stderr === b.stderr;
 
-export function assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, label) {
+export function assertPublishedRows(fixture, spec, pair, DatabaseConnection, label) {
   const current = openReader(DatabaseConnection, pair);
   try {
     const oracle = new DatabaseSync(join(fixture.fresh, '.codegraph', 'codegraph.db'), { readOnly: true });
@@ -364,8 +363,11 @@ export function assertPublishedRows(fixture, spec, pair, detail, DatabaseConnect
       });
       writeFileSync(join(fixture.root, `${label}-rows.json`), JSON.stringify(counts));
     } catch (error) {
-      if (isCheckFailure(error)) throw error;
-      throw recoveredGraph.fail(detail, error.message);
+      // A graph difference is a CheckFailure. compareRows reports what it
+      // could not read as a plain assertion starting UNKNOWN:, which is not a
+      // difference. Any other error is the harness's own and stays itself.
+      if (!isCheckFailure(error) && error?.message?.startsWith('UNKNOWN:')) throw new Unknown(error.message, fixture);
+      throw error;
     } finally { oracle.close(); }
   } finally { current.close(); }
 }
@@ -416,7 +418,7 @@ async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
     recovery.assert(retry.status === 0 && !existsSync(pair.marker) &&
       resultNames(published)?.includes(`${added}@${path}`) && isDeepStrictEqual(resultNames(stillAbsent), []),
     detail, 'healthy retry did not publish the edit and remove the refusal marker');
-    assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, 'retry');
+    assertPublishedRows(fixture, spec, pair, DatabaseConnection, 'retry');
     unchangedGraph.assert(isDeepStrictEqual(graphRows(reader), previous), detail, 'healthy retry changed the held graph');
   } finally { reader.close(); }
 }
@@ -579,7 +581,7 @@ function readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, when
     resultNames(queries[1])?.includes(`${added}@${path}`) && isDeepStrictEqual(resultNames(queries[2]), []) &&
     status.status === 0 && state?.mode === 'shared' && state.state === 'ready' && state.generation === pair.generation,
   detail, `${when}: the shared checkout did not publish the expected graph`);
-  assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, when);
+  assertPublishedRows(fixture, spec, pair, DatabaseConnection, when);
   return queries;
 }
 

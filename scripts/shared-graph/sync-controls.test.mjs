@@ -11,8 +11,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { expectCheckFailure } from './check-failure.mjs';
-import { Fixture, PUBLIC_FIXTURE, sweepFile } from './repair-fixture.mjs';
+import { expectCheckFailure, isCheckFailure } from './check-failure.mjs';
+import { Fixture, PUBLIC_FIXTURE, Unknown, sweepFile } from './repair-fixture.mjs';
 import { assertPublishedRows, locatePair } from './sync-controls.mjs';
 
 const require = createRequire(import.meta.url);
@@ -42,8 +42,7 @@ function publishedPair(t) {
   assert.equal(fixture.codegraph(fixture.fresh, initArgs, { label: 'fresh-init' }).status, 0, 'fresh init');
   const { DatabaseConnection } = require(join(dirname(dirname(cli)), 'lib', 'dist', 'db', 'index.js'));
   const pair = locatePair(fixture);
-  const detail = { subject: fixture.caseName, path: pair.overlay };
-  const check = (label, target = fixture) => assertPublishedRows(target, {}, pair, detail, DatabaseConnection, label);
+  const check = (label, target = fixture) => assertPublishedRows(target, {}, pair, DatabaseConnection, label);
   // Runs `plant` on the published overlay, checks, and runs `revert`.
   const planted = (label, plant, revert) => {
     const overlay = new DatabaseSync(pair.overlay);
@@ -79,4 +78,23 @@ test('shared-versus-fresh row parity rejects a stale search posting', (t) => {
   const posting = planted('stale search posting', rename('name', "'sweepBefore'"), rename("'sweepBefore'", 'name'));
   assert.equal(posting.detail.table, 'nodes_fts');
   check('reverted');
+});
+
+// compareRows reports its own blindness as a plain UNKNOWN assertion. It is
+// not a difference between the graphs, so it must not become ROW_MISMATCH.
+test('row parity reports a fresh index it cannot read as UNKNOWN, not ROW_MISMATCH', (t) => {
+  const { fixture, check } = publishedPair(t);
+  const blind = join(fixture.root, 'blind-fresh');
+  mkdirSync(join(blind, '.codegraph'), { recursive: true });
+  new DatabaseSync(join(blind, '.codegraph', 'codegraph.db')).close();
+  assert.throws(() => check('tableless fresh index', { ...fixture, fresh: blind }),
+    (error) => error instanceof Unknown && !isCheckFailure(error) && /^UNKNOWN: /.test(error.message));
+});
+
+// A harness error after the comparison is neither a graph difference nor
+// UNKNOWN: it must reach the caller as itself.
+test('row parity passes a harness error through unchanged', (t) => {
+  const { fixture, check } = publishedPair(t);
+  assert.throws(() => check('missing evidence directory', { ...fixture, root: join(fixture.root, 'absent') }),
+    (error) => !isCheckFailure(error) && !(error instanceof Unknown) && error.code === 'ENOENT');
 });
