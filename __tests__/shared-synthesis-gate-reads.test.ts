@@ -46,20 +46,10 @@ import {
 const FILE_NODE_ROW = 'gate reads: every indexed file has a file node of the language getDistinctFileLanguages reports';
 const passRow = (pass: string) => `gate reads: adding the first file of ${pass}'s gate language makes ${pass} active`;
 
-// Expected-red table (INFRA-6812 R9 repair plan, section 1): every pattern is the
-// failure seen in Jobs c3-tab3-mark6 and c3-tab3-mark7. The passes below stay keyed when their first
-// language arrives, and their activity is readable only from
-// ReplayWork.synthesis.passes, which C3Activity adds (c3), whichever PR owns the
-// pass. Rows green at this head, each with its reason: the sync refuses the pass
-// by name (active, no partitioner yet), or it falls back with whole-graph
-// synthesis and parity (changed-post-extract-scope: the first file of the
-// language changes the post-extract scope); the file-node row (every indexed
-// file has one file node of its language); the gated-set row.
-const KEYED_ON_ARRIVAL = ['tierEdges', 'testRequestEdges', 'jsxEdges', 'rnEventEdgesList', 'rnXPlatEdges', 'thunkEdges', 'constAliasEdges', 'rtkEdges', 'piniaEdges', 'vuexEdges', 'laravelEdges', 'cFnPtrEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'reactRouterLinkEdges', 'tanstackLinkEdges', 'vueRouterLinkEdges', 'angularTemplateEdges'];
-const EXPECTED_RED: ExpectedRedTable = Object.fromEntries(KEYED_ON_ARRIVAL.map(pass => [passRow(pass), {
-  pr: 'c3',
-  reason: /^counter absent: ReplayWork\.synthesis\.passes \(keyed; base \[[^\]]*\], added \w+; routes \[\{"route":"keyed"\}\]; refused no; parity equal\)$/,
-}]));
+// Expected-red table (INFRA-6812 R9 repair plan, section 1). Every pass row turned
+// green with ReplayWork.synthesis.passes (C3Activity, Job c3-act-table-1): each pass
+// whose first language arrives is active, keyed or refused by name.
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 

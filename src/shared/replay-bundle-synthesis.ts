@@ -7,7 +7,10 @@ import { GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer'
 import { TIER_PASS } from '../resolution/tier-synthesizer';
 import { IFACE_OVERRIDE_PASS } from '../resolution/interface-override-synthesis';
 import { VUEX_DISPATCH_PASS } from '../resolution/vuex-dispatch-synthesizer';
+import { EMITTER_PASS } from '../resolution/event-emitter-synthesizer';
+import { DOMAIN_PARTITION, RECEIPT_PARTITION } from '../resolution/synthesis-pass-evaluators';
 import { JSX_SYNTHESIS_PASS } from './scoped-jsx-synthesis';
+import type { SynthesisWork } from './replay-facts';
 import type { ResolutionContext } from '../resolution/types';
 import type { Node } from '../types';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -87,6 +90,7 @@ export interface BundleSynthesisResult {
     emitter: ScopedEmitterSynthesis['work'];
     goFuncFieldReuse: 'not-checked' | 'overlay-replaced' | 'affected' | 'unavailable' | 'unaffected';
     constAlias?: ScopedConstAliasWork;
+    synthesis: SynthesisWork;
   };
   unscopedPasses: string[];
   globalPasses: string[];
@@ -125,6 +129,7 @@ export async function settleBundleSynthesis(
   requireIntact(prior, 'unproved-synthesis-proposal-receipt');
   const priorReads = priorDerivedReads(db);
   const remaining = new Set(activeUnscopedSynthesisPasses(input.previousLanguages, input.nextLanguages));
+  const initiallyActive = new Set(remaining);
   const globalPasses = new Set<string>();
   const changedFiles = [...new Set(input.changedFiles)];
   const changedNodes = [...input.changedNodes];
@@ -227,11 +232,31 @@ export async function settleBundleSynthesis(
   if (emitter.work.wholeFileInventoryReaders) globalPasses.add('emitterEdges');
   await apply('registry', emitter.pairs);
 
+  const evaluatedBy = new Map<string, Set<string>>();
+  for (const { boundary, pass, partition } of derivedPartitions) {
+    if (boundary === SYNTHESIS_ADMISSION_BOUNDARY || partition === RECEIPT_PARTITION || partition === DOMAIN_PARTITION) continue;
+    let partitions = evaluatedBy.get(pass);
+    if (!partitions) evaluatedBy.set(pass, partitions = new Set());
+    partitions.add(partition);
+  }
+  const synthesis: SynthesisWork = { passes: {}, activitySeeks: 0 };
+  for (const { name } of SYNTH_PASSES) {
+    const evaluated = [...evaluatedBy.get(name) ?? []].sort();
+    // The emitter selects, then evaluates every selected channel in one call.
+    const emitterRan = name === EMITTER_PASS && emitter.work.partitions > 0;
+    synthesis.passes[name] = {
+      active: name === EMITTER_PASS ? emitterRan : initiallyActive.has(name),
+      partitionsSelected: evaluated,
+      partitionsEvaluated: evaluated,
+      evaluatorCalls: name === EMITTER_PASS ? Number(emitterRan) : Number(evaluated.length > 0),
+    };
+  }
+
   return {
     derivedPartitions, proposalReplacements, writes, unscopedPasses: [...remaining], globalPasses: [...globalPasses],
     work: {
       priorProposals: prior.work, derivedPostings: priorReads.work, goOwnership: ownership.work,
-      emitter: emitter.work, goFuncFieldReuse, constAlias: registryOutput?.constAliasWork,
+      emitter: emitter.work, goFuncFieldReuse, constAlias: registryOutput?.constAliasWork, synthesis,
     },
   };
 }
