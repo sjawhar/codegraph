@@ -260,7 +260,7 @@ export function dependencyPublication(
     for (const row of stream(DEFERRED_PRODUCERS)) rows.insert(DEFERRED_PRODUCERS, row);
     for (const row of stream('unresolved_refs')) rows.insert('unresolved_refs', row);
     for (const row of stream(DEPENDENCY_POSTINGS)) {
-      if (row.kind === INPUT_OPERATION_POSTING_KIND && row.producer <= 0) {
+      if (row.kind === INPUT_OPERATION_POSTING_KIND && typeof row.producer === 'number' && row.producer <= 0) {
         // Repeated unowned and framework-detection reads record presence, with no occurrence to replace.
         rows.run(DEPENDENCY_POSTINGS, `INSERT INTO main.${DEPENDENCY_POSTINGS} (kind, key, producer, empty)
           VALUES (?, ?, ?, 0) ON CONFLICT (kind, key, producer) DO NOTHING`, row.kind, row.key, row.producer);
