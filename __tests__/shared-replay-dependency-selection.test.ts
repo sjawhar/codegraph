@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
@@ -20,7 +22,7 @@ type FileRows = Record<string, readonly Declaration[]>;
 
 function select({
   before, after, reads, rawAfter, inputPaths = Object.keys(after), changedInputOperations, onUnprovedInputOperation,
-  unownedInputOperation,
+  unownedInputOperation, texts = {},
 }: {
   before: FileRows;
   after: Record<string, readonly Declaration[] | null>;
@@ -30,7 +32,14 @@ function select({
   changedInputOperations?: readonly string[];
   onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
   unownedInputOperation?: string;
+  /** The checkout's text of each file that has one; every other file is absent from it. */
+  texts?: Record<string, string>;
 }) {
+  const checkout = mkdtempSync(path.join(tmpdir(), 'codegraph-selection-checkout-'));
+  for (const [file, text] of Object.entries(texts)) {
+    mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
+    writeFileSync(path.join(checkout, file), text);
+  }
   const { db } = createDatabase(':memory:');
   try {
     db.exec(readFileSync(new URL('../src/db/schema.sql', import.meta.url), 'utf8'));
@@ -107,6 +116,7 @@ function select({
     });
   } finally {
     db.close();
+    rmSync(checkout, { recursive: true, force: true });
   }
 }
 
@@ -310,4 +320,19 @@ test('preserves a byte-identical move as removal and addition while folded prese
   });
   expect(result?.producers).toEqual([1, 2, 3]);
   expect(result?.changedNodes).toEqual(new Set(['decl']));
+});
+
+// C2Review L4 (rulings 199 and 203): the classes a changed file is in come from its text, a
+// family's keys included. A header that comes to `#define USE_X` selects the reader that asked
+// whether USE_X is defined, and neither the reader of another flag nor a class its path allows.
+test('a changed C header that defines a flag selects the reader of that flag', () => {
+  const file = 'src/flags.h';
+  const result = select({
+    before: { [file]: [] },
+    after: { [file]: [] },
+    texts: { [file]: '#define USE_X 1\n' },
+    reads: [['content-class', 'c-define:USE_X'], ['content-class', 'c-define:USE_Y'], ['content-class', 'cpp-namespace-macros']],
+  });
+  expect(result?.changedLookups, 'the key of the flag the header defines').toContainEqual(['content-class', 'c-define:USE_X']);
+  expect(result?.producers, 'the reader of USE_X').toEqual([1]);
 });
