@@ -17,6 +17,10 @@ import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
+import {
+  arkuiEmitterBucketEdges, arkuiEmitterDomain, arkuiEmitterModuleDirs, arkuiEmitterSites,
+} from '../src/resolution/callback-synthesizer';
+import { expectChannelsFromSiteFiles, indexedView, passRun } from './synthesis-channel-split';
 
 beforeAll(async () => {
   await initGrammars();
@@ -321,6 +325,72 @@ describe('ArkUI @ohos.events.emitter bridge', () => {
       .getOutgoingEdges(fireA.id)
       .filter((e) => e.target === listenB.id);
     expect(bridged).toHaveLength(0);
+  });
+
+  // INFRA-6812 R9 (D6, PR c4): a bucket re-run is given only the files that
+  // hold its sites. The two fixtures above in one project, plus a second file
+  // on the named bucket and a same-file numeric pair.
+  it('gives each bucket its edges from only the files that hold its sites', async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-arkui-emitter3-'));
+    const files: Record<string, string> = {
+      'Bus.ets':
+        "import emitter from '@ohos.events.emitter';\n" +
+        'export class EmitterConst {\n' +
+        '  static readonly ADD_EVENT_ID: number = 2;\n' +
+        '}\n' +
+        'class EventsId {\n' +
+        '  eventId: number;\n' +
+        '  constructor(eventId: number) {\n' +
+        '    this.eventId = eventId;\n' +
+        '  }\n' +
+        '}\n' +
+        'export class Bus {\n' +
+        '  subscribeCart(callback: Function): void {\n' +
+        '    let addGoodDataId: EventsId = new EventsId(EmitterConst.ADD_EVENT_ID);\n' +
+        '    emitter.on(addGoodDataId, (eventData) => {\n' +
+        '      callback(eventData);\n' +
+        '    });\n' +
+        '  }\n' +
+        '  publishAdd(goodId: number): void {\n' +
+        '    let addToCartId: EventsId = new EventsId(EmitterConst.ADD_EVENT_ID);\n' +
+        '    emitter.emit(addToCartId);\n' +
+        '  }\n' +
+        '}\n',
+      'Cart.ets':
+        "import emitter from '@ohos.events.emitter';\n" +
+        'export class Cart {\n' +
+        '  watch(): void {\n' +
+        '    emitter.on(EmitterConst.ADD_EVENT_ID, () => {});\n' +
+        '  }\n' +
+        '}\n',
+      'A.ets':
+        "import emitter from '@ohos.events.emitter';\n" +
+        'export function fireA(): void {\n' +
+        '  emitter.emit({ eventId: 1 });\n' +
+        '}\n' +
+        'export function listenA(): void {\n' +
+        '  emitter.on({ eventId: 1 }, () => {});\n' +
+        '}\n',
+      'B.ets':
+        "import emitter from '@ohos.events.emitter';\n" +
+        'export function listenB(): void {\n' +
+        '  emitter.on({ eventId: 1 }, () => {});\n' +
+        '}\n',
+    };
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(tmpDir, file), text);
+    cg = CodeGraph.initSync(tmpDir);
+    await cg.indexAll();
+
+    const { ctx } = indexedView(cg);
+    const moduleDirs = arkuiEmitterModuleDirs(ctx);
+    expectChannelsFromSiteFiles({
+      ctx,
+      domain: arkuiEmitterDomain(ctx),
+      scan: (file, view) => arkuiEmitterSites(file, view, moduleDirs),
+      channel: (key, keyFiles, view) => arkuiEmitterBucketEdges(key, keyFiles, view, moduleDirs),
+      run: await passRun('arkuiEmitter', cg),
+      minChannels: 2,
+    });
   });
 });
 
