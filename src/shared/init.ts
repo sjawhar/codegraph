@@ -17,7 +17,7 @@ import type { PatchPublication } from './replay-patch-storage';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { noteSyncReach, noteSyncRoute, startSyncRecord } from './sync-record';
+import { noteSyncFailure, noteSyncReach, noteSyncRoute, startSyncRecord } from './sync-record';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
   SharedIndexError, type BaseManifest } from './store';
@@ -70,7 +70,9 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
       // Another init published the overlay first, so this one syncs it: a
       // shared sync, with the sync scope and record `syncShared` opens.
       const finishRecord = startSyncRecord();
-      try { return await syncLocked(checkout, overlay); } finally { finishRecord(); }
+      try { return await syncLocked(checkout, overlay); }
+      catch (error) { noteSyncFailure(syncFailureReason(error)); throw error; }
+      finally { finishRecord(); }
     }
     const finish = holdLock(lease, 'shared');
     try {
@@ -541,7 +543,53 @@ export async function syncShared(checkout: SharedCheckout): Promise<string> {
     }
     const unlock = holdCheckoutLock(overlay);
     try { return await syncLocked(checkout, overlay); } finally { unlock(); }
+  } catch (error) {
+    noteSyncFailure(syncFailureReason(error));
+    throw error;
   } finally { finishRecord(); }
+}
+
+/**
+ * The typed code a failed sync records when no sink typed its error (INFRA-6812 F2):
+ * `shared-index-<state>` for a SharedIndexError, else `defect-<error name>`, with `-sqlite-<result
+ * code>` for a SQLite error. A code, as the timed-run gate reads one (`[A-Za-z0-9._-]`), never a
+ * message, which can name checkout paths.
+ */
+export function syncFailureReason(error: unknown): string {
+  const code = (text: string) => text.replace(/[^A-Za-z0-9._-]/g, '_') || 'unnamed';
+  if (error instanceof SharedIndexError) return `shared-index-${code(error.state)}`;
+  if (!(error instanceof Error)) return 'defect-non-error';
+  const { code: nodeCode, errcode } = error as { code?: unknown; errcode?: unknown };
+  const sqlite = nodeCode === 'ERR_SQLITE_ERROR' && Number.isSafeInteger(errcode) ? `-sqlite-${errcode as number}` : '';
+  return `defect-${code(error.name)}${sqlite}`;
+}
+
+/**
+ * The refusal sidecar as it was before this sync stored its pending record: its bytes, null when
+ * there was none, or undefined when it could not be read (the pending record then stays).
+ */
+function readPriorMarker(overlay: string): string | null | undefined {
+  const filename = refusalMarkerPath(overlay);
+  try {
+    ownedEntry(filename);
+    return fs.readFileSync(filename, 'utf8');
+  } catch (error) {
+    return missing(error) ? null : undefined;
+  }
+}
+
+/**
+ * Put back the sidecar a failed sync found (INFRA-6812 F2). Only for an error after which nothing
+ * was published: the overlay is the one the sync started from (the WAL route's transaction rolled
+ * back, the private swap renamed nothing), so readers see the previous generation as they did
+ * before the sync. A failed restore leaves the pending record: readers refuse, as before the fix.
+ */
+function restorePriorMarker(overlay: string, prior: string | null | undefined): void {
+  if (prior === undefined) return;
+  try {
+    if (prior === null) clearRefusalMarker(overlay);
+    else atomicWrite(refusalMarkerPath(overlay), prior);
+  } catch { /* the pending record stays */ }
 }
 
 function holdCheckoutLock(overlay: string): () => void {
@@ -621,6 +669,8 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   }
   const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
   let storedRefusal = false;
+  // The sidecar a failed sync puts back when it publishes nothing (F2).
+  const priorMarker = readPriorMarker(overlay);
   try {
     try {
       // Fresh readers refuse from here until every input check has passed.
@@ -675,6 +725,10 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       persistRefusal(checkout, overlay, generation, detail);
       throw new SharedIndexError('needs-rebase', detail);
     }
+    // Any other error is a defect and propagates unchanged (M5). It published nothing, so the
+    // overlay is the one this sync started from: put back the sidecar it found, and readers see
+    // the previous generation (INFRA-6812 F2). A kill skips this, and the pending record stays.
+    if (!(error instanceof SharedIndexError && error.state === 'needs-rebase')) restorePriorMarker(overlay, priorMarker);
     throw error;
   }
   reportVerificationWindow('initial-verification', null, 'end');
