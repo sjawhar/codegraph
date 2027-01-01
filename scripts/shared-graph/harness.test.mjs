@@ -462,19 +462,25 @@ function sealedDatabase(t, tables) {
   return path;
 }
 
+// The seal part needs the base manifest to tell a head with c2 (seal.test.mjs). These streams have no
+// content-class stage, so they go with the captured manifest of the build without c2.
+const withoutC2Manifest = () => JSON.parse(readFileSync(new URL('./seal-fixtures/pre-c2-14dd3352-manifest-head.json',
+  import.meta.url), 'utf8'));
+
 test('the seal part reports the stage time, its controls and both summary tables', async t => {
   const { checkSealStage } = await import('./seal.mjs');
   const scratch = scratchDir(t, 'seal-part-');
   const database = sealedDatabase(t, ['shared_file_edge_totals', 'shared_node_fts_tokens']);
-  const result = checkSealStage({ stderr: sealStderr, database, scratch, log() {} });
+  const manifest = withoutC2Manifest();
+  const result = checkSealStage({ stderr: sealStderr, database, manifest, scratch, log() {} });
   assert.equal(result.wallMs, 16899.5);
   assert.deepEqual(result.tables, { shared_file_edge_totals: 1, shared_node_fts_tokens: 2 });
   assert.equal(result.controls.length, 3);
   assert.equal(JSON.parse(readFileSync(join(scratch, 'seal-stage.json'), 'utf8')).wallMs, 16899.5);
   assert.throws(() => checkSealStage({ stderr: sealStderr, database: sealedDatabase(t, ['shared_file_edge_totals']),
-    scratch: scratchDir(t, 'seal-part-'), log() {} }), /UNKNOWN: the sealed base has no shared_node_fts_tokens/);
+    manifest, scratch: scratchDir(t, 'seal-part-'), log() {} }), /UNKNOWN: the sealed base has no shared_node_fts_tokens/);
   // A parser that accepts any stream cannot measure: its own controls must refuse it.
-  assert.throws(() => checkSealStage({ stderr: sealStderr, database, scratch: scratchDir(t, 'seal-part-'), log() {},
+  assert.throws(() => checkSealStage({ stderr: sealStderr, database, manifest, scratch: scratchDir(t, 'seal-part-'), log() {},
     parse: () => ({ wallMs: 1, databasePageBytesAdded: 0 }) }), /UNKNOWN: seal control .* was accepted/);
 });
 

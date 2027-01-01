@@ -6,15 +6,32 @@ import { DatabaseSync } from 'node:sqlite';
 // CLI's own base-build stage record. `codegraph base build` writes these
 // records to stderr only with CODEGRAPH_TRACE_REFERENCE_WITNESS=1.
 // Ruling 199 item 7: the content-class base row adds seal time, reported with
-// it. A build with c2 records that stage too; a build without c2 records none
-// of it, and its seal is judged on the read-statistics stage alone.
+// it. A build with c2 records that stage too. Whether the head has c2 is read
+// from the base it built, not from whether the stage was recorded: ruling 197
+// moves the manifest's `engine.baseFormat` from 2 to 3 in the same PR as the
+// stage, so a base of format 3 or later must have its record, and a missing
+// record is UNKNOWN. A base of an older format is judged on the
+// read-statistics stage alone, unless its build recorded the content-class
+// stage anyway (a c2 commit before the bump), which is then measured too.
 const progressPrefix = '[base-build-progress] ';
 const memoryPrefix = '[base-build-memory] ';
 export const sealStage = 'read-statistics-seal';
 export const contentClassSealStage = 'content-classes-seal';
 export const summaryTables = ['shared_file_edge_totals', 'shared_node_fts_tokens'];
+const contentClassBaseFormat = 3;
 
 const unknown = message => new Error(`UNKNOWN: ${message}`);
+
+// The base format the manifest of the sealed base gives. Without it the part
+// cannot tell a head with c2 from one without it.
+function baseFormatOf(manifest) {
+  const baseFormat = manifest?.engine?.baseFormat;
+  if (!Number.isSafeInteger(baseFormat) || baseFormat < 1) {
+    throw unknown(`the base manifest gives no engine.baseFormat (${manifest ? JSON.stringify(baseFormat) ?? 'missing'
+      : 'no manifest'}), so the seal part cannot tell whether the head has c2 and its ${contentClassSealStage} stage`);
+  }
+  return baseFormat;
+}
 
 function progressRecords(lines, stage) {
   const records = [];
@@ -54,12 +71,14 @@ export function readStatisticsSeal(stderr) {
   return stageMeasurement(String(stderr).split('\n'), sealStage);
 }
 
-// The read-statistics seal and, when the build recorded any content-class seal
-// record, that stage's measurement as `contentClasses`.
-export function sealStages(stderr) {
+// The read-statistics seal and the content-class seal as `contentClasses`.
+// With `contentClassesRequired` (the base has c2's format) the content-class
+// stage must be recorded; without it, it is measured when the build recorded
+// any of it.
+export function sealStages(stderr, { contentClassesRequired }) {
   const lines = String(stderr).split('\n');
   const measured = stageMeasurement(lines, sealStage);
-  if (!progressRecords(lines, contentClassSealStage).length) return measured;
+  if (!contentClassesRequired && !progressRecords(lines, contentClassSealStage).length) return measured;
   return { ...measured, contentClasses: { stage: contentClassSealStage, ...stageMeasurement(lines, contentClassSealStage) } };
 }
 
@@ -83,10 +102,12 @@ function memoryRecord(lines) {
   }
 }
 
-export function checkSealStage({ stderr, database, scratch, log = console.log, parse = sealStages, stage }) {
+export function checkSealStage({ stderr, database, manifest, scratch, log = console.log, parse = sealStages, stage }) {
   stage?.('seal-stage-record');
+  const baseFormat = baseFormatOf(manifest);
+  const contentClassesRequired = baseFormat >= contentClassBaseFormat;
   const lines = String(stderr).split('\n');
-  const measured = parse(lines.join('\n'));
+  const measured = parse(lines.join('\n'), { contentClassesRequired });
   // Each control removes or repeats the real record. A parser that accepts any
   // of them cannot tell a measured seal from a missing one.
   const controls = [
@@ -94,8 +115,13 @@ export function checkSealStage({ stderr, database, scratch, log = console.log, p
     ['done removed', () => lines.filter(line => !isStageRecord(line, sealStage, 'done'))],
     ['done duplicated', () => lines.flatMap(line => isStageRecord(line, sealStage, 'done') ? [line, line] : [line])],
   ];
-  // With the content-class stage started, its done record is required too.
-  // Removing all of its records is not a control: that is a build without c2.
+  // With the content-class stage started, its done record is required too. A
+  // base of c2's format needs the stage at all: removing all of its records
+  // is then a control too; for an older base it is a build without c2.
+  if (contentClassesRequired) {
+    controls.push([`${contentClassSealStage} records removed`,
+      () => lines.filter(line => !isStageRecord(line, contentClassSealStage))]);
+  }
   if (measured.contentClasses) {
     controls.push(
       [`${contentClassSealStage} done removed`,
@@ -107,7 +133,7 @@ export function checkSealStage({ stderr, database, scratch, log = console.log, p
   for (const [label, mutate] of controls) {
     let accepted = true;
     try {
-      parse(mutate().join('\n'));
+      parse(mutate().join('\n'), { contentClassesRequired });
     } catch (error) {
       if (!/^UNKNOWN: /.test(error?.message ?? '')) throw error;
       accepted = false;
@@ -117,7 +143,7 @@ export function checkSealStage({ stderr, database, scratch, log = console.log, p
   const contentClasses = measured.contentClasses
     ? `${contentClassSealStage}: wallMs=${measured.contentClasses.wallMs} `
       + `databasePageBytesAdded=${measured.contentClasses.databasePageBytesAdded}`
-    : `${contentClassSealStage}: no record (a build without c2)`;
+    : `${contentClassSealStage}: no record (base format ${baseFormat}, a build without c2)`;
   log(`seal stage ${sealStage}: wallMs=${measured.wallMs} databasePageBytesAdded=${measured.databasePageBytesAdded}; `
     + `${contentClasses}; controls rejected: ${controls.map(([label]) => label).join(', ')}`);
 
@@ -135,7 +161,7 @@ export function checkSealStage({ stderr, database, scratch, log = console.log, p
   } finally {
     db.close();
   }
-  const result = { stage: sealStage, ...measured, contentClasses: measured.contentClasses ?? null, tables,
+  const result = { stage: sealStage, ...measured, contentClasses: measured.contentClasses ?? null, baseFormat, tables,
     controls: controls.map(([label]) => label), memory: memoryRecord(lines) };
   writeFileSync(join(scratch, 'seal-stage.json'), `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx' });
   log(`seal summary tables: ${JSON.stringify(tables)}`);

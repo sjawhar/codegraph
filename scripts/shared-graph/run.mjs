@@ -374,7 +374,7 @@ async function runPart(deps, ledger) {
   if (sealOnly) {
     stage('base-build');
     const base = buildBase(from, 'seal', { cold: true, store: sealOutput || undefined, captureTrace: true });
-    const sealed = checkSealStage({ stderr: base.buildStderr, database: base.database, scratch, stage });
+    const sealed = checkSealStage({ stderr: base.buildStderr, database: base.database, manifest: base.manifest, scratch, stage });
     if (sealOutput && options['sealed-release-sha']) {
       writeFileSync(join(base.repoDir, 'sealed-receipt.json'), `${JSON.stringify({ releaseSha: options['sealed-release-sha'],
         repo, commit: from, generation: base.manifest.generation })}\n`, { flag: 'wx' });

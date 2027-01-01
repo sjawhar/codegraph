@@ -372,7 +372,7 @@ common=(--cli "$bundle/bin/codegraph" --scratch "$scratch" --fixture full --repo
 | `c-r2` | Named full R2 path | `base-build`, `receipt-oracle-build`, `sealed-receipts`, `sealed-receipt-controls`, `unchanged-arm`, `historical-control` (Agent Infrastructure only), `overlay`, `fresh-a`, `effective-status`, `fresh-b`, `oracle-status`, `row-controls`, `changed-file-edge-control`, `fresh-rows`, `graph-rows`, `origins`, `phases`, `cli-controls`, `cli-bytes`, `public-controls`, `inputs-unchanged` | `checkSealedReceiptControls` on two independently built bases; `checkRowControls` (one changed node, one deleted edge, one changed reference); one deleted outgoing edge of a modified file; the phase-snapshot reference control; the mask, removed-caller and reordered-insert CLI controls; the CLI byte, stderr and exit comparator controls |
 | `allocation` | c-r1 | `base-build`, `unchanged`, `high-fan-in-census`, `fixture-thirty`, `fixture-hundred`, `fixture-high-fan-in`, `fixture-pr-N` for each scenario pull request, `older-engine-overlay` | The unchanged directory made 9 MiB larger fails the 8 MiB limit, and `du` must see the plant; a standalone index fails the 0-difference budget (full only); base-size bytes fail the 100-difference budget (full only); a full parse fails the unchanged parse trace; a parse-all-on-delta fails the 30-difference parse trace (full only); a kept older-engine overlay fails `acceptance.older-engine-overlay` |
 | `read-timing` | c-r6 | `base-build`, `overlay`, `fresh-a`, `effective-status`, `oracle-status`, `point-plans`, `sample-roles`, `cli-bytes`, `timing`, `inputs-unchanged` | Forced base scan and forced alias scan plans fail; a delay of one and of two fresh times on the shared read fails the 1.5 ratio; the timer must see each injected delay |
-| `seal` (alias `seal-input`) | Ruling 184 item 5 seal time, with ruling 199 item 7's content-class seal time | `base-build`, `seal-stage-record`, `summary-tables` | The parser refuses the stream with the seal records removed, with the done record removed, and with the done record repeated; when the build recorded the `content-classes-seal` stage, also with that stage's done record removed and repeated |
+| `seal` (alias `seal-input`) | Ruling 184 item 5 seal time, with ruling 199 item 7's content-class seal time | `base-build`, `seal-stage-record`, `summary-tables` | The parser refuses the stream with the seal records removed, with the done record removed, and with the done record repeated; for a base of c2's format (`engine.baseFormat` 3 or later), also with the `content-classes-seal` records removed; when the build recorded that stage, also with its done record removed and repeated |
 | `init` (full only) | c-r3 | `instrument-qualification`, `write-limit-control`, `unchanged`, `parse-control`, `thirty`, `incomplete-trace-control` | See "c-r3 write meter" |
 
 The sparse fixture runs no `fixture-*` or `sample-roles` stage. c-r1 plants an
@@ -387,9 +387,13 @@ base with `CODEGRAPH_TRACE_REFERENCE_WITNESS=1` and reads the `wallMs` of the
 and nonempty. A build with c2 also records the `content-classes-seal` stage
 (the content-class base row, ruling 199 item 7). Then the part reports its
 `wallMs` and `databasePageBytesAdded` as `contentClasses` and requires one start
-and then one done record for it; any other shape is `UNKNOWN`. A build with no
-record of that stage is judged on `read-statistics-seal` alone, and
-`contentClasses` is `null`. It writes `seal-stage.json`. With `--seal-output` and
+and then one done record for it; any other shape is `UNKNOWN`. The part tells a
+head with c2 from the base it built, not from the stage: ruling 197 moves the
+base manifest's `engine.baseFormat` to 3 in c2, so a base of format 3 or later
+with no record of the stage is `UNKNOWN`, and a manifest with no format is
+`UNKNOWN`. A base of an older format with no record of the stage is judged on
+`read-statistics-seal` alone, and `contentClasses` is `null`. It writes
+`seal-stage.json`, with the `baseFormat` it read. With `--seal-output` and
 `--sealed-release-sha`, the part also leaves a sealed store for `--part init`.
 
 Each part writes `PART-stages.json` in its scratch directory and logs one line
