@@ -10,6 +10,8 @@ import type { Node } from '../../types';
 import {
   arkuiStateBuildDomain,
   arkuiStateBuildStructEdges,
+  cppOverrideClassEdges,
+  cppOverrideDomain,
   flutterBuildClassEdges,
   flutterBuildDomain,
 } from '../callback-synthesizer';
@@ -60,5 +62,17 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
     candidates: (change, view) => changedOwners(change, view,
       (node) => node.kind === 'struct' && node.language === 'arkts',
       (node) => (node.kind === 'method' || node.kind === 'property') && node.language === 'arkts'),
+  }),
+  /**
+   * One partition per C++ class (the subclass), by id. A changed base method
+   * meets the stored reads of each subclass that read it.
+   */
+  cppEdges: partitionedEvaluator({
+    pass: 'cppEdges',
+    domain: (view) => cppOverrideDomain(view.queries),
+    item: (key, view) => cppOverrideClassEdges(key, view.queries, view.ctx),
+    candidates: (change, view) => changedOwners(change, view,
+      (node) => node.kind === 'class' && node.language === 'cpp',
+      (node) => node.kind === 'method' && node.language === 'cpp'),
   }),
 };
