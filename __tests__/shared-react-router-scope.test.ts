@@ -51,12 +51,17 @@ export function Nav() { return <nav><NavItem to="/alpha">Alpha</NavItem></nav>; 
 `,
 };
 
+/** The same app with no styled(Link) wrapper: no link scan resolves an import, so the pass reads no workspace. */
+const plainFiles = Object.fromEntries(Object.entries(files).filter(([file]) => !/^src\/Nav(?:Item)?\.tsx$/.test(file)));
+type Fixture = 'wrapped' | 'plain';
+const fixtures: Record<Fixture, Record<string, string>> = { wrapped: files, plain: plainFiles };
+
 type Edit = Record<string, string | null>;
 const B = REACT_ROUTER_LINK_BOUNDARY;
 const P = REACT_ROUTER_LINK_PASS;
 
-function writeTree(root: string, edit: Edit = {}): void {
-  for (const [file, source] of Object.entries({ ...files, ...edit })) {
+function writeTree(root: string, fixture: Fixture, edit: Edit = {}): void {
+  for (const [file, source] of Object.entries({ ...fixtures[fixture], ...edit })) {
     const target = path.join(root, file);
     if (source === null) { fs.rmSync(target, { force: true }); continue; }
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -97,9 +102,9 @@ function linkReads(db: SqliteDatabase, layered: boolean) {
     .filter(([, reads]) => reads.length > 0);
 }
 
-async function freshIndex(root: string, edit: Edit, captureRawFacts: boolean): Promise<CodeGraph> {
+async function freshIndex(root: string, fixture: Fixture, edit: Edit, captureRawFacts: boolean): Promise<CodeGraph> {
   fs.mkdirSync(root, { recursive: true });
-  writeTree(root, edit);
+  writeTree(root, fixture, edit);
   const fresh = await CodeGraph.init(root, { silent: true });
   expect(await fresh.indexAll(captureRawFacts ? { captureRawFacts: true, captureReferenceWitnesses: true } : undefined))
     .toMatchObject({ success: true, filesErrored: 0 });
@@ -107,52 +112,59 @@ async function freshIndex(root: string, edit: Edit, captureRawFacts: boolean): P
 }
 
 // Ordinary edits of a file with no React Router input keep the keyed route.
-const keyedArms: { name: string; edit: Edit }[] = [
-  { name: 'a body edit', edit: { 'scripts/tool.ts': files['scripts/tool.ts']!.replace('return 1', 'return 2') } },
-  { name: 'an edit that changes its own reads',
+const keyedArms: { name: string; fixture: Fixture; edit: Edit }[] = [
+  { name: 'a body edit', fixture: 'wrapped', edit: { 'scripts/tool.ts': files['scripts/tool.ts']!.replace('return 1', 'return 2') } },
+  { name: 'an edit that changes its own reads', fixture: 'wrapped',
     edit: { 'scripts/tool.ts': `// not styled\n${files['scripts/tool.ts']!.replace('return 1', 'return 2')}` } },
-  { name: 'a deletion', edit: { 'scripts/gone.ts': null } },
+  // With a workspace read, a deletion leaves on the gate's separate workspace rule.
+  { name: 'a deletion', fixture: 'plain', edit: { 'scripts/gone.ts': null } },
 ];
 
 // Controls: each edit meets the changed file's own React Router inputs, so retaining
 // the old proposal stream would publish a graph that a fresh index does not have.
-const controlArms: { name: string; edit: Edit }[] = [
-  { name: 'a file gains a link', edit: { 'src/About.tsx': `import { Link } from 'react-router-dom';
+const controlArms: { name: string; fixture: Fixture; edit: Edit }[] = [
+  { name: 'a file gains a link', fixture: 'wrapped', edit: { 'src/About.tsx': `import { Link } from 'react-router-dom';
 export function About() { return <div><Link to="/alpha">Alpha</Link></div>; }
 ` } },
-  { name: 'a page drops its links', edit: { 'src/Home.tsx': `export function Home() { return <div>Home</div>; }
+  { name: 'a page drops its links', fixture: 'wrapped', edit: { 'src/Home.tsx': `export function Home() { return <div>Home</div>; }
 ` } },
-  { name: 'a route path changes', edit: { 'src/routes.tsx': files['src/routes.tsx']!.replace('"/about"', '"/about-us"') } },
-  { name: 'a styled(Link) wrapper stops wrapping Link', edit: { 'src/NavItem.tsx': `import styled from 'styled-components';
+  { name: 'a route path changes', fixture: 'wrapped', edit: { 'src/routes.tsx': files['src/routes.tsx']!.replace('"/about"', '"/about-us"') } },
+  { name: 'a styled(Link) wrapper stops wrapping Link', fixture: 'wrapped', edit: { 'src/NavItem.tsx': `import styled from 'styled-components';
 export const NavItem = styled.a\`color: red;\`;
 ` } },
 ];
 
-const shared: { directory?: string; root?: string; generation?: string } = {};
+const shared: { directory?: string; bases?: Record<Fixture, { root: string; generation: string }> } = {};
 
 beforeAll(async () => {
   const directory = shared.directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-react-router-scope-'));
-  const root = shared.root = path.join(directory, 'checkout');
   const config = path.join(directory, 'config');
   const store = path.join(directory, 'store');
-  const repo = 'github.com/example/react-router-scope';
-  fs.mkdirSync(root);
+  const repos = { wrapped: 'github.com/example/react-router-scope', plain: 'github.com/example/react-router-plain' };
+  const roots = { wrapped: path.join(directory, 'wrapped'), plain: path.join(directory, 'plain') };
   fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
   vi.stubEnv('XDG_CONFIG_HOME', config);
   vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
   vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
   fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
-    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+    store, repositories: (['wrapped', 'plain'] as const).map(fixture => (
+      { repo: repos[fixture], sourceClone: roots[fixture], defaultBranch: 'main' })),
   }));
-  writeTree(root);
-  git(root, ['init', '-q', '--initial-branch=main']);
-  git(root, ['config', 'core.autocrlf', 'false']);
-  git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
-  git(root, ['add', '.']);
-  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
   const scorer = vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
   try {
-    shared.generation = (await buildBase(repo)).generation;
+    const bases = {} as Record<Fixture, { root: string; generation: string }>;
+    for (const fixture of ['wrapped', 'plain'] as const) {
+      const root = roots[fixture];
+      fs.mkdirSync(root);
+      writeTree(root, fixture);
+      git(root, ['init', '-q', '--initial-branch=main']);
+      git(root, ['config', 'core.autocrlf', 'false']);
+      git(root, ['remote', 'add', 'origin', `https://${repos[fixture]}.git`]);
+      git(root, ['add', '.']);
+      git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+      bases[fixture] = { root, generation: (await buildBase(repos[fixture])).generation };
+    }
+    shared.bases = bases;
   } finally {
     scorer.mockRestore();
   }
@@ -164,9 +176,10 @@ afterAll(() => {
 });
 
 /** Sync one edit in its own worktree of the fixture; check the published graph against a fresh index. */
-async function syncArm(name: string, edit: Edit, keyed: boolean): Promise<void> {
-  const { directory, root, generation } = shared;
-  if (!directory || !root || !generation) throw new Error('The fixture base was not built');
+async function syncArm(name: string, fixture: Fixture, edit: Edit, keyed: boolean): Promise<void> {
+  const { directory, bases } = shared;
+  if (!directory || !bases) throw new Error('The fixture bases were not built');
+  const { root, generation } = bases[fixture];
   const slug = name.replace(/\W+/g, '-');
   const location = path.join(directory, slug);
   git(root, ['worktree', 'add', '--detach', location, 'HEAD']);
@@ -175,7 +188,7 @@ async function syncArm(name: string, edit: Edit, keyed: boolean): Promise<void> 
   const scorer = vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
   try {
     expect(await initShared(checkout)).toBe(generation);
-    writeTree(location, edit);
+    writeTree(location, fixture, edit);
 
     const actualReplay = replay.replayOverlay;
     const runs: replay.OverlayReplay[] = [];
@@ -197,8 +210,8 @@ async function syncArm(name: string, edit: Edit, keyed: boolean): Promise<void> 
 
     const { connection, status } = openSharedIndex(checkout);
     if (!connection) throw new Error(`The published graph did not open (${status.state})`);
-    const fresh = await freshIndex(path.join(directory, `${slug}-fresh`), edit, false);
-    const captured = await freshIndex(path.join(directory, `${slug}-reads`), edit, true);
+    const fresh = await freshIndex(path.join(directory, `${slug}-fresh`), fixture, edit, false);
+    const captured = await freshIndex(path.join(directory, `${slug}-reads`), fixture, edit, true);
     try {
       const published = connection.getDb();
       expect(graphRows(published), 'graph').toEqual(graphRows(fresh['db'].getDb()));
@@ -222,12 +235,12 @@ async function syncArm(name: string, edit: Edit, keyed: boolean): Promise<void> 
 
 for (const arm of keyedArms) {
   it.runIf(process.platform === 'linux')(`keeps an unrelated file's edit keyed in a React Router project: ${arm.name}`,
-    () => syncArm(arm.name, arm.edit, true), 120_000);
+    () => syncArm(arm.name, arm.fixture, arm.edit, true), 120_000);
 }
 
 for (const arm of controlArms) {
   it.runIf(process.platform === 'linux')(`matches a fresh index when an edit meets a file's own React Router inputs: ${arm.name}`,
-    () => syncArm(arm.name, arm.edit, false), 120_000);
+    () => syncArm(arm.name, arm.fixture, arm.edit, false), 120_000);
 }
 
 it('re-derives only the changed file\'s own wrapper and link reads, with no whole scan', async () => {
@@ -239,9 +252,10 @@ it('re-derives only the changed file\'s own wrapper and link reads, with no whol
     'scripts/gone.ts': null,
   };
   try {
-    const before = await freshIndex(path.join(directory, 'before'), {}, true);
+    // The plain app: with no workspace read, the gate's separate workspace rule keeps out of a deletion.
+    const before = await freshIndex(path.join(directory, 'before'), 'plain', {}, true);
     graphs.push(before);
-    const after = await freshIndex(path.join(directory, 'after'), edit, true);
+    const after = await freshIndex(path.join(directory, 'after'), 'plain', edit, true);
     graphs.push(after);
     const base = path.join(directory, 'base.db');
     before['db'].getDb().prepare('VACUUM INTO ?').run(base);
