@@ -53,14 +53,6 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'c4',
     reason: /^whole-population scans in testRequestEdges's scoped run: \{"evaluate getNodesByKind node-kind \[route\]":1\}$/,
   },
-  'whole scans: svelteKitPageEdges': {
-    pr: 'c4',
-    reason: /^whole-population scans in svelteKitPageEdges's scoped run: \{"evaluate getNodesByKind node-kind \[route\]":1\}$/,
-  },
-  'whole scans: svelteKitLinkEdges': {
-    pr: 'c4',
-    reason: /^whole-population scans in svelteKitLinkEdges's scoped run: \{"evaluate getNodesByKind node-kind \[route\]":1\}$/,
-  },
   // A workspace manifest edit reads every `.ets` file in `candidates`
   // (channel.ts arkuiEmitterManifestCandidates); it waits on the `workspace-dir` kind.
   [MANIFEST_EDIT_ROW]: {

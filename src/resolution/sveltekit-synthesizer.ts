@@ -39,8 +39,8 @@ import type { Edge, Node } from '../types';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { isTestPath } from '../search/query-utils';
-import { appRootFor, HOLE, readStringAt, routesForFile, toHref } from './frameworks/expo-router';
-import { destinationsForHref } from './frameworks/nextjs';
+import { appRootFor, HOLE, readStringAt, routesForFile, toHref, type HrefLiteral } from './frameworks/expo-router';
+import { destinationsForHref, type HrefDestination } from './frameworks/nextjs';
 import { svelteKitTable, type SvelteKitTable } from './frameworks/sveltekit-router';
 import { enclosingFn, makeLineAt } from './synth-utils';
 
@@ -66,9 +66,9 @@ export async function svelteKitLinkEdges(ctx: ResolutionContext, onYield: MaybeY
 
 /**
  * The markup files svelteKitLinkEdges reads, in index order: each non-test
- * `.svelte` file under an app root whose route table has a page. With the route
- * table (`svelteKitTable`, from every route node) it is the pass's domain; the
- * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per markup file.
+ * `.svelte` file under an app root whose route table has a page, with the route
+ * table (`svelteKitTable`, from every route node). The keyed evaluator
+ * (tail-synthesis/sveltekit.ts) keeps a partition for every markup file instead.
  */
 export function svelteKitLinkDomain(table: SvelteKitTable, ctx: ResolutionContext): string[] {
   return ctx.getAllFiles().filter((file) => {
@@ -87,9 +87,25 @@ export function svelteKitLinkDomain(table: SvelteKitTable, ctx: ResolutionContex
  * check and the per-component cap never meet another file's edges.
  */
 export function svelteKitLinkFileEdges(file: string, table: SvelteKitTable, ctx: ResolutionContext): Edge[] {
-  const edges: Edge[] = [];
   const routes = routesForFile(table, file);
-  if (!routes || routes.exact.size === 0) return edges;
+  if (!routes || routes.exact.size === 0) return [];
+  return svelteKitLinkEdgesOf(file, ctx, (href) => {
+    const destinations = destinationsForHref(href, routes);
+    for (const { node: page } of destinations) ctx.observeDependency?.('name', page.name, false);
+    if (destinations.length === 0 && !href.path.includes(HOLE)) ctx.observeDependency?.('name', href.path);
+    return destinations;
+  });
+}
+
+/**
+ * svelteKitLinkEdges for one markup file under an app root, with the routes each
+ * href names from `destinations`: the table's (svelteKitLinkFileEdges) or the
+ * keyed look-ups' (tail-synthesis/sveltekit.ts), one code path for both.
+ */
+export function svelteKitLinkEdgesOf(
+  file: string, ctx: ResolutionContext, destinations: (href: HrefLiteral) => HrefDestination[],
+): Edge[] {
+  const edges: Edge[] = [];
   const source = ctx.readFile(file);
   if (!source || !source.includes('href')) return edges;
   const seen = new Set<string>();
@@ -119,10 +135,7 @@ export function svelteKitLinkFileEdges(file: string, table: SvelteKitTable, ctx:
     if (!component) continue;
     // A destination written as a choice names one route per arm, and the
     // user reaches every one of them — each is drawn.
-    const destinations = destinationsForHref(href, routes);
-    for (const { node: page } of destinations) ctx.observeDependency?.('name', page.name, false);
-    if (destinations.length === 0 && !href.path.includes(HOLE)) ctx.observeDependency?.('name', href.path);
-    for (const { node: page, href: arm } of destinations) {
+    for (const { node: page, href: arm } of destinations(href)) {
       const key = `${component.id}>${page.id}`;
       if (seen.has(key)) continue;
       const count = (perComponent.get(component.id) ?? 0) + 1;
@@ -183,9 +196,8 @@ export async function svelteKitPageComponentEdges(ctx: ResolutionContext, onYiel
 
 /**
  * The `+page.svelte` files the route table serves, in the table's order: the
- * domain of svelteKitPageEdges. The table (`svelteKitTable`, from every route
- * node) is the pass's domain read; the partitioner (INFRA-6812 R9, D6, PR c4)
- * keeps one partition per page file.
+ * files svelteKitPageEdges's whole run reads. The keyed evaluator
+ * (tail-synthesis/sveltekit.ts) keeps a partition for the file of every table route.
  */
 export function svelteKitPageDomain(table: SvelteKitTable): string[] {
   const files = new Set<string>();
@@ -199,11 +211,16 @@ export function svelteKitPageDomain(table: SvelteKitTable): string[] {
  * only that root is read, and each route edge starts at a route of this file.
  */
 export function svelteKitPageFileEdges(file: string, table: SvelteKitTable, ctx: ResolutionContext): Edge[] {
-  const edges: Edge[] = [];
   const routes = table.byRoot.get(appRootFor(file));
-  if (!routes) return edges;
+  if (!routes) return [];
   const pages = new Set<Node>();
   for (const page of routes.exact.values()) if (page.filePath === file) pages.add(page);
+  return svelteKitPageEdgesOf(pages, ctx);
+}
+
+/** svelteKitPageEdges for the routes of one page file the table holds: each → the component in its file. */
+export function svelteKitPageEdgesOf(pages: Iterable<Node>, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
   for (const page of pages) {
     const component = ctx.getNodesInFile(page.filePath).find((n) => n.kind === 'component');
     if (!component) continue;
