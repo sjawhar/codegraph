@@ -14,12 +14,21 @@ import { patchWork, UnprovedOverlayPatch } from '../src/shared/replay-patch-stor
 import { authorizedSourceScan } from '../src/shared/snapshot';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
+// One test makes the overlay rename throw. A module namespace cannot be spied on.
+vi.mock('node:fs', async importOriginal => ({ ...await importOriginal<typeof fs>() }));
+
 // With CODEGRAPH_HARNESS_FAULT set, an overlay build reports its verification
 // windows to the fault harness (scripts/shared-graph/faults.cjs). The initial
 // window opens before the checkout's inputs are read and closes once the build
 // has staged its candidate, before late revalidation. The harness labels every
 // call with the open window until an end arrives, and its census refuses a
 // window that never ends. A build that throws leaves the window open.
+//
+// The private-swap publication window opens after late revalidation has proved
+// the candidate and closes once the rename has put it in place. The harness's
+// kill-pre-rename control stops a writer at that rename and requires the
+// publication start to be its last receipt; its late-revalidation census
+// requires the publication end.
 
 const repo = 'github.com/example/initial-verification-window';
 const hook = Symbol.for('codegraph.harness.verification-window');
@@ -27,7 +36,11 @@ const directories: string[] = [];
 const realReplay = replay.replayOverlay;
 const provider = 'package staged\nfunc editedTarget() {}\n';
 
-interface Receipt { window: string; route: string | null; edge: string; databases: string[] }
+interface Receipt {
+  window: string; route: string | null; publish?: string; edge: string; databases: string[];
+  /** The inode at the overlay path, and the inodes of the other SQLite files beside it. */
+  overlay: number | null; staged: (number | null)[];
+}
 type Event = Receipt | { mark: string };
 
 afterEach(() => {
@@ -134,13 +147,18 @@ function databases(directory: string): string[] {
   return found.sort();
 }
 
+const inode = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.ino ?? null;
+
 // Records each window receipt with the SQLite files beside the overlay at that moment.
 function record(checkout: SharedCheckout, react?: (receipt: Receipt) => void): Event[] {
   const events: Event[] = [];
-  const local = path.dirname(overlayPath(checkout));
+  const overlay = overlayPath(checkout);
+  const local = path.dirname(overlay);
   vi.stubEnv('CODEGRAPH_HARNESS_FAULT', '{}');
   (globalThis as Record<symbol, unknown>)[hook] = (receipt: Receipt) => {
-    const event = { window: receipt.window, route: receipt.route, edge: receipt.edge, databases: databases(local) };
+    const found = databases(local);
+    const event = { window: receipt.window, route: receipt.route, publish: receipt.publish, edge: receipt.edge,
+      databases: found, overlay: inode(overlay), staged: found.filter(file => file !== overlay).map(inode) };
     events.push(event);
     react?.(event);
   };
@@ -321,4 +339,104 @@ test.runIf(process.platform === 'linux')('a sync whose WAL patch is refused veri
   expect(edges(events)).toEqual(['start', 'end', 'start', 'end']);
   expectClosedAfterEachBuild(events, 'mark');
   expect(events.indexOf(initial(events)[2]!)).toBeGreaterThan(events.indexOf(wal!));
+}, 240_000);
+
+const label = (event: Receipt) => `${event.window}/${event.route}/${event.publish}/${event.edge}`;
+const publications = (events: Event[]) => receipts(events).filter(event => event.window === 'publication');
+
+// A private-swap publication is reported once, right after the late revalidation
+// that proved its candidate, with the same route and step. It opens while the
+// overlay path still holds the predecessor (`before`, null for none) and the
+// candidate is still staged beside it, and closes once the rename has put that
+// candidate (`after`, the overlay the command leaves) in place. Nothing follows it.
+function expectPublishedByRename(events: Event[], before: number | null, after: number | null): void {
+  expect(after).not.toBeNull();
+  expect(after).not.toBe(before);
+  const verified = receipts(events).filter(event => event.window !== 'initial-verification');
+  expect(verified.slice(-4).map(label)).toEqual([
+    'late-revalidation/private-swap/rename/start', 'late-revalidation/private-swap/rename/end',
+    'publication/private-swap/rename/start', 'publication/private-swap/rename/end',
+  ]);
+  const [start, end, ...more] = publications(events);
+  expect(more, 'the publication was reported more than once').toEqual([]);
+  expect(start!.overlay, 'the publication opened after the rename').toBe(before);
+  expect(start!.staged, 'the published overlay was not staged when the publication opened').toContain(after);
+  expect(end!.overlay, 'the publication closed before the rename').toBe(after);
+  expect(events.at(-1)).toBe(end);
+}
+
+test.runIf(process.platform === 'linux')('an init reports its private-swap publication once, around the rename', async () => {
+  const { checkout, generation } = await createCheckout(goFiles, true);
+  const overlay = overlayPath(checkout);
+  expect(inode(overlay)).toBeNull();
+  const events = record(checkout);
+  expect(await initShared(checkout)).toBe(generation);
+  expect(definedIn(checkout, 'reader')).toEqual(['reader.go']);
+  expectPublishedByRename(events, null, inode(overlay));
+}, 240_000);
+
+test.runIf(process.platform === 'linux')('a sync that replaces the overlay reports its private-swap publication once, around the rename', async () => {
+  const { checkout, generation } = await createCheckout(goFiles, true);
+  expect(await initShared(checkout)).toBe(generation);
+  const overlay = overlayPath(checkout);
+  const predecessor = inode(overlay);
+  expect(predecessor).not.toBeNull();
+  const events = record(checkout);
+  write(checkout.root, 'provider.go', provider);
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(definedIn(checkout, 'editedTarget')).toEqual(['provider.go']);
+  expectPublishedByRename(events, predecessor, inode(overlay));
+}, 240_000);
+
+test.runIf(process.platform === 'linux')('a sync whose final verification refuses the sparse candidate reports one publication, of its replacement', async () => {
+  const { checkout, generation } = await createCheckout(goFiles, true);
+  expect(await initShared(checkout)).toBe(generation);
+  await prepareSparseCandidate(checkout, generation);
+  const overlay = overlayPath(checkout);
+  const predecessor = inode(overlay);
+  const refusal = refuseFirst('private-swap');
+  const events = record(checkout, refusal.react);
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(refusal.refusals()).toBe(1);
+  expect(definedIn(checkout, 'editedTarget')).toEqual(['replacement.go']);
+  expect(lateStarts(events, 'private-swap')).toHaveLength(2);
+  expectPublishedByRename(events, predecessor, inode(overlay));
+}, 240_000);
+
+test.runIf(process.platform === 'linux')('a sync whose WAL patch is refused reports the private-swap publication of its exact replay once', async () => {
+  const { checkout, generation, patch } = await walCheckout();
+  const overlay = overlayPath(checkout);
+  const predecessor = inode(overlay);
+  const events = record(checkout);
+  // The exact replay after the refusal is the real one.
+  patch(events, () => { throw new UnprovedOverlayPatch('refused by the test'); });
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(definedIn(checkout, 'newProvider')).toEqual(['provider.go']);
+  expect(lateStarts(events, 'wal')).toHaveLength(1);
+  expectPublishedByRename(events, predecessor, inode(overlay));
+}, 240_000);
+
+test.runIf(process.platform === 'linux')('a sync whose private rename throws reports the publication start and no end', async () => {
+  const { checkout, generation } = await createCheckout(goFiles, true);
+  expect(await initShared(checkout)).toBe(generation);
+  const overlay = overlayPath(checkout);
+  const predecessor = inode(overlay);
+  const events = record(checkout);
+  const rename = fs.renameSync;
+  let failures = 0;
+  vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    if (failures === 0 && path.basename(String(to)) === path.basename(overlay)) {
+      failures++;
+      events.push({ mark: 'rename failed' });
+      throw new Error('rename failed in the test');
+    }
+    return rename(from, to);
+  });
+  write(checkout.root, 'provider.go', provider);
+  await expect(syncShared(checkout)).rejects.toThrow('rename failed in the test');
+  expect(failures).toBe(1);
+  expect(inode(overlay)).toBe(predecessor);
+  const published = publications(events);
+  expect(published.map(label)).toEqual(['publication/private-swap/rename/start']);
+  expect(events.indexOf(published[0]!)).toBeLessThan(events.findIndex(event => 'mark' in event));
 }, 240_000);

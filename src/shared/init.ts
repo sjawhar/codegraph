@@ -239,8 +239,12 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
               atomicWrite(refusalMarkerPath(overlay), bound ?? previousRefusalMarker);
             }
           }
+          // The private swap publishes by rename only (ruling 144): the window covers the
+          // predecessor's rollback copy, the rename and the registration. A throw leaves it open.
+          reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
           publishOverlay(checkout, locked, generation, staged, candidate.filename, owner, candidate.revision, previousOwner,
             previousOwnerRecord, previousRefusalMarker, previousRevision, legacyOwner);
+          reportVerificationWindow('publication', 'private-swap', 'end', 'rename');
           return undefined;
         });
       const failedPatch = preparedDb && publishStage(preparedDb);
