@@ -72,3 +72,6 @@ afterAll(() => {
     /* a straggling child still holding a file there; the end of the run retries */
   }
 });
+
+// Scratch probe v3 (C2RLRest): source-order sites by route.
+import './zz-probe-source-order3';
