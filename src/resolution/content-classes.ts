@@ -113,6 +113,16 @@ export function hasExpressMarker(text: string): boolean {
 /** The class of files, of any extension, whose path {@link isExpressMarkerPath} and text {@link hasExpressMarker} accept. */
 export const EXPRESS_MARKED = 'express-marked';
 
+/**
+ * A CodeIgniter controller file: under `application/controllers/`, or an HMVC
+ * module's `controllers/` (the module, then the path under it, captured).
+ * frameworks/codeigniter.ts reads a controller's URL from it, and the
+ * codeigniter-controllers class holds the files it matches.
+ */
+export const CODEIGNITER_CONTROLLER_FILE = /^(?:.*?\/)?(?:application\/controllers|modules\/([^/]+)\/controllers)\/(.+)\.php$/;
+/** codeigniter filesByController: the controller files, by their paths alone. */
+export const CODEIGNITER_CONTROLLERS = 'codeigniter-controllers';
+
 /** ReferenceResolver.manualMockNames: the project's Jest or Vitest manual mocks. */
 export const MANUAL_MOCKS_CLASS = 'manual-mocks';
 /** The ambient-module scan (ambient-modules.ts scanDeclarationFiles): the TypeScript declaration files. */
@@ -238,6 +248,12 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     // vue resolveComponent: every `.vue` file, by its path alone.
     id: 'vue-files',
     extensions: ['.vue'],
+  },
+  {
+    // codeigniter filesByController: the controller files, by their paths alone.
+    id: CODEIGNITER_CONTROLLERS,
+    extensions: ['.php'],
+    named: file => CODEIGNITER_CONTROLLER_FILE.test(file),
   },
 ];
 

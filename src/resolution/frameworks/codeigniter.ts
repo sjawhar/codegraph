@@ -24,9 +24,9 @@ import { FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from
 import { stripCommentsForRegex } from '../strip-comments';
 import { lineAt } from '../synth-utils';
 import { nodesNamedLower } from '../nodes-around';
+import { CODEIGNITER_CONTROLLER_FILE, CODEIGNITER_CONTROLLERS, contentClassMembers } from '../content-classes';
 
 const ROUTES_FILE = /(?:^|\/)application\/(?:modules\/[^/]+\/)?config\/(?:[^/]+\/)?routes\.php$/;
-const CONTROLLER_FILE = /^(?:.*?\/)?(?:application\/controllers|modules\/([^/]+)\/controllers)\/(.+)\.php$/;
 /** Where the loader finds what `$this->load` puts on a property. */
 const LOADABLE_FILE = /(?:^|\/)(?:models|libraries)\//;
 /** The module a file of an HMVC project belongs to. */
@@ -69,14 +69,20 @@ export function clearCodeIgniterControllerFiles(context: ResolutionContext): voi
   controllerFiles.delete(context);
 }
 
+/**
+ * The controller files by the URL their `index` answers at: the
+ * codeigniter-controllers class, whose paths alone decide it, so a file added
+ * or deleted outside the controller directories selects no route. A hit posts
+ * the class, as the fill's read of it does.
+ */
 function filesByController(context: ResolutionContext): ReadonlyMap<string, readonly string[]> {
   const cached = controllerFiles.get(context);
   if (cached) {
-    context.observeDependency?.('source-order', '');
+    context.observeDependency?.('content-class', CODEIGNITER_CONTROLLERS);
     return cached;
   }
   const ordered = new Map<string, string[]>();
-  for (const file of context.getAllFiles()) {
+  for (const file of contentClassMembers(context, CODEIGNITER_CONTROLLERS)) {
     const url = controllerUrl(file)?.slice(1);
     if (url === undefined) continue;
     const files = ordered.get(url);
@@ -108,7 +114,7 @@ function classTable(context: ResolutionContext): ClassTable {
 
 /** The URL a controller's `index` answers at, or null for a file that isn't one. */
 function controllerUrl(filePath: string): string | null {
-  const m = CONTROLLER_FILE.exec(filePath);
+  const m = CODEIGNITER_CONTROLLER_FILE.exec(filePath);
   if (!m) return null;
   const segments = m[2]!.toLowerCase().split('/');
   const module = m[1]?.toLowerCase();
