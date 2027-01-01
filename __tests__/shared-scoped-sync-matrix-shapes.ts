@@ -257,6 +257,29 @@ const postFallbackReturn: MatrixShape = {
   damage: { table: 'resolution_dependency_schedule_coverage', column: 'edge_order', route: 'fallback', reason: /edge-order/ },
 };
 
+// Repair plan 2.1, B1 siblings `replay-dependency-patch.ts:199` (`changed-dependency-slot-shape`),
+// `replay-dependency-stage.ts:49` and `replay-dependency-publication.ts:196`: the matrix slot-change shape, a
+// prerequisite import that becomes a dependent call, sync level. slot.py keeps two references and its first one
+// changes phase: the import becomes early()'s call, then another import. The aligned route refused a slot whose
+// phase changed; under D3 bundle replacement takes the edit on the keyed route.
+const slotSource = (head: string, early: string) =>
+  `${head}def early():\n    return ${early}\n\n${def(a)}\n${def(b)}\n${callBody([a])}`;
+const slotReferences = (db: WitnessDb) => {
+  const { join, order } = referenceOrder(db, 'r');
+  return db.prepare(`SELECT r.reference_kind AS kind, r.reference_name AS name FROM unresolved_refs r ${join}
+    WHERE r.file_path = 'slot.py' AND r.reference_kind IN ('imports', 'calls') ORDER BY ${order}`).all()
+    .map(r => `${r.kind} ${r.name}`);
+};
+const slotChange: MatrixShape = {
+  id: 'slot-change', initial: { ...importProviders, 'slot.py': slotSource('import choose_first\n\n', '0') },
+  edits: [{ 'slot.py': slotSource('', `${b}()`) }, { 'slot.py': slotSource('import choose_second\n\n', '0') }],
+  ...keyed(slotReferences,
+    [['imports choose_first', `calls ${a}`], [`calls ${b}`, `calls ${a}`], ['imports choose_second', `calls ${a}`]],
+    db => ({ early: callOrder(db, 'early'), invoke: callOrder(db, 'invoke'), imports: importTargets(db, 'slot.py') }),
+    [{ early: [], invoke: [a], imports: ['choose_first.py'] }, { early: [b], invoke: [a], imports: [] },
+      { early: [], invoke: [a], imports: ['choose_second.py'] }]),
+};
+
 export const shapes: MatrixShape[] = [
   calls('reference-insertion', [[a], [a, b], [a, b, c]]),
   calls('reference-removal', [[a, b, c], [a, c], [c]]),
@@ -328,4 +351,5 @@ export const shapes: MatrixShape[] = [
   },
   calledFunctionBodyEdit,
   postFallbackReturn,
+  slotChange,
 ];
