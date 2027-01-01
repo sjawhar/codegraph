@@ -237,9 +237,12 @@ function product(dir, plan, harness = {}) {
   const script = join(dir, 'product.cjs');
   writeFileSync(script, syntheticProduct);
   const receipts = join(dir, 'windows.jsonl');
+  // The product stands in for the release CLI, whose Node 24 prints no warning when faults.cjs
+  // loads node:sqlite. Node 22 prints an ExperimentalWarning on stderr, which the tests below read;
+  // the harness itself runs with the same flag (package.json test:shared-graph).
   const env = {
     ...process.env,
-    NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
+    NODE_OPTIONS: `--disable-warning=ExperimentalWarning --require ${JSON.stringify(faults)}`,
     CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipts, ...harness }),
     CODEGRAPH_FAULT_PLAN: JSON.stringify(plan),
   };
