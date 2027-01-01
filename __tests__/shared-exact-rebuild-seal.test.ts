@@ -28,11 +28,8 @@ import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 // Families the exact replay seed does not seal yet (planner's eighteenth change log; B2Lead4, 2027-01-01:
-// b2 builds the synthesis and post-extract seeds too).
+// b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
-  '4.3 exact rebuild seals keyed receipts: callback synthesis (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: JSX synthesis (React)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  '4.3 exact rebuild seals keyed receipts: a seeded emit withdrawn (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
