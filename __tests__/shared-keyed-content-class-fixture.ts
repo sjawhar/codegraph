@@ -10,8 +10,9 @@
  *   (the counter's control);
  * - the boundaries of class membership (an edit, a new file, a rename in and
  *   out, a delete, a path entering and leaving the indexed set), each
- *   compared with a fresh index of the target, with the members the keyed
- *   sync staged; and an overlay chain (ruling 203 item 4);
+ *   compared with a fresh index of the target, with the members each stage
+ *   derived compared with a fresh scan of that index's files (ruling 199
+ *   item 6); and an overlay chain (ruling 203 item 4);
  * - controls: with ('content-class', id) postings dropped, an edit that makes
  *   a file match must leave the published graph wrong; with an unusable base
  *   row, the same answers through the scan.
@@ -34,7 +35,7 @@ import * as init from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as selection from '../src/shared/replay-dependency-selection';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
-import { comparePaths } from '../src/resolution/content-classes';
+import { contentClass, contentClassMembersAmong } from '../src/resolution/content-classes';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoRun } from './shared-memo-fixture';
 
 const WHOLE_SCANS = ['getAllFilePaths', 'getAllFiles', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes'] as const;
@@ -61,7 +62,7 @@ export interface ClassCase {
   notMatching: string;
   /** The member's text under a name no language indexes, for the rename. */
   outside: string;
-  /** Files of `fixed` that are members in every case besides `member`; the boundaries' members include them. */
+  /** Files of `fixed` that are members in every case besides `member`; a fresh scan of each case's target must hold them. */
   fixedMembers?: readonly string[];
 }
 
@@ -131,13 +132,47 @@ function captureStagedClasses(): Array<Map<string, readonly string[] | undefined
   return staged;
 }
 
-/** Each keyed stage was asked for the class and gave exactly these members. */
+/** Each stage was asked for the class and gave exactly these members, whatever the route. */
 function expectStagedMembers(staged: Array<Map<string, readonly string[] | undefined>>, id: string, members: readonly string[]): void {
-  expect(staged.length, 'the keyed stage gave its resolver the members').toBeGreaterThan(0);
   for (const asked of staged) {
-    expect(asked.has(id), `the keyed sync asked for ${id} (asked: ${JSON.stringify([...asked.keys()])})`).toBe(true);
-    expect(asked.get(id), `members of ${id} the keyed stage derived`).toEqual(members);
+    expect(asked.has(id), `the stage was asked for ${id} (asked: ${JSON.stringify([...asked.keys()])})`).toBe(true);
+    expect(asked.get(id), `members of ${id} the stage derived, against a fresh scan of the target`).toEqual(members);
   }
+}
+
+/**
+ * The class's members in each fresh index of the target (the `oracle-target`
+ * checkout runMemoCase and chainedRun index): a scan of the files that index
+ * holds, each read from its tree, as a context without the class's list reads
+ * them (ruling 199 item 6: the staged list equals a fresh scan's).
+ */
+function captureFreshMembers(id: string): string[][] {
+  const scans: string[][] = [];
+  const indexAll = CodeGraph.prototype.indexAll;
+  vi.spyOn(CodeGraph.prototype, 'indexAll').mockImplementation(async function (this: CodeGraph, ...args: Parameters<CodeGraph['indexAll']>) {
+    const result = await indexAll.apply(this, args);
+    const root = this.getProjectRoot();
+    if (path.basename(root) === 'oracle-target') {
+      scans.push(contentClassMembersAmong(contentClass(id), this.getFiles().map(file => file.path), file => {
+        try { return fs.readFileSync(path.join(root, file), 'utf8'); } catch { return null; }
+      }));
+    }
+    return result;
+  });
+  return scans;
+}
+
+/**
+ * The one fresh scan of the target. It holds the fixture's fixed members, and
+ * the member exactly when the case puts it in the class, so an empty or
+ * missing scan cannot pass as the stage's answer.
+ */
+function freshMembers(c: ClassCase, scans: readonly string[][], memberIn: boolean): string[] {
+  expect(scans.length, 'fresh indexes of the target scanned').toBe(1);
+  const members = scans[0]!;
+  expect(members, `fixed members of ${c.classId} in the fresh scan`).toEqual(expect.arrayContaining([...c.fixedMembers ?? []]));
+  expect(members.includes(c.member), `${c.member} in ${c.classId} in the fresh scan`).toBe(memberIn);
+  return members;
 }
 
 /** The published graph equals a fresh index of the target, which differs from the parent's; the route is reported, not required. */
@@ -323,39 +358,32 @@ async function chainedRun(before: Record<string, string>, first: Record<string, 
   }
 }
 
-/** The class's members with the member, and without it: the fixed members and the member, in path order. */
-function classMembers(c: ClassCase): [inClass: string[], outOfClass: string[]] {
-  const fixed = [...c.fixedMembers ?? []];
-  return [[...fixed, c.member].sort(comparePaths), fixed.sort(comparePaths)];
-}
-
-/** The boundaries of the member's class membership (ruling 199 condition 4, ruling 203), with the members after each. */
-function boundaries(c: ClassCase): Array<[name: string, spec: MemoCase, members: string[]]> {
-  const [inClass, outOfClass] = classMembers(c);
+/** The boundaries of the member's class membership (ruling 199 condition 4, ruling 203), with whether the member is in the class after each. */
+function boundaries(c: ClassCase): Array<[name: string, spec: MemoCase, memberIn: boolean]> {
   return [
-    ['an edit makes a file match', { before: { ...c.fixed, [c.member]: c.notMatching }, change: { [c.member]: c.matching } }, inClass],
-    ['a new file matches', { before: { ...c.fixed }, change: { [c.member]: c.matching } }, inClass],
-    ['a file renamed into the extension matches', { before: { ...c.fixed, [c.outside]: c.matching }, change: { [c.outside]: null, [c.member]: c.matching } }, inClass],
+    ['an edit makes a file match', { before: { ...c.fixed, [c.member]: c.notMatching }, change: { [c.member]: c.matching } }, true],
+    ['a new file matches', { before: { ...c.fixed }, change: { [c.member]: c.matching } }, true],
+    ['a file renamed into the extension matches', { before: { ...c.fixed, [c.outside]: c.matching }, change: { [c.outside]: null, [c.member]: c.matching } }, true],
     ['a file that becomes indexed matches', {
       before: { ...c.fixed, [c.member]: c.matching, 'codegraph.json': `${JSON.stringify({ exclude: [c.member] })}\n` },
       change: { 'codegraph.json': '{}\n' },
-    }, inClass],
-    ['an edit makes the member stop matching', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: c.notMatching } }, outOfClass],
-    ['the member is deleted', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: null } }, outOfClass],
-    ['the member is renamed out of the extensions', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: null, [c.outside]: c.matching } }, outOfClass],
+    }, true],
+    ['an edit makes the member stop matching', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: c.notMatching } }, false],
+    ['the member is deleted', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: null } }, false],
+    ['the member is renamed out of the extensions', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: null, [c.outside]: c.matching } }, false],
     ['the member leaves the indexed set', {
       before: { ...c.fixed, [c.member]: c.matching, 'codegraph.json': '{}\n' },
       change: { 'codegraph.json': `${JSON.stringify({ exclude: [c.member] })}\n` },
-    }, outOfClass],
+    }, false],
     // The same two through an ignore rule: git commits no ignored file, so the change writes the member for the oracles' clones.
     ['an ignore rule stops ignoring a file that matches', {
       before: { ...c.fixed, [c.member]: c.matching, '.gitignore': `/${c.member}\n` },
       change: { '.gitignore': '# none\n', [c.member]: c.matching },
-    }, inClass],
+    }, true],
     ['an ignore rule comes to ignore the member', {
       before: { ...c.fixed, [c.member]: c.matching, '.gitignore': '# none\n' },
       change: { '.gitignore': `/${c.member}\n` },
-    }, outOfClass],
+    }, false],
   ];
 }
 
@@ -476,23 +504,29 @@ export function describeContentClass(c: ClassCase): void {
       expect(siteScans(counted).length, 'whole scans from the memo sites during the forced exact sync').toBeGreaterThan(0);
     }, 300_000);
 
-    test.each(boundaries(c))(`${c.language}: %s`, async (_name, spec, members) => {
+    test.each(boundaries(c))(`${c.language}: %s`, async (_name, spec, memberIn) => {
       const staged = captureStagedClasses();
+      const scans = captureFreshMembers(c.classId);
       const run = await runMemoCase(spec, options);
       console.log(JSON.stringify({ check: 'content-class-boundary', classId: c.classId, case: _name, routes: run.routes,
-        staged: staged.map(asked => Object.fromEntries(asked)) }));
+        staged: staged.map(asked => Object.fromEntries(asked)), fresh: scans }));
+      const members = freshMembers(c, scans, memberIn);
+      if (keyed(run)) expect(staged.length, 'the keyed sync staged the members').toBeGreaterThan(0);
+      // Every route that staged a list, keyed or not, against the fresh scan.
+      expectStagedMembers(staged, c.classId, members);
       expectTargetParity(run);
-      if (keyed(run) && staged.length) expectStagedMembers(staged, c.classId, members);
     }, 300_000);
 
     test(`${c.language}: on an overlay that made a file match, an unrelated edit stages the member (ruling 203 item 4)`, async () => {
       const edit = unrelatedEdit(c);
+      const scans = captureFreshMembers(c.classId);
       const run = await chainedRun({ ...c.fixed, [c.member]: c.notMatching }, { [c.member]: c.matching }, edit.change, c.disabledPasses);
       console.log(JSON.stringify({ check: 'content-class-chain', classId: c.classId, routes: run.routes,
-        staged: run.staged.map(asked => Object.fromEntries(asked)) }));
+        staged: run.staged.map(asked => Object.fromEntries(asked)), fresh: scans }));
       expect(run.routes.length > 0 && run.routes.every(route => route.route === 'keyed' && route.reason === undefined),
         `the second sync took the keyed route: ${JSON.stringify(run.routes)}`).toBe(true);
-      expectStagedMembers(run.staged, c.classId, classMembers(c)[0]);
+      expect(run.staged.length, 'the keyed sync staged the members').toBeGreaterThan(0);
+      expectStagedMembers(run.staged, c.classId, freshMembers(c, scans, true));
       expect(run.synced.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
       expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
     }, 300_000);
