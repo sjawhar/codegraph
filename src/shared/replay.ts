@@ -29,7 +29,8 @@ import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVE
 import { isPredecessorRefusal, tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-refusals';
-import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
+import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder,
+  UNPROVED_INITIAL_DERIVED_OUTPUTS } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
 import { captureInitialSynthesis } from './replay-initial-synthesis';
 import { matchBaseFrameworkSuffix, stageBaseFrameworkSuffix, withRetiredBasePartitions } from './replay-initial-post-extract';
@@ -367,8 +368,11 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     // The seed orders no checkout with a Ruby file until b3: the overlay records why it has no keyed receipts.
     const unordered = dependencyCapture !== undefined && hasRubyFile(db);
     sealReplay(logicalDb, work);
+    let initialTables: readonly string[] | undefined;
     if (dependencyCapture) {
-      const initialTables = initialOrder?.publish();
+      initialTables = initialOrder?.publish();
+      // The seed's derived edges did not close, so it rolled back (review MEDIUM-4): record why.
+      if (initialOrder && !initialTables) unsealed = UNPROVED_INITIAL_DERIVED_OUTPUTS;
       if (captureInitialOrder && !initialTables) {
         db.exec(`DELETE FROM main.${DEPENDENCY_POSTINGS}`);
         synthesisCapture?.discard();
@@ -388,7 +392,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       }
     }
     // The overlay has no keyed receipts: the next edit's predecessor proof names this cause.
-    if (unsealed !== undefined && !initialOrder && !unordered) {
+    if (unsealed !== undefined && !initialTables && !unordered) {
       db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
         .run(UNORDERED_PREDECESSOR_KEY, unsealed, Date.now());
     }

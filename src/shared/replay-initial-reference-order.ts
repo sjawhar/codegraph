@@ -50,6 +50,9 @@ export interface InitialReferenceOrder {
 /** The seed's derived edges do not close: an edit shape on a healthy base, so the seed rolls back. */
 class UnclosedDerivedEdges extends Error {}
 
+/** The cause an exact replay records when publish() returns undefined (UnclosedDerivedEdges). */
+export const UNPROVED_INITIAL_DERIVED_OUTPUTS = 'unproved-initial-derived-outputs';
+
 /**
  * The exact overlay does not record deferred or Ruby parameter-flow producers, so their
  * effects cannot serve as ordinary outcomes in the next replay: the seed orders no checkout
@@ -209,7 +212,7 @@ export function prepareInitialReferenceOrder(
           // base synthesis edge (or hides a deferred producer): the edit's shape on a healthy base,
           // not damage (review MEDIUM-4). The seed does not seal; the transaction rolls it back.
           if (!db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1 AND edge_closure = 1`).get()) {
-            throw new UnclosedDerivedEdges('unproved-initial-derived-outputs');
+            throw new UnclosedDerivedEdges(UNPROVED_INITIAL_DERIVED_OUTPUTS);
           }
           writeReferenceHighWaterMark(db, highWaterMark);
           publishBundleOrder(db, order);
