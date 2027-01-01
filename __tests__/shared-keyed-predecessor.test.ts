@@ -794,12 +794,12 @@ test.runIf(process.platform === 'linux')('D2: an edit on a covered non-WAL overl
     'reader.go': 'package background\nfunc reader() { editedTarget() }\n',
     'background.go': 'package background\nfunc background() {\n  absentBackground0()\n}\n',
   }, 'clean');
-  vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
   write(checkout.root, 'provider.go', 'package background\nfunc editedTarget() {}\n');
   const first = ready(await observeSync(checkout));
   expect(dependencyExecution(first.runs.at(-1)!.result), 'the first edit is keyed from the base').toMatchObject({ route: 'keyed' });
-  const { db } = createDatabase(overlayPath(checkout));
-  try { expect(db.pragma('journal_mode', { simple: true })).toBe('delete'); } finally { db.close(); }
+  // Every keyed publication is in WAL mode (B2Review LOW-2); an older build on a runtime without backup left it in
+  // rollback-journal mode.
+  changeOverlay(checkout, db => expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toMatchObject({ journal_mode: 'delete' }));
 
   write(checkout.root, 'provider.go', 'package background\nfunc editedTarget() {}\nfunc otherTarget() {}\n');
   const edited = ready(await observeSync(checkout));

@@ -319,15 +319,17 @@ function mutateBase(base: string, mutate: (db: SqliteDatabase) => void): void {
   } finally { fs.chmodSync(base, mode); }
 }
 
-/** A covered Go-only overlay published without WAL, as a runtime without SQLite backup publishes it (M8). */
+/**
+ * A covered Go-only overlay in rollback-journal mode (M8), as a runtime without SQLite backup published it before
+ * B2Review LOW-2: every keyed publication is in WAL mode now.
+ */
 async function nonWalFixture() {
-  vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
   const fixture = await sharedFixture(goFiles);
   write(fixture.checkout.root, 'provider.go', goProvider);
   const { value: first, triggers } = await recordSealTriggers(() => observeSync(fixture.checkout));
   expect(outcome(first), 'the first edit is keyed from the base').toBe('keyed');
   const { db } = createDatabase(overlayPath(fixture.checkout));
-  try { expect(db.pragma('journal_mode', { simple: true })).toBe('delete'); } finally { db.close(); }
+  try { expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toMatchObject({ journal_mode: 'delete' }); } finally { db.close(); }
   return { ...fixture, triggers: sealedPopulation(fixture.checkout, triggers) };
 }
 

@@ -7,7 +7,7 @@ import { replayInput } from '../resolution/input-reader';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { isRefusal, leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
+import { asUnreadableInput, isRefusal, leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
@@ -362,6 +362,8 @@ async function publishOverlay(
     }
 
     let publishWal = false;
+    // A prior overlay in WAL mode is replaced by SQLite backup into it, where the runtime has backup.
+    const backupPrior = prior?.walPageSize !== undefined && canBackupDatabase();
     const connection = replay ? null : DatabaseConnection.initialize(stagedDb, { pageSize: prior?.walPageSize });
     const db = connection?.getDb() ?? createDatabase(stagedDb).db;
     try {
@@ -374,11 +376,12 @@ async function publishOverlay(
       if (checkpoint?.busy !== 0) throw new Error('Could not checkpoint the private overlay');
       const journal = db.prepare('PRAGMA journal_mode = DELETE').get();
       if (journal?.journal_mode !== 'delete') throw new Error('Could not seal the private overlay');
-      if (prior?.walPageSize !== undefined) {
-        if (db.pragma('main.page_size', { simple: true }) !== prior.walPageSize) {
-          throw new Error('The private overlay page size differs from the live WAL database');
-        }
-      } else if (canBackupDatabase()) {
+      if (prior?.walPageSize !== undefined && db.pragma('main.page_size', { simple: true }) !== prior.walPageSize) {
+        throw new Error('The private overlay page size differs from the live WAL database');
+      }
+      // The next edit patches a keyed predecessor in place through its WAL transport, on every runtime
+      // (B2Review LOW-2): a rollback-journal overlay would send every later edit back to the base.
+      if (!backupPrior) {
         publishWal = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?")
           .get(DEPENDENCY_COVERAGE) !== undefined;
       }
@@ -388,7 +391,7 @@ async function publishOverlay(
       else db.close();
     }
 
-    const publishStep = prior?.walPageSize !== undefined ? 'backup' : 'rename';
+    const publishStep = backupPrior ? 'backup' : 'rename';
     reportVerificationWindow('late-revalidation', 'private-swap', 'start', publishStep);
     verifyPublicationInputs(checkout.root, delta, replayPaths);
     if (witnesses) {
@@ -415,7 +418,7 @@ async function publishOverlay(
       } finally { db.close(); }
     }
     fsyncPath(stagedDb);
-    if (prior?.walPageSize !== undefined) {
+    if (backupPrior) {
       reportVerificationWindow('publication', 'private-swap', 'start', 'backup');
       prior.db.close();
       ownedEntry(overlay);
@@ -423,6 +426,11 @@ async function publishOverlay(
       await backupDatabase(stagedDb, overlay);
     } else {
       reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
+      // Without backup, a prior overlay in WAL mode leaves WAL (its sidecars go) before the rename.
+      if (prior?.walPageSize !== undefined) {
+        prior.db.close();
+        leaveWal(overlay);
+      }
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
     reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
@@ -459,6 +467,24 @@ async function publishOverlay(
   // A first init has no published overlay for a reader to see.
   if (prior) beginVerification(overlay, prepared.manifest.generation);
   return publishOverlay(checkout, overlay, base, prepared, prior, failedPatch);
+}
+
+/**
+ * Take a live overlay out of WAL mode, which removes its sidecars. SQLite changes the mode only while
+ * no other connection has the database open: a reader that keeps it open refuses the sync, which may
+ * be retried (RetryOrRefuse).
+ */
+function leaveWal(overlay: string): void {
+  ownedEntry(overlay);
+  const { db } = createDatabase(overlay);
+  try {
+    db.pragma('busy_timeout = 5000');
+    if (db.prepare('PRAGMA main.journal_mode = DELETE').get()?.journal_mode !== 'delete') {
+      throw new RetryOrRefuse('unreadable-required-input');
+    }
+  } catch (error) {
+    throw asUnreadableInput(error);
+  } finally { db.close(); }
 }
 
 function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean): void {
