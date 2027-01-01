@@ -146,7 +146,12 @@ interface Case {
   detectors?: FrameworkResolver[];
   /** Remove the detection record from the base before the checkout opens it (a base an older engine built). */
   withoutRecord?: boolean;
+  /** A framework neither the base nor the fresh index of the changed tree detects. */
+  absent?: string;
 }
+
+/** The resolver's framework set as `resolver_frameworks_at_index` stores it. */
+const frameworkSet = (value: string | null | undefined): string[] => JSON.parse(value ?? '[]') as string[];
 
 interface CaseRun {
   exits: Exit[];
@@ -344,16 +349,19 @@ const unrelated: Record<string, Case> = {
     change: providerEdit,
   },
   // A TypeScript edit: React Native's detector read every `.ts` file among the first 200, so the edited
-  // file was a detection source and both sides detected again.
+  // file was a detection source and both sides detected again. No file holds a bridge marker.
   TypeScript: {
     files: { ...background, ...typescriptProject(3), 'app/solo.ts': typescriptFile('solo', 3) },
     change: { 'app/solo.ts': typescriptFile('solo', 4) },
+    absent: 'react-native-bridge',
   },
-  // A Scala edit: cics read every `module` node to find a COBOL one, and a Scala `object` is a
-  // `module` node, so the resolver detected again.
+  // A Scala edit that changes the `object Solo` row: cics read every `module` node to find a COBOL
+  // one, and a Scala `object` is a `module` node, so the resolver detected again. cics detects on a
+  // COBOL module only, so it is in neither set.
   Scala: {
     files: { ...background, 'lib/Big0.scala': scalaObject('Big0', 3), 'app/Solo.scala': scalaObject('Solo', 3) },
     change: { 'app/Solo.scala': scalaObject('Solo', 4) },
+    absent: 'cics',
   },
 };
 
@@ -374,6 +382,11 @@ describe.runIf(process.platform === 'linux')('a keyed sync outside every detecti
     expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual(['keyed']);
     expectFreshParity(run);
     expect(run.target.frameworks.resolver_frameworks_at_index, 'the fixture detects a framework').not.toBe('[]');
+    const absent = unrelated[name]!.absent;
+    if (absent) {
+      expect(frameworkSet(run.baseFrameworks), `${absent} before the change`).not.toContain(absent);
+      expect(frameworkSet(run.target.frameworks.resolver_frameworks_at_index), `${absent} after the change`).not.toContain(absent);
+    }
   }, 240_000);
 });
 
@@ -428,7 +441,7 @@ const turboModuleSpec = "import { TurboModuleRegistry } from 'react-native';\n\n
   "export default TurboModuleRegistry.get<Spec>('Geo');\n";
 
 /** Changes that move the framework set, one per re-detection trigger, with the exit today's code takes. */
-const triggers: Record<string, Case & { exit: string }> = {
+const triggers: Record<string, Case & { exit: string; adds?: string }> = {
   // Detection read `requirements.txt` while it was absent.
   'an absent manifest that appears': {
     files: { ...background, ...python }, change: { 'requirements.txt': 'django\n' }, exit: 'changed-inherited-resolver-input',
@@ -462,12 +475,12 @@ const triggers: Record<string, Case & { exit: string }> = {
   // Detection read the Python `class` nodes' names; the provider gains the class the probe looks for.
   'a changed row of a kind read in one language': {
     files: { ...background, ...python }, change: { 'changing_provider.py': `${provider}\nclass DetectionProbe:\n    pass\n` },
-    detectors: [languageKindProbe], exit: 'changed-post-extract-scope',
+    detectors: [languageKindProbe], exit: 'changed-post-extract-scope', adds: 'detection-probe-language-kind',
   },
   // cics read the COBOL `module` nodes; a copybook that becomes a program adds one.
   'a COBOL program that appears in an indexed file': {
     files: { ...background, 'cobol/WSVARS.cpy': copybook }, change: { 'cobol/WSVARS.cpy': cobolProgram },
-    exit: 'changed-post-extract-scope',
+    exit: 'changed-post-extract-scope', adds: 'cics',
   },
   // Detection asked for nodes by name, a read the record cannot key.
   'an opaque read': {
@@ -481,11 +494,11 @@ const triggers: Record<string, Case & { exit: string }> = {
     exit: 'changed-post-extract-scope',
   },
   // React Native's detector asked which `.ts` files among the first 200 carry a TurboModule spec;
-  // a file that gains one adds React Native.
+  // a file that gains one joins the react-native-bridge class and adds React Native.
   'a .ts file that gains a TurboModule spec': {
     files: { ...background, ...typescriptProject(3), 'src/NativeGeo.ts': 'export interface Spec {}\n' },
     change: { 'src/NativeGeo.ts': turboModuleSpec },
-    exit: 'changed-post-extract-scope',
+    exit: 'changed-post-extract-scope', adds: 'react-native-bridge',
   },
   // A base built before the record: detection runs as today.
   'a base without the detection record': {
@@ -502,6 +515,10 @@ describe.runIf(process.platform === 'linux')('each re-detection trigger moves th
     expect(run.work.syncs).toBe(1);
     expect(run.target.frameworks.resolver_frameworks_at_index, 'the change moves the fresh framework set')
       .not.toBe(run.baseFrameworks);
+    if (spec.adds) {
+      expect(frameworkSet(run.baseFrameworks), `${spec.adds} before the change`).not.toContain(spec.adds);
+      expect(frameworkSet(run.target.frameworks.resolver_frameworks_at_index), `${spec.adds} after the change`).toContain(spec.adds);
+    }
     expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual([spec.exit]);
     expectFreshParity(run);
   }, 240_000);
