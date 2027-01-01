@@ -25,6 +25,8 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { DEPENDENCY_COVERAGE } from '../src/shared/replay-base-schedule';
+import * as dependencySchedule from '../src/shared/replay-dependency-schedule';
 import { priorDerivedReads } from '../src/shared/replay-derived-dependencies';
 import { DEPENDENCY_POSTINGS, DERIVED_PARTITION_POSTING_KIND } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
@@ -387,6 +389,60 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('an unsealed ex
   expect(published.recordedReason, `the exact rebuild published no keyed receipts and recorded no cause: ${evidence}`).not.toBeNull();
   expect(next.runs.map(run => run.route?.reason), `the next edit does not report the recorded cause: ${evidence}`)
     .toEqual([published.recordedReason]);
+}, 180_000);
+
+/** One sync in census mode with its own census directory: its observation and every census line it wrote. */
+async function censusSync(checkout: SharedCheckout, directory: string, exact = false) {
+  const census = fs.mkdtempSync(path.join(directory, 'census-'));
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', census);
+  const step = await observeSync(checkout, exact);
+  const lines = fs.readdirSync(census).filter(name => name.startsWith('exits-')).flatMap(name =>
+    fs.readFileSync(path.join(census, name), 'utf8').split('\n').filter(Boolean)
+      .map(line => JSON.parse(line) as { class: string; reason: string; condition: string | null }));
+  return { ...step, lines: lines.map(line => ({ class: line.class, reason: line.reason, condition: line.condition })) };
+}
+
+// Review MEDIUM-4 with the recorded cause: when the seed's derived edges do not close, the seed rolls back
+// (UnclosedDerivedEdges) and the exact rebuild publishes no keyed receipts. The overlay records that cause, so the
+// next edit's census names it as an edit shape, not `missing-prior-dependency-coverage` (IncompatibleOrDamaged: an
+// older receipt format, which this engine did not write). The next edit rebuilds from the base on the keyed route,
+// so an unchanged sync then keeps the overlay. The injection stores edge_closure 0 where the seed reads it, after the
+// seed wrote its coverage row; the test checks that it fired. Census mode, as production.
+test.runIf(process.platform === 'linux')('an exact rebuild whose seed rolls back records its cause', async () => {
+  const row = ROWS['python and go']!;
+  const { checkout, generation, directory } = await fixture(row.files);
+  apply(checkout.root, row.keyed);
+  const keyed = await censusSync(checkout, directory);
+  const seal = dependencySchedule.sealInitialOverlayDependencySchedule;
+  const injected = { fired: 0 };
+  const schedule = vi.spyOn(dependencySchedule, 'sealInitialOverlayDependencySchedule').mockImplementation((db, paths, seeded) => {
+    seal(db, paths, seeded);
+    injected.fired += Number(db.prepare(`UPDATE main.${DEPENDENCY_COVERAGE} SET edge_closure = 0 WHERE version = 1`).run().changes);
+  });
+  apply(checkout.root, row.rebuilt);
+  let rebuilt: Awaited<ReturnType<typeof censusSync>>;
+  try { rebuilt = await censusSync(checkout, directory, true); } finally { schedule.mockRestore(); }
+  const published = publishedReceipts(checkout, generation);
+  apply(checkout.root, row.next);
+  const next = await censusSync(checkout, directory);
+  const unchanged = await censusSync(checkout, directory);
+  const evidence = JSON.stringify({ injected, keyed, rebuilt, published, next, unchanged });
+  console.log(`R9_B2_SEED_ROLLBACK_CAUSE ${evidence}`);
+  expect(injected.fired, `the injected unclosed derived edges never reached the seed: ${evidence}`).toBeGreaterThan(0);
+  expect(keyed.runs.map(run => run.route), evidence).toMatchObject([{ route: 'keyed' }]);
+  expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
+  expect(rebuilt.outcome, evidence).toMatchObject({ kind: 'ready' });
+  expect(published.receipts, `the rolled-back seed published keyed receipts: ${evidence}`).not.toEqual(KEYED_RECEIPTS);
+  expect(published.recordedReason, `the exact rebuild whose seed rolled back recorded no cause: ${evidence}`)
+    .toBe('unproved-initial-derived-outputs');
+  expect(next.lines, `the next edit's census does not name the recorded cause as an edit shape: ${evidence}`)
+    .toEqual([{ class: 'edit-shape', reason: 'unproved-initial-derived-outputs', condition: null }]);
+  expect(next.runs.map(run => run.route?.reason), `the next edit does not report the recorded cause: ${evidence}`)
+    .toEqual(['unproved-initial-derived-outputs']);
+  expect(next.outcome, evidence).toMatchObject({ kind: 'ready' });
+  expect({ runs: unchanged.runs.length, attempts: unchanged.attempts, lines: unchanged.lines },
+    `the unchanged sync after the next edit did not keep the overlay: ${evidence}`).toEqual({ runs: 0, attempts: 0, lines: [] });
+  await expectFreshParity(checkout, generation, directory, 'rolled-back seed: next edit');
 }, 180_000);
 
 /** The fields of a derived posting key: each is a code-unit count, a colon, UTF-16LE hex and a colon. */
