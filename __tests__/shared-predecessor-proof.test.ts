@@ -417,19 +417,26 @@ test.runIf(process.platform === 'linux')('M8: unchanged sync keeps a covered non
   const restore = keepPristine(checkout, directory);
   const unchanged = outcome(await observeSync(checkout));
   const kept = await parity(checkout, directory, generation, 'non-WAL overlay after an unchanged sync');
-  // The other two routes on the same overlay, recorded for the report: keyed
-  // replay patches in place only through WAL, and the Go patch has no donor proof.
+  // The other two routes on the same overlay: keyed replay patches in place
+  // only through WAL (unproved-prior-overlay, b2), and the Go patch has no
+  // donor proof. The prior is covered, so each edit rebuilds it from the base
+  // (finding F10: the old builder failed on it with a UNIQUE constraint on
+  // resolution_dependency_posting).
   restore();
   write(checkout.root, 'provider.go', `${goProvider}func otherTarget() {}\n`);
   const edited = outcome(await observeSync(checkout));
+  const editedParity = await parity(checkout, directory, generation, 'non-WAL overlay after an edit');
   write(checkout.root, 'provider.go', goProvider);
   restore();
   const revert = renameProvider(checkout.root);
   const renamed = outcome(await observeSync(checkout));
   revert();
-  console.log(JSON.stringify({ check: 'predecessor-proof-m8', unchanged, kept, edited, renamed }));
+  console.log(JSON.stringify({ check: 'predecessor-proof-m8', unchanged, kept, edited, editedParity, renamed }));
   expect(unchanged, 'an unchanged sync of a covered non-WAL overlay').toBe('kept');
   expect(kept).toBe('equal');
+  expect(edited, 'an edit of a covered non-WAL overlay').toBe('fallback unproved-prior-overlay');
+  expect(editedParity, 'the overlay after that edit').toBe('equal');
+  expect(renamed, 'a rename on a covered non-WAL overlay').toBe('patch missing-donor-proof, fallback unproved-prior-overlay');
 }, 300_000);
 
 const SPAN_SUBSTITUTE = `ALTER TABLE synthesis_edge_span RENAME TO former_synthesis_edge_span;
