@@ -357,10 +357,11 @@ const ROUTE = 't2b-private-route-v1';
 const STATUSES = ['PASS', 'FAIL', 'UNKNOWN', 'ERROR'];
 const harnessDir = __dirname;
 
-// What cases.mjs declares: its boundary names (`export const BOUNDARIES = [...]`)
+// What cases.mjs declares: its boundary names (`export const BOUNDARIES = [...]`),
+// the clauses a case's state folds beside them (`export const CLAUSES = [...]`)
 // and its verdict words, the upper-case string literals it writes as states.
 // It is read as text, not imported: it loads node:sqlite, which prints a
-// warning on stderr. An unreadable declaration leaves both empty.
+// warning on stderr. An unreadable declaration leaves all three empty.
 function caseVocabulary() {
   let source = '';
   try {
@@ -368,10 +369,14 @@ function caseVocabulary() {
   } catch {
     // Nothing declared: every case word and boundary is undeclared.
   }
-  const declared = /^export const BOUNDARIES = \[([^\]]*)\];$/m.exec(source);
-  const boundaries = declared ? [...declared[1].matchAll(/'([a-z][a-z-]*)'/g)].map(match => match[1]) : [];
+  const list = (name, item) => {
+    const declared = new RegExp(`^export const ${name} = \\[([^\\]]*)\\];$`, 'm').exec(source);
+    return declared ? [...declared[1].matchAll(item)].map(match => match[1]) : [];
+  };
+  const boundaries = list('BOUNDARIES', /'([a-z][a-z-]*)'/g);
+  const clauses = list('CLAUSES', /'([a-z][A-Za-z]*)'/g);
   const words = new Set([...source.matchAll(/'([A-Z][A-Z_]*)'/g)].map(match => match[1]));
-  return { boundaries, words };
+  return { boundaries, clauses, words };
 }
 
 async function harnessVocabulary() {
@@ -645,15 +650,53 @@ function readJson(body) {
   }
 }
 
+// cases.mjs combine: FAIL if any state is FAIL, PASS if there are states and
+// every one is PASS, else UNKNOWN.
+const combineCases = states => (states.includes('FAIL') ? 'FAIL'
+  : states.length > 0 && states.every(state => state === 'PASS') ? 'PASS' : 'UNKNOWN');
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// A case's state as cases.mjs runCase folds it: FAIL when its shared sync
+// aborted, else combine over each boundary (BOUNDARIES) and clause (CLAUSES) it
+// declares, a part NOT_RUN counting as UNKNOWN. A part that is absent or has no
+// state is UNKNOWN here. The ratio clause's PASS or FAIL stands only as the
+// harness keeps it: on a measured timing (judgeTiming's two medians) and a 1.5x
+// red control that rejected its delayed shared sync, the control judged FAIL;
+// else it is UNKNOWN. The control's FAIL and the estimate stay informational.
+function foldCase(record, { boundaries, clauses }, reasons) {
+  const stateOf = (part, missing) => {
+    if (isRecord(part) && typeof part.state === 'string') return part.state;
+    reasons.add(missing);
+    return 'UNKNOWN';
+  };
+  const timingProved = () => record.timing?.state === 'MEASURED' && measured(record.timing.sharedMedianSeconds)
+    && measured(record.timing.stockMedianSeconds) && record.timingControl?.rejected === true
+    && record.timingControl.judged?.state === 'FAIL';
+  const states = boundaries.map(name => stateOf(isRecord(record?.boundaries) ? record.boundaries[name] : undefined,
+    'case-boundary-missing'));
+  for (const name of clauses) {
+    let state = stateOf(record?.[name], 'case-clause-missing');
+    if (name === 'ratio' && (state === 'PASS' || state === 'FAIL') && !timingProved()) {
+      reasons.add('case-timing-unproved');
+      state = 'UNKNOWN';
+    }
+    states.push(state);
+  }
+  return record?.aborted ? 'FAIL' : combineCases(states);
+}
+
 // cases.mjs runCases writes cases.json (the overall state and one line per case)
 // and case-<n>.json, the record of case n, for each case the list names. The
 // comparison's population is the list's cases: none is UNKNOWN (ruling 112).
 // Each listed case needs its record, and a record of a case the list does not
-// name is not read. A state that is not a status counts as UNKNOWN. Without
-// the boundaries and words cases.mjs declares, nothing here is evidence.
+// name is not read. A state that is not a status counts as UNKNOWN. A record's
+// state is the fold of its parts (foldCase), each case line's is its record's,
+// and the overall state is combine over the lines: a stated state that differs
+// adds a reason, and both count. Without the boundaries, clauses and words
+// cases.mjs declares, nothing here is evidence.
 function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, populations }) {
-  const { boundaries: declared, words } = vocabulary.cases;
-  if (!declared.length || !words.size) reasons.add('case-vocabulary-unreadable');
+  const { boundaries: declared, clauses, words } = vocabulary.cases;
+  if (!declared.length || !clauses.length || !words.size) reasons.add('case-vocabulary-unreadable');
   const status = value => (STATUSES.includes(value) ? value : 'UNKNOWN');
   const list = files.get('cases.json');
   const lines = Array.isArray(list?.cases) ? list.cases : null;
@@ -663,6 +706,7 @@ function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, p
     if (lines) summary.timings['cases.caseCount'] = count;
     populations.set('cases.json', count > 0);
     statuses.push(status(list?.state), ...(lines ?? []).map(line => status(line?.state)));
+    if (list?.state !== combineCases((lines ?? []).map(line => line?.state))) reasons.add('case-state-disagrees');
   }
   for (const [name, record] of files) {
     const index = CASE_RECORD_FILE.exec(name)?.[1];
@@ -672,11 +716,9 @@ function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, p
       continue;
     }
     pick(name, record, CASE_RECORD, `case-${index}`, name);
-    const parts = record?.boundaries;
-    if (!declared.every(boundary => parts !== null && typeof parts === 'object' && Object.hasOwn(parts, boundary))) {
-      reasons.add('case-boundary-missing');
-    }
-    statuses.push(status(record?.state));
+    const folded = foldCase(record, vocabulary.cases, reasons);
+    if (record?.state !== folded || lines[Number(index) - 1]?.state !== folded) reasons.add('case-state-disagrees');
+    statuses.push(status(record?.state), folded);
   }
   for (let index = 1; index <= count; index++) if (!files.has(`case-${index}.json`)) reasons.add('case-record-missing');
 }

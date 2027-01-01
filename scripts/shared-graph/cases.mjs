@@ -62,6 +62,8 @@ import { runWithDelay } from './timed-control.mjs';
 const require = createRequire(import.meta.url);
 export const CASE_WORK_PRELOAD = fileURLToPath(new URL('./case-work.cjs', import.meta.url));
 export const BOUNDARIES = ['raw', 'post-extract', 'resolve-and-link', 'final', 'reopened', 'cli'];
+// The clauses a case's state folds beside its boundaries, each a field of the case record (runCase).
+export const CLAUSES = ['work', 'ratio', 'syncRecord'];
 const PHASES = BOUNDARIES.slice(0, 4);
 // Ruling 136 (a): "each shared time under 1.5x its paired stock", judged per pair.
 export const RATIO_LIMIT = 1.5;
@@ -826,10 +828,7 @@ function runCase(ctx, entry, index) {
   const reasons = [];
   if (record.aborted) reasons.push(`SYNC_ABORTED at ${record.aborted.stage}: ${firstLine(record.aborted.reason)}`);
   if (record.error) reasons.push(`UNKNOWN at ${record.error.stage}: ${record.error.reason}`);
-  const parts = [
-    ...BOUNDARIES.map(name => [name, record.boundaries[name]]),
-    ['work', record.work], ['ratio', record.ratio], ['syncRecord', record.syncRecord],
-  ];
+  const parts = [...BOUNDARIES.map(name => [name, record.boundaries[name]]), ...CLAUSES.map(name => [name, record[name]])];
   for (const [name, part] of parts) {
     if (part.state === 'FAIL' || (part.state === 'UNKNOWN' && part.reason)) reasons.push(`${name}: ${part.state} ${part.reason ?? ''}`.trim());
   }

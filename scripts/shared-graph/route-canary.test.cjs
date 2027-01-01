@@ -593,6 +593,7 @@ let syncBudget;
 let scoreReadTiming;
 let nearestRankP95;
 let caseBoundaries;
+let caseClauses;
 let combineCase;
 let judgeTiming;
 let judgeWork;
@@ -604,7 +605,7 @@ test.before(async () => {
   ({ declaredStages: harnessStages, stageLedger: harnessStageLedger } = await import(pathToFileURL(join(__dirname, 'stages.mjs')).href));
   ({ syncBudget } = await import(pathToFileURL(join(__dirname, 'performance.mjs')).href));
   ({ scoreReadTiming, nearestRankP95 } = await import(pathToFileURL(join(__dirname, 'read-timing.mjs')).href));
-  ({ BOUNDARIES: caseBoundaries, combine: combineCase, judgeTiming, judgeWork, judgeSyncRecords, RATIO_LIMIT: ratioLimit } =
+  ({ BOUNDARIES: caseBoundaries, CLAUSES: caseClauses, combine: combineCase, judgeTiming, judgeWork, judgeSyncRecords, RATIO_LIMIT: ratioLimit } =
     await import(pathToFileURL(join(__dirname, 'cases.mjs')).href));
   ({ trialsPerEdit } = await import(pathToFileURL(join(__dirname, 'edit-sample.mjs')).href));
   assert(caseBoundaries.length > 0, 'the harness declares no case boundaries');
@@ -1124,6 +1125,124 @@ test('a cases summary takes its status from each state the harness wrote', async
   await expect(mode, withPacked(run, 'cases.json', { ...list, state: slow.estimate.state }), 'UNKNOWN',
     'with an estimate word as the overall state');
   assert.deepEqual(problems, []);
+});
+
+// The parts cases.mjs runCase folds into a case's state, named by the harness's own lists (BOUNDARIES, CLAUSES).
+const caseParts = () => [...caseBoundaries.map(name => ['boundary', name]), ...caseClauses.map(name => ['clause', name])];
+const partOf = (record, [where, name]) => (where === 'boundary' ? record.boundaries?.[name] : record[name]);
+function withPart(record, [where, name], value) {
+  const changed = { ...record, boundaries: { ...record.boundaries } };
+  const holder = where === 'boundary' ? changed.boundaries : changed;
+  if (value === undefined) delete holder[name];
+  else holder[name] = value;
+  return changed;
+}
+
+test('a cases summary folds every boundary and clause the harness folds: a missing or unpassed one is never PASS',
+  async (t) => {
+    assert(caseClauses?.length > 0, 'the harness declares no case clauses');
+    const [mode, job] = await casesMode();
+    const run = harnessRun(t, job);
+    const record = run.packed['case-1.json'];
+    const clean = await summaryOf(t, mode, run);
+    assert.equal(clean.status, 'PASS', clean.reasons);
+    assert.deepEqual(clean.reasons, []);
+    const parts = caseParts();
+    // The harness's verdict on the case with one part's state replaced: its own combine over every part
+    // (cases.mjs runCase, a part NOT_RUN counting as UNKNOWN).
+    const harnessState = (changed, state) => combineCase(parts.map(part => {
+      const value = part === changed ? state : partOf(record, part).state;
+      return value === 'NOT_RUN' ? 'UNKNOWN' : value;
+    }));
+    const missingReason = ([where]) => (where === 'boundary' ? 'case-boundary-missing' : 'case-clause-missing');
+    // In each variant the record's own state, its case line and the overall state still say PASS: the stated
+    // states disagree with the parts.
+    const variants = [];
+    for (const part of parts) {
+      const name = `${part[0]} ${part[1]}`;
+      const { state, ...stateless } = partOf(record, part);
+      assert.equal(state, 'PASS', name);
+      for (const replaced of ['UNKNOWN', 'FAIL', 'NOT_RUN']) {
+        variants.push([`${name} ${replaced}`, withPart(record, part, { ...stateless, state: replaced,
+          reason: 'the part as the harness writes it when it did not pass' }), harnessState(part, replaced),
+        ['case-state-disagrees']]);
+      }
+      variants.push([`no ${name}`, withPart(record, part, undefined), harnessState(part, 'UNKNOWN'),
+        [missingReason(part), 'case-state-disagrees']]);
+      variants.push([`${name} without a state`, withPart(record, part, stateless), harnessState(part, 'UNKNOWN'),
+        [missingReason(part), 'case-state-disagrees']]);
+    }
+    // The ratio clause's PASS stands only on a measured timing and a 1.5x red control that rejected its delayed
+    // shared sync; else the harness makes it UNKNOWN (cases.mjs judgeTiming, runCase timing-control).
+    const unproved = combineCase(parts.map(part => (part[1] === 'ratio' ? 'UNKNOWN' : partOf(record, part).state)));
+    const { timingControl, timing } = record;
+    const withoutKey = (key) => { const { [key]: _, ...rest } = record; return rest; };
+    for (const [what, changed] of [
+      ['no timing control', withoutKey('timingControl')],
+      ['a timing control that did not reject', { ...record, timingControl: { ...timingControl, rejected: false } }],
+      ['a timing control judged PASS', { ...record, timingControl: { ...timingControl, judged: { ...timingControl.judged, state: 'PASS' } } }],
+      ['no timing', withoutKey('timing')],
+      ['a timing not measured', { ...record, timing: { ...timing, state: 'UNKNOWN' } }],
+      ['a timing without its stock median', { ...record, timing: { ...timing, stockMedianSeconds: undefined } }],
+    ]) variants.push([what, changed, unproved, ['case-timing-unproved', 'case-state-disagrees']]);
+    // A stated state that is not the parts' verdict: the record's own, its case line's, and the overall one.
+    const list = run.packed['cases.json'];
+    variants.push(['a record state UNKNOWN over passed parts', { ...record, state: 'UNKNOWN' }, 'UNKNOWN', ['case-state-disagrees']]);
+    assert(variants.length >= parts.length * 5 + 7, 'UNKNOWN: the variants enumerate too few parts');
+    const problems = [];
+    const check = async (what, packed, status, reasons) => {
+      const summary = await summaryOf(t, mode, packed);
+      const missing = reasons.filter(reason => !summary.reasons.includes(reason));
+      if (summary.status !== status || missing.length) problems.push(`${what}: ${summary.status} [${summary.reasons}], want ${status} [${reasons}]`);
+    };
+    for (const [what, changed, status, reasons] of variants) {
+      assert.notEqual(status, 'PASS', `UNKNOWN: the harness passes the variant ${what}`);
+      await check(what, withPacked(run, 'case-1.json', changed), status, reasons);
+    }
+    await check('a case line UNKNOWN over a passed record',
+      withPacked(run, 'cases.json', { ...list, cases: [{ ...list.cases[0], state: 'UNKNOWN' }] }), 'UNKNOWN', ['case-state-disagrees']);
+    await check('an overall state UNKNOWN over a passed case line',
+      withPacked(run, 'cases.json', { ...list, state: 'UNKNOWN' }), 'UNKNOWN', ['case-state-disagrees']);
+    // A case whose shared sync aborted at the companion trace, as the harness writes it: the parts it did not reach
+    // stay NOT_RUN, and the record, its line and the overall state are FAIL (cases.mjs runCase, runCases). That is
+    // the harness's fold, so the summary is FAIL with no reason.
+    const aborted = { ...record, aborted: { stage: 'companion-trace', reason: 'SYNC_ABORTED' }, work: { state: 'NOT_RUN' },
+      boundaries: Object.fromEntries(caseBoundaries.map(name => [name, { state: 'NOT_RUN' }])), state: 'FAIL' };
+    const abortedLines = [{ ...list.cases[0], state: aborted.state }];
+    const abortedRun = withPacked(withPacked(run, 'case-1.json', aborted), 'cases.json',
+      { ...list, state: combineCase(abortedLines.map(({ state }) => state)), cases: abortedLines });
+    const abortedSummary = await summaryOf(t, mode, abortedRun);
+    if (abortedSummary.status !== 'FAIL' || abortedSummary.reasons.length) {
+      problems.push(`an aborted case: ${abortedSummary.status} [${abortedSummary.reasons}], want FAIL []`);
+    }
+    assert.deepEqual(problems, []);
+  });
+
+test('a cases summary is UNKNOWN when cases.mjs declares no clause names', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const dir = resultsDir(t, { top: { 'receipt.json': receipt(mode) }, packed: run.packed, runLog: run.runLog });
+  // A copy of the harness scripts, so that its cases.mjs can change.
+  const copy = join(scratch(t), 'scripts');
+  cpSync(__dirname, join(copy, 'shared-graph'), { recursive: true });
+  cpSync(harnessEntry, join(copy, 'test-shared-graph.mjs'));
+  const summaryFrom = (name) => {
+    const out = join(dir, '..', name);
+    const result = spawnSync(process.execPath, [join(copy, 'shared-graph', 'route-canary.cjs'), 'summary', '--mode', mode,
+      '--results', dir, '--out', out], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(readFileSync(out, 'utf8'));
+  };
+  // Control: the unchanged copy passes the harness output.
+  assert.equal(summaryFrom('copy.json').status, 'PASS');
+  const casesFile = join(copy, 'shared-graph', 'cases.mjs');
+  const source = readFileSync(casesFile, 'utf8');
+  const renamed = source.replace(/^export const CLAUSES = /m, 'export const CASE_CLAUSES = ');
+  assert.notEqual(renamed, source, 'UNKNOWN: cases.mjs declares no CLAUSES to rename');
+  writeFileSync(casesFile, renamed);
+  const summary = summaryFrom('renamed.json');
+  assert.equal(summary.status, 'UNKNOWN');
+  assert(summary.reasons.includes('case-vocabulary-unreadable'), summary.reasons);
 });
 
 test('only a cases summary has the cases field', async (t) => {
