@@ -831,8 +831,11 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
       ['src/Directory.Build.props', 'inputs/link.txt']);
     const [a, b] = ['inputs/a.txt', 'inputs/b.txt'].map((file) => path.join(root, file));
     // Two files alike in all but identity: the change time follows the clock, so set both times until it matches too.
+    // After a miss, a kernel with fine-grained change times (Linux 6.13 and later) can give each retry in the same
+    // clock tick a new change time, so wait past a tick before each retry.
     let alike = false;
     for (let attempt = 0; attempt < 100 && !alike; attempt++) {
+      if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       fs.utimesSync(a, 1_000_000_000, 1_000_000_000);
       fs.utimesSync(b, 1_000_000_000, 1_000_000_000);
       const [sa, sb] = [a, b].map((file) => fs.statSync(file, { bigint: true }));
