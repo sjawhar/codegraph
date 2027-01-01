@@ -79,7 +79,7 @@ import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '.
 import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, frameworkDetectionReads,
-  inputStat, isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
+  inputStat, isNpmPackageName, lastWorkspaceDiscovery, pythonRootSetReads, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
 import { harnessWholeGraphSynthesis, type SharedPhaseObserver } from '../shared/phases';
@@ -4482,7 +4482,8 @@ export class ReferenceResolver {
         .sort((a, b) => a.bytes.compare(b.bytes))
         .map(({ file }) => file);
     }
-    return pythonRootFingerprint(context, onRoots);
+    // The stamp's config reads are the root discovery's, proved by ('python-root-set','').
+    return pythonRootSetReads(this.input, () => pythonRootFingerprint(context, onRoots));
   }
 
   /**

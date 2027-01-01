@@ -475,7 +475,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     // Python source entered or left the list either, which a folder's first
     // or last Python file needs; the selection must then leave it untouched.
     let pythonRoots: PythonRoots | undefined;
-    const rootInputChanged = changed.some(isPythonRootInput) || inputPaths.some(isPythonRootInput);
+    // A changed config read outside the discovered paths (an ignored one) moves the roots too.
+    const rootInputChanged = changed.some(isPythonRootInput) || derivedInputPaths.some(isPythonRootInput);
     const touchesRoots = (selection: NonNullable<typeof work.dependencySelection>) =>
       selection.changedLookups.some(([kind]) => kind === 'python-root-set');
     const stagePythonRoots = () => {

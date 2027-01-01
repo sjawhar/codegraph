@@ -26,6 +26,16 @@ export const INPUT_OPERATION_OWNERSHIP_KEY = 'resolution_input_operation_ownersh
  * detector partition re-runs on its own recorded reads. Producer 0 stays an unowned read.
  */
 export const FRAMEWORK_DETECTION_PRODUCER = -1;
+/**
+ * The producer of the Python root discovery's reads (`pythonRootSetReads`): the build and tool
+ * configs (`pyproject.toml`, `setup.cfg`, PYTHON_TOOL_CONFIGS) that place the roots, read for the
+ * whole module index and for the root fingerprint. No reference occurrence owns them. The keyed
+ * route proves them through ('python-root-set',''): the selection touches that key for a changed
+ * config read (deriveChangedReaders), which re-resolves every reader of the root set and computes
+ * the roots again; an operation posted here whose change leaves the key untouched stays unproved.
+ * -2 and -3 are taken on other INFRA-6812 lines (go.mod layout, synthesis inputs).
+ */
+export const PYTHON_ROOT_SET_PRODUCER = -4;
 export const DERIVED_LOOKUP_POSTING_KIND = 'derived-lookup';
 export const DERIVED_PARTITION_POSTING_KIND = 'derived-partition';
 export const HIERARCHY_VISIBILITY_KIND = 'hierarchy-visibility';
@@ -323,8 +333,9 @@ export class ResolutionDependencyCapture {
   private inputMemo?: { keys: Set<string>; complete: boolean };
   private unownedInputDepth = 0;
   private readonly unownedInputOperations = new Set<string>();
-  private frameworkDetectionDepth = 0;
-  private readonly frameworkDetectionOperations = new Set<string>();
+  /** Set inside frameworkDetectionReads or pythonRootSetReads: the producer their input reads are posted under. */
+  private provenProducer: number | undefined;
+  private readonly provenOperations = new Map<number, Set<string>>();
   private pending: Array<NonNullable<ResolutionDependencyCapture['active']>> = [];
 
   constructor(private readonly db: SqliteDatabase, private readonly compareBase?: () => boolean) {
@@ -356,8 +367,10 @@ export class ResolutionDependencyCapture {
   private readInputKey(key: string, unowned = false): void {
     if (unowned || this.unownedInputDepth) {
       this.unownedInputOperations.add(key);
-    } else if (this.frameworkDetectionDepth) {
-      this.frameworkDetectionOperations.add(key);
+    } else if (this.provenProducer !== undefined) {
+      let keys = this.provenOperations.get(this.provenProducer);
+      if (!keys) this.provenOperations.set(this.provenProducer, (keys = new Set()));
+      keys.add(key);
     } else if (!this.active || !Number.isSafeInteger(this.active.producer) || this.active.producer <= 0) {
       this.unownedInputOperations.add(key);
       // A detached fill also keeps the operation for the producers that hit its entry.
@@ -378,11 +391,21 @@ export class ResolutionDependencyCapture {
 
   /** Post the input reads of framework detection under FRAMEWORK_DETECTION_PRODUCER. An unowned read stays unowned. */
   frameworkDetectionReads<T>(read: () => T): T {
-    this.frameworkDetectionDepth++;
+    return this.provenReads(FRAMEWORK_DETECTION_PRODUCER, read);
+  }
+
+  /** Post the Python root discovery's input reads under PYTHON_ROOT_SET_PRODUCER. An unowned read stays unowned. */
+  pythonRootSetReads<T>(read: () => T): T {
+    return this.provenReads(PYTHON_ROOT_SET_PRODUCER, read);
+  }
+
+  private provenReads<T>(producer: number, read: () => T): T {
+    const outer = this.provenProducer;
+    this.provenProducer = producer;
     try {
       return read();
     } finally {
-      this.frameworkDetectionDepth--;
+      this.provenProducer = outer;
     }
   }
 
@@ -465,15 +488,15 @@ export class ResolutionDependencyCapture {
   }
 
   flush(): void {
-    if (this.pending.length === 0 && this.unownedInputOperations.size === 0 && this.frameworkDetectionOperations.size === 0) return;
+    if (this.pending.length === 0 && this.unownedInputOperations.size === 0 && this.provenOperations.size === 0) return;
     const base = this.compareBase?.() && this.db.prepare(`SELECT kind, key, empty
       FROM base.${DEPENDENCY_POSTINGS} INDEXED BY resolution_dependency_by_producer WHERE producer = ?
       AND NOT (kind = '${HIERARCHY_VISIBILITY_KIND}' AND substr(key, -2) = char(31) || 'd')`);
     this.db.transaction(() => {
       const writes: PostingWrite[] = [];
       for (const key of this.unownedInputOperations) writes.push([INPUT_OPERATION_POSTING_KIND, key, 0, 0, true]);
-      for (const key of this.frameworkDetectionOperations) {
-        writes.push([INPUT_OPERATION_POSTING_KIND, key, FRAMEWORK_DETECTION_PRODUCER, 0, true]);
+      for (const [producer, keys] of this.provenOperations) {
+        for (const key of keys) writes.push([INPUT_OPERATION_POSTING_KIND, key, producer, 0, true]);
       }
       for (const { producer, deferred, dependencies } of this.pending) {
         // A memo may have recorded the same read in a different phase. Bind
@@ -498,7 +521,7 @@ export class ResolutionDependencyCapture {
     })();
     this.pending = [];
     this.unownedInputOperations.clear();
-    this.frameworkDetectionOperations.clear();
+    this.provenOperations.clear();
   }
 
   /**

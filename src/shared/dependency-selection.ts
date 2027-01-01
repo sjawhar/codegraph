@@ -199,6 +199,18 @@ export function hasClassExpression(nodes: Iterable<Readonly<Record<string, unkno
   return false;
 }
 
+/** A build or tool config the Python root discovery reads, by its name (ruling 202). */
+function isPythonRootConfig(file: string): boolean {
+  const basename = file.slice(file.lastIndexOf('/') + 1);
+  return PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg';
+}
+
+/** The path of an `input-operation` key (witnesses.ts inputOperationKey: [op, path, profile, ...]). */
+function inputOperationPath(operation: string): string {
+  const identity: unknown = JSON.parse(operation);
+  return Array.isArray(identity) && typeof identity[1] === 'string' ? identity[1] : '';
+}
+
 /**
  * Select the readers whose answers the change can alter: the touched lookup
  * addresses (ruling 136 item 2), less those whose ordered candidate answers
@@ -251,7 +263,12 @@ function deriveChangedReaders(
   const hierarchyOwners = new Set<string>();
   let changedOccurrences = 0;
   if (change.sourceOrderChanged) add('source-order', '');
-  for (const operation of change.changedInputOperations) add(INPUT_OPERATION_POSTING_KIND, operation);
+  for (const operation of change.changedInputOperations) {
+    add(INPUT_OPERATION_POSTING_KIND, operation);
+    // The Python root discovery reads build and tool configs (PYTHON_ROOT_SET_PRODUCER): a
+    // changed answer for one, a config added, deleted or edited, can move the root set.
+    if (isPythonRootConfig(inputOperationPath(operation))) add('python-root-set', '');
+  }
   // The resolver posts ('framework-set', language) for the frameworks that resolve a reference
   // written in that language (frameworksFor, src/resolution/index.ts).
   for (const language of changedFrameworkLanguages(change.frameworks)) add('framework-set', language);
@@ -259,10 +276,7 @@ function deriveChangedReaders(
     add('source', file);
     if (isDeclarationFile(file)) add('ambient', 'declaration-files');
     add('path-exists', file);
-    const basename = file.slice(file.lastIndexOf('/') + 1);
-    if (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg') {
-      add('python-root-set', '');
-    }
+    if (isPythonRootConfig(file)) add('python-root-set', '');
     if (isManualMockPath(file)) add('manual-mocks', '');
     if (/(?:^|\/)package\.json$/.test(file)) {
       add('workspace-set', '');

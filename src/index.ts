@@ -800,6 +800,8 @@ export class CodeGraph {
         // — they delete per-file rows mid-phase through the file_path indexes.
         if (freshDb) this.db.beginBulkParseLoad();
         let result: IndexResult;
+        // A shared base build's Python root stamp, computed before the producer seal (below).
+        let baseRootFingerprint: string | undefined;
         try {
           result = await this.orchestrator.indexAll(
             options.onProgress,
@@ -900,6 +902,10 @@ export class CodeGraph {
             phases,
           );
           if (this.resolver.resolutionProducers) {
+            // The root stamp's config reads are posted under PYTHON_ROOT_SET_PRODUCER while the
+            // capture is open; after the seal they would be witnesses with no posting, which the
+            // base seals as unowned (producer 0), and a config added later could not be proved.
+            baseRootFingerprint = this.resolver.getPythonRootFingerprint();
             const finish = baseProgress?.('producer-seal');
             await this.resolver.resolutionProducers.seal(statements => this.db.writeTransactionOffThread(statements));
             finish?.();
@@ -956,7 +962,9 @@ export class CodeGraph {
         }
 
         // A sync cannot advance the extraction stamp because it only reparses a subset.
-        if (result.success) this.stampFullExtraction(this.orchestrator, result.filesIndexed > 0);
+        if (result.success) {
+          this.stampFullExtraction(this.orchestrator, result.filesIndexed > 0, undefined, undefined, undefined, baseRootFingerprint);
+        }
 
         if (result.success && result.filesErrored === 0 &&
           (result.filesDiscovered === undefined || result.filesIndexed + result.filesSkipped >= result.filesDiscovered)) {

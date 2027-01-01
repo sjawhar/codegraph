@@ -13,7 +13,9 @@ import { columns } from './replay-facts';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS } from './replay-references';
-import { DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import {
+  DEPENDENCY_POSTINGS, dependencyReceipt, FRAMEWORK_DETECTION_PRODUCER, INPUT_OPERATION_POSTING_KIND, PYTHON_ROOT_SET_PRODUCER,
+} from './resolution-dependencies';
 import { inputOperationKey } from './witnesses';
 
 export type { LookupAddress } from './dependency-selection';
@@ -323,13 +325,19 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   for (const file of paths) existingFiles &&= detail.before(file).exists && detail.after(file).exists;
   // Every changed input operation needs an owned reader in the predecessor, and no
   // unowned one. Framework detection's read is proved by this sync's own detection
-  // (FRAMEWORK_DETECTION_PRODUCER). With bundles, a base posting whose raw reference is
-  // gone is unowned; one the prior overlay masks or re-ran is not the predecessor's
-  // reader (the prior overlay's own posting is, if it still reads the operation), so it
-  // leaves nothing to re-run. A prior overlay posting needs its producer's record.
+  // (FRAMEWORK_DETECTION_PRODUCER). The Python root discovery's read
+  // (PYTHON_ROOT_SET_PRODUCER) is proved when the selection touched
+  // ('python-root-set',''): every reader of the root set re-resolves, and the keyed
+  // patch computes the roots again (it stages none, or leaves the route when it
+  // staged them first). Without that touch the read is unowned. With bundles, a
+  // base posting whose raw reference is gone is unowned; one the prior overlay
+  // masks or re-ran is not the predecessor's reader (the prior overlay's own
+  // posting is, if it still reads the operation), so it leaves nothing to re-run.
+  // A prior overlay posting needs its producer's record.
   // A withdrawn producer still owned its read.
   const operationReaders = new Map<string, UnprovedInputOperation | null>();
   for (const operation of changedInputOperations) operationReaders.set(operation, 'missing-input-operation-reader');
+  const rootSetTouched = result.touchedKeys.some(([kind]) => kind === 'python-root-set');
   if (operationReaders.size) {
     const priorResult = hasPrior && bundles ? db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_POSTINGS}
       INDEXED BY resolution_dependency_by_producer WHERE producer = ? LIMIT 1`) : undefined;
@@ -343,7 +351,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
       for (const operation of operationReaders.keys()) {
         for (const { producer } of read.iterate(INPUT_OPERATION_POSTING_KIND, operation)) {
-          if (producer === FRAMEWORK_DETECTION_PRODUCER) {
+          if (producer === FRAMEWORK_DETECTION_PRODUCER || (producer === PYTHON_ROOT_SET_PRODUCER && rootSetTouched)) {
             if (operationReaders.get(operation) === 'missing-input-operation-reader') operationReaders.set(operation, null);
             continue;
           }

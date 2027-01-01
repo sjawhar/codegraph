@@ -398,6 +398,12 @@ export function frameworkDetectionReads<T>(input: InputReader, read: () => T): T
   return capture ? capture.frameworkDetectionReads(read) : read();
 }
 
+/** The Python root discovery's config reads, which the keyed route proves through ('python-root-set','') (PYTHON_ROOT_SET_PRODUCER). */
+export function pythonRootSetReads<T>(input: InputReader, read: () => T): T {
+  const capture = readerState.get(input)?.dependencies?.();
+  return capture ? capture.pythonRootSetReads(read) : read();
+}
+
 export function observeInputText(input: InputReader, observe: (file: string, answer: string | null) => void): InputReader {
   const reader: InputReader = {
     ...input,

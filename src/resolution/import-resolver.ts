@@ -5,7 +5,7 @@
  */
 
 import * as crypto from 'crypto';
-import { createInputReader, readAbsoluteInputKind, unownedInputReads, type InputReader } from './input-reader';
+import { createInputReader, pythonRootSetReads, readAbsoluteInputKind, type InputReader } from './input-reader';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
@@ -818,8 +818,9 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   let rootsFingerprint: string | undefined;
   let fingerprint: string | undefined;
   // Concrete Python lookups own their path probes. The project-wide root
-  // discovery has no per-reference proof for its external configuration.
-  const fullIndex = () => full ??= unownedInputReads(context.input, () => buildPythonModuleIndex(context));
+  // discovery's config reads have no per-reference owner: they are posted
+  // under PYTHON_ROOT_SET_PRODUCER, which ('python-root-set','') proves.
+  const fullIndex = () => full ??= pythonRootSetReads(context.input, () => buildPythonModuleIndex(context));
   layout = {
     // A keyed sync whose root set held hands over the roots; the rest is probed.
     get index() {
