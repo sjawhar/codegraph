@@ -142,5 +142,11 @@
     "testFile": "__tests__/shared-react-router-scope.test.ts",
     "testName": "matches a fresh index when an edit meets a file's own React Router inputs: a styled(Link) wrapper stops wrapping Link",
     "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-react-router-scope.test.ts",
+    "testName": "matches a fresh index when an edit meets a file's own React Router inputs: a file becomes a styled(Link) wrapper",
+    "closedBy": "c3"
   }
 ]

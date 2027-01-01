@@ -29,8 +29,9 @@ export function AppRoutes() { return <Routes>
   <Route path="/alpha" element={<div />} />
 </Routes>; }
 `,
+  // No route serves /beta until the route-change control renames /alpha.
   'src/Home.tsx': `import { Link } from 'react-router-dom';
-export function Home() { return <div><Link to="/about">About</Link></div>; }
+export function Home() { return <div><Link to="/about">About</Link><Link to="/beta">Beta</Link></div>; }
 `,
   'src/About.tsx': `export function About() { return <div>About</div>; }
 `,
@@ -51,8 +52,18 @@ export function Nav() { return <nav><NavItem to="/alpha">Alpha</NavItem></nav>; 
 `,
 };
 
-/** The same app with no styled(Link) wrapper: no link scan resolves an import, so the pass reads no workspace. */
-const plainFiles = Object.fromEntries(Object.entries(files).filter(([file]) => !/^src\/Nav(?:Item)?\.tsx$/.test(file)));
+/**
+ * The same app with no styled(Link) wrapper: no link scan resolves an import, so the pass reads no
+ * workspace. Its footer writes `<FooterLink to>`, which is a link only once FooterLink wraps Link.
+ */
+const plainFiles: Record<string, string> = {
+  ...Object.fromEntries(Object.entries(files).filter(([file]) => !/^src\/Nav(?:Item)?\.tsx$/.test(file))),
+  'src/FooterLink.tsx': `export const FooterLink = 'a';
+`,
+  'src/Footer.tsx': `import { FooterLink } from './FooterLink';
+export function Footer() { return <footer><FooterLink to="/alpha">Alpha</FooterLink></footer>; }
+`,
+};
 type Fixture = 'wrapped' | 'plain';
 const fixtures: Record<Fixture, Record<string, string>> = { wrapped: files, plain: plainFiles };
 
@@ -126,11 +137,19 @@ const controlArms: { name: string; fixture: Fixture; edit: Edit }[] = [
   { name: 'a file gains a link', fixture: 'wrapped', edit: { 'src/About.tsx': `import { Link } from 'react-router-dom';
 export function About() { return <div><Link to="/alpha">Alpha</Link></div>; }
 ` } },
-  { name: 'a page drops its links', fixture: 'wrapped', edit: { 'src/Home.tsx': `export function Home() { return <div>Home</div>; }
+  // Home keeps its name and line, so its node ID: a retained proposal would still name it.
+  { name: 'a page drops its links', fixture: 'wrapped', edit: { 'src/Home.tsx': `import { Link } from 'react-router-dom';
+export function Home() { return <div>Home</div>; }
 ` } },
-  { name: 'a route path changes', fixture: 'wrapped', edit: { 'src/routes.tsx': files['src/routes.tsx']!.replace('"/about"', '"/about-us"') } },
+  // The renamed route is the one Home's second link names: a retained stream lacks that edge.
+  { name: 'a route path changes', fixture: 'wrapped', edit: { 'src/routes.tsx': files['src/routes.tsx']!.replace('"/alpha"', '"/beta"') } },
   { name: 'a styled(Link) wrapper stops wrapping Link', fixture: 'wrapped', edit: { 'src/NavItem.tsx': `import styled from 'styled-components';
 export const NavItem = styled.a\`color: red;\`;
+` } },
+  // The app's first wrapper: no earlier scan read the file that uses it.
+  { name: 'a file becomes a styled(Link) wrapper', fixture: 'plain', edit: { 'src/FooterLink.tsx': `import { Link } from 'react-router-dom';
+import styled from 'styled-components';
+export const FooterLink = styled(Link)\`color: red;\`;
 ` } },
 ];
 
