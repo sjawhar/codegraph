@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, lstatSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, posix } from 'node:path';
+import { appendFileSync, chmodSync, mkdirSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync }
+  from 'node:fs';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const censusWorker = fileURLToPath(new URL('./file-difference-census.mjs', import.meta.url));
@@ -135,15 +136,29 @@ export function transplantPullRequest(pr, checkout, git, blob) {
   return writeRevisionPaths(pr.merge, pullRequestPaths(pr, git), checkout, git, blob);
 }
 
+// Removes a directory that holds only directories. Anything else in it is not
+// part of the listed revision paths, so the caller is refused.
+function removeEmptyTree(dir, pathname) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const name = posix.join(pathname, entry.name);
+    assert(entry.isDirectory(), `refusing to replace a directory that still holds ${name} with a file`);
+    removeEmptyTree(join(dir, entry.name), name);
+  }
+  rmdirSync(dir);
+}
+
 export function writeRevisionPaths(revision, names, checkout, git, blob) {
   if (!names.length) return names;
   const entries = new Map(git('--literal-pathspecs', 'ls-tree', '-rz', '--full-tree', revision, '--', ...names).split('\0').filter(Boolean).map(row => {
     const tab = row.indexOf('\t');
     return [row.slice(tab + 1), row.slice(0, tab).split(' ')];
   }));
+  // join() normalizes each path, so the walk compares with the normalized root:
+  // a root spelled with a trailing slash or .. would never be met.
+  const root = resolve(checkout);
   const localPath = (pathname) => {
-    const path = join(checkout, sourcePath(pathname));
-    for (let dir = dirname(path); dir !== checkout; dir = dirname(dir)) {
+    const path = join(root, sourcePath(pathname));
+    for (let dir = dirname(path); dir !== root; dir = dirname(dir)) {
       const entry = lstatSync(dir, { throwIfNoEntry: false });
       assert(!entry?.isSymbolicLink(), `refusing to copy through a symlink: ${pathname}`);
     }
@@ -160,6 +175,8 @@ export function writeRevisionPaths(revision, names, checkout, git, blob) {
     const path = localPath(pathname);
     const [mode, type, oid] = entry;
     assert.equal(type, 'blob', `UNKNOWN: fixture revision ${revision} contains a Git submodule at ${pathname}`);
+    // The files listed under a directory the revision replaces with a file are gone by now.
+    if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) removeEmptyTree(path, pathname);
     mkdirSync(dirname(path), { recursive: true });
     const data = blob(oid);
     if (mode === '120000') symlinkSync(data, path);

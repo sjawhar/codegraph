@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import * as acceptanceChecks from './acceptance.mjs';
 import { CheckFailure, expectCheckFailure } from './check-failure.mjs';
 import { run } from './command.mjs';
-import { fullScenario } from './fixtures.mjs';
+import { fullScenario, writeRevisionPaths } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import * as rowChecks from './rows.mjs';
 import * as harnessChecks from '../test-shared-graph.mjs';
@@ -642,4 +642,73 @@ test('c-r3 refuses a blind control and fails an unchanged init over the bound or
   assert.throws(run({ parseControlStatus: 1 }), /UNKNOWN: c-r3 unchanged-file parse control/);
   assert.throws(run({ blindIncomplete: true }), /UNKNOWN: c-r3 incomplete-trace control did not fire/);
   assert.throws(run({ bounds: { 'sealed-thirty': 0n } }), /UNKNOWN: c-r3 the 30-difference arm measured no writes/);
+});
+
+// writeRevisionPaths (fixtures.mjs) materializes a revision's files in the checkout.
+
+function revisionRepo(t, prefix) {
+  const checkout = scratchDir(t, prefix);
+  const gitBytes = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]);
+  const git = (...args) => gitBytes(...args).toString().replace(/\n$/, '');
+  const commit = label => {
+    git('add', '-A');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', label);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '--initial-branch=main');
+  return { checkout, git, commit, blob: oid => gitBytes('cat-file', 'blob', oid) };
+}
+
+test('writing revision paths ends its symlink walk for a checkout named with a trailing slash or ..', t => {
+  const { checkout, commit } = revisionRepo(t, 'revision-walk-');
+  mkdirSync(join(checkout, 'src'));
+  writeFileSync(join(checkout, 'src', 'a.ts'), 'export const a = 0;\n');
+  const base = commit('base');
+  writeFileSync(join(checkout, 'src', 'a.ts'), 'export const a = 1;\n');
+  const revision = commit('revision');
+  const fixtures = new URL('./fixtures.mjs', import.meta.url).href;
+  // The walk is synchronous, so a walk that never ends is seen as the child's timeout.
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { execFileSync } from 'node:child_process';
+    import { readFileSync } from 'node:fs';
+    import { writeRevisionPaths } from ${JSON.stringify(fixtures)};
+    const [checkout, base, revision, name] = process.argv.slice(1);
+    const git = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]).toString().replace(/\\n$/, '');
+    const blob = oid => execFileSync('git', ['-C', checkout, 'cat-file', 'blob', oid]);
+    const contents = [];
+    for (const spelling of [checkout + '/', checkout + '/../' + name]) {
+      git('checkout', '-q', '--detach', base);
+      writeRevisionPaths(revision, ['src/a.ts'], spelling, git, blob);
+      contents.push(readFileSync(checkout + '/src/a.ts', 'utf8'));
+      git('reset', '-q', '--hard');
+    }
+    console.log(JSON.stringify(contents));
+  `, checkout, base, revision, checkout.split('/').at(-1)], { encoding: 'utf8', timeout: 60_000 });
+  assert.ifError(child.error?.code === 'ETIMEDOUT' ? new Error('writeRevisionPaths did not return in 60 s') : child.error);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), ['export const a = 1;\n', 'export const a = 1;\n']);
+});
+
+test('writing revision paths replaces a directory that the revision holds as a file, and only an empty one', t => {
+  const { checkout, git, commit, blob } = revisionRepo(t, 'revision-dir-');
+  mkdirSync(join(checkout, 'a', 'nested'), { recursive: true });
+  writeFileSync(join(checkout, 'a', 'b.ts'), 'export const b = 0;\n');
+  writeFileSync(join(checkout, 'a', 'nested', 'c.ts'), 'export const c = 0;\n');
+  const base = commit('a is a directory');
+  git('rm', '-q', '-r', 'a');
+  writeFileSync(join(checkout, 'a'), 'export const a = 1;\n');
+  const revision = commit('a is a file');
+  git('checkout', '-q', '--detach', base);
+  const names = ['a', 'a/b.ts', 'a/nested/c.ts'];
+  writeRevisionPaths(revision, names, checkout, git, blob);
+  assert.equal(readFileSync(join(checkout, 'a'), 'utf8'), 'export const a = 1;\n');
+  assert.deepEqual(git('diff', '--cached', '--no-renames', '--name-status').split('\n'),
+    ['A\ta', 'D\ta/b.ts', 'D\ta/nested/c.ts']);
+  // A file the revision does not list is not this revision's to delete.
+  git('reset', '-q', '--hard');
+  git('checkout', '-q', '--detach', base);
+  writeFileSync(join(checkout, 'a', 'nested', 'untracked.txt'), 'kept\n');
+  assert.throws(() => writeRevisionPaths(revision, names, checkout, git, blob),
+    /refusing to replace a directory that still holds a\/nested\/untracked\.txt with a file/);
+  assert.equal(readFileSync(join(checkout, 'a', 'nested', 'untracked.txt'), 'utf8'), 'kept\n');
 });
