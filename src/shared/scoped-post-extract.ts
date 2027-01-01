@@ -190,11 +190,12 @@ function evaluateCohortRename(framework: FrameworkResolver, context: ResolutionC
   });
   const desired = partitions.evaluate(GLOBAL, view => {
     if (!active) return [];
-    return framework.postExtract!({
-      ...view,
-      getNodesByKind: kind => renames(view.getNodesByKind(kind)),
-      getNodesInFile: file => renames(view.getNodesInFile(file)),
-    });
+    // Object.create, not a spread: the view answers some methods itself (observeDependency and the
+    // memo hooks) that the context it wraps has no own property for, and a spread copies only those.
+    return framework.postExtract!(Object.create(view, {
+      getNodesByKind: { value: (kind: Node['kind']) => renames(view.getNodesByKind(kind)) },
+      getNodesInFile: { value: (file: string) => renames(view.getNodesInFile(file)) },
+    }) as ResolutionContext);
   }, 'cohort');
   const actualByFile = new Map<string, Map<string, Node>>();
   const work: Node[] = [];

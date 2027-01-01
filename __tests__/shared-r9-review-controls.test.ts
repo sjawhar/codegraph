@@ -30,7 +30,6 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
 const EXPECTED_RED: ExpectedRedTable = {
-  'B3: keeps unrelated framework-language references out of keyed sync as they grow': { pr: 'c2', reason: /^\[\{"django":false,[\s\S]*"django":true,"size":\d+,"route":\{"route":"keyed"[^{}]*\},[^{}]*"backgroundAttempts":[1-9][\s\S]*\]: expected [1-9]\d* to be \+0 \/\/ Object\.is equality/ },
   'B4: stays keyed on a base whose React route table adds references': { pr: 'b3', reason: /^\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B6: stays keyed after an unindexed resolver manifest edit': { pr: 'b3', reason: /^\{"route":\{"route":"fallback","reason":"changed-inherited-resolver-input"[^{}]*\},[^{}]*"sparsePublicationFallback":"changed-inherited-resolver-input"\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a java file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: springEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },

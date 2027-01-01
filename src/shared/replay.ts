@@ -8,6 +8,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import { replayInput } from '../resolution/input-reader';
+import type { PythonRoots } from '../resolution/types';
 import type { Language } from '../types';
 import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
@@ -22,6 +23,7 @@ import { ReplayReferences, type ReplayReferenceWrites } from './replay-reference
 import type { PriorInputDiscovery } from './replay-affected-references';
 import type { PatchPublication } from './replay-patch-storage';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { encodePythonRoots, PYTHON_ROOTS_ROW } from './python-roots-stage';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule } from './replay-dependency-schedule';
@@ -317,7 +319,13 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       goFuncFieldNodeSeeks: work.goFuncField.nodeSeeks,
       goFuncFieldProposals: work.goFuncField.proposals,
     });
-    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
+    // The stamp's Python root set, kept for the next keyed sync to stage
+    // (ruling 202), as the keyed route keeps the set it publishes.
+    let pythonRoots: PythonRoots | undefined;
+    const pythonFingerprint = resolver.getPythonRootFingerprint(undefined, roots => { pythonRoots = roots; });
+    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length, undefined, undefined,
+      pythonFingerprint);
+    if (pythonRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(pythonRoots));
     phases?.enter('verify-replay-inputs');
     const witnesses = checks.observed();
     verifyReplayWitnesses(checkoutRoot, witnesses);

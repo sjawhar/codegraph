@@ -554,7 +554,7 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     expect(newGeneration).not.toBe(generation);
     expect(JSON.parse(fs.readFileSync(priorManifestPath, 'utf8'))).toEqual(manifest);
     const newBase = path.join(repoDir, 'bases', newGeneration);
-    expect(JSON.parse(fs.readFileSync(path.join(newBase, 'manifest.json'), 'utf8')).engine.baseFormat).toBe(2);
+    expect(JSON.parse(fs.readFileSync(path.join(newBase, 'manifest.json'), 'utf8')).engine.baseFormat).toBe(3);
     const sealed = createDatabase(path.join(newBase, 'codegraph.db'), { readOnly: true }).db;
     try {
       const sameFileEdges = sealed.prepare('SELECT count(*) AS count FROM edges').get().count;

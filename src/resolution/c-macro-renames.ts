@@ -23,8 +23,8 @@ import { cppIncludedSources, cppIncluders } from './cpp-includers';
 import { directiveLines, isCppMacroDefinedAt } from './cpp-macro-visibility';
 
 interface Memo {
-  /** Macro name → the headers and included source files with a `#define` of it to one name. */
-  byName: Map<string, string[]>;
+  /** Macro name → the headers and included source files with a `#define` of it to one name (built on first use). */
+  byName: Map<string, string[]> | null;
   /** A source file asked about → the names it renames itself. */
   own: Map<string, ReadonlySet<string>>;
   /** `file\0name` → what the name is renamed to there (null: nothing). */
@@ -60,25 +60,50 @@ function index(file: string, source: string, byName: Map<string, string[]>): voi
 
 function memoFor(context: ResolutionContext): Memo {
   let memo = MEMO.get(context);
-  if (memo) return memo;
-  const byName = new Map<string, string[]>();
-  let budget = HEADER_SCAN_BUDGET;
-  const read = (file: string): void => {
-    const source = context.readFile(file);
-    if (!source) return;
-    index(file, source, byName);
-    budget -= source.length;
-  };
-  for (const file of context.getAllFiles()) {
-    if (budget <= 0) break;
-    if (HEADER_FILE.test(file)) read(file);
-  }
-  for (const file of cppIncludedSources(context)) {
-    if (budget <= 0) break;
-    if (!HEADER_FILE.test(file)) read(file);
-  }
-  MEMO.set(context, (memo = { byName, own: new Map(), answers: new Map() }));
+  if (!memo) MEMO.set(context, (memo = { byName: null, own: new Map(), answers: new Map() }));
   return memo;
+}
+
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
+/** The index of every header's renames: one value per context, held by the Memo record under a fixed key. */
+function renameIndex(memo: Memo, context: ResolutionContext): Map<string, string[]> {
+  if (memo.byName) {
+    context.replayDependencyMemo?.(memo, 'byName');
+    return memo.byName;
+  }
+  const build = (): Map<string, string[]> => {
+    const byName = new Map<string, string[]>();
+    let budget = HEADER_SCAN_BUDGET;
+    const read = (file: string): void => {
+      const source = context.readFile(file);
+      if (!source) return;
+      index(file, source, byName);
+      budget -= source.length;
+    };
+    for (const file of context.getAllFiles()) {
+      if (budget <= 0) break;
+      if (HEADER_FILE.test(file)) read(file);
+    }
+    for (const file of cppIncludedSources(context)) {
+      if (budget <= 0) break;
+      if (!HEADER_FILE.test(file)) read(file);
+    }
+    return byName;
+  };
+  return (memo.byName = context.captureDependencyMemo ? context.captureDependencyMemo(memo, 'byName', build) : build());
 }
 
 const NO_NAMES: ReadonlySet<string> = new Set();
@@ -86,14 +111,11 @@ const NO_FILES: readonly string[] = [];
 
 /** What the source file `file` renames itself. */
 function ownRenames(file: string, memo: Memo, context: ResolutionContext): ReadonlySet<string> {
-  let own = memo.own.get(file);
-  if (!own) {
+  return memoized(context, memo.own, file, () => {
     const names = new Map<string, string[]>();
     index(file, context.readFile(file) ?? '', names);
-    own = names.size > 0 ? new Set(names.keys()) : NO_NAMES;
-    memo.own.set(file, own);
-  }
-  return own;
+    return names.size > 0 ? new Set(names.keys()) : NO_NAMES;
+  });
 }
 
 /** The one name `name` is renamed to at `line` of `file`, by the file or by what it includes. */
@@ -105,12 +127,11 @@ export function cMacroRename(
   context: ResolutionContext
 ): string | null {
   const memo = memoFor(context);
-  const indexed = memo.byName.get(name) ?? NO_FILES;
+  const indexed = renameIndex(memo, context).get(name) ?? NO_FILES;
   const own = !HEADER_FILE.test(file) && ownRenames(file, memo, context).has(name);
   if (!own && indexed.length === 0) return null;
   const key = `${file}\0${name}`;
-  let renamed = memo.answers.get(key);
-  if (renamed === undefined) {
+  const renamed = memoized(context, memo.answers, key, () => {
     const renames = new Set<string>();
     for (const candidate of own && !indexed.includes(file) ? [file, ...indexed] : indexed) {
       if (candidate !== file && !cppIncluders(candidate, context).has(file)) continue;
@@ -119,8 +140,7 @@ export function cMacroRename(
         if (m?.[1] === name) renames.add(m[2]!);
       }
     }
-    renamed = renames.size === 1 ? [...renames][0]! : null;
-    memo.answers.set(key, renamed);
-  }
+    return renames.size === 1 ? [...renames][0]! : null;
+  });
   return renamed !== null && isCppMacroDefinedAt(name, file, line, language, context) ? renamed : null;
 }

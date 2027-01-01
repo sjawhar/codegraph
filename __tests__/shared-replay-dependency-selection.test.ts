@@ -190,7 +190,9 @@ test('suppresses readers of unchanged staged answers after extraction facts chan
       ['graph-file', file], ['path-exists', file], ['source', file], ['scope', 'project'],
     ],
   });
-  expect(result?.producers).toEqual([10, 11]);
+  // Producer 11's only read is ('scope', 'project'): no change touches that
+  // key, so it is no reader of this edit (plan 1.4 D4).
+  expect(result?.producers).toEqual([10]);
   expect(result?.changedNodes).toEqual(new Set(['decl']));
   expect(result?.candidateRows).toBeGreaterThan(0);
 });
