@@ -277,13 +277,17 @@ describe('post-extract reads: content classes and the staged Python roots', () =
       main: view => view.readFile('app/main.py'),
     });
     const after = tree(files, { stagedPythonRoots: () => roots });
-    // Ruling 202's root inputs: a build or tool config, setup.py, __init__.py, and a folder that
-    // gains or loses its first Python file. An edit to a module in place moves no root.
+    // Ruling 202's root inputs: a build or tool config (the root set reads its text), setup.py and
+    // __init__.py by entering or leaving the list (it reads them only for whether each exists), and a
+    // folder that gains or loses its first Python file. An edit to a module in place moves no root,
+    // and neither does an edit of setup.py or __init__.py in place (C2Review H1).
     const cases: Array<[label: string, change: Partial<PostExtractScope>, expected: string[]]> = [
       ['pyproject.toml changes', { changedInputPaths: ['pyproject.toml'] }, ['roots']],
       ['a service\'s pytest.ini changes', { changedInputPaths: ['svc/pytest.ini'] }, ['roots']],
       ['svc/setup.py is added', enteredOrLeft('svc/setup.py'), ['roots']],
-      ['an __init__.py is edited', changedFile('svc/__init__.py'), ['roots']],
+      ['an __init__.py is added', enteredOrLeft('svc/__init__.py'), ['roots']],
+      ['an __init__.py is edited in place', changedFile('svc/__init__.py'), []],
+      ['svc/setup.py is edited in place', changedFile('svc/setup.py'), []],
       ['a folder gains its first Python file', enteredOrLeft('jobs/run.py'), ['roots']],
       ['svc loses its only Python file', enteredOrLeft('svc/items.py'), ['roots']],
       ['a module is edited in place', changedFile('svc/items.py'), []],

@@ -21,7 +21,7 @@ import { attachImmutableBase, initializeMasks } from './attachment';
 import { contentClassReader, stageReplayContentClasses } from './content-class-stage';
 import { detectionKindsCondition, detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY,
   type DetectionChanges, type DetectionPart } from './framework-detection';
-import { encodePythonRoots, isPythonRootInput, PYTHON_ROOTS_ROW, stageReplayPythonRoots } from './python-roots-stage';
+import { changesPythonRootInput, encodePythonRoots, PYTHON_ROOTS_ROW, stageReplayPythonRoots } from './python-roots-stage';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
 import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
@@ -271,14 +271,15 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const contentClasses = stageReplayContentClasses(db, contentClassesOf);
     if (contentClasses) resolver.setReplayContentClasses(contentClasses);
     // The Python root set (ruling 202), staged when this change cannot move a
-    // root, before any reference is resolved: no root input changed by its
-    // name, and the selection left ('python-root-set','') untouched. The
+    // root, before any reference is resolved: no root input changed (a config
+    // by its text, an `__init__.py` or `setup.py` by entering or leaving the
+    // list), and the selection left ('python-root-set','') untouched. The
     // bundle path's selection comes after scoped post-extract has run
     // (resolveScopedExtraction), so there the set is staged up front when no
     // Python source entered or left the list either, which a folder's first
     // or last Python file needs; the selection must then leave it untouched.
     let pythonRoots: PythonRoots | undefined;
-    const rootInputChanged = changed.some(isPythonRootInput) || inputPaths.some(isPythonRootInput);
+    const rootInputChanged = changesPythonRootInput([...changed, ...inputPaths], enteredOrLeft);
     const touchesRoots = (selection: NonNullable<typeof work.dependencySelection>) =>
       selection.changedLookups.some(([kind]) => kind === 'python-root-set');
     const stagePythonRoots = () => {

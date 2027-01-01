@@ -3,7 +3,7 @@ import type { DerivedPartitionUpdate } from '../../shared/replay-derived-depende
 import type { DerivedRead } from '../../shared/resolution-dependencies';
 import { NODE_KINDS, type Node } from '../../types';
 import { contentClassesOfBytes, contentClassesReadText, mayBeInContentClass } from '../content-classes';
-import { isPythonRootInput } from '../import-resolver';
+import { changesPythonRootInput } from '../import-resolver';
 import { observeInputText, type InputReader } from '../input-reader';
 import type { ResolutionContext } from '../types';
 
@@ -404,10 +404,11 @@ export class PostExtractPartitions {
     // its parent's listing and no other (ruling 206 item 2).
     const listed = new Set(enteredOrLeft.map(file => posix.dirname(file)));
     for (const dir of listed) for (const read of this.lookup('directory-files', dir === '.' ? '' : dir)) selected.add(read.partition);
-    // The Python root set (ruling 202) can move when a root input changes, by its name, or when a
-    // folder gains or loses its first Python file, which only a Python source entering or leaving can do.
+    // The Python root set (ruling 202) can move when a root input changes (a config by its text, an
+    // `__init__.py` or `setup.py` by entering or leaving the list), or when a folder gains or loses
+    // its first Python file, which only a Python source entering or leaving can do.
     const sources = [...(this.scope?.changedPaths ?? []), ...(this.scope?.changedInputPaths ?? [])];
-    if (sources.some(isPythonRootInput) || enteredOrLeft.some(file => file.endsWith('.py'))) {
+    if (changesPythonRootInput(sources, enteredOrLeft) || enteredOrLeft.some(file => file.endsWith('.py'))) {
       for (const read of this.lookup('pythonSearchRoots', '')) selected.add(read.partition);
     }
     for (const [kind, keys] of this.touchedNodeKeys()) {
