@@ -12,3 +12,5 @@ describeTailPassCapture('svelteKitEdges', {
     'src/routes/about/+page.server.js': 'export function load() {\n  return { title: "About" };\n}\n',
   },
 });
+
+describeTailPassCapture('svelteKitPageEdges');
