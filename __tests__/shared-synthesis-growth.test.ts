@@ -77,7 +77,9 @@ function growthEntries(): ExpectedRedTable {
   const noPlantedPartition = c3(/^UNKNOWN: the planted read is in no base partition: \[0,0,0\]; not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: /);
   return {
     // cFnPtrEdges is settled by its scoped writer (keyed); its partitions are not opened through SynthesisReads.
-    [keyedRow(family('c'))]: c3(/^counter absent at 2: ReplayWork\.synthesis\.passes; counter absent at 4: ReplayWork\.synthesis\.passes; counter absent at 8: ReplayWork\.synthesis\.passes$/),
+    // With the counters (C3Activity, Job c3-act-table-1): the cFnPtr settler re-evaluates a partition per
+    // background file; its partitioner on the shared selection (item 6) keeps it flat.
+    [keyedRow(family('c'))]: c3(/^cFnPtrEdges evaluations grow: \[\d+,\d+,\d+\]$/),
     [plantedRow(family('c'))]: c3(/^UNKNOWN: the planted read is in no base partition: \[0,0,0\]$/),
     // No partitioner for goGrpcEdges and ginEdges: every size refuses them.
     [keyedRow(family('go'))]: refusedEverySize,
