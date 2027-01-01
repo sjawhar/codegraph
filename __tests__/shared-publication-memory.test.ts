@@ -16,6 +16,11 @@
  * producer from `temp.dependency_raw_refs` at its start and kept it until the feed ended, about
  * 1.1-1.4 GiB for 1.4-1.77 million producers. The second test counts those rows that are still
  * reachable while the sync reads them, for the same two edits.
+ *
+ * The third test closes a gap in the first one: it sees only `.all()`, so an ID list drained
+ * with `Array.from(stmt.iterate())` passes it. The publication's capture pass reads the stage
+ * connection's temp tables, which `apply` (another connection) cannot reach; a temp-table read
+ * there whose size grows with the reach holds that list in memory until `apply` runs.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -28,6 +33,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as publication from '../src/shared/replay-dependency-publication';
 import { openSharedIndex } from '../src/shared/store';
 
 type SqliteStatement = {
@@ -93,6 +99,9 @@ async function fixture() {
 /** A marker that lives exactly as long as the row it is attached to: a WeakMap value dies with its key. */
 class LiveRawReference {}
 const RAW_REFERENCES = /\btemp\.dependency_raw_refs\b/;
+/** A table of the connection's own temp schema. */
+const CONNECTION_TEMP = /\btemp\./;
+const statementKey = (sql: string) => sql.replace(/\s+/g, ' ').trim().slice(0, 160);
 
 /**
  * Counts the rows read from `temp.dependency_raw_refs` that are still reachable, every 32 reads.
@@ -157,12 +166,27 @@ async function editSync(target: Target) {
   });
   const largest = new Map<string, number>();
   const raw = rawReferenceRows();
+  // The publication's capture pass: each temp-table statement's largest result, `.all()` or one `iterate()` drained.
+  const capture = { active: false, calls: 0, reads: 0, largest: new Map<string, number>() };
+  const held = (sql: string) => capture.active && CONNECTION_TEMP.test(sql) ? statementKey(sql) : undefined;
+  const note = (key: string, rows: number) => {
+    capture.reads += rows;
+    if (rows > (capture.largest.get(key) ?? 0)) capture.largest.set(key, rows);
+  };
+  const capturePublication = publication.dependencyPublication;
+  const captured = vi.spyOn(publication, 'dependencyPublication').mockImplementation((...args) => {
+    capture.calls++;
+    capture.active = true;
+    try { return capturePublication(...args); } finally { capture.active = false; }
+  });
   const { all, get, iterate } = StatementSync.prototype;
   StatementSync.prototype.all = function materialized(this: SqliteStatement, ...params: unknown[]) {
     const rows = all.apply(this, params);
-    const sql = this.sourceSQL.replace(/\s+/g, ' ').trim().slice(0, 160);
+    const sql = statementKey(this.sourceSQL);
     if (rows.length > (largest.get(sql) ?? 0)) largest.set(sql, rows.length);
     if (RAW_REFERENCES.test(this.sourceSQL)) rows.forEach(raw.track);
+    const key = held(this.sourceSQL);
+    if (key) note(key, rows.length);
     return rows;
   };
   StatementSync.prototype.get = function read(this: SqliteStatement, ...params: unknown[]) {
@@ -172,16 +196,23 @@ async function editSync(target: Target) {
   };
   StatementSync.prototype.iterate = function streamed(this: SqliteStatement, ...params: unknown[]) {
     const rows = iterate.apply(this, params);
-    if (!RAW_REFERENCES.test(this.sourceSQL)) return rows;
-    return (function* tracked() {
-      for (const row of rows) {
-        raw.track(row);
-        yield row;
-      }
+    const tracked = RAW_REFERENCES.test(this.sourceSQL);
+    const key = held(this.sourceSQL);
+    if (!tracked && !key) return rows;
+    return (function* yielded() {
+      let count = 0;
+      try {
+        for (const row of rows) {
+          if (tracked) raw.track(row);
+          count++;
+          yield row;
+        }
+      } finally { if (key) note(key, count); }
     })();
   };
   try { expect(await syncShared(checkout)).toBe(generation); } finally {
     Object.assign(StatementSync.prototype, { all, get, iterate });
+    captured.mockRestore();
     observer.mockRestore();
   }
   expect(replays, 'one overlay replay').toHaveLength(1);
@@ -189,7 +220,7 @@ async function editSync(target: Target) {
   expect(result!.publication?.kind, 'the edit took the keyed dependency patch').toBe('patched');
   expect(largest.size, 'the probe saw the sync read rows with `.all()`').toBeGreaterThan(0);
   await expectFreshParity(checkout, generation);
-  return { largest, rows: raw.rows, visited: result!.replayWork.rawReferencesVisited };
+  return { largest, rows: raw.rows, capture, visited: result!.replayWork.rawReferencesVisited };
 }
 
 type EditRun = Awaited<ReturnType<typeof editSync>>;
@@ -233,5 +264,26 @@ test.runIf(process.platform === 'linux')(
     expect(facts.wide.peak, `reach ${narrow.visited} -> ${wide.visited}: rows read from temp.dependency_raw_refs and still ` +
       `reachable: ${facts.wide.peak} (narrow edit: ${facts.narrow.peak}) over ${wide.rows.reads} reads (narrow edit: ${narrow.rows.reads})`)
       .toBeLessThanOrEqual(2 * facts.narrow.peak + 64);
+  }, 240_000,
+);
+
+test.runIf(process.platform === 'linux')(
+  'the publication capture drains no temp-table list that grows with the producers the edit reaches', async ({ task }) => {
+    const { narrow, wide } = await bothEdits();
+    const top = (largest: Map<string, number>) => [...largest].sort((a, b) => b[1] - a[1]).slice(0, 8);
+    const facts = {
+      narrow: { visited: narrow.visited, calls: narrow.capture.calls, reads: narrow.capture.reads, top: top(narrow.capture.largest) },
+      wide: { visited: wide.visited, calls: wide.capture.calls, reads: wide.capture.reads, top: top(wide.capture.largest) },
+    };
+    (task.meta as Record<string, unknown>).publicationCapture = facts;
+    console.log(`PUBLICATION-CAPTURE ${JSON.stringify(facts)}`);
+    // The instrument saw one capture pass per sync, and that pass read its temp tables.
+    expect(narrow.capture.calls).toBe(1);
+    expect(wide.capture.calls).toBe(1);
+    expect(narrow.capture.reads).toBeGreaterThan(0);
+    const grown = [...wide.capture.largest].filter(([sql, rows]) => rows > 2 * (narrow.capture.largest.get(sql) ?? 0) + 64)
+      .map(([sql, rows]) => `${rows} rows (narrow edit: ${narrow.capture.largest.get(sql) ?? 0}) from ${sql}`);
+    expect(grown, `reach ${narrow.visited} -> ${wide.visited}: temp-table results the publication capture holds that grow ` +
+      `with the reach: ${grown.join('; ')}`).toEqual([]);
   }, 240_000,
 );
