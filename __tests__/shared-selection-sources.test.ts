@@ -1593,8 +1593,8 @@ interface AnswerCorpus {
   baseline: string[];
   /** The answers after one mutation of `column`, rolled back. */
   mutate(column: string, update: string): string[];
-  /** The answers after `statements` run, rolled back. */
-  mutateWith(statements: string): string[];
+  /** The answers after `statements` run and `texts` replace those corpus files, all rolled back. */
+  mutateWith(statements: string, texts?: Readonly<Record<string, string>>): string[];
   close(): void;
 }
 
@@ -1643,7 +1643,7 @@ function openAnswerCorpus(): Promise<AnswerCorpus> {
           db.exec('ROLLBACK TO answer_field; RELEASE answer_field');
         }
       },
-      mutateWith(statements) {
+      mutateWith(statements, texts = {}) {
         db.exec('SAVEPOINT answer_field');
         try {
           // The statements may rename a node ID that other rows reference: check the
@@ -1652,8 +1652,10 @@ function openAnswerCorpus(): Promise<AnswerCorpus> {
           db.exec(statements);
           const dangling = db.prepare('PRAGMA foreign_key_check').all();
           if (dangling.length) throw new Error(`the mutation left references to no row: ${JSON.stringify(dangling.slice(0, 4))}`);
+          for (const [file, text] of Object.entries(texts)) fs.writeFileSync(path.join(root, file), text);
           return answers();
         } finally {
+          for (const file of Object.keys(texts)) fs.writeFileSync(path.join(root, file), corpus[file]!);
           db.exec('ROLLBACK TO answer_field; RELEASE answer_field');
         }
       },
@@ -1714,31 +1716,43 @@ describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () =>
   // The keyed selection does not select a reader of a name whose candidates changed only in ID and
   // position, unless its answer is one of them (dependency-selection.ts retainChangedCandidateAnswers).
   // That rests on this: a declaration's ID and position never decide the answer of a reference
-  // written in another file, except that the answer is that declaration. Each file's declarations
-  // get new IDs, lines and columns in turn; every reference written elsewhere must keep its answer.
+  // written in another file, except that the answer is that declaration, while the declarations of
+  // its file keep their order (the order can decide one: 'a declaration that moves ahead of another
+  // of its name'). Each file's declarations get new IDs, lines and columns in turn; every reference
+  // written elsewhere must keep its answer.
+  //
+  // The file's text moves with its lines: seven empty lines go above it. A resolver can read a
+  // declaration's own line of text (isUnexportedModuleBinding), and a line moved over the text left
+  // where it was is a file no edit writes; it changed the answer of ts/importer.ts's tsHidden (Job
+  // infra-6812-r9-public-l9mem2-nk-inv-2-7vj4f, UID dd816ced-c892-47f0-95a8-7a1f98d3c869). Columns move
+  // in the index alone.
   const MOVED = '#moved';
-  const moveFile = (where: string) => `
+  const moveFiles = (files: readonly string[]): [string, Record<string, string>] => {
+    const where = `file_path IN (${files.map(file => `'${file}'`).join(', ')})`;
+    return [`
     UPDATE edges SET source = source || '${MOVED}' WHERE source IN (SELECT id FROM nodes WHERE ${where});
     UPDATE edges SET target = target || '${MOVED}' WHERE target IN (SELECT id FROM nodes WHERE ${where});
     UPDATE unresolved_refs SET from_node_id = from_node_id || '${MOVED}' WHERE from_node_id IN (SELECT id FROM nodes WHERE ${where});
     UPDATE object_members SET owner = owner || '${MOVED}' WHERE owner IN (SELECT id FROM nodes WHERE ${where});
     UPDATE nodes SET id = id || '${MOVED}', start_line = start_line + 7, end_line = end_line + 7,
-      start_column = start_column + 3, end_column = end_column + 3 WHERE ${where};`;
+      start_column = start_column + 3, end_column = end_column + 3 WHERE ${where};`,
+    Object.fromEntries(files.map(file => [file, `${'\n'.repeat(7)}${corpus[file]!}`]))];
+  };
   const sameAnswer = (answer: string) => answer.split(MOVED).join('');
 
   test('control: moving every file\'s declarations changes answers', async () => {
     const run = await openAnswerCorpus();
-    const answers = run.mutateWith(moveFile('1')).map(sameAnswer);
+    const answers = run.mutateWith(...moveFiles(Object.keys(corpus))).map(sameAnswer);
     expect(changedAnswers(run, answers).length, 'declarations moved in the reference\'s own file').toBeGreaterThan(0);
   }, 180_000);
 
-  test('a declaration\'s ID and position never decide an answer in another file', async () => {
+  test('a declaration\'s ID and position never decide an answer in another file while its file keeps their order', async () => {
     const run = await openAnswerCorpus();
     const files = [...new Set(run.references.map(ref => ref.filePath))];
     expect(files.length, 'files with references').toBeGreaterThan(10);
     const changed: string[] = [];
     for (const file of Object.keys(corpus)) {
-      const answers = run.mutateWith(moveFile(`file_path = '${file}'`)).map(sameAnswer);
+      const answers = run.mutateWith(...moveFiles([file])).map(sameAnswer);
       changed.push(...changedAnswers(run, answers).filter(text => !text.startsWith(`${file}:`)).map(text => `${file} moved: ${text}`));
     }
     expect(changed).toEqual([]);
