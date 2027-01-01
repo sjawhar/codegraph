@@ -731,6 +731,9 @@ export class ReferenceResolver {
   // files the maps above were read from, as absolute paths. A sync compares
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
+  // Of those, the files a resolver worker's resolver already sent to the main
+  // thread (see takeModuleConfigFiles).
+  private sentModuleConfigFiles = new Set<string>();
   private readonly input: InputReader;
   private readonly diskReads: ContextReads;
   referenceWitnesses?: ReferenceWitnesses;
@@ -3823,7 +3826,8 @@ export class ReferenceResolver {
         this.projectRoot,
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
-        parallel.beforePool
+        parallel.beforePool,
+        (files) => this.adoptModuleConfigFiles(files)
       );
       if (p && parallel.shareFrameworks) {
         const scans = this.projectScans();
@@ -4532,6 +4536,25 @@ export class ReferenceResolver {
   }
 
   /**
+   * The module-config files this resolver read since the last call. A resolver
+   * worker sends them with each result and the main thread's resolver adopts
+   * them (`adoptModuleConfigFiles`), so an index resolved on the pool stamps
+   * the snapshot an index resolved on one thread stamps: the workers' reads of
+   * a go.mod, a tsconfig's `paths` or a folder's package.json were lost, and a
+   * sync after an edit to one of them did not re-resolve what it governs.
+   */
+  takeModuleConfigFiles(): string[] {
+    const files = [...this.moduleConfigFiles].filter((file) => !this.sentModuleConfigFiles.has(file));
+    for (const file of files) this.sentModuleConfigFiles.add(file);
+    return files;
+  }
+
+  /** Module-config files a resolver worker read for this resolver's work (see `takeModuleConfigFiles`). */
+  adoptModuleConfigFiles(files: readonly string[]): void {
+    for (const file of files) this.moduleConfigFiles.add(file);
+  }
+
+  /**
    * The folders C# and VB.NET resolution read project files from, as listing
    * paths (see CSHARP_PROJECT_LISTING): the folder of every indexed file of
    * the language and each folder above it. Taken from the index, not from
@@ -4579,6 +4602,7 @@ export class ReferenceResolver {
     this.cargoCrates = undefined;
     this.cppIncludeDirs = undefined;
     this.moduleConfigFiles.clear();
+    this.sentModuleConfigFiles.clear();
     this.clearCaches();
     // Its manifests stay in the snapshot, whatever this sync resolves.
     this.readCargoCrates();
