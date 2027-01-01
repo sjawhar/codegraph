@@ -7,20 +7,13 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { afterEach, expect } from 'vitest';
+import { afterEach, expect, it as test } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
 import { GO_OWNERSHIP_BOUNDARY, GO_OWNERSHIP_PASS } from '../src/resolution/go-method-contains-synthesizer';
 import { seekDerivedReadsByLookup } from '../src/shared/resolution-dependencies';
 import { openSynthesisProposalReceipt } from '../src/shared/synthesis-proposals';
-import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
-
-const EXPECTED_RED: ExpectedRedTable = {
-  'stores each Go ownership proposal with the order keyed replay derives from its pair read': { pr: 'c3', reason: /stored order: expected undefined to deeply equal/ },
-};
-const test = expectedRedTest(EXPECTED_RED);
-expectedRedTableTest(EXPECTED_RED);
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
