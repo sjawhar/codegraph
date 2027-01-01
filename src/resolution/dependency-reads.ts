@@ -96,7 +96,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'goUnreadMethod': break;
       case 'getNodesByName': capture.read('name', first, empty); break;
       case 'isAbsentName': capture.read('name', first, answer === true); break;
-      case 'getNodesByLowerName': capture.read('lower-name', first.replace(/[A-Z]/g, letter => letter.toLowerCase()), empty); break;
+      case 'getNodesByLowerName': capture.read('lower-name', lowerAsciiLetters(first), empty); break;
       case 'getNodesByQualifiedName': capture.read('qualified', first, empty); break;
       case 'getNodeById': capture.read('node', first, empty); break;
       case 'getMethodMatches': capture.read('name', String(args[1]), empty); break;
@@ -163,4 +163,13 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
 /** A method `observe` has no case for: a compile error, and a loud failure if a view is handed one anyway. */
 function unkeyed(method: never): never {
   throw new Error(`ResolutionContext.${String(method)} posts no dependency key (resolution/dependency-reads.ts observe)`);
+}
+
+/**
+ * `text` with A-Z lowered and every other character kept: the `lower-name`
+ * read's key. On ASCII text that is `toLowerCase`, one native call, not a
+ * call per capital letter.
+ */
+function lowerAsciiLetters(text: string): string {
+  return /[^\x00-\x7f]/.test(text) ? text.replace(/[A-Z]/g, letter => letter.toLowerCase()) : text.toLowerCase();
 }
