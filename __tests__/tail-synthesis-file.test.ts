@@ -41,3 +41,17 @@ describeTailPassCapture('arkuiRoutes', {
     ),
   },
 });
+
+describeTailPassCapture('vueEdges', {
+  creatingEdit: {
+    'src/components/Toggle.vue': lines(
+      '<template>',
+      '  <button @click="flip">toggle</button>',
+      '</template>',
+      '',
+      '<script setup>',
+      'function flip() {}',
+      '</script>',
+    ),
+  },
+});
