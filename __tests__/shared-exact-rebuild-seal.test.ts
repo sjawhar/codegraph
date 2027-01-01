@@ -32,6 +32,7 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: callback synthesis (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: JSX synthesis (React)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: a seeded emit withdrawn (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
@@ -201,6 +202,14 @@ const ROWS: Record<string, Row> = {
     rebuilt: ['publish.ts', publish("export function publish() { notifications.emit('draft-updated'); }\n" +
       "export function again() { notifications.emit('draft-created'); }\n")],
     next: extraTs },
+  // The exact rebuild adds an emit that only its overlay records. The next edit removes it, so keyed
+  // replay finds the event's partition only by the seeded derived reads and withdraws the edge only by
+  // the seeded proposals: parity after the next edit fails if either receipt is missing.
+  'a seeded emit withdrawn (EventEmitter)': {
+    files: { 'listeners.ts': listeners, 'publish.ts': publish("export function publish() { notifications.emit('draft-created'); }\n") },
+    keyed: ['publish.ts', publish("export function publish() { notifications.emit('draft-updated'); }\n")],
+    rebuilt: ['again.ts', publish("export function again() { notifications.emit('draft-created'); }\n")],
+    next: ['again.ts', publish('export function again() {}\n')] },
   'JSX synthesis (React)': {
     files: { 'package.json': JSON.stringify({ dependencies: { react: '18.0.0' } }), 'app.tsx': app('null') },
     keyed: ['app.tsx', app('<span />')], rebuilt: ['app.tsx', app('<div />')], next: extraTs },
