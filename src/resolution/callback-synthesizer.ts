@@ -4039,7 +4039,7 @@ const SPRING_LISTENER_ANNO_RE = /@(?:EventListener|TransactionalEventListener)\b
 const SPRING_ANNO_TYPE_RE = /@(?:EventListener|TransactionalEventListener)\s*\(\s*([A-Z][A-Za-z0-9_]*)\.class/;
 const SPRING_APP_LISTENER_RE = /\bApplicationListener\s*</;
 const SPRING_JAVA_EXT = /\.java$/;
-const SPRING_FANOUT_CAP = 80;
+export const SPRING_FANOUT_CAP = 80;
 
 /** The first parameter's type from a Java method `signature` (`"void (XEvent e)"` → `XEvent`).
  *  Skips a leading `final`/`@Anno`, strips generics, and requires a PascalCase class name (event
@@ -4059,22 +4059,33 @@ function springFirstParamType(sig: string | undefined): string | null {
 }
 
 async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // Pass 1 — event-type → listener methods, scanning only event-relevant files.
-  // This is the ONLY full read sweep: publisher files are recorded here so
-  // pass 2 re-reads just those instead of every .java file again (#1212 —
-  // the double full-repo read was one of the tail's longest unyielded spans).
-  const listeners = new Map<string, Node[]>();
-  const publisherFiles: string[] = [];
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!SPRING_JAVA_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content) continue;
-    if (content.includes('.publishEvent(')) publisherFiles.push(file);
-    const hasAnno = content.includes('@EventListener') || content.includes('@TransactionalEventListener');
-    const hasAppListener = SPRING_APP_LISTENER_RE.test(content);
-    if (!hasAnno && !hasAppListener) continue;
+  return channelPassEdges(
+    springEventDomain(ctx),
+    (file) => springEventSites(file, ctx),
+    (type, files, sitesOf) => springEventTypeEdges(type, files, ctx, sitesOf),
+    onYield,
+  );
+}
+
+/** A site of springEdges, keyed by the event type: a listener method of the type, or a `publishEvent(new X(…))`. */
+export type SpringEventSite = ChannelSite & (
+  | { kind: 'listener'; node: Node }
+  | { kind: 'publish'; line: number }
+);
+
+/** The `.java` files springEdges reads, in path order: its domain. */
+export function springEventDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => SPRING_JAVA_EXT.test(file));
+}
+
+/** springEdges's sites in one `.java` file: its listener methods and its publish sites, each with its event type. */
+export function springEventSites(file: string, ctx: ResolutionContext): SpringEventSite[] {
+  const sites: SpringEventSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  const hasAnno = content.includes('@EventListener') || content.includes('@TransactionalEventListener');
+  const hasAppListener = SPRING_APP_LISTENER_RE.test(content);
+  if (hasAnno || hasAppListener) {
     const lines = content.split('\n');
     for (const node of ctx.getNodesInFile(file)) {
       if (node.kind !== 'method') continue;
@@ -4095,47 +4106,70 @@ async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
         if (m) type = m[1]!;
       }
       if (!type) continue;
-      let arr = listeners.get(type);
-      if (!arr) { arr = []; listeners.set(type, arr); }
-      arr.push(node);
+      sites.push({ key: type, file, offset: 0, kind: 'listener', node }); // a listener orders no edge
     }
   }
-  if (!listeners.size) return [];
-
-  // Pass 2 — link each publishEvent(new XEvent(...)) site → every listener of
-  // XEvent. Only the publisher files recorded in pass 1 are (re-)read.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of publisherFiles) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('.publishEvent(')) continue;
+  if (content.includes('.publishEvent(')) {
     const safe = stripCommentsForRegex(content, 'java');
-    const nodesInFile = ctx.getNodesInFile(file);
     SPRING_PUBLISH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = SPRING_PUBLISH_RE.exec(safe)) && added < SPRING_FANOUT_CAP) {
-      const targets = listeners.get(m[1]!);
-      if (!targets || !targets.length) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+    while ((m = SPRING_PUBLISH_RE.exec(safe))) {
+      sites.push({ key: m[1]!, file, offset: m.index, kind: 'publish', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/**
+ * springEdges for one event type, from its sites in `files` (in path order):
+ * the method at each `publishEvent(new X(…))` site → every listener of X. At
+ * most SPRING_FANOUT_CAP edges per publishing file for this type.
+ */
+export function springEventTypeEdges(
+  type: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<SpringEventSite> = channelSitesOf((file) => springEventSites(file, ctx)),
+): ChannelEdge[] {
+  const listeners: Node[] = [];
+  const publishes: Array<SpringEventSite & { kind: 'publish' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, type)) {
+      if (site.kind === 'listener') listeners.push(site.node);
+      else publishes.push(site);
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (listeners.length === 0) return edges;
+  const seen = new Set<string>();
+  let file = '';
+  let added = 0;
+  for (const site of publishes) {
+    if (site.file !== file) {
+      file = site.file;
+      added = 0;
+    }
+    if (added >= SPRING_FANOUT_CAP) continue;
+    const disp = enclosingFn(ctx.getNodesInFile(site.file), site.line);
+    if (!disp) continue;
+    for (const target of listeners) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
-          metadata: { synthesizedBy: 'spring-event', via: m[1]!, registeredAt: `${file}:${line}` },
-        });
-        added++;
-      }
+          metadata: { synthesizedBy: 'spring-event', via: type, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
+      });
+      added++;
     }
   }
   return edges;
