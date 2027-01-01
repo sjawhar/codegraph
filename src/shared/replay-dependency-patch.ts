@@ -19,8 +19,8 @@ import { pythonRootsDigest } from '../resolution/import-resolver';
 import type { PythonRoots } from '../resolution/types';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { contentClassReader, stageReplayContentClasses } from './content-class-stage';
-import { detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY, type DetectionChanges,
-  type DetectionPart } from './framework-detection';
+import { detectionKindsCondition, detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY,
+  type DetectionChanges, type DetectionPart } from './framework-detection';
 import { encodePythonRoots, isPythonRootInput, PYTHON_ROOTS_ROW, stageReplayPythonRoots } from './python-roots-stage';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
@@ -97,12 +97,12 @@ function reusableDetection(db: SqliteDatabase, fromBase: boolean, changes: Detec
   return { extraction: reuse(record?.extraction ?? null), resolver: reuse(record?.resolver ?? null) };
 }
 
-/** Whether a changed or removed file held a node of one of `kinds` in the predecessor graph. */
+/** Whether a changed or removed file held a node of one of the `kinds` entries in the predecessor graph. */
 function predecessorHasKinds(db: SqliteDatabase, files: readonly string[], kinds: readonly string[]): boolean {
-  const marks = kinds.map(() => '?').join(', ');
-  const read = db.prepare(`SELECT 1 FROM base.nodes WHERE file_path = ? AND kind IN (${marks})
-    UNION ALL SELECT 1 FROM prior_overlay.nodes WHERE file_path = ? AND kind IN (${marks}) LIMIT 1`);
-  return files.some(file => read.get(file, ...kinds, file, ...kinds) !== undefined);
+  const { sql, args } = detectionKindsCondition(kinds);
+  const read = db.prepare(`SELECT 1 FROM base.nodes WHERE file_path = ? AND ${sql}
+    UNION ALL SELECT 1 FROM prior_overlay.nodes WHERE file_path = ? AND ${sql} LIMIT 1`);
+  return files.some(file => read.get(file, ...args, file, ...args) !== undefined);
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
@@ -230,11 +230,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         if (inputError !== undefined) throw inputError;
         requirePatch(result.success && result.filesErrored === 0 && result.filesIndexed === extractedFiles.length, 'unproved-touched-extraction');
       }
-      // The kinds trigger: a row of a kind the resolver's detection read, written by this
-      // sync's extraction or held by a changed or removed file in the predecessor graph.
+      // The kinds trigger: a row of a kind the resolver's detection read (of one language, for a
+      // `<language>:<kind>` entry), written by this sync's extraction or held by a changed or
+      // removed file in the predecessor graph.
       const kinds = detection.resolver?.kinds ?? [];
-      if (kinds.length && (extracted.getDb().prepare(`SELECT 1 FROM nodes WHERE kind IN (${kinds.map(() => '?').join(', ')})
-        LIMIT 1`).get(...kinds) || predecessorHasKinds(db, changed, kinds))) detection.resolver = null;
+      const kindRows = detectionKindsCondition(kinds);
+      if (kinds.length && (extracted.getDb().prepare(`SELECT 1 FROM nodes WHERE ${kindRows.sql} LIMIT 1`).get(...kindRows.args) ||
+        predecessorHasKinds(db, changed, kinds))) detection.resolver = null;
       requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
       verifiedExtractionPath = extractedPath;
     } finally { extracted.close(); }

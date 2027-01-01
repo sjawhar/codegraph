@@ -76,7 +76,7 @@ import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
-import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
+import { DetectionReads, detectionEntryKind, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
@@ -830,7 +830,8 @@ export class ReferenceResolver {
    */
   getDetectionRecord(): DetectionPart | null {
     const record = this.detectionRecord;
-    if (!record || record.opaque || !record.kinds.some(kind => this.crossFileKinds.has(kind))) return record;
+    // A `<language>:<kind>` entry counts by its kind: a cross-file pass's rows are not keyed by language.
+    if (!record || record.opaque || !record.kinds.some(kind => this.crossFileKinds.has(detectionEntryKind(kind)))) return record;
     return { ...record, opaque: true };
   }
 
