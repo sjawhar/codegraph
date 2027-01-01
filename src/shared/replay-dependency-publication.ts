@@ -40,6 +40,8 @@ export function dependencyPublication(
     sourcePaths?: readonly string[];
     referenceHighWaterMark?: number;
     derivedFlowEdges?: ReadonlySet<number>;
+    /** project_metadata keys the stage leaves out that a predecessor copy may hold; dropped before the stage's keys. */
+    retiredMetadataKeys?: readonly string[];
     logicalEdges?: { owners: ReadonlyMap<number, ReplayEdgeOwner>; complete: boolean };
     /** The selection's touched keys (section 6), read by the carry rule. */
     touchedKeys?: readonly LookupAddress[];
@@ -287,6 +289,9 @@ export function dependencyPublication(
       rows.run('mask_synthesis', 'DELETE FROM main.mask_synthesis WHERE file_path = ?', file);
       rows.run('synthesis_inputs', `INSERT INTO main.synthesis_inputs SELECT ? WHERE NOT EXISTS (
         SELECT 1 FROM base.synthesis_inputs WHERE file_path = ?)`, file, file);
+    }
+    for (const key of replacements.retiredMetadataKeys ?? []) {
+      rows.run('project_metadata', 'DELETE FROM main.project_metadata WHERE key = ?', key);
     }
     for (const row of stream('project_metadata')) rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
       row.key, row.value, row.updated_at);

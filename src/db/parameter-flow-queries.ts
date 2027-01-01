@@ -58,7 +58,7 @@ type FailedCallRow = { id: number; from_node_id: string; line: number; col: numb
 /** How a failed row says a parameter flow ruled its guess out. */
 export const FLOW_MARK = '["parameter-flow"]';
 /** Set once a pass has written to the index. */
-const FLOW_MARK_KEY = 'parameter_flows';
+export const FLOW_MARK_KEY = 'parameter_flows';
 
 /** The node columns of an outline. */
 const NODE_OUTLINE = `id, kind, name, qualified_name AS qualifiedName, file_path AS filePath, start_line AS startLine,
