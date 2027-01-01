@@ -240,6 +240,18 @@ test.each([
   expect(failures).toEqual([[reason, operation]]);
 });
 
+test.each([
+  'package.json', 'apps/web/package.json', 'oh-package.json5', 'entry/oh-package.json5',
+  'pnpm-workspace.yaml', 'tools/pnpm-workspace.yaml',
+])('selects the workspace-set reader for an edit of %s alone', manifest => {
+  // getWorkspacePackages answers from every package.json and oh-package.json5 and
+  // the pnpm-workspace.yaml beside each manifest (workspace-packages.ts:
+  // readWorkspaceGlobs, collectPathDeps); a resolution or a synthesis pass that
+  // calls it records ('workspace-set', '').
+  const result = select({ before: {}, after: {}, inputPaths: [manifest], reads: [['workspace-set', ''], ['source', 'unrelated.ts']] });
+  expect(result?.producers).toEqual([1]);
+});
+
 test('selects the reader of a third-file miss that gains a candidate', () => {
   const result = select({
     before: { 'one/second.ts': [], 'one/third.ts': [], 'two/third.ts': [['other', 'Open', 1]] },
