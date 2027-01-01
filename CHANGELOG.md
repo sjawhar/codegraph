@@ -30,6 +30,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixes
 
 - This fork returns equally ranked search matches in file and line order in shared and standalone checkouts, so the same code answers the same query the same way however it was indexed.
+- This fork resolves a Pascal or VB.NET reference to a name that several files declare, such as a pointer type or an extension method, to the same declaration in shared and standalone checkouts, because the case-insensitive name lookup now lists its matches in file and line order. A standalone index can link such a reference to another declaration than before where the order in which the index stored its rows decided, for example after `codegraph sync` re-indexed one of those files. No project of the regression gate (`npm run gate`, 172 projects) changes its graph hash.
 - This fork's `codegraph_explore` lists the names it suggests after a miss in name order, and adds names that only start with a query word when too few names contain that word, in shared and standalone checkouts.
 - Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
 - Editing a C# or VB.NET project or props file now updates resolution on the next `codegraph sync`.
