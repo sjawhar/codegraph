@@ -37,10 +37,9 @@ import { VUE_ROUTER_LINK_PASS, vueRouterLinkFileEdges, vueRouterLinkFiles, vueRo
 /** The receipt version of a partitioned evaluator: a base written by the default evaluator (version 1) does not open it. */
 const ROUTE_LINK_VERSION = 2;
 
-/** One proposal of a partition; `offset` is its place in the partition's file when the pass orders its proposals. */
+/** One proposal of a partition. */
 interface PartitionProposal {
   readonly edge: Edge;
-  readonly offset?: number;
 }
 
 /** A pass in partitions: its domain, one partition's proposals, and the partitions an edit can create or join. */
@@ -59,10 +58,13 @@ interface PartitionedPass<Shared> {
   /** The partitions the changed files or nodes can create or join. */
   candidates(change: SynthesisChange, view: CapturedView): Iterable<string>;
   /**
-   * For a pass whose partitions propose one pair between them: the file a
-   * partition's proposals are written in, so the pass's winner at a pair is the
-   * one from the first file in path order, then the first offset, as the full
-   * run's first-seen merge takes it.
+   * The file a partition's proposals are written in. Each proposal then carries
+   * the order (file, place), the full run's emit order, stored unchanged: the
+   * winner at a pair two partitions propose is the first file's, as the full
+   * run's first-seen merge takes it, and a re-run partition's proposals keep
+   * their place among the stored ones (a run-order ordinal restarts at 0 in a
+   * scoped run and repeats the stored ordinals of other partitions: Job
+   * c3-g1-greena1, "repeated published edge ordinal").
    */
   readonly orderedBy?: (partition: string) => string;
 }
@@ -76,8 +78,9 @@ function partitionedEvaluator<Shared>(def: PartitionedPass<Shared>): SynthPassEv
       if (pause) await pause;
       const proposals = view.reads.inPartition(partition, () => def.partition(view, partition, shared));
       const file = def.orderedBy?.(partition);
-      for (const [place, { edge, offset }] of proposals.entries()) {
-        const order = file === undefined ? undefined : { partition, file, offset: offset ?? 0, ordinal: place };
+      for (const [place, { edge }] of proposals.entries()) {
+        // (file, place) is the full run's emit order: files in path order, then each file's proposals in turn.
+        const order = file === undefined ? undefined : { partition, file, offset: 0, ordinal: place };
         emit({
           partition, source: edge.source, target: edge.target, edge, ordered: order !== undefined, ordinal: ordinal++,
           ...(order ? { order } : {}),
@@ -144,6 +147,7 @@ export function routeLinkEvaluators(): Readonly<Record<string, SynthPassEvaluato
       shared: NO_SHARED,
       partition: (view, file) => edgesOnly(nextLinkFileEdges(view.ctx, file)),
       candidates: (change, view) => nextLinkFilesAmong(view.ctx, change.changedFiles),
+      orderedBy: file => file,
     }),
     partitionedEvaluator({
       pass: NEXT_PROXY_PASS,
@@ -169,6 +173,7 @@ export function routeLinkEvaluators(): Readonly<Record<string, SynthPassEvaluato
       shared: NO_SHARED,
       partition: (view, file) => edgesOnly(tanstackLinkFileEdges(view.ctx, file)),
       candidates: (change, view) => tanstackLinkFilesAmong(view.ctx, change.changedFiles),
+      orderedBy: file => file,
     }),
     partitionedEvaluator({
       pass: VUE_ROUTER_LINK_PASS,
@@ -177,6 +182,7 @@ export function routeLinkEvaluators(): Readonly<Record<string, SynthPassEvaluato
       shared: NO_SHARED,
       partition: (view, file) => edgesOnly(vueRouterLinkFileEdges(view.ctx, file)),
       candidates: (change, view) => vueRouterLinkFilesAmong(view.ctx, change.changedFiles),
+      orderedBy: file => file,
     }),
     partitionedEvaluator({
       pass: ANGULAR_TEMPLATE_PASS,
@@ -190,6 +196,7 @@ export function routeLinkEvaluators(): Readonly<Record<string, SynthPassEvaluato
         return declares ? edgesOnly(angularTemplateFileEdges(view.ctx, file)) : [];
       },
       candidates: (change, view) => angularComponentFilesAmong(view.ctx, change.changedFiles),
+      orderedBy: file => file,
     }),
   ].map(evaluator => [evaluator.pass, evaluator])));
 }

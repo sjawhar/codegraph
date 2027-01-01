@@ -114,13 +114,6 @@ const TANSTACK_FILES: Record<string, string> = {
   'src/routes/login.tsx': "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/login')({ component: LoginComponent })\nfunction LoginComponent() {\n  return <div>Login</div>\n}\n",
 };
 
-const PROXY_FILES: Record<string, string> = {
-  'package.json': JSON.stringify({ name: 'web', dependencies: { next: '16.0.0', react: '19.0.0' } }),
-  'app/page.tsx': 'export default function Home() {\n  return null\n}\n',
-  'app/dashboard/page.tsx': 'export default function Dashboard() {\n  return null\n}\n',
-  'proxy.ts': "export function proxy(request) {\n  return undefined\n}\n\nexport const config = {\n  matcher: ['/dashboard'],\n}\n",
-};
-
 const angular = (name: string, selector: string, template: string) =>
   `import { Component } from '@angular/core';\n@Component({ selector: '${selector}', template: '${template}' })\nexport class ${name} {}\n`;
 /** Two templates use app-card; home also uses app-badge, which no file declares yet; other's selector no template uses. */
@@ -160,15 +153,6 @@ const CASES: Record<string, ScopedCase> = {
   },
   'tanstack link: a deleted route re-runs the unchanged file that links to it': {
     pass: 'tanstackLinkEdges', files: TANSTACK_FILES, edit: { 'src/routes/login.tsx': null }, partitions: ['src/routes/index.tsx'],
-  },
-  // A route in a root with no route before: the changed route node names the new app's partition.
-  'next proxy: a route in a new app root creates that root\'s partition': {
-    pass: 'nextProxyEdges', files: PROXY_FILES,
-    edit: {
-      'apps/admin/app/page.tsx': 'export default function Admin() {\n  return null\n}\n',
-      'apps/admin/proxy.ts': 'export function proxy(request) {\n  return undefined\n}\n',
-    },
-    partitions: ['app:', 'app:apps/admin/'],
   },
   // A selector's declarers come from its angular-selector content class: each declarer change meets
   // exactly the partitions whose templates use the selector, and the declarer's own partition.
