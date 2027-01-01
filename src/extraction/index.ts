@@ -96,6 +96,12 @@ export interface ExtractionSelection {
   /** Shared replay can supply the source order already read for its verified inputs. */
   sourceScan?: OrderedSourceScan;
   selectFiles?: (files: string[]) => string[];
+  /**
+   * Keep the framework detection the caller made over this same source scan with
+   * {@link ExtractionOrchestrator.detectFrameworkNames} (a keyed sync detects first to
+   * choose what it re-extracts), instead of detecting again.
+   */
+  keepFrameworkDetection?: boolean;
   verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
   // Reuse only after the same bounded source read and verification as parsing.
   reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
@@ -2742,6 +2748,18 @@ export class ExtractionOrchestrator {
   }
 
   /**
+   * Detect frameworks afresh over `files` (a source scan), as indexAll does at its start.
+   * A keyed sync calls this before it chooses the files it extracts, and passes
+   * `keepFrameworkDetection` so that indexAll reuses this detection.
+   */
+  detectFrameworkNames(files: string[]): string[] {
+    this.detectedFrameworkNames = null;
+    this.detectionReads.clear();
+    return [...this.ensureDetectedFrameworks(files)];
+  }
+
+
+  /**
    * Bring framework detection up to date before a sync extracts `filesToIndex`
    * (#2516). Detection is cached for the life of this orchestrator, so in a
    * long-lived process (the MCP server's watcher) a framework that arrives
@@ -2861,8 +2879,10 @@ export class ExtractionOrchestrator {
     // Framework detection is reset each run so adding e.g. requirements.txt
     // between runs is picked up without restarting the process. It reads
     // everything afresh: no sync has told this process what changed on disk.
-    this.detectedFrameworkNames = null;
-    this.detectionReads.clear();
+    if (!selection?.keepFrameworkDetection || this.detectedFrameworkNames === null) {
+      this.detectedFrameworkNames = null;
+      this.detectionReads.clear();
+    }
     const tFw = Date.now();
     const frameworkNames = this.ensureDetectedFrameworks(scanned);
     const files = selection?.selectFiles?.(scanned) ?? scanned;

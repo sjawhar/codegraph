@@ -92,6 +92,8 @@ export interface SchemaSelectionOptions {
   postExtractIds?: readonly string[];
   /** A base producer with no raw row is a sealed framework reference; true while the stage keeps it live. */
   liveBaseFrameworkReference?: (id: number) => boolean;
+  /** The languages whose resolving frameworks this sync's detection changed. */
+  changedFrameworkLanguages?: readonly string[];
 }
 
 interface SchemaSelection {
@@ -115,7 +117,7 @@ export function schemaSelectionSource(db: SqliteDatabase, options: SchemaSelecti
 
 function openSchemaSelection(db: SqliteDatabase, {
   hasPrior, paths, bundles, inputPaths = paths, sourceOrderChanged = false, changedInputOperations = [], postExtractIds = [],
-  liveBaseFrameworkReference,
+  liveBaseFrameworkReference, changedFrameworkLanguages = [],
 }: SchemaSelectionOptions): SchemaSelection {
   if (dependencyReceipt(db, 'base') !== 'sealed') {
     return { source: refusedSelectionSource(new IncompatibleOrDamaged('damaged-dependency-receipt'), paths) };
@@ -268,7 +270,7 @@ function openSchemaSelection(db: SqliteDatabase, {
       views: { before: sqlSelectionView(db, previous, fields), after: sqlSelectionView(db, staged, fields) },
       postings,
       change: {
-        changedPaths: paths, inputPaths, changedInputOperations, sourceOrderChanged, postExtractChanges,
+        changedPaths: paths, inputPaths, changedInputOperations, changedFrameworkLanguages, sourceOrderChanged, postExtractChanges,
         withdrawn: bundles?.withdrawn ?? new Set(), nodeFields: ANSWER_FACT_FIELDS, ...(bundles ? {} : { legacyUncompared: true }),
       },
     },
@@ -287,15 +289,19 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   hasPrior: boolean, {
     bundles, inputPaths = paths, sourceOrderChanged = false,
     changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [], liveBaseFrameworkReference,
+    changedFrameworkLanguages = [],
   }: {
     bundles?: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
+    changedFrameworkLanguages?: readonly string[];
     postExtractIds?: readonly string[];
     liveBaseFrameworkReference?: (id: number) => boolean;
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
   } = {}): DependencySelection | undefined {
   const { source, detail } = openSchemaSelection(db,
-    { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds, liveBaseFrameworkReference });
+    { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds, liveBaseFrameworkReference,
+      changedFrameworkLanguages });
+
   const result = selectChangedReaders(source.views, source.postings, source.change);
   if (result.route === 'refused' || !detail) return undefined;
   let existingFiles = true;

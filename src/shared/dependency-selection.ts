@@ -114,6 +114,8 @@ export interface ChangeSet {
   readonly changedPaths: readonly string[];                   // replaced bundles: added, changed, deleted
   readonly inputPaths: readonly string[];                     // changed non-source inputs
   readonly changedInputOperations: readonly string[];
+  /** Added (review H1): the languages whose resolving frameworks changed; each reader of the set re-runs. */
+  readonly changedFrameworkLanguages?: readonly string[];
   readonly sourceOrderChanged: boolean;
   readonly postExtractChanges: Iterable<{ before?: NodeFacts; after?: NodeFacts }>;
   readonly withdrawn: ReadonlySet<ProducerId>;                // producers of replaced bundles; always re-resolved
@@ -201,6 +203,8 @@ function deriveChangedReaders(
   let changedOccurrences = 0;
   if (change.sourceOrderChanged) add('source-order', '');
   for (const operation of change.changedInputOperations) add(INPUT_OPERATION_POSTING_KIND, operation);
+  for (const language of change.changedFrameworkLanguages ?? []) add('framework-set', language);
+
   for (const file of change.inputPaths) {
     add('source', file);
     if (isDeclarationFile(file)) add('ambient', 'declaration-files');
