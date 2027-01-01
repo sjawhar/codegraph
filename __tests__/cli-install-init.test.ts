@@ -153,7 +153,7 @@ describe('initialization stopped after creating the nodes table', () => {
 
 describe('codegraph install --init / init --yes (#1578)', () => {
   let tempDir: string;
-  // Parse traces go here, outside the project: CodeGraph refuses a trace inside it.
+  // A folder outside the project, for a CODEGRAPH_TRACE_PARSE value that names a file there.
   let traceDir: string;
 
   beforeEach(() => {
@@ -209,9 +209,9 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     fs.mkdirSync(path.join(tempDir, 'nested'));
     fs.writeFileSync(path.join(tempDir, 'nested', 'b.ts'), 'export const b = 2;\n');
     fs.writeFileSync(path.join(tempDir, 'view.twig'), '<p>Hello</p>\n');
-    const trace = path.join(traceDir, 'parse.log');
+    const trace = path.join(tempDir, '.codegraph', 'parse-trace.log');
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
-      CODEGRAPH_TRACE_PARSE: trace,
+      CODEGRAPH_TRACE_PARSE: '1',
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(fs.existsSync(trace)).toBe(true);
@@ -241,9 +241,9 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     fs.writeFileSync(path.join(tempDir, 'src', 'Plugin', 'Block', 'A.php'),
       "<?php\n#[Block(id: 'a')]\nclass A {}\n");
 
-    const trace = path.join(traceDir, 'parse.log');
+    const trace = path.join(tempDir, '.codegraph', 'parse-trace.log');
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
-      CODEGRAPH_TRACE_PARSE: trace,
+      CODEGRAPH_TRACE_PARSE: '1',
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     const files = runCodegraph(['files', '--json'], tempDir);
@@ -263,8 +263,10 @@ describe('codegraph install --init / init --yes (#1578)', () => {
   });
 
   it('preserves parsed symbols when the trace cannot be written', () => {
+    // A folder: opening it to write fails.
+    fs.mkdirSync(path.join(tempDir, '.codegraph', 'parse-trace.log'), { recursive: true });
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
-      CODEGRAPH_TRACE_PARSE: traceDir,
+      CODEGRAPH_TRACE_PARSE: '1',
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stderr).toContain('CODEGRAPH_TRACE_PARSE is incomplete: EISDIR');
@@ -275,8 +277,9 @@ describe('codegraph install --init / init --yes (#1578)', () => {
   it('reports a trace file it cannot write once, not once for each parse worker', () => {
     // Enough files that both workers parse some.
     for (let i = 0; i < 96; i++) fs.writeFileSync(path.join(tempDir, `f${i}.ts`), `export const value${i} = ${i};\n`);
+    fs.mkdirSync(path.join(tempDir, '.codegraph', 'parse-trace.log'), { recursive: true });
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
-      CODEGRAPH_TRACE_PARSE: traceDir,
+      CODEGRAPH_TRACE_PARSE: '1',
       CODEGRAPH_PARSE_WORKERS: '2',
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -285,33 +288,45 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     expect(node.stdout).toContain('return hello(name)');
   });
 
-  it('refuses a trace file inside the project, so the trace never becomes part of the graph', () => {
-    // Written there, the trace is a TypeScript file the next sync would index.
-    const trace = path.join(tempDir, 'trace.ts');
-    const init = runCodegraph(['init', '--yes', '--local-only'], tempDir, { CODEGRAPH_TRACE_PARSE: trace });
+  it('keeps the trace in the index directory, out of the graph, through init and sync', () => {
+    const init = runCodegraph(['init', '--yes', '--local-only'], tempDir, { CODEGRAPH_TRACE_PARSE: '1' });
     expect(init.status, init.stdout + init.stderr).toBe(0);
-    const sync = runCodegraph(['sync'], tempDir, { CODEGRAPH_TRACE_PARSE: trace });
+    fs.writeFileSync(path.join(tempDir, 'b.ts'), 'export const b = 2;\n');
+    const sync = runCodegraph(['sync'], tempDir, { CODEGRAPH_TRACE_PARSE: '1' });
     expect(sync.status, sync.stdout + sync.stderr).toBe(0);
 
     const files = runCodegraph(['files', '--json'], tempDir);
     expect(files.status, files.stdout + files.stderr).toBe(0);
-    expect(JSON.parse(files.stdout).map((entry: { path: string }) => entry.path)).toEqual(['a.ts']);
-    expect(fs.existsSync(trace)).toBe(false);
-    expect(init.stderr).toContain(`CODEGRAPH_TRACE_PARSE is incomplete: ${trace} is inside the project`);
+    expect(JSON.parse(files.stdout).map((entry: { path: string }) => entry.path).sort()).toEqual(['a.ts', 'b.ts']);
+    expect(fs.readFileSync(path.join(tempDir, '.codegraph', 'parse-trace.log'), 'utf8')).toBe('a.ts\nb.ts\n');
+    expect(init.stderr + sync.stderr).not.toContain('CODEGRAPH_TRACE_PARSE');
+  });
+
+  it('reports a value other than 1 once and writes no trace, so a caller that names a file fails loudly', () => {
+    const named = path.join(traceDir, 'parse.log');
+    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, { CODEGRAPH_TRACE_PARSE: named });
+
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr.match(/CODEGRAPH_TRACE_PARSE is incomplete: set it to 1 to write the trace to .*parse-trace\.log; this run wrote none/g), r.stderr).toHaveLength(1);
+    expect(r.stderr).toContain(path.join('.codegraph', 'parse-trace.log'));
+    expect(fs.existsSync(named)).toBe(false);
+    expect(fs.existsSync(path.join(tempDir, '.codegraph', 'parse-trace.log'))).toBe(false);
+    expect(runCodegraph(['node', 'greet'], tempDir).stdout).toContain('return hello(name)');
   });
 
   it.runIf(process.platform !== 'win32')('refuses a named pipe as the trace without waiting for a reader, even with nothing to parse', () => {
     fs.rmSync(path.join(tempDir, 'a.ts'));
-    const fifo = path.join(traceDir, 'trace.pipe');
+    fs.mkdirSync(path.join(tempDir, '.codegraph'));
+    const fifo = path.join(tempDir, '.codegraph', 'parse-trace.log');
     const made = spawnSync('mkfifo', [fifo]);
     expect(made.status, String(made.stderr ?? made.error)).toBe(0);
 
     // A blocking open of a pipe with no reader never returns: the run would end only at this timeout.
-    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, { CODEGRAPH_TRACE_PARSE: fifo }, 30_000);
+    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, { CODEGRAPH_TRACE_PARSE: '1' }, 30_000);
 
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stderr.match(/CODEGRAPH_TRACE_PARSE is incomplete/g), r.stderr).toHaveLength(1);
-    expect(r.stderr).toContain(`CODEGRAPH_TRACE_PARSE is incomplete: ${fifo} is not a regular file`);
+    expect(r.stderr).toMatch(/CODEGRAPH_TRACE_PARSE is incomplete: .*parse-trace\.log is not a regular file/);
   });
 
   it('documents the new flags in --help', () => {

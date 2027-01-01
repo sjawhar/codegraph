@@ -27,7 +27,7 @@ import { materializeKernelResult } from './kernel';
 import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure, createShopifyJsonClassifier, type ShopifyJsonClassification } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
-import { isCodeGraphDataDir } from '../directory';
+import { getCodeGraphDir, isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot, safeJsonParse, lexicalPathWithinRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
@@ -2960,6 +2960,23 @@ export class ExtractionOrchestrator {
     // in file order preserves the #1015 determinism exactly.
     storeWriterOpts?: { dbPath: string; fastInit: boolean } | null
   ): Promise<IndexResult> {
+    // CODEGRAPH_TRACE_PARSE: this run's parse trace (parse-trace.ts).
+    const trace = ParseTrace.start(getCodeGraphDir(this.rootDir));
+    try {
+      return await this.indexAllFiles(trace, onProgress, signal, verbose, walBackpressure, storeWriterOpts);
+    } finally {
+      trace?.close();
+    }
+  }
+
+  private async indexAllFiles(
+    trace: ParseTrace | null,
+    onProgress?: (progress: IndexProgress) => void,
+    signal?: AbortSignal,
+    verbose?: boolean,
+    walBackpressure?: () => Promise<void> | null,
+    storeWriterOpts?: { dbPath: string; fastInit: boolean } | null
+  ): Promise<IndexResult> {
     const tGrammar = Date.now();
     await initGrammars();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] grammar-init: ${Date.now() - tGrammar}ms`);
@@ -2993,7 +3010,7 @@ export class ExtractionOrchestrator {
     const tScan = Date.now();
     const skipStats: ScanSkipStats = { unsupportedByExtension: new Map() };
     this.manifestEvidence = null;
-    let files = await scanDirectoryAsync(this.rootDir, (current, file) => {
+    const files = await scanDirectoryAsync(this.rootDir, (current, file) => {
       onProgress?.({
         phase: 'scanning',
         current,
@@ -3001,9 +3018,6 @@ export class ExtractionOrchestrator {
         currentFile: file,
       });
     }, skipStats, (evidence) => { this.manifestEvidence = evidence; });
-    // CODEGRAPH_TRACE_PARSE, checked for this run: indexing never reads the trace file (parse-trace.ts).
-    const trace = ParseTrace.start(this.rootDir);
-    if (trace) files = await trace.exclude(files);
     const recordParse = trace?.recorder ?? null;
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${files.length} files)`);
     /** Only meaningful when nothing was indexable — see IndexResult (#1502). */
@@ -3071,6 +3085,7 @@ export class ExtractionOrchestrator {
     // worker is unavailable (e.g. running from source in tests).
     const parseWorkerPath = path.join(__dirname, 'parse-worker.js');
     const useWorker = fs.existsSync(parseWorkerPath);
+
     let pool: ParseWorkerPool | null = null;
     if (useWorker) {
       // CODEGRAPH_PARSE_WORKERS: explicit worker count; 1 = the old single-worker
@@ -3642,6 +3657,16 @@ export class ExtractionOrchestrator {
    * Index specific files
    */
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
+    // CODEGRAPH_TRACE_PARSE: this run's parse trace (parse-trace.ts).
+    const trace = ParseTrace.start(getCodeGraphDir(this.rootDir));
+    try {
+      return await this.indexListedFiles(filePaths, trace);
+    } finally {
+      trace?.close();
+    }
+  }
+
+  private async indexListedFiles(filePaths: string[], trace: ParseTrace | null): Promise<IndexResult> {
     const startTime = Date.now();
     const errors: ExtractionError[] = [];
     let filesIndexed = 0;
@@ -3649,10 +3674,8 @@ export class ExtractionOrchestrator {
     let filesErrored = 0;
     let totalNodes = 0;
     let totalEdges = 0;
-    // CODEGRAPH_TRACE_PARSE, checked for this run: it never reads the trace file (parse-trace.ts).
-    const trace = ParseTrace.start(this.rootDir);
 
-    for (const filePath of trace ? await trace.exclude(filePaths) : filePaths) {
+    for (const filePath of filePaths) {
       const result = await this.indexFile(filePath, undefined, false, trace);
 
       if (result.errors.length > 0) {
@@ -4554,6 +4577,23 @@ export class ExtractionOrchestrator {
     /** Recheck previously denied synthesis inputs if this sync encounters them. */
     synthesisRetry?: { shouldRetry: (filePath: string) => boolean; onReadable: () => void }
   ): Promise<SyncResult> {
+    // CODEGRAPH_TRACE_PARSE: this run's parse trace (parse-trace.ts).
+    const trace = ParseTrace.start(getCodeGraphDir(this.rootDir));
+    try {
+      return await this.syncFiles(trace, onProgress, scopedPaths, backpressure, onFileChange, synthesisRetry);
+    } finally {
+      trace?.close();
+    }
+  }
+
+  private async syncFiles(
+    trace: ParseTrace | null,
+    onProgress?: (progress: IndexProgress) => void,
+    scopedPaths?: string[],
+    backpressure?: () => Promise<void> | null,
+    onFileChange?: (filePath: string, content?: string) => void,
+    synthesisRetry?: { shouldRetry: (filePath: string) => boolean; onReadable: () => void }
+  ): Promise<SyncResult> {
     const metadata = this.queries.getMetadata(DEFERRED_CALLER_REBINDS);
     const stored = metadata === null ? null : safeJsonParse<unknown>(metadata, null);
     const recovery = {
@@ -4711,17 +4751,6 @@ export class ExtractionOrchestrator {
       const tTracked = Date.now();
       trackedFiles = this.queries.getAllFiles();
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-tracked-load: ${Date.now() - tTracked}ms (${trackedFiles.length} tracked)`);
-    }
-    // CODEGRAPH_TRACE_PARSE, checked for this sync: the trace file, under any
-    // name, is left out of what it reads, as if absent (parse-trace.ts).
-    const trace = ParseTrace.start(this.rootDir);
-    if (trace) {
-      const kept = await trace.exclude(currentFiles);
-      if (scopedFileStats && kept.length < currentFiles.length) {
-        const keep = new Set(kept);
-        for (const filePath of currentFiles) if (!keep.has(filePath)) scopedFileStats.delete(filePath);
-      }
-      currentFiles = kept;
     }
     const currentSet = scopedFileStats ?? new Set(currentFiles);
     const trackedMap = new Map<string, FileRecord>();
