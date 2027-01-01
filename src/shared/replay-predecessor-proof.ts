@@ -1,5 +1,5 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
+import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readProvenBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder } from './replay-dependency-schedule';
 import { requirePatch } from './replay-patch-proof';
 import { requireIntact } from './replay-refusals';
@@ -97,7 +97,8 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   // Every coverage writer of this engine creates the column (sealInitialOverlayDependencySchedule).
   requireIntact(columns.has('edge_order'), 'unrecorded-predecessor-edge-order');
   const graph = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
-  const synthesis = readBaseSynthesisEdgeSpan(db);
+  // Read before edge_closure: a predecessor staged from a base whose sealed span is damaged stores 0 (F9).
+  const synthesis = readProvenBaseSynthesisEdgeSpan(db);
   // The writer stores edge_closure 0 when it cannot close the derived edges: an edit shape.
   requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
   // The row records the span of the base it was sealed over, and a base does not change after
