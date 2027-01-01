@@ -160,15 +160,18 @@ function xdgMode000(cell, options) {
 // and fail the same arm check, or the check could not have failed.
 const ORDER_READS = ['members2', 'members1', 'holdingTwo1', 'exact20', 'search20', 'fullPage', 'partialPage'];
 
-function orderReport(cli, driver, cell, label) {
+export function orderReport(cli, driver, cell, label) {
   const pkg = resolve(cli, '..', '..');
   const work = mkdtempSync(join(cell, `order-${label}-`));
+  // The driver's temporary files stay in a directory of its own in the cell,
+  // never in a shared /tmp; the driver's work directory must start empty.
+  const tmp = mkdtempSync(join(cell, `order-${label}-tmp-`));
   const run = spawnSync(join(pkg, 'node'), [driver, join(pkg, 'lib', 'dist'), work], { encoding: 'utf8', timeout: 600_000,
-    env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR ?? '/tmp', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+    env: { PATH: process.env.PATH, TMPDIR: tmp, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
   writeFileSync(join(work, 'report.stdout'), run.stdout ?? '');
   writeFileSync(join(work, 'report.stderr'), run.stderr ?? '');
   if (run.status !== 0) throw new Unknown(`${label}: order driver exited ${run.status}; streams in ${work}`);
-  return { work, report: JSON.parse(run.stdout) };
+  return { work, tmp, report: JSON.parse(run.stdout) };
 }
 
 function orderDifferences({ arms, cli }) {

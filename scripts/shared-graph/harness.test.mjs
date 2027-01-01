@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -14,6 +14,7 @@ import { fullScenario, writeRevisionPaths } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
 import { Fixture } from './repair-fixture.mjs';
+import { orderReport } from './check-repair.mjs';
 import * as rowChecks from './rows.mjs';
 import * as harnessChecks from '../test-shared-graph.mjs';
 
@@ -759,5 +760,23 @@ test('each class-check fixture gives its CLI children a temporary directory of i
     const dir = childTmpdir(fixture);
     assert(dir.startsWith(`${fixture.root}/`), `${name}: the CLI child's temporary directory is ${dir}`);
     assert(existsSync(dir), `${name}: ${dir} does not exist`);
+  }
+});
+
+test('the decision 65 order driver gets a temporary directory of its own in the cell', t => {
+  const cell = scratchDir(t, 'order-tmpdir-');
+  const pkg = join(cell, 'package');
+  mkdirSync(join(pkg, 'bin'), { recursive: true });
+  writeFileSync(join(pkg, 'bin', 'codegraph'), '');
+  symlinkSync(process.execPath, join(pkg, 'node'));
+  const driver = join(cell, 'driver.cjs');
+  writeFileSync(driver, 'process.stdout.write(JSON.stringify({ tmpdir: require("node:os").tmpdir() }));\n');
+  const saved = process.env.TMPDIR;
+  t.after(() => { if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved; });
+  for (const [name, tmpdir] of [['unset', undefined], ['shared', cell]]) {
+    if (tmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmpdir;
+    const { tmp, report } = orderReport(join(pkg, 'bin', 'codegraph'), driver, cell, name);
+    assert.equal(report.tmpdir, tmp, `${name}: the order driver's temporary directory is ${report.tmpdir}`);
+    assert(tmp.startsWith(`${cell}/`) && existsSync(tmp), `${name}: ${tmp} is not a directory in the cell`);
   }
 });
