@@ -113,7 +113,12 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
       ${seededSynthesis ? `AND NOT EXISTS (SELECT 1 FROM main.${REPLAY_EDGE_ORDER_WINNERS} w
         WHERE w.edge_id = e.id AND w.phase = 'synthesis')` : ''} LIMIT 1`).get();
   const deferred = db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE version = 2`).get();
-  const hiddenDeferred = deferred && db.prepare(`SELECT 1 FROM main.mask_ref m
+  // An overlay that hides a base deferred producer's output (its failure row, a node it posts, its edge)
+  // closes only if it also records that producer's own outcome. The exact replay seed records a
+  // producer row for every reference and a deferred row for every deferred one (prepareInitialReferenceOrder
+  // proves both), so keyed replay reads no base deferred row it hides (priorProducer, priorOverride).
+  const recordsDeferred = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEFERRED_PRODUCERS);
+  const hiddenDeferred = deferred && !recordsDeferred && db.prepare(`SELECT 1 FROM main.mask_ref m
       CROSS JOIN base.${DEFERRED_PRODUCERS} d ON d.raw_id = m.base_id
     UNION ALL SELECT 1 FROM main.mask_node m
       CROSS JOIN base.${DEPENDENCY_POSTINGS} p ON p.kind = 'node' AND p.key = m.node_id
