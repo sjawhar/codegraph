@@ -14,10 +14,9 @@ import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { InitialSynthesisSeed } from './replay-initial-synthesis';
-import { REFERENCE_FIELDS } from './replay-references';
 import { initializeReplayEdgeOrder, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS,
   sealReplayEdgeOrder } from './replay-logical-order';
-import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
+import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND, listDerivedPartitions, seekDerivedReadsByPartition,
   type DerivedRead } from './resolution-dependencies';
@@ -93,17 +92,28 @@ function publishInitialFlowPartitions(db: SqliteDatabase, partitions: readonly D
 
 const FLOW_EDGE = `e.kind = 'calls' AND CASE WHEN json_valid(e.metadata) THEN json_type(e.metadata, '$.parameterFlow') END = 'text'`;
 
+
 /**
- * Record a winner for each overlay edge, as a keyed publication does, so that a keyed successor
- * puts an edge it replaces at its logical place (without the receipt it publishes in physical
- * edge order, a replaced edge last), and in a Ruby checkout an ordinary call that flow gives back.
- * A raw edge is owned by its extracted row and a reference edge by its first attempt in phase,
- * batch and attempt order; a flow edge (`flow`: the seed published flow partitions) is placed by
- * the flow output partitions. An edge with no such owner leaves the receipt unsealed, and the
- * successor keeps its physical edge order.
+ * Why the seed cannot order this exact replay (repair plan D2: the seed seals or ends typed).
+ * The caller records it on the overlay, and the next edit names it as an edit-shape exit.
+ */
+export interface UnsealedInitialOrder { unsealed: string }
+
+/** The phases a reference edge's winner may name (the winners table's check). */
+const REFERENCE_EDGE_PHASES = new Set(['prerequisite', 'dependent', 'conformance', 'this-member']);
+
+/**
+ * Record a winner for each overlay edge that the synthesis seed did not, as a keyed publication does, and seal
+ * the edge order receipt. Without the receipt a keyed successor publishes in physical edge order, so an edge it
+ * replaces comes last (ordered parity with a fresh index). A raw edge is owned by its extracted row and a
+ * reference edge by its first attempt in phase, batch and attempt order, as keyed arbitration owns them. With the
+ * receipt, readers place a base edge from the base's own admission, raw and synthesis-span rows, not from its
+ * storage ID, so a shifted base edge order (overlay_base_edge_order) seals too. An edge with no such owner
+ * leaves the receipt unsealed, and the successor keeps its physical edge order.
+ * A flow edge (`flow`: the seed published flow partitions) is placed by the flow output partitions (b3).
  */
 function sealInitialEdgeOrder(db: SqliteDatabase, flow: boolean): readonly string[] {
-  if (db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER)) return [];
+  const seeded = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(REPLAY_EDGE_ORDER_WINNERS);
   const identity = (alias: string) => `${alias}.source = e.source AND ${alias}.target = e.target AND ${alias}.kind = e.kind
     AND ifnull(${alias}.line, -1) = ifnull(e.line, -1) AND ifnull(${alias}.col, -1) = ifnull(e.col, -1)`;
   const payload = (alias: string) => `${alias}.metadata IS e.metadata AND ${alias}.provenance IS e.provenance`;
@@ -116,10 +126,11 @@ function sealInitialEdgeOrder(db: SqliteDatabase, flow: boolean): readonly strin
         FROM main.${ATTEMPTS} a INDEXED BY resolution_attempts_identity WHERE ${identity('a')}
         ORDER BY CASE a.phase WHEN 'prerequisite' THEN 0 WHEN 'dependent' THEN 1 WHEN 'conformance' THEN 2 ELSE 3 END,
           a.batch, a.attempt LIMIT 1) AS reference
-    FROM main.edges e WHERE e.id > 0 ORDER BY e.id`).all() as Array<{
+    FROM main.edges e WHERE e.id > 0${seeded ? ` AND NOT EXISTS (SELECT 1 FROM main.${REPLAY_EDGE_ORDER_WINNERS} w
+      WHERE w.edge_id = e.id)` : ''} ORDER BY e.id`).all() as Array<{
       edge_id: number; flow: number | null; raw: string | null; reference: string | null;
     }>;
-  const winners: Array<readonly [number, string, number | null, string | null, number]> = [];
+  const winners: Array<readonly [edge: number, phase: string, rawId: number | null, owner: string | null, attempt: number]> = [];
   for (const row of rows) {
     if (row.flow) continue;
     if (row.raw !== null) {
@@ -128,7 +139,7 @@ function sealInitialEdgeOrder(db: SqliteDatabase, flow: boolean): readonly strin
       winners.push([row.edge_id, 'raw', null, file, Math.abs(id)]);
     } else if (row.reference !== null) {
       const [phase, rawId, attempt, same] = JSON.parse(row.reference) as [string, number, number, number];
-      if (!same || !Number.isSafeInteger(rawId) || rawId <= 0) return [];
+      if (!same || !REFERENCE_EDGE_PHASES.has(phase) || !Number.isSafeInteger(rawId) || rawId <= 0) return [];
       winners.push([row.edge_id, phase, rawId, null, attempt]);
     } else {
       return [];
@@ -151,12 +162,6 @@ function sealInitialEdgeOrder(db: SqliteDatabase, flow: boolean): readonly strin
   sealReplayEdgeOrder(db);
   return [REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT];
 }
-
-/**
- * Why the seed cannot order this exact replay (repair plan D2: the seed seals or ends typed).
- * The caller records it on the overlay, and the next edit names it as an edit-shape exit.
- */
-export interface UnsealedInitialOrder { unsealed: string }
 
 /**
  * Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage.
@@ -308,6 +313,7 @@ export function prepareInitialReferenceOrder(
           publishBundleOrder(db, order);
           // Every seed seals the edge order receipt it can prove, so the keyed successor of an exact
           // rebuild keeps the logical edge order (repair plan 4.3), not only in a Ruby checkout.
+          // After the bundle order: the edge order receipt needs the reference order receipt.
           // The synthesis seed and the edge order seal both name the edge order winner and anchor tables: seal each once.
           return [...new Set([...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? [], ...sealInitialEdgeOrder(db, flowPartitions !== undefined)])];
         })();
