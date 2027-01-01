@@ -107,20 +107,59 @@ def set_subreaper(enabled):
         raise UnknownMeasurement(f'cannot set child subreaping: {os.strerror(ctypes.get_errno())}')
 
 
+def exit_code(pid):
+    """The measured command's exit code if it has ended, without reaping it."""
+    info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if info is None:
+        return None
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+
+def adopted_end(status, command_status):
+    # The CLI stops a helper (its liveness watchdog) with SIGTERM and exits
+    # without waiting, so the meter adopts it. Only that end, seen after the
+    # command exited 0, is accepted; the helper's I/O is counted when it is reaped.
+    if status == 0:
+        return 'exited'
+    if status == -signal.SIGTERM and command_status == 0:
+        return 'terminated'
+    raise UnknownMeasurement('an adopted init descendant failed')
+
+
 def measure(command, *, subreaper=True, after_exit=None, timeout=INIT_TIMEOUT):
     set_subreaper(subreaper)
 
     before = snapshot()
     start = time.monotonic()
     child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+    status = None
+    ends = dict(exited=0, terminated=0)
+    deadline = start + timeout
     try:
-        status = child.wait(timeout=timeout)
-        if after_exit is not None:
-            after_exit(child.pid, status)
-        reaped = reap_descendants(min(DESCENDANT_TIMEOUT, timeout))
-    except subprocess.TimeoutExpired as exc:
-        stop_descendants()
-        raise UnknownMeasurement('init exceeded the measurement deadline') from exc
+        # Reap every child as it ends, the command and adopted descendants alike,
+        # so a descendant's end is judged against whether the command had ended.
+        while True:
+            try:
+                ended = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                break
+            if ended is None:
+                if time.monotonic() >= deadline:
+                    if status is None:
+                        raise UnknownMeasurement('init exceeded the measurement deadline')
+                    raise UnknownMeasurement(
+                        f'an init descendant remained alive {min(DESCENDANT_TIMEOUT, timeout)} seconds after init exited')
+                time.sleep(0.02)
+                continue
+            _, wait_status = os.waitpid(ended.si_pid, 0)
+            code = os.waitstatus_to_exitcode(wait_status)
+            if ended.si_pid == child.pid:
+                status = child.returncode = code
+                if after_exit is not None:
+                    after_exit(child.pid, status)
+                deadline = time.monotonic() + min(DESCENDANT_TIMEOUT, timeout)
+            else:
+                ends[adopted_end(code, status if status is not None else exit_code(child.pid))] += 1
     except BaseException:
         stop_descendants()
         raise
@@ -129,8 +168,8 @@ def measure(command, *, subreaper=True, after_exit=None, timeout=INIT_TIMEOUT):
     delta = {key: after[key] - before[key] for key in COUNTERS}
     if any(value < 0 for value in delta.values()):
         raise UnknownMeasurement('a process I/O counter moved backwards')
-    return dict(status=status, seconds=seconds, reaped=reaped, before=before, after=after,
-                meter_pid=os.getpid(), child_pid=child.pid, **delta)
+    return dict(status=status, seconds=seconds, reaped=ends['exited'] + ends['terminated'], terminated=ends['terminated'],
+                before=before, after=after, meter_pid=os.getpid(), child_pid=child.pid, **delta)
 
 
 def write_report(path, report):

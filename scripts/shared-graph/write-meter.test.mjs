@@ -136,6 +136,68 @@ except meter.UnknownMeasurement as error:
   ]);
 });
 
+// A measured command that stops a helper child and exits without waiting for it,
+// as the CLI stops its liveness watchdog. The helper writes 4 MiB first.
+const stopsHelper = `import os, signal, sys, time
+mode = sys.argv[1]
+ready, done = os.pipe()
+# The grandchild's PID has its own pipe: the helper's ready byte must not interleave with it.
+pids, pidw = os.pipe()
+def helper():
+    with open('/dev/null', 'wb', buffering=0) as sink:
+        for _ in range(4):
+            sink.write(bytes(1024 * 1024))
+    os.write(done, b'x')
+    time.sleep(30)
+    os._exit(0)
+if mode == 'exit-1':
+    if os.fork() == 0:
+        time.sleep(0.3)
+        os._exit(1)
+    os._exit(0)
+if mode == 'adopted-sigterm':
+    # The helper's own parent exits first, so the meter adopts it while this command runs.
+    middle = os.fork()
+    if middle == 0:
+        grandchild = os.fork()
+        if grandchild == 0:
+            helper()
+        os.write(pidw, str(grandchild).encode().rjust(16))
+        os._exit(0)
+    os.waitpid(middle, 0)
+    pid = int(os.read(pids, 16))
+    os.read(ready, 1)
+    os.kill(pid, signal.SIGTERM)
+    time.sleep(1)
+    os._exit(0)
+pid = os.fork()
+if pid == 0:
+    helper()
+os.read(ready, 1)
+name, status = mode.split(':')
+os.kill(pid, getattr(signal, name))
+os._exit(int(status))
+`;
+
+test('after the command exits 0, an adopted descendant ended by SIGTERM is measured; any other end is UNKNOWN', () => {
+  const out = meterModule(`stops = ${JSON.stringify(stopsHelper)}
+for mode in ('SIGTERM:0', 'SIGTERM:1', 'SIGKILL:0', 'SIGSEGV:0', 'exit-1', 'adopted-sigterm'):
+    try:
+        report = meter.measure([sys.executable, '-I', '-c', stops, mode], timeout=60)
+        print(mode, 'measured', report['status'], report['reaped'], report.get('terminated'), report['wchar'] >= 4 * 1024 * 1024)
+    except meter.UnknownMeasurement as error:
+        print(mode, 'UNKNOWN', error)
+`);
+  assert.deepEqual(out.trim().split('\n'), [
+    'SIGTERM:0 measured 0 1 1 True',
+    'SIGTERM:1 UNKNOWN an adopted init descendant failed',
+    'SIGKILL:0 UNKNOWN an adopted init descendant failed',
+    'SIGSEGV:0 UNKNOWN an adopted init descendant failed',
+    'exit-1 UNKNOWN an adopted init descendant failed',
+    'adopted-sigterm UNKNOWN an adopted init descendant failed',
+  ]);
+});
+
 test('missing process I/O counters give UNKNOWN', t => {
   const io = join(tempDir(t, 'c-r3-counters-'), 'io');
   writeFileSync(io, 'rchar: 10\nsyscr: 1\n');

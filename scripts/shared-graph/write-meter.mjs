@@ -64,7 +64,8 @@ export function processIoMeter({ strace, scratch, run, env, python = 'python3', 
     if (checked.status !== 0) throw new Error(`UNKNOWN: c-r3 ${label}: ${lastUnknown(checked.stderr)}`);
     const writes = BigInt(data.wchar) + BigInt(data.mapping_allowance);
     log(`c-r3 ${label}: ${JSON.stringify({ wchar: data.wchar, write_bytes: data.write_bytes,
-      mappingAllowance: data.mapping_allowance, writeBound: Number(writes), seconds: data.seconds, reaped: data.reaped })}`);
+      mappingAllowance: data.mapping_allowance, writeBound: Number(writes), seconds: data.seconds, reaped: data.reaped,
+      terminated: data.terminated })}`);
     return { ...result, status: 0, label, seconds: data.seconds, wchar: data.wchar, writeBytes: data.write_bytes,
       mappingAllowance: data.mapping_allowance, writes, data, verified: checked.evidence, receipt, syscalls, parse, state };
   }

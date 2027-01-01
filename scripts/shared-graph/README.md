@@ -119,8 +119,11 @@ These give `UNKNOWN` (exit 2): a writable shared file mapping of any other file
 or size; a missing or inconsistent `wchar` or `write_bytes`; a syscall trace
 whose records disagree with strace's own syscall totals, or that ends early; a
 parse trace whose bytes disagree with the traced writes to it; a descendant
-alive 60 s after the CLI exits; the CLI past its 1,800 s deadline; a tracer that
-cannot trace. The cgroup v2 `io.stat` meter is gone: builds pods do not
+alive 60 s after the CLI exits; an adopted descendant that exits nonzero or ends
+by a signal, except one that ends by `SIGTERM` after the CLI exited 0 (the CLI
+stops its liveness watchdog that way and does not wait for it; the subreaper
+still reaps it, so its I/O is counted); the CLI past its 1,800 s deadline; a
+tracer that cannot trace. The cgroup v2 `io.stat` meter is gone: builds pods do not
 delegate the `io` controller, and the bound above already charges each writable
 mapping in full.
 
