@@ -856,6 +856,15 @@ test('collect refuses a receipt that names another input generation', () => {
   });
 });
 
+// D5: input-key is a pod step of the fixed list (a keygen failure), so a receipt may name it.
+test('collect accepts a receipt whose failedStep is the pod\'s input-key step (D5)', () => withCollect({
+  receipt: pinnedReceipt({ harnessExit: 1, failedStep: 'input-key' }),
+}, async (c, storage) => {
+  const result = await lib().collect(c.args);
+  assert.deepEqual([result.readback, result.failedStep, result.harnessExit, result.output.status], ['OK', 'input-key', 1, 'ABSENT']);
+  assert.equal(storage.objects.has(c.key), false);
+}));
+
 test('collect waits while the collect pod is not Ready or has not printed SERVING', async () => {
   for (const [options, reason] of [[{ ready: false }, /Ready/], [{ alterLog: () => 'starting\n' }, /SERVING/]]) {
     await withCollect(options, async (c, storage) => {

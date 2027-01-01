@@ -24,9 +24,9 @@ const GENERATION = /^[1-9][0-9]{0,19}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const MEMBER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const BUCKET = /^[a-z0-9][a-z0-9._-]{1,221}$/;
-// The pod's fixed failure steps (contract, Pod side 5).
-const STEPS = ['input-wait', 'input-download', 'input-envelope', 'input-decrypt', 'input-manifest', 'extract', 'harness',
-  'package', 'encrypt', 'upload'];
+// The pod's fixed failure steps (contract, Pod side 5, plus input-key for a keygen failure: lead decision D5).
+const STEPS = ['input-key', 'input-wait', 'input-download', 'input-envelope', 'input-decrypt', 'input-manifest', 'extract',
+  'harness', 'package', 'encrypt', 'upload'];
 const REPOSITORY_ROOT = path.resolve(__dirname, '..', '..');
 
 class RouteError extends Error {

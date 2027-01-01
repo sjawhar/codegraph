@@ -1141,11 +1141,12 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     assert.deepEqual(openStorage(taken.storage).load().objects[`${taken.sink.bucket}/${object}`].generations, [first.generation]);
   });
 
-  test('a pod whose route environment differs from the generated Job prints no INPUT_CERT and uploads nothing', async t => {
+  // D5: the key step (environment check and keygen) fails with its own fixed word, input-key.
+  test('a pod whose route environment differs from the generated Job fails at input-key, prints no INPUT_CERT and uploads nothing', async t => {
     const pod = await runPod(t, { mode: 'seal', env: { ROUTE_OUTPUT: 'gs://theorem-build-io/out/infra/run-1/' } });
     assert.equal(pod.stderr, '');
     assert.equal(pod.status, 1);
-    assert.deepEqual(pod.lines, ['PRIVATE_STEP_FAILED input-wait', 'PRIVATE_STEP_FAILED upload', 'Harness exit: 1']);
+    assert.deepEqual(pod.lines, ['PRIVATE_STEP_FAILED input-key', 'PRIVATE_STEP_FAILED upload', 'Harness exit: 1']);
     assert.deepEqual(storedObjects(pod), []);
   });
 

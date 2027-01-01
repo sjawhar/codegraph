@@ -402,7 +402,7 @@ route_upload() {
   cd /scratch/work
   export TMPDIR=/scratch/tmp HOME=/scratch/work
   printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b ?? '-'}' '${mode}'
-  route_input input-wait route_keygen
+  route_input input-key route_keygen
 } >> /scratch/private/route.log 2>&1
 if [ -z "$route_input_failed" ]; then
   printf 'INPUT_CERT %s %s %s\\n' "$POD_NAME" "$POD_UID" "$(< "$route_state/input-cert")"
