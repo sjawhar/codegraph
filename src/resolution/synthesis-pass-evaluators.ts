@@ -21,7 +21,7 @@ import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthes
 import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
 import { JSX_SYNTHESIS_PASS } from '../shared/scoped-jsx-synthesis';
 import { captureTierSynthesis } from '../shared/scoped-tier-synthesis';
-import { compareSynthesisProposalOrders, type SynthesisProposal } from '../shared/synthesis-proposals';
+import { compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalOrder } from '../shared/synthesis-proposals';
 import type { Edge, Node } from '../types';
 import { C_FN_PTR_PASS } from './c-fnptr-synthesizer';
 import { reactJsxChildEdges, SYNTH_PASSES, type SynthPassDef } from './callback-synthesizer';
@@ -68,6 +68,15 @@ export interface SynthesisProposalEmit {
   readonly ordered: boolean;
   /** The proposal's position in the pass's order. */
   readonly ordinal: number;
+  /**
+   * The pass's own stored order for this proposal (a settler's shape: channel,
+   * file and offset, priority, tie). Only an ordered emit carries one, and its
+   * `partition` is the emit's. When set, it is stored unchanged, at a base build
+   * and in a scoped run, and decides the pass's winner at a pair
+   * (`compareSynthesisProposalOrders`); when absent, the stored order is
+   * `{ partition, file: '', offset: 0, ordinal }`.
+   */
+  readonly order?: SynthesisProposalOrder;
 }
 
 export type SynthesisEmit = (proposal: SynthesisProposalEmit) => void;

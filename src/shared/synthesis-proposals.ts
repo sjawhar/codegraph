@@ -40,7 +40,8 @@ export interface SynthesisRun {
   inputMembershipReads?: readonly DerivedRead[];
 }
 
-type SynthesisProposalOrder = EventEmitterProposalOrder & { priority?: number; tie?: string };
+/** A pass's own order of its proposals: a settler's stored shape (channel, file and offset, priority, tie). */
+export type SynthesisProposalOrder = EventEmitterProposalOrder & { priority?: number; tie?: string };
 
 export function compareSynthesisProposalOrders(a: SynthesisProposalOrder, b: SynthesisProposalOrder): number {
   return (a.priority ?? 0) - (b.priority ?? 0) ||

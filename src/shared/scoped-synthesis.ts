@@ -251,7 +251,9 @@ export const SYNTH_PASS_PAIR_KIND = 'synthesis-pass-pair';
  * scoped run. Each proposal carries its partition in `order`, so replacing a
  * partition masks exactly its stored proposals, and the pass's winner at a pair
  * is its lowest emit ordinal, as the fresh run's sort by ordinal gives it
- * (`compareSynthesisProposals`). Each partition gets one `SYNTH_PASS_PAIR_KIND`
+ * (`compareSynthesisProposals`). An emit that carries its pass's own `order` is
+ * stored with that order unchanged, so the pass's winner is decided by it, as the
+ * pass's settler stored it. Each partition gets one `SYNTH_PASS_PAIR_KIND`
  * read per pair it proposes, after `reads`. Proposals are in ordinal order (emit
  * order breaks a tie), and `ordinal` is the proposal's place in that order.
  */
@@ -263,6 +265,7 @@ export function partitionerCapture(
   // A programming error in the evaluator: the base build's capture throws, and
   // c4's capture test (every proposal is ordered, or none is) catches it.
   if (emits.some(emit => emit.ordered !== emits[0]!.ordered)) throw new Error(`Synthesis pass ${of.pass} mixed ordered and unordered proposals`);
+  if (emits.some(emit => !emit.order !== !emits[0]!.order)) throw new Error(`Synthesis pass ${of.pass} mixed proposals with and without an order`);
   const sorted = emits.map((emit, i) => ({ emit, i })).sort((a, b) => a.emit.ordinal - b.emit.ordinal || a.i - b.i);
   const proposals = sorted.map(({ emit }, ordinal): SynthesisProposal => {
     const { partition, source, target, edge } = emit;
@@ -270,13 +273,15 @@ export function partitionerCapture(
       throw new Error(`Synthesis pass ${of.pass} emitted a proposal in a reserved partition`);
     }
     if (source !== edge.source || target !== edge.target) throw new Error(`Synthesis pass ${of.pass} emitted a pair its edge does not hold`);
+    if (emit.order && !emit.ordered) throw new Error(`Synthesis pass ${of.pass} emitted an order on an unordered proposal`);
+    if (emit.order && emit.order.partition !== partition) throw new Error(`Synthesis pass ${of.pass} emitted an order of another partition`);
     const pair = JSON.stringify([source, target]);
     const address = JSON.stringify([partition, pair]);
     if (!pairs.has(address)) {
       pairs.add(address);
       stored.push({ ...of, partition, lookupKind: SYNTH_PASS_PAIR_KIND, lookupKey: pair, empty: false });
     }
-    return { pass: of.pass, ordinal, edge, order: { partition, file: '', offset: 0, ordinal: emit.ordinal } };
+    return { pass: of.pass, ordinal, edge, order: emit.order ?? { partition, file: '', offset: 0, ordinal: emit.ordinal } };
   });
   return { reads: stored, proposals };
 }
@@ -338,12 +343,13 @@ function partitionListingReads(of: SynthesisReadsOf): { reads: SynthesisReads; e
  * registry proposals at every pair those partitions proposed before or propose
  * now. The pass's winner at a pair is its lowest emit ordinal, as in the fresh
  * merge, so an ordered pass gives a proposal the same ordinal in every run that
- * evaluates its partition. An unordered pass's ordinals are run order, so when
- * it proposes one pair from a re-run partition and from another, the sync
- * refuses with `unordered-synthesis-shared-pair: <pass>`. A read or an emit
- * outside the selection, or a mix of ordered and unordered emits, throws (an
- * evaluator bug). An active pass with no
- * partitioner, or with no current receipt, is not settled here: it refuses with
+ * evaluates its partition, or carries its own stable `order`, which is stored
+ * unchanged and compared in place of the ordinal. An unordered pass's ordinals
+ * are run order, so when it proposes one pair from a re-run partition and from
+ * another, the sync refuses with `unordered-synthesis-shared-pair: <pass>`. A
+ * read or an emit outside the selection, or a mix of ordered and unordered
+ * emits, throws (an evaluator bug). An active pass with no partitioner, or with
+ * no current receipt, is not settled here: it refuses with
  * `unproved-synthesis-passes`.
  */
 export async function settleSynthesisPartitioners(

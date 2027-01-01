@@ -13,6 +13,9 @@
  *   evaluator run as the base build runs it, first edge at the pair).
  * - An unordered pass (run-order ordinals) that proposes one pair from a re-run
  *   partition and from another refuses with `unordered-synthesis-shared-pair`.
+ * - An emit that carries its pass's own order (`order`, priority and tie included)
+ *   is stored with that order, at a base build and in a scoped run, so the winner
+ *   at a pair is decided by that order, as a settler stores it.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -34,7 +37,7 @@ import {
   activeSynthesisPasses, compareSynthesisProposals, partitionerCapture, settleSynthesisPartitioners, synthesisActivityReads,
   SYNTH_PASS_PAIR_KIND,
 } from '../src/shared/scoped-synthesis';
-import type { SynthesisProposal } from '../src/shared/synthesis-proposals';
+import { compareSynthesisProposalOrders, type SynthesisProposal } from '../src/shared/synthesis-proposals';
 import type { Edge } from '../src/types';
 import { expectedRedTableTest } from './expected-red';
 
@@ -284,4 +287,63 @@ test('an unordered pass that proposes one pair from a re-run partition and anoth
   const both = await settle([evaluator], base.proposals, { changedFiles: [], changedNodes: [],
     touched: [{ kind: 'source', key: 'k1.ts' }, { kind: 'source', key: 'k2.ts' }] });
   expect(both.result.work[pass]?.partitionsEvaluated).toEqual(['k1', 'k2']);
+});
+
+test('an emit with its own order is stored with that order, and a scoped re-run of one partition keeps the fresh winner', async () => {
+  const [pass] = SYNTH_PASSES.map(({ name }) => name);
+  type Order = NonNullable<SynthesisProposal['order']>;
+  // The pass's own order decides each winner: at s>t, k3's priority 0 beats two
+  // earlier files; at p>q, k2's tie 'a' beats k1's 'b' at the same priority, file
+  // and offset, though k1 comes first in the domain and has the lower order ordinal.
+  const items: Record<string, { source: string; target: string; order: Omit<Order, 'partition'> }[]> = {
+    k1: [{ source: 's', target: 't', order: { priority: 1, file: 'a.ts', offset: 0, tie: 'c', ordinal: 0 } },
+      { source: 'p', target: 'q', order: { priority: 2, file: 'm.ts', offset: 4, tie: 'b', ordinal: 0 } }],
+    k2: [{ source: 's', target: 't', order: { priority: 1, file: 'a.ts', offset: 0, tie: 'b', ordinal: 7 } },
+      { source: 'p', target: 'q', order: { priority: 2, file: 'm.ts', offset: 4, tie: 'a', ordinal: 3 } }],
+    k3: [{ source: 's', target: 't', order: { priority: 0, file: 'z.ts', offset: 9, tie: 'z', ordinal: 9 } }],
+  };
+  const orderOf = (key: string, i: number): Order => ({ partition: key, ...items[key]![i]!.order });
+  const ordersOf = (key: string): Order[] => items[key]!.map((_, i) => orderOf(key, i));
+  // Every run emits in the pass's own order; `ordinal` is the place in this run only.
+  const run = (keys: Iterable<string>, view: CapturedView, emit: SynthesisEmit) => {
+    const proposals = [...keys].flatMap(key => {
+      view.reads.inPartition(key, () => view.reads.read('source', `${key}.ts`));
+      return items[key]!.map((item, i) => ({ key, item, order: orderOf(key, i) }));
+    }).sort((a, b) => compareSynthesisProposalOrders(a.order, b.order));
+    for (const [ordinal, { key, item, order }] of proposals.entries()) {
+      emit({ partition: key, source: item.source, target: item.target, edge: edgeOf(key, item), ordered: true, ordinal, order });
+    }
+  };
+  const evaluator: SynthPassEvaluator = {
+    pass, boundary: SYNTH_PASS_BOUNDARY, version: 1,
+    evaluateAll: async (view, emit) => run(Object.keys(items), view, emit),
+    partitioner: { candidates: () => [], evaluate: async (selection, view, emit) => run(selection.partitions, view, emit) },
+  };
+  const base = await baseCapture(evaluator, Object.keys(items));
+  const all = Object.keys(items).flatMap(ordersOf);
+  // Soft: a dropped order shows here and in the winners below.
+  expect.soft(base.proposals.map(({ order }) => order), 'the base stores each emitted order unchanged').toEqual(expect.arrayContaining(all));
+  expect.soft(base.proposals).toHaveLength(all.length);
+  openPrior([receipt(pass), ...base.reads]);
+  const pairs = [['s', 't'], ['p', 'q']] as const;
+  const fresh = await Promise.all(pairs.map(([source, target]) => freshWinner(evaluator, source, target)));
+  expect(fresh.map(edge => edge?.metadata?.key), 'the fixture\'s fresh winners come from the pass\'s own order').toEqual(['k3', 'k2']);
+  for (const key of Object.keys(items)) {
+    const { result } = await settle([evaluator], base.proposals,
+      { changedFiles: [`${key}.ts`], changedNodes: [], touched: [{ kind: 'source', key: `${key}.ts` }] });
+    expect(result.work[pass]?.partitionsEvaluated, key).toEqual([key]);
+    const rows = result.proposalReplacements.find(({ partition }) => partition === key)?.proposals ?? [];
+    expect.soft(rows.map(({ order }) => order), `${key} re-run alone: the stored rows keep the emitted order`).toEqual(expect.arrayContaining(ordersOf(key)));
+    expect.soft(rows).toHaveLength(items[key]!.length);
+    for (const [i, [source, target]] of pairs.entries()) {
+      const update = result.registryUpdates.find(update => update.source === source && update.target === target);
+      const proposals = update?.proposals ?? base.proposals.filter(({ edge }) => edge.source === source && edge.target === target);
+      expect(winnerOf(proposals), `${key} re-run alone: winner at ${source}>${target}`).toEqual(fresh[i]);
+    }
+  }
+  // An order names its own emit's partition, and only an ordered emit carries one.
+  const emitWith = (order: Order, ordered: boolean) =>
+    ({ partition: 'k1', source: 's', target: 't', edge: edgeOf('k1', { source: 's', target: 't' }), ordered, ordinal: 0, order });
+  expect(() => partitionerCapture(evaluator, [emitWith({ ...orderOf('k1', 0), partition: 'k2' }, true)], [])).toThrow(/order/);
+  expect(() => partitionerCapture(evaluator, [emitWith(orderOf('k1', 0), false)], [])).toThrow(/order/);
 });
