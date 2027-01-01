@@ -21,6 +21,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared, uninitShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as dependencySelection from '../src/shared/replay-dependency-selection';
 import { BUNDLE_REFERENCE_ORDER_TABLES } from '../src/shared/replay-bundle-coordinates';
 import { IncompatibleOrDamaged, type IntactCondition, type IntactReason } from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
@@ -496,6 +497,49 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
     `${arm}: the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
   // The reason is a typed §5 reason of that condition in b1's reason table.
   expect(new IncompatibleOrDamaged(reason).condition).toBe(condition);
+}, 300_000);
+
+// Repair plan D2 and review MEDIUM-2 (ruling 136 §5): an edit-shape exit that the edit causes, after the predecessor
+// proof accepted the prior overlay, takes exact replay once and is recorded once. The sync does not drop the prior
+// overlay for it: a keyed rebuild from the base would retry the whole delta and meet the same exit again. The exit is
+// raised at its real site (`missing-touched-dependency-reads`: the keyed selection returns no touched reads), and the
+// test first checks that the injection fired. After the exact replay the next edit is keyed and an unchanged sync
+// keeps the overlay.
+test.runIf(process.platform === 'linux')('D2: an edit-shape exit takes exact replay once', async () => {
+  const reason = 'missing-touched-dependency-reads';
+  const { checkout, generation, directory } = await fixture(4, listener);
+  const injected = { calls: 0 };
+  const selection = vi.spyOn(dependencySelection, 'seekChangedReferenceDependencies').mockImplementation(() => {
+    injected.calls++;
+    return undefined;
+  });
+  write(checkout.root, providerPath, addAction(2));
+  let exit: Awaited<ReturnType<typeof censusSync>>;
+  try { exit = await censusSync(checkout, directory); } finally { selection.mockRestore(); }
+  ready(exit.step);
+  expect(injected.calls, 'the keyed selection the injection replaces never ran').toBeGreaterThan(0);
+  await expectFreshParity(checkout, generation, directory, 'edit-shape exit');
+  write(checkout.root, 'extra.py', unrelatedEdits[0]!);
+  const next = await censusSync(checkout, directory);
+  const nextStep = stepRecord(checkout, generation, ready(next.step));
+  await expectFreshParity(checkout, generation, directory, 'next edit');
+  const unchanged = ready(await observeSync(checkout));
+  const evidence = JSON.stringify({ keyedSelections: injected.calls, exit: { calls: exit.step.calls, lines: exit.lines,
+    record: exit.record, route: stepRecord(checkout, generation, exit.step).route }, next: { ...nextStep, lines: next.lines },
+  unchanged: { runs: unchanged.runs.length, attempts: unchanged.attempts.length } });
+  console.log(`R9_B2_EDIT_SHAPE_ONCE ${evidence}`);
+  expect(exit.lines, `the exit is recorded more than once: ${evidence}`).toEqual([{ class: 'edit-shape', reason, condition: null }]);
+  expect(exit.step.calls, `the sync retried the edit from the base: ${evidence}`).toEqual([
+    { from: 'prior', forced: false, rebuildReason: undefined },
+  ]);
+  expect(injected.calls, `keyed attempts: ${evidence}`).toBe(1);
+  expect(exit.record, `the exit's record: ${evidence}`).toMatchObject({ route: 'edit-shape-fallback', reason });
+  expect(exit.record.counters.exactReplays, `exact replays: ${evidence}`).toBe(1);
+  expect(stepRecord(checkout, generation, exit.step).route, evidence).toMatchObject({ route: 'fallback', reason });
+  expect(nextStep.route, `the next edit after the exact replay is not keyed: ${evidence}`).toMatchObject({ route: 'keyed' });
+  expect(next.lines, `the next edit left the keyed route: ${evidence}`).toEqual([]);
+  expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
+    `the unchanged sync after the exact replay replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
 }, 300_000);
 
 // R8 (repair plan section 9): the fourth route of review section 3, the non-forced old builder reusing prior extraction.
