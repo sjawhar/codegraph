@@ -9,6 +9,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { isStoredOverSourceLimit } from '../file-limits';
 import { ReferenceResolver } from '../resolution';
+import { getAllFrameworkResolvers } from '../resolution/frameworks';
 import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
@@ -17,7 +18,13 @@ import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
 import { getAllFrameworkResolvers, getApplicableFrameworks } from '../resolution/frameworks';
 import type { Language } from '../types';
+import { pythonRootsDigest } from '../resolution/import-resolver';
+import type { PythonRoots } from '../resolution/types';
 import { attachImmutableBase, initializeMasks } from './attachment';
+import { contentClassReader, stageReplayContentClasses } from './content-class-stage';
+import { detectionKindsCondition, detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY,
+  type DetectionChanges, type DetectionPart } from './framework-detection';
+import { changesPythonRootInput, encodePythonRoots, PYTHON_ROOTS_ROW, stageReplayPythonRoots } from './python-roots-stage';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder,
   type BundleReferenceOrderPlan } from './replay-bundle-coordinates';
@@ -99,6 +106,29 @@ export function isPredecessorRefusal(error: unknown): boolean {
     if (predecessorRefusals.has(current)) return true;
   }
   return false;
+}
+
+interface ReusableDetection { extraction: DetectionPart | null; resolver: DetectionPart | null }
+
+/**
+ * The predecessor's framework detection, each part null when this sync changed
+ * something it read (src/shared/framework-detection.ts) and it must detect
+ * again. The resolver part's kinds trigger waits for the touched extraction.
+ */
+function reusableDetection(db: SqliteDatabase, fromBase: boolean, changes: DetectionChanges): ReusableDetection {
+  const record = parseDetectionRecord(db.prepare(`SELECT value FROM ${fromBase ? 'base' : 'prior_overlay'}.project_metadata
+    WHERE key = ?`).get(SHARED_FRAMEWORK_DETECTION_KEY)?.value);
+  const registered = new Set(getAllFrameworkResolvers().map(framework => framework.name));
+  const reuse = (part: DetectionPart | null) => detectionStale(part, changes, registered) === undefined ? part : null;
+  return { extraction: reuse(record?.extraction ?? null), resolver: reuse(record?.resolver ?? null) };
+}
+
+/** Whether a changed or removed file held a node of one of the `kinds` entries in the predecessor graph. */
+function predecessorHasKinds(db: SqliteDatabase, files: readonly string[], kinds: readonly string[]): boolean {
+  const { sql, args } = detectionKindsCondition(kinds);
+  const read = db.prepare(`SELECT 1 FROM base.nodes WHERE file_path = ? AND ${sql}
+    UNION ALL SELECT 1 FROM prior_overlay.nodes WHERE file_path = ? AND ${sql} LIMIT 1`);
+  return files.some(file => read.get(file, ...args, file, ...args) !== undefined);
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
@@ -236,8 +266,19 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
     const previousSources = new Set(previousPaths);
     const candidates = new Set(inputPaths);
-    for (const file of scan.paths) if (!previousSources.has(file)) candidates.add(file);
-    for (const file of previousPaths) if (!offsets.has(file)) candidates.add(file);
+    // Sources that entered or left the indexed list: by an edit or by an ignore rule. A codegraph.json
+    // change never reaches this patch: the base read the file as a resolver input, so its changed
+    // witness forces the exact replay (init.ts 'changed-inherited-resolver-input'). A keyed route for
+    // it must first add these lookups (shared-keyed-deleted-sources.test.ts pins the fallback).
+    // Git's index keeps a tracked source deleted from the working tree, so the scan (and the list the
+    // predecessor published) can name a path that is not indexed: a changed path is in the list when
+    // it is a file now, and was in it when the predecessor indexed it (ruling 206 item 3).
+    const listedNow = (file: string) => offsets.has(file) && (!candidates.has(file) ||
+      fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile() === true);
+    const listedBefore = (file: string) => candidates.has(file) ? !!alreadyIndexed.get({ path: file }) : previousSources.has(file);
+    const enteredOrLeft = [...new Set([...scan.paths, ...previousPaths, ...candidates])]
+      .filter(file => listedNow(file) !== listedBefore(file));
+    for (const file of enteredOrLeft) candidates.add(file);
     const selectChanged = () => {
       const extractedFiles = scan.paths.filter(file => candidates.has(file) &&
         fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile());
@@ -267,6 +308,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         }, discardSnapshots, work: publication } };
     }
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
+    const touchedClasses = contentClassReader(checkoutRoot, verify);
+    const detection = reusableDetection(db, fromBase, {
+      touched: [...candidates],
+      listed: [...enteredOrLeft, ...inputPaths.filter(file => !offsets.has(file) && !previousSources.has(file))],
+      fileList: enteredOrLeft.length > 0 || moved.size > 0,
+      // Only a source indexed now is a member; one that left was a source detection read, or unused.
+      classesOf: file => offsets.has(file) ? touchedClasses(file) : [],
+    });
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const checkpointFlowOwners = new Map<number, ReplayEdgeOwner>();
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (filename, phase) => {
@@ -279,13 +328,17 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     });
     const extracted = DatabaseConnection.initialize(extractedPath);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, new QueryBuilder(extracted.getDb()), checks);
+    if (detection.extraction) orchestrator.useDetection(detection.extraction);
     let inputError: unknown;
     try {
       // A framework's `extract` runs only for the detected frameworks (extraction/tree-sitter.ts), so an
       // edit that adds or removes one changes the extraction of files it did not change (review H1).
       // Detect first, over the same scan extraction reads, and replace the bundle of every file an
       // added or removed framework's `extract` applies to; the extraction below keeps this detection.
-      const reextracted = frameworkChangeFiles(db, orchestrator.redetectFrameworkNames([...scan.paths]), scan.paths, candidates);
+      // A detection the predecessor recorded and this sync did not touch (c2, reusableDetection) is the
+      // detection a fresh index makes; detect again only without one.
+      const detected = detection.extraction ? orchestrator.detectFrameworkNames() : orchestrator.redetectFrameworkNames([...scan.paths]);
+      const reextracted = frameworkChangeFiles(db, detected, scan.paths, candidates);
       if (reextracted.length) {
         for (const file of reextracted) candidates.add(file);
         ({ extractedFiles, indexedReplacements, changed, moved } = selectChanged());
@@ -318,6 +371,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       if (extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
         throw new Error('Could not seal the keyed extraction database in rollback-journal mode');
       }
+      // The kinds trigger: a row of a kind the resolver's detection read (of one language, for a
+      // `<language>:<kind>` entry), written by this sync's extraction or held by a changed or
+      // removed file in the predecessor graph.
+      const kinds = detection.resolver?.kinds ?? [];
+      const kindRows = detectionKindsCondition(kinds);
+      if (kinds.length && (extracted.getDb().prepare(`SELECT 1 FROM nodes WHERE ${kindRows.sql} LIMIT 1`).get(...kindRows.args) ||
+        predecessorHasKinds(db, changed, kinds))) detection.resolver = null;
       verifiedExtractionPath = extractedPath;
       // Go's resolver reads the bytes of a package file stored over the source
       // limit to tell whether a type declares a method (`witnessGoUnreadMethod`)
@@ -334,9 +394,32 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const stage = installDependencyStage(db, changed, indexedReplacements);
     db.exec('DETACH DATABASE extracted');
+    const contentClassesOf = contentClassReader(checkoutRoot, verify);
     const writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    if (detection.resolver) resolver.useDetection(detection.resolver);
+    // Content-class members from the base's row and the files changed since it, not a scan (ruling 199).
+    const contentClasses = stageReplayContentClasses(db, contentClassesOf);
+    if (contentClasses) resolver.setReplayContentClasses(contentClasses);
+    // The Python root set (ruling 202), staged when this change cannot move a
+    // root, before any reference is resolved: no root input changed (a config
+    // by its text, an `__init__.py` or `setup.py` by entering or leaving the
+    // list), and the selection left ('python-root-set','') untouched. The
+    // bundle path's selection comes after scoped post-extract has run
+    // (resolveScopedExtraction), so there the set is staged up front when no
+    // Python source entered or left the list either, which a folder's first
+    // or last Python file needs; the selection must then leave it untouched.
+    let pythonRoots: PythonRoots | undefined;
+    const rootInputChanged = changesPythonRootInput([...changed, ...inputPaths], enteredOrLeft);
+    const touchesRoots = (selection: NonNullable<typeof work.dependencySelection>) =>
+      selection.changedLookups.some(([kind]) => kind === 'python-root-set');
+    const stagePythonRoots = () => {
+      pythonRoots = stageReplayPythonRoots(db, fromBase ? 'base' : 'prior_overlay');
+      if (pythonRoots) resolver.setReplayPythonRoots(pythonRoots);
+    };
+    const rootsStagedFirst = !rootInputChanged && !enteredOrLeft.some(file => file.endsWith('.py'));
+    if (rootsStagedFirst) stagePythonRoots();
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
@@ -392,10 +475,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
         { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
           changedInputOperations, onUnprovedInputOperation: reason => { unprovedInputOperation ??= reason; },
-          liveBaseFrameworkReference: stage.liveBaseFrameworkReference,
+          liveBaseFrameworkReference: stage.liveBaseFrameworkReference, contentClassesOf,
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, unprovedInputOperation ?? 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
+      if (rootsStagedFirst) requirePatch(!touchesRoots(selection), 'python-roots-staged-before-a-root-move');
+      else if (!rootInputChanged && !touchesRoots(selection)) stagePythonRoots();
       const visibility = planHierarchyVisibility(db, {
         ranks, predecessor: openBundleReferenceOrder(db, BATCH_SIZE, 'prior_overlay'),
         withdrawn: stage.bundles.withdrawn,
@@ -542,13 +627,21 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           .all().map(row => row.id)),
         orderedPaths: scan.paths,
         previousFrameworks: JSON.parse(frameworks),
+        sourceOrderChanged: moved.size > 0 || enteredOrLeft.length > 0,
+        enteredOrLeftPaths: enteredOrLeft,
+        // The classes each changed source indexed now is in (ruling 199), read as the selection reads them.
+        changedContentClasses: [...new Set(changed.filter(file => offsets.has(file)).flatMap(file => contentClassesOf(file)))],
         readRawNodes: stage.readRawNodes,
       }, {
         applyNodes(nodes) {
-          for (const node of nodes) stage.renamePostExtractNode(node);
+          for (const node of nodes) {
+            resolver.noteCrossFileKind(node.kind);
+            stage.renamePostExtractNode(node);
+          }
           if (nodes.length) invalidate();
         },
         reconcile(result, _paths, changes) {
+          resolver.noteCrossFileKind(result.kind);
           if (changes?.referenceOrder?.pass === REACT_TABLE_PASS) {
             stage.reconcileFramework(result, changes, BATCH_SIZE);
             if (result.nodes.length || changes.removedNodeIds.length) invalidate();
@@ -557,7 +650,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
             // keyed reference order, so a reference delta from it needs the full route.
             requirePatch(changes && !changes.appended.length && !changes.removed.length && !changes.removedNodeIds.length,
               'unproved-post-extract-reference-delta');
-
           }
         },
       });
@@ -597,8 +689,22 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } : {}),
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
+    // M2: the root digest is a digest of the root set (pythonRootFingerprint),
+    // and computing it reads every Python file. With the set staged from a
+    // row that digests to the predecessor's stamp, the digest is that stamp,
+    // or '' when no Python file is left. Otherwise it is computed once, as a
+    // fresh index does. The overlay keeps the set for the next sync. The scan
+    // keeps a tracked source deleted from the working tree but not staged, so
+    // a candidate counts only when the index holds it, as getPythonRootFingerprint
+    // filters its candidates: the first one held ends the search.
+    const pythonFiles = scan.paths.filter(file => file.endsWith('.py'));
+    let publishedRoots = pythonRoots;
+    const pythonFingerprint = publishedRoots
+      ? (pythonFiles.some(file => queries.getFileByPath(file) !== null) ? pythonRootsDigest(publishedRoots) : '')
+      : resolver.getPythonRootFingerprint(pythonFiles, roots => { publishedRoots = roots; });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
-      scan.paths.filter(file => file.endsWith('.py')), scan.paths);
+      pythonFiles, scan.paths, pythonFingerprint);
+    if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
     // The metadata stamp reads resolver inputs too: flush their postings after it.
     capture.flush();
     const owners = new Map(bundle.edgeOwners);

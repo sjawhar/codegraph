@@ -49,6 +49,8 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
+import { comparePaths, contentClass, contentClassesOfBytes, contentFamilyOf, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
+import type { StagedContentClasses } from '../shared/content-class-stage';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
@@ -59,7 +61,7 @@ import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClas
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
-import { clearCodeIgniterControllerFiles, codeigniterResolver, isCodeIgniterRouteReference } from './frameworks/codeigniter';
+import { clearCodeIgniterControllerFiles } from './frameworks/codeigniter';
 import { expressResolveIsNoop, expressResolver } from './frameworks/express';
 import { goResolver } from './frameworks/go';
 import { reactResolveIsNoop, reactResolver } from './frameworks/react';
@@ -74,6 +76,7 @@ import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
+import { DetectionReads, detectionEntryKind, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
@@ -124,7 +127,7 @@ import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule 
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
-import type { CrossFileNodes, ReExport } from './types';
+import type { CrossFileNodes, PythonRoots, ReExport, StagedPythonRoots } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
@@ -161,10 +164,6 @@ const RESOLUTION_READ_EDGE_KINDS: Edge['kind'][] = ['implements', 'extends'];
  */
 const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'go', 'scala', 'dart', 'objc', 'pascal']);
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
-const KEYED_CONFORMANCE_LANGUAGES: Readonly<Partial<Record<Language, true>>> = {
-  typescript: true, javascript: true, tsx: true, jsx: true, java: true, kotlin: true,
-  rust: true, php: true, scala: true, objc: true, pascal: true,
-};
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
 const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
@@ -572,6 +571,8 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
   return languages;
 }
 
+const NO_CONTENT_CLASS_MEMBERS: readonly string[] = [];
+
 /**
  * Reference Resolver
  *
@@ -584,6 +585,12 @@ export class ReferenceResolver {
   private frameworks: FrameworkResolver[] = [];
   /** `frameworks` narrowed to those that resolve each reference language (see getResolvingFrameworks). */
   private frameworksByLanguage = new Map<Language, FrameworkResolver[]>();
+  /** A keyed shared sync's reused detection, which `initialize()` takes instead of detecting. */
+  private presetDetection: DetectionPart | null = null;
+  /** What the last `initialize()` detected and read, or the preset it took; null after names from a caller. */
+  private detectionRecord: DetectionPart | null = null;
+  /** The node kinds a cross-file pass of this resolver wrote or could write (a shared stage has its own resolver). */
+  private crossFileKinds = new Set<string>();
   // Chained static-factory/fluent call refs the first pass couldn't resolve,
   // collected in-memory and left pending in the DB until the post-pass
   // finishes, so a restart can recover the queue (#1577). Drained by
@@ -600,7 +607,7 @@ export class ReferenceResolver {
   // Per-`.razor`/`.cshtml`-file `@using` namespace set (own directives + folder
   // `_Imports.razor`, cascading to the project root). Used to disambiguate a
   // markup type ref to the right C# namespace.
-  private razorUsingsCache = new Map<string, string[]>();
+  private razorUsingsCache = new Map<string, { usings: string[]; observed: boolean }>();
   // Bound the node and source lookups by both entry count and payload size.
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   /** By a file's nodes, as nodeCache holds them: those of each name (getNodesInFileNamed). */
@@ -666,6 +673,14 @@ export class ReferenceResolver {
   private fileExistsMemo = new Map<string, boolean>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
+  /** By content class, its members as a scan of the indexed files found them; dropped with the content cache. */
+  private contentClassMembers = new Map<string, readonly string[]>();
+  /** The families (content-classes.ts) whose every key's members contentClassMembers holds. */
+  private contentFamiliesScanned = new Set<string>();
+  /** Each content class's members as a keyed sync derives them (setReplayContentClasses); never scanned. */
+  private replayContentClasses?: StagedContentClasses;
+  /** The Python root set a keyed sync proved unchanged (setReplayPythonRoots); the module index is then probed. */
+  private replayPythonRoots?: StagedPythonRoots;
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private replayNodeName?: (name: string) => boolean;
@@ -679,8 +694,9 @@ export class ReferenceResolver {
   private dirAliases = new Map<string, AliasMap | null>();
   // Per folder holding a `$_SERVER['DOCUMENT_ROOT']` include: the PHP web root
   // the project's includes agree on, or null (#3298, php-web-root.ts). Read
-  // from the graph, so it lives for one pass: clearCaches drops it.
-  private phpWebRoots: Map<string, string | null> | null = null;
+  // from the graph, so it lives for one pass: clearCaches drops it. `observed`:
+  // filled through the observed context, which saved its reads (ruling 190).
+  private phpWebRoots: { roots: Map<string, string | null>; observed: boolean } | null = null;
   // The Cargo workspace's crates and the include directories a compile
   // database names (null: the project has none). Same lazy convention: read
   // once, whatever the size of the workspace or the database, and dropped by
@@ -793,10 +809,43 @@ export class ReferenceResolver {
     // declared dependencies): clear them first, or a process that read the
     // manifests earlier detects by what they said then (#2519).
     this.clearCaches();
-    this.frameworks = frameworks
-      ? getAllFrameworkResolvers().filter((f) => frameworks.includes(f.name))
-      : detectFrameworks(this.context);
+    const preset = frameworks ? null : this.presetDetection;
+    const names = frameworks ?? preset?.frameworks;
+    if (names) {
+      this.frameworks = getAllFrameworkResolvers().filter((f) => names.includes(f.name));
+      this.detectionRecord = preset;
+    } else {
+      const reads = new DetectionReads();
+      this.frameworks = detectFrameworks(recordDetection(this.context, reads));
+      this.detectionRecord = reads.part(this.frameworks.map((f) => f.name));
+    }
     this.frameworksByLanguage.clear();
+  }
+
+  /**
+   * Take `part`'s frameworks at each later `initialize()` instead of detecting:
+   * a keyed shared sync that changed none of what that detection read
+   * (`src/shared/framework-detection.ts`).
+   */
+  useDetection(part: DetectionPart): void {
+    this.presetDetection = part;
+  }
+
+  /**
+   * The detection a shared stage records for the next sync: the last one's
+   * frameworks and reads, opaque when a cross-file pass since then wrote a
+   * node kind it read. Null when a caller named the frameworks.
+   */
+  getDetectionRecord(): DetectionPart | null {
+    const record = this.detectionRecord;
+    // A `<language>:<kind>` entry counts by its kind: a cross-file pass's rows are not keyed by language.
+    if (!record || record.opaque || !record.kinds.some(kind => this.crossFileKinds.has(detectionEntryKind(kind)))) return record;
+    return { ...record, opaque: true };
+  }
+
+  /** A cross-file pass wrote, or may write, nodes of `kind`. */
+  noteCrossFileKind(kind: string): void {
+    this.crossFileKinds.add(kind);
   }
 
   /** The detected frameworks whose `resolve()` reads a reference written in `language`. */
@@ -815,10 +864,6 @@ export class ReferenceResolver {
       if (!framework.claimsReference) return false;
       const claim = framework.claimsReference(ref.referenceName);
       const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
-      if (this.activeDependencyCapture && framework !== codeigniterResolver &&
-          !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
-        this.activeDependencyCapture.read('scope', 'project');
-      }
       if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
       return claim;
     });
@@ -843,7 +888,10 @@ export class ReferenceResolver {
     if (this.baseDerivedDb) {
       const result = runScopedPostExtract(this.frameworks, this.context, undefined, {
         applyNodes: nodes => {
-          for (const node of nodes) this.queries.updateNode(node);
+          for (const node of nodes) {
+            this.crossFileKinds.add(node.kind);
+            this.queries.updateNode(node);
+          }
           updated += nodes.length;
         },
         reconcile: crossFile => {
@@ -859,6 +907,7 @@ export class ReferenceResolver {
       try {
         const nodes = fw.postExtract(this.context);
         for (const node of nodes) {
+          this.crossFileKinds.add(node.kind);
           this.queries.updateNode(node);
           updated++;
         }
@@ -895,6 +944,7 @@ export class ReferenceResolver {
    */
   private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void,
     appendReferences?: (refs: UnresolvedReference[]) => void): number {
+    this.crossFileKinds.add(result.kind);
     const wanted = new Map<string, Node>();
     for (const node of result.nodes) if (result.owns(node)) wanted.set(node.id, node);
     const existing = new Map<string, Node>();
@@ -1068,6 +1118,9 @@ export class ReferenceResolver {
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
     this.fileContainsMemo.clear();
+    this.razorUsingsCache.clear();
+    this.contentClassMembers.clear();
+    this.contentFamiliesScanned.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
     this.ownPackageNames = null;
@@ -1177,6 +1230,87 @@ export class ReferenceResolver {
       return this.fileCache.get(filePath)?.includes(needle) ?? false;
     }
     return readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES).bytes?.includes(needle) ?? false;
+  }
+
+  /**
+   * The members of a content class (content-classes.ts), in path order. A
+   * keyed sync derives them from the base's member rows and its changed
+   * files; else one scan of the indexed files of the class's extensions (of
+   * a family's, once for every key), whose raw reads are no reader's: the
+   * reader that asks posts ('content-class', id), and the source of each
+   * member it then reads.
+   */
+  private filesInContentClass(id: string): readonly string[] {
+    const staged = this.replayContentClasses?.members(id);
+    if (staged) return staged;
+    const members = this.contentClassMembers.get(id);
+    if (members) return members;
+    const family = contentFamilyOf(id);
+    if (family && this.contentFamiliesScanned.has(family.id)) return NO_CONTENT_CLASS_MEMBERS;
+    const named = contentClass(id);
+    const bytes = (file: string) => readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES).bytes;
+    return unownedInputReads(this.input, () => {
+      const files = this.queries.getAllFilePaths().filter(file => hasContentClassExtension(named, file));
+      if (!family) {
+        const found = named.matches ? files.filter(file => contentClassesOfBytes(file, bytes(file)).includes(id)) : files;
+        this.contentClassMembers.set(id, found);
+        return found;
+      }
+      // One pass for the family: every key's members, so no key is scanned again.
+      const prefix = `${family.id}:`;
+      for (const file of files) {
+        for (const member of contentClassesOfBytes(file, bytes(file))) {
+          if (!member.startsWith(prefix)) continue;
+          const list = this.contentClassMembers.get(member) as string[] | undefined;
+          if (list) list.push(file);
+          else this.contentClassMembers.set(member, [file]);
+        }
+      }
+      this.contentFamiliesScanned.add(family.id);
+      return this.contentClassMembers.get(id) ?? NO_CONTENT_CLASS_MEMBERS;
+    });
+  }
+
+  /**
+   * The members of a content class among `files`, in path order. A keyed
+   * sync, or a class (a family) already scanned, answers from its member
+   * list; else only the listed files of the class's extensions are read, as
+   * filesInContentClass reads them (no reader's), and nothing is cached: a
+   * bounded reader (React Native's detection window) must not cost a scan
+   * of the whole class.
+   */
+  private filesInContentClassAmong(id: string, files: readonly string[]): readonly string[] {
+    const family = contentFamilyOf(id);
+    const known = this.replayContentClasses?.members(id) ?? this.contentClassMembers.get(id) ??
+      (family && this.contentFamiliesScanned.has(family.id) ? NO_CONTENT_CLASS_MEMBERS : undefined);
+    if (known) {
+      const members = new Set(known);
+      return files.filter(file => members.has(file)).sort(comparePaths);
+    }
+    const named = contentClass(id);
+    return unownedInputReads(this.input, () => files.filter(file => hasContentClassExtension(named, file) && (!named.matches ||
+      contentClassesOfBytes(file, readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES).bytes).includes(id)))
+      .sort(comparePaths));
+  }
+
+  /** Each content class's members as a keyed sync derives them, so resolution reads no other file of a class's extensions. */
+  setReplayContentClasses(classes: StagedContentClasses): void {
+    this.replayContentClasses = classes;
+  }
+
+  /**
+   * The Python root set a keyed sync proved unchanged since its predecessor
+   * (shared/python-roots-stage.ts). The module search then probes the index
+   * for each path it names (one primary-key seek, or one range under a
+   * folder) instead of building the index from every file.
+   */
+  setReplayPythonRoots(roots: PythonRoots): void {
+    this.replayPythonRoots = {
+      projectRoots: roots.projectRoots,
+      localRoots: roots.localRoots,
+      hasFile: file => this.isIndexedFile(file),
+      hasPythonFileUnder: dir => this.queries.hasPythonFilesUnder(dir),
+    };
   }
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
@@ -1426,6 +1560,12 @@ export class ReferenceResolver {
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
       },
+      filesInContentClass: (id) => this.filesInContentClass(id),
+      filesInContentClassAmong: (id, files) => this.filesInContentClassAmong(id, files),
+      stagedPythonRoots: () => this.replayPythonRoots,
+      // The ambient-module scan's list (DECLARATION_FILES_CLASS); its readers post ('ambient', 'declaration-files').
+      getDeclarationFiles: () => this.filesInContentClass(DECLARATION_FILES_CLASS),
+      getFilesInDirectory: (dir) => this.queries.getFilesInDirectory(dir),
 
 
       getNodesByLowerName: (lowerName: string) => {
@@ -2381,10 +2521,6 @@ export class ReferenceResolver {
       const witness = this.referenceWitnesses;
       const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
       if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
-      const keyedCodeIgniter = framework === codeigniterResolver && isCodeIgniterRouteReference(ref.referenceName);
-      if (this.activeDependencyCapture && !noop && !keyedCodeIgniter && !hasWitnessedFrameworkReads(framework)) {
-        this.activeDependencyCapture.read('scope', 'project');
-      }
       const candidate = framework.resolve(ref, this.context);
       if (witness?.observing) {
         if (noop) {
@@ -2417,7 +2553,6 @@ export class ReferenceResolver {
     if (frameworks.some((f) => {
       if (!f.ownsReference) return false;
       this.referenceWitnesses?.invalidate(`framework-ownership:${f.name}`);
-      this.activeDependencyCapture?.read('scope', 'project');
       return f.ownsReference(ref, this.context);
     })) {
       return candidates.length > 0
@@ -2744,7 +2879,6 @@ export class ReferenceResolver {
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
     this.referenceWitnesses?.invalidate();
-    this.activeDependencyCapture?.read('scope', 'deferred');
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
   }
@@ -2962,11 +3096,6 @@ export class ReferenceResolver {
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
       const match = this.observeDeferred(ref, () => {
-        // Go's unread package inventory, C# global usings, Dart's library
-        // memos, and Swift's source-only conformances still need broad reads.
-        if (!Object.hasOwn(KEYED_CONFORMANCE_LANGUAGES, ref.language)) {
-          this.activeDependencyCapture?.read('scope', 'project');
-        }
         const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
           ? matchMethodCall(ref, this.context)
           : NEW_RECEIVER_SHAPE.test(ref.referenceName)
@@ -3211,6 +3340,10 @@ export class ReferenceResolver {
           witnesses.invalidate('go-unread-input');
           return goUnreadFileDeclares(typeName, methodName, dir, base);
         }
+        // The bytes of each unread file it checked decide the answer, and the
+        // fact per file is kept for every reader (GO_UNREAD_WITNESSES): each
+        // reader posts those files, on a hit as on the fill (ruling 190).
+        for (const [file] of evidence.checked) observedView.observeDependency?.('source', file, false);
         witnesses.observe('goUnreadMethod', [typeName, methodName, dir], evidence);
         return evidence.blocked;
       }
@@ -4327,9 +4460,9 @@ export class ReferenceResolver {
    * Digest of the package roots Python import resolution rests on (see
    * `pythonRootFingerprint`). Build configs are read from disk rather than
    * the file cache, so a sync after an edit sees the edit. Empty for a
-   * project with no Python.
+   * project with no Python. `onRoots` receives the root set it digests.
    */
-  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[], onRoots?: (roots: PythonRoots) => void): string {
     // A pass over the whole discovered Python list, or the whole index (M2).
     if (!discoveredPythonFiles || discoveredPythonFiles.length > 0) countSyncWork('wholeProjectPythonFingerprints');
     const context = this.diskContext();
@@ -4341,7 +4474,7 @@ export class ReferenceResolver {
         .sort((a, b) => a.bytes.compare(b.bytes))
         .map(({ file }) => file);
     }
-    return pythonRootFingerprint(context);
+    return pythonRootFingerprint(context, onRoots);
   }
 
   /**
@@ -4471,15 +4604,28 @@ export class ReferenceResolver {
 
   /** Every folder holding a `$_SERVER['DOCUMENT_ROOT']` include → the web root inferred for it, read once a pass. */
   private inferredPhpWebRoots(): Map<string, string | null> {
-    if (this.phpWebRoots === null) {
+    const context = this.context;
+    const held = this.phpWebRoots;
+    // Every reader posts the reads of the fill it takes. A fill made outside
+    // the observed context saved none, so an observed reader reads again.
+    if (held && (held.observed || !context.captureDependencyMemo)) {
+      context.replayDependencyMemo?.(held, 'phpWebRoots');
+      return held.roots;
+    }
+    const read = (): Map<string, string | null> => {
       const prefix = `${PHP_DOCUMENT_ROOT}/`;
       const includes = this.queries.getPhpDocumentRootIncludes(prefix)
         .map((row) => ({ filePath: row.filePath, written: row.name.slice(prefix.length) }));
-      this.phpWebRoots = includes.length === 0
+      // The query reads PHP's import nodes: a changed one touches this key.
+      context.observeDependency?.('language-kind', JSON.stringify(['php', 'import']), includes.length === 0);
+      return includes.length === 0
         ? new Map()
-        : unownedInputReads(this.input, () => inferPhpWebRoots(includes, relPath => this.context.fileExists(relPath)));
-    }
-    return this.phpWebRoots;
+        : unownedInputReads(this.input, () => inferPhpWebRoots(includes, relPath => context.fileExists(relPath)));
+    };
+    const memo = { roots: new Map<string, string | null>(), observed: context.captureDependencyMemo !== undefined };
+    memo.roots = context.captureDependencyMemo ? context.captureDependencyMemo(memo, 'phpWebRoots', read) : read();
+    this.phpWebRoots = memo;
+    return memo.roots;
   }
 
   /**
@@ -5026,25 +5172,37 @@ export class ReferenceResolver {
    * to the project root (Razor `_Imports` cascade). Cached per file.
    */
   private getRazorUsings(filePath: string): string[] {
+    // Another reference in the same file hits this entry: it posts the files
+    // the fill read (ruling 190), as the fill's own reference did. A fill made
+    // outside the observed context saved no reads, so an observed reader reads
+    // again (as inferredPhpWebRoots does; C2Review M2).
+    const context = this.context;
     const cached = this.razorUsingsCache.get(filePath);
-    if (cached) return cached;
-    const usings = new Set<string>();
-    const addFrom = (src: string | null): void => {
-      if (!src) return;
-      for (const m of src.matchAll(/^\s*@using\s+(?:static\s+)?([A-Za-z_][\w.]*)/gm)) usings.add(m[1]!);
-    };
-    addFrom(this.context.readFile(filePath));
-    let dir = filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '';
-    // Walk up to the project root, reading each level's _Imports.razor.
-    for (;;) {
-      addFrom(this.context.readFile(dir ? `${dir}/_Imports.razor` : '_Imports.razor'));
-      if (!dir) break;
-      const slash = dir.lastIndexOf('/');
-      dir = slash >= 0 ? dir.slice(0, slash) : '';
+    if (cached && (cached.observed || !context.captureDependencyMemo)) {
+      context.replayDependencyMemo?.(this.razorUsingsCache, filePath);
+      return cached.usings;
     }
-    const arr = [...usings];
-    this.razorUsingsCache.set(filePath, arr);
-    return arr;
+    const read = (): string[] => {
+      const usings = new Set<string>();
+      const addFrom = (src: string | null): void => {
+        if (!src) return;
+        for (const m of src.matchAll(/^\s*@using\s+(?:static\s+)?([A-Za-z_][\w.]*)/gm)) usings.add(m[1]!);
+      };
+      addFrom(this.context.readFile(filePath));
+      let dir = filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '';
+      // Walk up to the project root, reading each level's _Imports.razor.
+      for (;;) {
+        addFrom(this.context.readFile(dir ? `${dir}/_Imports.razor` : '_Imports.razor'));
+        if (!dir) break;
+        const slash = dir.lastIndexOf('/');
+        dir = slash >= 0 ? dir.slice(0, slash) : '';
+      }
+      return [...usings];
+    };
+    const answer = context.captureDependencyMemo
+      ? context.captureDependencyMemo(this.razorUsingsCache, filePath, read) : read();
+    this.razorUsingsCache.set(filePath, { usings: answer, observed: context.captureDependencyMemo !== undefined });
+    return answer;
   }
 
   /**
@@ -5347,7 +5505,9 @@ export class ReferenceResolver {
     // edges, and each supertype's callable members by name, once.
     const supertypeEdges = new Map<string, Edge[]>();
     const callableMembers = new Map<string, Map<string, Node[]>>();
-    const membersReadOutsideOwner = new Set<string>();
+    // Per owner, the reads its members take outside its own file: the file of
+    // a member declared elsewhere, the node of a member that is missing.
+    const membersReadOutsideOwner = new Map<string, ReadonlyArray<readonly [kind: string, key: string, empty: boolean]>>();
     const supertypesOf = (id: string): Edge[] => {
       let edges = supertypeEdges.get(id);
       if (!edges) {
@@ -5364,17 +5524,20 @@ export class ReferenceResolver {
       let byName = callableMembers.get(id);
       if (!byName) {
         byName = new Map();
+        const outside: Array<readonly [kind: string, key: string, empty: boolean]> = [];
         for (const c of this.queries.getOutgoingEdges(id, ['contains'])) {
           const m = this.nodeById(c.target);
-          if (!m || m.filePath !== owner.filePath) membersReadOutsideOwner.add(id);
+          if (!m) outside.push(['node', c.target, true]);
+          else if (m.filePath !== owner.filePath) outside.push(['deferred-member-file', m.filePath, false]);
           if (!m || (m.kind !== 'function' && m.kind !== 'method')) continue;
           const list = byName.get(m.name);
           if (list) list.push(m);
           else byName.set(m.name, [m]);
         }
         callableMembers.set(id, byName);
+        if (outside.length > 0) membersReadOutsideOwner.set(id, outside);
       }
-      if (membersReadOutsideOwner.has(id)) this.activeDependencyCapture?.read('scope', 'project');
+      for (const [kind, key, empty] of membersReadOutsideOwner.get(id) ?? []) this.activeDependencyCapture?.read(kind, key, empty);
       return byName;
     };
     const settle = (ref: UnresolvedRef): ResolvedRef | null => {
@@ -5696,22 +5859,34 @@ export class ReferenceResolver {
   /** Built on first use from `mocklessBase`; clearCaches drops it, and the memos keyed by it go with it. */
   private mocklessContext: ResolutionContext | null = null;
   private mocklessBase: ResolutionContext | null = null;
-  /** The names the project's manual mocks declare, null when it has none; read once per cache window. */
+  /** The names the project's manual mocks declare, null when they hold no node; read once per cache window. */
   private manualMocks: { names: Set<string>; lowerNames: Set<string> } | null | undefined;
 
+  /**
+   * The mock files are a content class (MANUAL_MOCKS_CLASS): a keyed sync
+   * stages them, never scanning every path. No reader posts a read of this
+   * set, because no answer depends on it. Through mocklessContextFor a
+   * production reference sees the graph without mock nodes whatever the
+   * set holds: the qualified-name and kind lookups drop every mock path; the
+   * name, lower-name and method lookups drop mock nodes under the names
+   * listed here, and a name enters or leaves the list only when a mock node
+   * of that name changes, which touches the name keys a lookup of it
+   * posted. With no mock node the view is off and the graph holds no mock
+   * node to drop. Test code never asks, and the scope checks that read the
+   * set (plainPythonScope and the like, the scoped "manual mock view" exit)
+   * choose a route or a proof, not an answer.
+   */
   private manualMockNames(): { names: Set<string>; lowerNames: Set<string> } | null {
-    this.activeDependencyCapture?.read('manual-mocks', '');
     if (this.manualMocks !== undefined) return this.manualMocks;
-    const files = [...(this.knownFiles ?? this.queries.getAllFilePaths())].filter(isManualMockPath);
+    const files = this.filesInContentClass(MANUAL_MOCKS_CLASS);
+    const nodes = files.length > 0 ? this.queries.getNodesByFiles(files) : [];
     const names = new Set<string>();
     const lowerNames = new Set<string>();
-    if (files.length > 0) {
-      for (const n of withoutObjectDataMembers(this.queries.getNodesByFiles(files))) {
-        names.add(n.name);
-        lowerNames.add(n.name.toLowerCase());
-      }
+    for (const n of withoutObjectDataMembers(nodes)) {
+      names.add(n.name);
+      lowerNames.add(n.name.toLowerCase());
     }
-    this.manualMocks = names.size > 0 ? { names, lowerNames } : null;
+    this.manualMocks = nodes.length > 0 ? { names, lowerNames } : null;
     return this.manualMocks;
   }
 

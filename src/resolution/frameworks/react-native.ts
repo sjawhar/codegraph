@@ -58,6 +58,7 @@
  *     belongs in the callback synthesizer's cross-language channel.
  */
 import type { Node } from '../../types';
+import { contentClassMembers } from '../content-classes';
 import { lineAt } from '../synth-utils';
 import {
   FrameworkResolver,
@@ -357,14 +358,33 @@ const RN_EMITTER_BUILTINS = new Set([
   'stopObserving',
 ]);
 
+/**
+ * Memo key of the maps: each reader that uses them posts what building them
+ * read (ruling 190), so a later call that only hit the maps sees an edit that
+ * rebinds an alias. The maps read only the files of the react-native-bridge
+ * content class (ruling 199), so an edit to any other source file selects
+ * none of the readers.
+ */
+const RN_MAPS_MEMO = 'react-native-bridge-maps';
+
 function buildRNMaps(context: ResolutionContext): { byJsName: Map<string, NativeMethod[]>; aliases: Map<string, string> } {
   const cached = nativeMethodMaps.get(context);
-  if (cached) return cached;
+  if (cached) {
+    context.replayDependencyMemo?.(cached, RN_MAPS_MEMO);
+    return cached;
+  }
+  const result = { byJsName: new Map<string, NativeMethod[]>(), aliases: new Map<string, string>() };
+  if (context.captureDependencyMemo) context.captureDependencyMemo(result, RN_MAPS_MEMO, () => fillRNMaps(result, context));
+  else fillRNMaps(result, context);
+  nativeMethodMaps.set(context, result);
+  return result;
+}
 
-  const byJsName = new Map<string, NativeMethod[]>();
-  const aliases = new Map<string, string>();
+function fillRNMaps(
+  { byJsName, aliases }: { byJsName: Map<string, NativeMethod[]>; aliases: Map<string, string> },
+  context: ResolutionContext,
+): void {
   const ambiguousAliases = new Set<string>();
-  const allFiles = context.getAllFiles();
   // Pre-index native methods by name for fast lookup when matching to
   // their bridge exports.
   const objcMethodsByFirstKw = new Map<string, Node[]>();
@@ -389,7 +409,8 @@ function buildRNMaps(context: ResolutionContext): { byJsName: Map<string, Native
     }
   }
 
-  for (const file of allFiles) {
+  // Every file a branch below takes something from holds a bridge marker, in path order as before.
+  for (const file of contentClassMembers(context, 'react-native-bridge')) {
     // Legacy bridge — ObjC side.
     if (file.endsWith('.m') || file.endsWith('.mm')) {
       const source = context.readFile(file);
@@ -483,10 +504,6 @@ function buildRNMaps(context: ResolutionContext): { byJsName: Map<string, Native
       }
     }
   }
-
-  const result = { byJsName, aliases };
-  nativeMethodMaps.set(context, result);
-  return result;
 }
 
 // ─── Resolver ───────────────────────────────────────────────────────────────
@@ -548,19 +565,17 @@ export const reactNativeBridgeResolver: FrameworkResolver = {
     if (pkg && /["']react-native["']\s*:/.test(pkg)) return true;
     // Fallback: scan a small number of files for the macro markers — only
     // looking at the first ones returned by getAllFiles to keep detect()
-    // fast on huge repos.
-    const files = context.getAllFiles();
-    for (let i = 0; i < Math.min(files.length, 200); i++) {
-      const f = files[i];
-      if (!f) continue;
+    // fast on huge repos. A file with a marker is a member of the
+    // react-native-bridge content class (its pattern is wider than these), so
+    // only the members among them are read: an edit to any other file of the
+    // window does not detect again, and a file that gains a marker joins the class.
+    const firstFiles = context.getAllFiles().slice(0, 200).filter((f) => /\.(?:mm?|tsx?)$/.test(f));
+    for (const f of context.filesInContentClassAmong?.('react-native-bridge', firstFiles) ?? firstFiles) {
+      const src = context.readFile(f);
+      if (!src) continue;
       if (f.endsWith('.mm') || f.endsWith('.m')) {
-        const src = context.readFile(f);
-        if (src && /RCT_EXPORT_MODULE\b|RCT_EXTERN_(?:REMAP_)?MODULE\b/.test(src)) return true;
-      }
-      if (f.endsWith('.ts') || f.endsWith('.tsx')) {
-        const src = context.readFile(f);
-        if (src && /TurboModuleRegistry\.(?:get|getEnforcing)\s*</.test(src)) return true;
-      }
+        if (/RCT_EXPORT_MODULE\b|RCT_EXTERN_(?:REMAP_)?MODULE\b/.test(src)) return true;
+      } else if (/TurboModuleRegistry\.(?:get|getEnforcing)\s*</.test(src)) return true;
     }
     return false;
   },

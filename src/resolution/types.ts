@@ -34,6 +34,24 @@ export function isPythonLookupProbe(method: string): method is PythonLookupProbe
 
 export type ObservePythonLookup = (probe: PythonLookupProbe, args: [] | [string], answer: boolean | string) => void;
 
+/** The Python root set: project roots, and local roots each with its reach (import-resolver.ts). Sorted. */
+export interface PythonRoots {
+  projectRoots: string[];
+  localRoots: Array<[root: string, reach: string]>;
+}
+
+/**
+ * A keyed sync's Python root set, proved unchanged since its predecessor
+ * (shared/python-roots-stage.ts), with the probes the module search asks
+ * instead of listing the index.
+ */
+export interface StagedPythonRoots extends PythonRoots {
+  /** Whether the index holds this project-relative file. */
+  hasFile(file: string): boolean;
+  /** Whether the index holds a `.py` file below this project-relative folder. */
+  hasPythonFileUnder(dir: string): boolean;
+}
+
 /**
  * An unresolved reference from extraction
  */
@@ -194,12 +212,33 @@ export interface ResolutionContext {
   getProjectRoot(): string;
   /** Get all files */
   getAllFiles(): string[];
+  /**
+   * The members of a content class (content-classes.ts), in path order: the
+   * indexed files whose own text puts them in it. Optional for external/test
+   * contexts, which scan getAllFiles instead.
+   */
+  filesInContentClass?(id: string): readonly string[];
+  /**
+   * The members of a content class among `files`, in path order: for a reader
+   * that looks at a bounded part of the file list, so the answer reads no
+   * file outside it. Posts ('content-class', id) as filesInContentClass does;
+   * the caller's own read of `files` keys the list. Optional for
+   * external/test contexts, which read the files themselves.
+   */
+  filesInContentClassAmong?(id: string, files: readonly string[]): readonly string[];
+  /**
+   * The indexed files directly in `dir` ('' is the root), in path order.
+   * Optional for external/test contexts, which scan getAllFiles instead.
+   */
+  getFilesInDirectory?(dir: string): readonly string[];
   /** List the indexed TypeScript declaration files for ambient module lookup. */
   getDeclarationFiles?(): readonly string[];
   /** Share the file-only ambient scan across reference witnesses. */
   getWitnessedAmbientModuleScan?(): AmbientDeclarationFileIndex;
   /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
   getPythonModuleLayout?(): PythonModuleLayout;
+  /** The Python root set a keyed sync proved unchanged; absent elsewhere, where the layout builds the whole index. */
+  stagedPythonRoots?(): StagedPythonRoots | undefined;
   observePythonLookup?: ObservePythonLookup;
   /** Internal semantic reads that take place above the graph context. */
   observeDependency?(kind: string, key: string, empty?: boolean): void;

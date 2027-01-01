@@ -808,14 +808,15 @@ test.runIf(process.platform === 'linux')('stamps competing Python import roots i
     .toBe(`${untrackedModule}\0${untrackedService}/pyproject.toml\0`);
 
   write(checkout.root, 'publication.ts', 'export const release = 2;\n');
+  // M2 (c2): the edit leaves the Python root set, so the keyed sync keeps the
+  // base's digest, which the base build took over its files in SQLite path
+  // order, and reads no Python file for it. The fresh index below checks it.
   const fingerprint = vi.spyOn(ReferenceResolver.prototype, 'getPythonRootFingerprint');
   const measured = await observeSync(checkout).then(measured => {
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
     expect(measured.runs.map(({ result }) => dependencyExecution(result)), 'sync replay routes')
       .toEqual([expect.objectContaining({ route: 'keyed', donorBytes: 0 })]);
-    expect(fingerprint.mock.calls).toEqual([[[
-      providerPath, 'common/shared.py', readerPath, trackedModule, untrackedModule,
-    ]]]);
+    expect(fingerprint.mock.calls, 'whole-project Python root fingerprints of a keyed edit that leaves the roots').toEqual([]);
     return measured;
   }).finally(() => fingerprint.mockRestore());
   expect(measured.outcome.generation).toBe(generation);

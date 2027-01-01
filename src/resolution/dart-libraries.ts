@@ -369,6 +369,8 @@ interface Memo {
   exports: Map<string, ReadonlyMap<string, readonly NameFilter[]>>;
   scopes: Map<string, FileScope | null>;
   prefixes: Map<string, ReadonlySet<string>>;
+  /** The files whose library libraryOf is reading now: a part cycle ends at null. */
+  libraryWalk: Set<string>;
 }
 
 const memos = new WeakMap<ResolutionContext, Memo>();
@@ -388,10 +390,37 @@ function memoFor(context: ResolutionContext): Memo {
       exports: new Map(),
       scopes: new Map(),
       prefixes: new Map(),
+      libraryWalk: new Set(),
     };
     memos.set(context, memo);
   }
   return memo;
+}
+
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
+/** A value held once in `holder[field]`, under a fixed key of the holder (ruling 190). */
+function memoizedField<H extends object, K extends keyof H & string>(context: ResolutionContext, holder: H, field: K, fill: () => NonNullable<H[K]>): NonNullable<H[K]> {
+  const held = holder[field];
+  if (held !== null && held !== undefined) {
+    context.replayDependencyMemo?.(holder, field);
+    return held as NonNullable<H[K]>;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(holder, field, fill) : fill();
+  holder[field] = value;
+  return value;
 }
 
 /** Drop the memos (see ReferenceResolver.clearCaches). */
@@ -405,42 +434,28 @@ function parentDir(file: string): string {
 }
 
 function directivesOf(file: string, context: ResolutionContext, memo: Memo): DartDirectives | null {
-  const hit = memo.directives.get(file);
-  if (hit !== undefined) return hit;
-  const source = context.readFile(file);
-  const directives = source === null ? null : readDartDirectives(source);
-  memo.directives.set(file, directives);
-  return directives;
+  return memoized(context, memo.directives, file, () => {
+    const source = context.readFile(file);
+    return source === null ? null : readDartDirectives(source);
+  });
 }
 
 const PUBSPEC_NAME = /^name[ \t]*:[ \t]*['"]?([A-Za-z_]\w*)/m;
 
 /** The package of the nearest pubspec.yaml at or above project-relative `dir`, never above the project root. */
 function packageOfDir(dir: string, context: ResolutionContext, memo: Memo): PubPackage | null {
-  const walked: string[] = [];
-  let found: PubPackage | null | undefined;
-  for (let d = dir; ; d = parentDir(d)) {
-    found = memo.packageOfDir.get(d);
-    if (found !== undefined) break;
-    walked.push(d);
-    const pubspec = d ? `${d}/pubspec.yaml` : 'pubspec.yaml';
+  // Each directory walked holds the package found above it (the same object), with the reads of the walk.
+  return memoized(context, memo.packageOfDir, dir, () => {
+    const pubspec = dir ? `${dir}/pubspec.yaml` : 'pubspec.yaml';
     const name = context.fileExists(pubspec) ? PUBSPEC_NAME.exec(context.readFile(pubspec) ?? '')?.[1] : undefined;
-    if (name) {
-      found = { name, root: d };
-      break;
-    }
-    if (d === '') {
-      found = null;
-      break;
-    }
-  }
-  for (const d of walked) memo.packageOfDir.set(d, found);
-  return found;
+    if (name) return { name, root: dir };
+    return dir === '' ? null : packageOfDir(parentDir(dir), context, memo);
+  });
 }
 
 /** The project's packages named `name`: the packages that hold an indexed .dart file. */
 function packagesNamed(name: string, context: ResolutionContext, memo: Memo): readonly PubPackage[] {
-  if (!memo.packages) {
+  const packages = memoizedField(context, memo, 'packages', () => {
     const byName = new Map<string, PubPackage[]>();
     const seen = new Set<PubPackage>();
     for (const file of context.getAllFiles()) {
@@ -452,9 +467,9 @@ function packagesNamed(name: string, context: ResolutionContext, memo: Memo): re
       if (list) list.push(pkg);
       else byName.set(pkg.name, [pkg]);
     }
-    memo.packages = byName;
-  }
-  return memo.packages.get(name) ?? [];
+    return byName;
+  });
+  return packages.get(name) ?? [];
 }
 
 /**
@@ -494,23 +509,22 @@ function yamlPathDependencies(text: string, name: string): string[] {
 /** The project directories `pkg`'s pubspec_overrides.yaml and pubspec.yaml give as the `path:` of its dependency `name`. */
 function pathDependencies(pkg: PubPackage, name: string, context: ResolutionContext, memo: Memo): readonly string[] {
   const key = `${pkg.root}\0${name}`;
-  const hit = memo.pathDependencies.get(key);
-  if (hit) return hit;
-  const dirs: string[] = [];
-  for (const file of ['pubspec_overrides.yaml', 'pubspec.yaml']) {
-    const pubspec = pkg.root ? `${pkg.root}/${file}` : file;
-    const text = context.fileExists(pubspec) ? context.readFile(pubspec) : null;
-    for (const written of text ? yamlPathDependencies(text, name) : []) {
-      const dep = written.replace(/\\/g, '/');
-      if (dep.startsWith('/') || /^[A-Za-z]:/.test(dep)) continue;
-      const dir = path.posix.normalize(path.posix.join(pkg.root || '.', dep)).replace(/\/+$/, '');
-      if (dir === '..' || dir.startsWith('../')) continue;
-      const root = dir === '.' ? '' : dir;
-      if (!dirs.includes(root)) dirs.push(root);
+  return memoized(context, memo.pathDependencies, key, () => {
+    const dirs: string[] = [];
+    for (const file of ['pubspec_overrides.yaml', 'pubspec.yaml']) {
+      const pubspec = pkg.root ? `${pkg.root}/${file}` : file;
+      const text = context.fileExists(pubspec) ? context.readFile(pubspec) : null;
+      for (const written of text ? yamlPathDependencies(text, name) : []) {
+        const dep = written.replace(/\\/g, '/');
+        if (dep.startsWith('/') || /^[A-Za-z]:/.test(dep)) continue;
+        const dir = path.posix.normalize(path.posix.join(pkg.root || '.', dep)).replace(/\/+$/, '');
+        if (dir === '..' || dir.startsWith('../')) continue;
+        const root = dir === '.' ? '' : dir;
+        if (!dirs.includes(root)) dirs.push(root);
+      }
     }
-  }
-  memo.pathDependencies.set(key, dirs);
-  return dirs;
+    return dirs;
+  });
 }
 
 /** The project files a URI written in `from` names: none for `dart:` and other schemes, or a package outside the project. */
@@ -554,7 +568,7 @@ export function dartDirectiveFile(from: string, uri: string, context: Resolution
 
 /** The files declaring `library <name>;`. */
 function libraryFilesNamed(name: string, context: ResolutionContext, memo: Memo): readonly string[] {
-  if (!memo.libraryNames) {
+  const libraryNames = memoizedField(context, memo, 'libraryNames', () => {
     const byName = new Map<string, string[]>();
     for (const file of context.getAllFiles()) {
       if (!file.endsWith('.dart') || context.fileContains?.(file, 'library') === false) continue;
@@ -564,9 +578,9 @@ function libraryFilesNamed(name: string, context: ResolutionContext, memo: Memo)
       if (list) list.push(file);
       else byName.set(declared, [file]);
     }
-    memo.libraryNames = byName;
-  }
-  return memo.libraryNames.get(name) ?? [];
+    return byName;
+  });
+  return libraryNames.get(name) ?? [];
 }
 
 /** The file a part's `part of` names, or null when it names none this can find. */
@@ -582,43 +596,42 @@ function partParent(file: string, partOf: NonNullable<DartDirectives['partOf']>,
 
 /** The library file `file` belongs to: itself, or for a part the library its `part of` chain ends at; null when unknown. */
 function libraryOf(file: string, context: ResolutionContext, memo: Memo): string | null {
-  const hit = memo.libraryOf.get(file);
-  if (hit !== undefined) return hit;
-  // A part cycle ends at null.
-  memo.libraryOf.set(file, null);
-  const directives = directivesOf(file, context, memo);
-  let library: string | null = null;
-  if (directives && !directives.partOf) {
-    library = file;
-  } else if (directives?.partOf) {
-    const parent = partParent(file, directives.partOf, context, memo);
-    if (parent !== null) {
+  // A part cycle ends at null; the reads of the walk are the outer fill's.
+  if (memo.libraryWalk.has(file)) return null;
+  memo.libraryWalk.add(file);
+  try {
+    // parentOf is written here, so a hit's replay covers the reads behind the part chain.
+    return memoized(context, memo.libraryOf, file, () => {
+      const directives = directivesOf(file, context, memo);
+      if (directives && !directives.partOf) return file;
+      if (!directives?.partOf) return null;
+      const parent = partParent(file, directives.partOf, context, memo);
+      if (parent === null) return null;
       memo.parentOf.set(file, parent);
-      library = libraryOf(parent, context, memo);
-    }
+      return libraryOf(parent, context, memo);
+    });
+  } finally {
+    memo.libraryWalk.delete(file);
   }
-  memo.libraryOf.set(file, library);
-  return library;
 }
 
 /** A library's files: the library and its parts, theirs included. */
 function membersOf(library: string, context: ResolutionContext, memo: Memo): ReadonlySet<string> {
-  const hit = memo.members.get(library);
-  if (hit) return hit;
-  const files = new Set<string>([library]);
-  const queue = [library];
-  while (queue.length > 0 && files.size < 1000) {
-    const file = queue.shift()!;
-    for (const uri of directivesOf(file, context, memo)?.parts ?? []) {
-      for (const part of resolveDartUri(file, uri, context, memo)) {
-        if (files.has(part)) continue;
-        files.add(part);
-        queue.push(part);
+  return memoized(context, memo.members, library, () => {
+    const files = new Set<string>([library]);
+    const queue = [library];
+    while (queue.length > 0 && files.size < 1000) {
+      const file = queue.shift()!;
+      for (const uri of directivesOf(file, context, memo)?.parts ?? []) {
+        for (const part of resolveDartUri(file, uri, context, memo)) {
+          if (files.has(part)) continue;
+          files.add(part);
+          queue.push(part);
+        }
       }
     }
-  }
-  memo.members.set(library, files);
-  return files;
+    return files;
+  });
 }
 
 function addFilter(namespace: Map<string, NameFilter[]>, file: string, filter: NameFilter): void {
@@ -643,8 +656,24 @@ function exportsOf(
   stack: Map<string, number>,
 ): { namespace: ReadonlyMap<string, readonly NameFilter[]>; low: number } {
   const hit = memo.exports.get(library);
-  if (hit) return { namespace: hit, low: Infinity };
+  if (hit) {
+    context.replayDependencyMemo?.(memo.exports, library);
+    return { namespace: hit, low: Infinity };
+  }
   const depth = stack.size;
+  const walk = () => exportsWalk(library, depth, context, memo, stack);
+  const result = context.captureDependencyMemo ? context.captureDependencyMemo(memo.exports, library, walk) : walk();
+  if (result.low >= depth) memo.exports.set(library, result.namespace);
+  return result;
+}
+
+function exportsWalk(
+  library: string,
+  depth: number,
+  context: ResolutionContext,
+  memo: Memo,
+  stack: Map<string, number>,
+): { namespace: ReadonlyMap<string, readonly NameFilter[]>; low: number } {
   stack.set(library, depth);
   const namespace = new Map<string, NameFilter[]>();
   let low = Infinity;
@@ -671,7 +700,6 @@ function exportsOf(
     }
   }
   stack.delete(library);
-  if (low >= depth) memo.exports.set(library, namespace);
   return { namespace, low };
 }
 
@@ -682,11 +710,9 @@ function exportsOf(
  * package root).
  */
 function scopeOf(file: string, context: ResolutionContext, memo: Memo): FileScope | null {
-  const hit = memo.scopes.get(file);
-  if (hit !== undefined) return hit;
-  const library = packageOfDir(parentDir(file), context, memo) === null ? null : libraryOf(file, context, memo);
-  let scope: FileScope | null = null;
-  if (library !== null) {
+  return memoized(context, memo.scopes, file, () => {
+    const library = packageOfDir(parentDir(file), context, memo) === null ? null : libraryOf(file, context, memo);
+    if (library === null) return null;
     const own = new Set(membersOf(library, context, memo));
     own.add(file);
     const importers: string[] = [];
@@ -694,10 +720,8 @@ function scopeOf(file: string, context: ResolutionContext, memo: Memo): FileScop
       importers.push(f);
       if (f === library) break;
     }
-    scope = { own, importers, imported: null, visible: new Map() };
-  }
-  memo.scopes.set(file, scope);
-  return scope;
+    return { own, importers, imported: null, visible: new Map() };
+  });
 }
 
 /**
@@ -706,13 +730,14 @@ function scopeOf(file: string, context: ResolutionContext, memo: Memo): FileScop
  * null when no import has that prefix.
  */
 function importedFilters(scope: FileScope, prefix: string, declFile: string, context: ResolutionContext, memo: Memo): readonly NameFilter[] | null {
-  if (!scope.imported) {
-    scope.imported = new Map();
+  // Readers in one file share its scope; what these read is other files (ruling 190).
+  const imported = memoizedField(context, scope, 'imported', () => {
+    const byPrefix = new Map<string, Array<{ filter: NameFilter; library: string }>>();
     for (const importer of scope.importers) {
       for (const directive of directivesOf(importer, context, memo)?.imports ?? []) {
         const key = directive.prefix ?? '';
-        const libraries = scope.imported.get(key) ?? [];
-        scope.imported.set(key, libraries);
+        const libraries = byPrefix.get(key) ?? [];
+        byPrefix.set(key, libraries);
         for (const uri of directive.uris) {
           for (const target of resolveDartUri(importer, uri, context, memo)) {
             const library = libraryOf(target, context, memo);
@@ -721,21 +746,19 @@ function importedFilters(scope: FileScope, prefix: string, declFile: string, con
         }
       }
     }
-  }
-  const libraries = scope.imported.get(prefix);
+    return byPrefix;
+  });
+  const libraries = imported.get(prefix);
   if (!libraries) return prefix === '' ? [] : null;
-  const key = `${prefix}\0${declFile}`;
-  const hit = scope.visible.get(key);
-  if (hit) return hit;
-  const through = new Map<string, NameFilter[]>();
-  for (const { filter, library } of libraries) {
-    for (const exported of exportsOf(library, context, memo, new Map()).namespace.get(declFile) ?? []) {
-      addFilter(through, declFile, composeFilters(filter, exported));
+  return memoized(context, scope.visible, `${prefix}\0${declFile}`, () => {
+    const through = new Map<string, NameFilter[]>();
+    for (const { filter, library } of libraries) {
+      for (const exported of exportsOf(library, context, memo, new Map()).namespace.get(declFile) ?? []) {
+        addFilter(through, declFile, composeFilters(filter, exported));
+      }
     }
-  }
-  const filters = through.get(declFile) ?? [];
-  scope.visible.set(key, filters);
-  return filters;
+    return through.get(declFile) ?? [];
+  });
 }
 
 /**
@@ -773,19 +796,18 @@ export function dartPrefixSees(fromFile: string, prefix: string, declFile: strin
  */
 export function dartImportPrefixes(fromFile: string, context: ResolutionContext): ReadonlySet<string> {
   const memo = memoFor(context);
-  const hit = memo.prefixes.get(fromFile);
-  if (hit) return hit;
-  const prefixes = new Set<string>();
-  // Records each part's parent, a library in no package included.
-  libraryOf(fromFile, context, memo);
-  let file: string | undefined = fromFile;
-  for (let hops = 0; file !== undefined && hops < 32; file = memo.parentOf.get(file), hops++) {
-    for (const directive of directivesOf(file, context, memo)?.imports ?? []) {
-      if (directive.prefix !== null) prefixes.add(directive.prefix);
+  return memoized(context, memo.prefixes, fromFile, () => {
+    const prefixes = new Set<string>();
+    // Records each part's parent, a library in no package included.
+    libraryOf(fromFile, context, memo);
+    let file: string | undefined = fromFile;
+    for (let hops = 0; file !== undefined && hops < 32; file = memo.parentOf.get(file), hops++) {
+      for (const directive of directivesOf(file, context, memo)?.imports ?? []) {
+        if (directive.prefix !== null) prefixes.add(directive.prefix);
+      }
     }
-  }
-  memo.prefixes.set(fromFile, prefixes);
-  return prefixes;
+    return prefixes;
+  });
 }
 
 /** Whether `declFile` is a file of the library `fromFile` belongs to (false when that library is unknown). */

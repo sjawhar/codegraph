@@ -32,9 +32,11 @@ import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
-import { detectFrameworks, getFrameworkResolver } from '../resolution/frameworks';
+import { detectFrameworks, getAllFrameworkResolvers, getFrameworkResolver } from '../resolution/frameworks';
 import { declaredDependencies } from '../resolution/frameworks/package-deps';
+import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import type { ResolutionContext } from '../resolution/types';
+import { contentClass, contentClassMembersAmong } from '../resolution/content-classes';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
@@ -2604,6 +2606,7 @@ export class ExtractionOrchestrator {
         this.detectionReads.set(relative, { signature, content: value });
       },
     };
+    const reads = contextReads(input, { profile: 'detection', content, existence: new Map() });
     return {
       getNodesInFile: () => [],
       getNodesByName: () => [],
@@ -2614,7 +2617,10 @@ export class ExtractionOrchestrator {
       getAllFiles: () => files,
       getProjectRoot: () => rootDir,
       input,
-      ...contextReads(input, { profile: 'detection', content, existence: new Map() }),
+      ...reads,
+      // A content class's members among the scanned files (or among a reader's own list), each read as readFile reads it.
+      filesInContentClass: (id: string) => contentClassMembersAmong(contentClass(id), files, reads.readFile),
+      filesInContentClassAmong: (id: string, among: readonly string[]) => contentClassMembersAmong(contentClass(id), among, reads.readFile),
     };
   }
 
@@ -2628,7 +2634,10 @@ export class ExtractionOrchestrator {
     if (this.detectedFrameworkNames !== null) return this.detectedFrameworkNames;
     const fileList = files ?? scanDirectory(this.rootDir);
     const inputs = { sourceFiles: new Set<string>(), diskPaths: new Map<string, string>() };
-    const context = this.buildDetectionContext(fileList, inputs);
+    // The reads go to the record a shared stage keeps (src/shared/framework-detection.ts). This
+    // context has no graph yet: its graph reads answer nothing, whatever the project holds.
+    const reads = new DetectionReads();
+    const context = recordDetection(this.buildDetectionContext(fileList, inputs), reads, { constantGraph: true });
     this.detectionInputs = inputs;
     this.detectionFileListChanged = false;
     this.detectedFrameworkNames = detectFrameworks(context).map((r) => r.name);
@@ -2648,6 +2657,7 @@ export class ExtractionOrchestrator {
     }
     this.appFrameworkMemo.clear();
     this.manifestDependencies.clear();
+    this.detectionRecord = reads.part(this.detectedFrameworkNames, this.gatedFrameworks);
     return this.detectedFrameworkNames;
   }
 
@@ -2657,6 +2667,38 @@ export class ExtractionOrchestrator {
   private appFrameworkMemo = new Map<string, boolean>();
   /** Directory → the dependency names its package.json declares, null without one. */
   private manifestDependencies = new Map<string, Set<string> | null>();
+  /** What the last detection read and concluded, or the detection a keyed shared sync reused. */
+  private detectionRecord: DetectionPart | null = null;
+  /** A keyed shared sync's reused detection, which `indexAll` takes instead of detecting. */
+  private presetDetection: DetectionPart | null = null;
+
+  /**
+   * Take `part`'s frameworks at each later `indexAll` instead of detecting: a
+   * keyed shared sync that changed none of what that detection read. A stage
+   * that extracts nothing still records `part` for the next sync.
+   */
+  useDetection(part: DetectionPart): void {
+    this.presetDetection = part;
+    this.detectionRecord = part;
+  }
+
+  /** The detection a shared stage records for the next sync, or null before any. */
+  getDetectionRecord(): DetectionPart | null {
+    return this.detectionRecord;
+  }
+
+  private takeDetection(part: DetectionPart): void {
+    const names = new Set(part.frameworks);
+    this.detectedFrameworkNames = getAllFrameworkResolvers().filter((r) => names.has(r.name)).map((r) => r.name);
+    this.gatedFrameworks = new Map(Object.entries(part.gated ?? {}));
+    this.appFrameworkMemo.clear();
+    this.manifestDependencies.clear();
+    // Which frameworks apply to a file reads its app's manifest through a
+    // detection reader (dependenciesDeclaredIn): open one, detecting nothing.
+    this.detectionInputs = null;
+    this.buildDetectionContext([], { sourceFiles: new Set(), diskPaths: new Map() });
+    this.detectionRecord = part;
+  }
 
   /**
    * The detected frameworks whose extractors apply to `filePath`: all of them,
@@ -2751,9 +2793,11 @@ export class ExtractionOrchestrator {
    * The frameworks extraction detected, detecting them now over `files` (a
    * scan of the project when not given) when nothing has detected yet: a
    * shared replay of a config-only edit extracts no file, and must still
-   * record what a full index of the same tree detects.
+   * record what a full index of the same tree detects. A keyed shared sync's
+   * reused detection ({@link useDetection}) stands for that detection.
    */
   detectFrameworkNames(files?: readonly string[]): string[] {
+    if (this.detectedFrameworkNames === null && this.presetDetection) this.takeDetection(this.presetDetection);
     return this.ensureDetectedFrameworks(files && [...files]);
   }
 
@@ -2879,22 +2923,28 @@ export class ExtractionOrchestrator {
 
     // A re-index over an existing DB skips unchanged-hash files at the store,
     // which would preserve wiped zero-node rows (#1541) — drop them first so
-    // this run stores their files fresh. No-op on a fresh DB.
-    this.healZeroNodeRows();
+    // this run stores their files fresh. No-op on a fresh DB. A run told which
+    // files to extract (a shared replay stage) heals only those, below: they
+    // are the rows it stores, and its scan of every row grew with the project.
+    if (!selection?.selectFiles) this.healZeroNodeRows();
 
     // Detect frameworks once per indexAll run using the scanned file list.
     // Names are passed to each parse call so framework-specific extractors
     // (route nodes, middleware, etc.) run after the tree-sitter pass.
     // Framework detection is reset each run so adding e.g. requirements.txt
     // between runs is picked up without restarting the process. It reads
-    // everything afresh: no sync has told this process what changed on disk.
+    // everything afresh: no sync has told this process what changed on disk,
+    // except a keyed shared sync, which hands over the detection it reuses
+    // or the detection it made before it chose the files to extract.
     if (!selection?.keepFrameworkDetection || this.detectedFrameworkNames === null) {
       this.detectedFrameworkNames = null;
       this.detectionReads.clear();
     }
     const tFw = Date.now();
+    if (this.presetDetection) this.takeDetection(this.presetDetection);
     const frameworkNames = this.ensureDetectedFrameworks(scanned);
     const files = selection?.selectFiles?.(scanned) ?? scanned;
+    if (selection?.selectFiles) this.healZeroNodeRows(files);
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] framework-detect: ${Date.now() - tFw}ms`);
 
     if (signal?.aborted) {
@@ -3722,9 +3772,13 @@ export class ExtractionOrchestrator {
    * deleting the row lets the normal add path repair it. File-level-only
    * languages (yaml, twig, properties) are left alone. Deleting a zero-node
    * row cascades nothing: it has no nodes, so no edges or refs either.
+   * Given `paths`, it reads only those rows, one primary-key probe each.
    */
-  private healZeroNodeRows(): void {
-    for (const f of this.queries.getAllFiles()) {
+  private healZeroNodeRows(paths?: readonly string[]): void {
+    const rows = paths
+      ? paths.flatMap(file => this.queries.getFileByPath(file) ?? [])
+      : this.queries.getAllFiles();
+    for (const f of rows) {
       // A zero-node row WITH recorded errors is a deliberate skip marker
       // (#1557: oversized / repeatedly-unparseable files are persisted with
       // their reason so syncs stop retrying them) — leave those alone. The

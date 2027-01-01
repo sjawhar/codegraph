@@ -6,7 +6,7 @@ import { test, expect } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { AMBIGUOUS_NAME_CEILING } from '../src/resolution/semantic-settings';
 import { holdLock } from '../src/shared/files';
-import { openSharedIndex, refusalMarkerPath } from '../src/shared/store';
+import { engine, openSharedIndex, readManifest, refusalMarkerPath } from '../src/shared/store';
 
 const cli = path.resolve('dist/bin/codegraph.js');
 const repo = 'github.com/example/shared-checkout';
@@ -554,7 +554,17 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     expect(newGeneration).not.toBe(generation);
     expect(JSON.parse(fs.readFileSync(priorManifestPath, 'utf8'))).toEqual(manifest);
     const newBase = path.join(repoDir, 'bases', newGeneration);
-    expect(JSON.parse(fs.readFileSync(path.join(newBase, 'manifest.json'), 'utf8')).engine.baseFormat).toBe(2);
+    // The rebuilt base states the engine's base format (ruling 197), read from the engine rather than
+    // copied here, and the reader init and open use (readManifest) takes it; the same base at a lower
+    // format is refused.
+    const newManifestPath = path.join(newBase, 'manifest.json');
+    const newManifest = JSON.parse(fs.readFileSync(newManifestPath, 'utf8'));
+    expect(newManifest.engine.baseFormat, 'the rebuilt base format').toBe(engine.baseFormat);
+    expect(readManifest(repoDir, newGeneration).engine, 'the rebuilt base is read').toEqual(newManifest.engine);
+    fs.chmodSync(newManifestPath, 0o600);
+    fs.writeFileSync(newManifestPath, JSON.stringify({ ...newManifest, engine: { ...newManifest.engine, baseFormat: engine.baseFormat - 1 } }));
+    fs.chmodSync(newManifestPath, 0o400);
+    expect(() => readManifest(repoDir, newGeneration), 'a base at a lower format').toThrow(/Invalid base manifest/);
     const sealed = createDatabase(path.join(newBase, 'codegraph.db'), { readOnly: true }).db;
     try {
       const sameFileEdges = sealed.prepare('SELECT count(*) AS count FROM edges').get().count;

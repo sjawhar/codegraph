@@ -22,7 +22,7 @@ export const engine = {
   search: 1,
   resolutionInputs: 6,
   overlay: 3,
-  baseFormat: 2,
+  baseFormat: 3,
   // These knobs can change indexed records even when source bytes match.
   ambiguousNameCeiling: AMBIGUOUS_NAME_CEILING,
   parseTimeoutMs: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
@@ -114,14 +114,20 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
   return value;
 }
 
-/** The local builder can replace its pointer after sealing the new base format. */
+/**
+ * The local builder can replace its pointer after sealing the new base format:
+ * a published base of this engine at an older base format (none, or a smaller
+ * number) is rebuilt, and any other engine is refused.
+ */
 export function readPublishedBuildManifest(repoDir: string, generation: string, repo: string): BaseManifest | null {
   const value = readManifestFile(repoDir, generation);
   if (value.repo !== repo) throw new Error('Published base belongs to another repository');
-  const publishedEngine = JSON.stringify(value.engine);
-  if (publishedEngine === engineId) return value;
-  const { baseFormat: _baseFormat, ...previousEngine } = engine;
-  if (publishedEngine === JSON.stringify(previousEngine)) return null;
+  if (JSON.stringify(value.engine) === engineId) return value;
+  const { baseFormat: publishedFormat, ...publishedEngine } = (value.engine ?? {}) as Record<string, unknown>;
+  const { baseFormat: _baseFormat, ...currentEngine } = engine;
+  const olderFormat = publishedFormat === undefined ||
+    (Number.isSafeInteger(publishedFormat) && (publishedFormat as number) > 0 && (publishedFormat as number) < engine.baseFormat);
+  if (olderFormat && JSON.stringify(publishedEngine) === JSON.stringify(currentEngine)) return null;
   throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
 }
 
