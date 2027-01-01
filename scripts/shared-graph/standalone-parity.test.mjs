@@ -11,7 +11,7 @@
 //   STANDALONE_PARITY_BEFORE=<a>/bin/codegraph STANDALONE_PARITY_AFTER=<b>/bin/codegraph \
 //     [STANDALONE_PARITY_UPDATED_AT=raw|project|fork] node --test scripts/shared-graph/standalone-parity.test.mjs
 //
-// Without both CLIs every case is skipped. A skip is not a pass.
+// Without both CLIs every case is skipped and the run fails: a skip is not a pass.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync,
@@ -25,8 +25,14 @@ const tool = fileURLToPath(new URL('./standalone-parity.mjs', import.meta.url));
 const BEFORE = process.env.STANDALONE_PARITY_BEFORE;
 const AFTER = process.env.STANDALONE_PARITY_AFTER;
 const UPDATED_AT = process.env.STANDALONE_PARITY_UPDATED_AT || 'fork';
-const skip = BEFORE && AFTER ? false
-  : 'set STANDALONE_PARITY_BEFORE and STANDALONE_PARITY_AFTER to two built CLIs (<archive>/bin/codegraph)';
+const missing = [['STANDALONE_PARITY_BEFORE', BEFORE], ['STANDALONE_PARITY_AFTER', AFTER]]
+  .filter(([, value]) => !value).map(([name]) => name);
+const skip = missing.length ? `UNKNOWN: ${missing.join(' and ')} not set` : false;
+// A run that compares nothing must not exit 0: node --test counts skips as
+// passes, so a missing CLI fails this test.
+test('both CLIs are named, so the cases below compare something', () => {
+  assert.deepEqual(missing, [], 'set STANDALONE_PARITY_BEFORE and STANDALONE_PARITY_AFTER to two built CLIs (<archive>/bin/codegraph)');
+});
 
 const cells = [];
 const cell = () => {

@@ -565,4 +565,5 @@ STANDALONE_PARITY_BEFORE="$a/bin/codegraph" STANDALONE_PARITY_AFTER="$b/bin/code
 ```
 
 `STANDALONE_PARITY_UPDATED_AT` defaults to `fork`. Without both CLIs, every
-case is skipped. A skip is not a pass.
+case is skipped and the guard test fails, so the run exits 1. A skip is not
+a pass.
