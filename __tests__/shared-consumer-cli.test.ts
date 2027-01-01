@@ -2237,6 +2237,49 @@ process.exit(0);
     expect(fs.readFileSync(newest)).toEqual(pointer);
   }, 120_000);
 
+  test('falls back from a newest generation whose manifest is not JSON and refuses it when init names it', () => {
+    const f = fixture();
+    const { repoDir, generations: [older, corrupt], newest, overlay } = prepared(f, 2);
+    corruptManifest(repoDir, corrupt!);
+    expect(fs.existsSync(path.join(repoDir, 'bases', corrupt!, 'codegraph.db'))).toBe(true);
+    const pointer = fs.readFileSync(newest);
+    const pointerFile = fs.statSync(newest, { bigint: true });
+    expect(pointer.toString()).toBe(`${corrupt}\n`);
+    // A generation that init names is binding (ruling 205 item 4): init does not move to another one.
+    const named = f.run(['init', '--yes', '--base', corrupt!]);
+    expect(named.status, named.stdout + named.stderr).toBe(1);
+    expect(fs.existsSync(overlay)).toBe(false);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(false);
+    const before = f.run(['status', '--json']);
+    const init = f.run(['init', '--yes']);
+    expect(init.status, init.stdout + init.stderr).toBe(0);
+    expect(fs.existsSync(overlay)).toBe(true);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: older });
+    expect(before.status, before.stdout + before.stderr).toBe(0);
+    expect(JSON.parse(before.stdout)).toMatchObject({ mode: 'shared', repo, state: 'not-initialized', generation: older });
+    // Only prepare moves newest: the bytes and the file are the ones from before init.
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+    const after = fs.statSync(newest, { bigint: true });
+    expect([after.ino, after.mtimeNs]).toEqual([pointerFile.ino, pointerFile.mtimeNs]);
+  }, 120_000);
+
+  test('reports base-missing when newest and the only other generation have manifests that are not JSON', () => {
+    const f = fixture();
+    const { repoDir, generations, newest, overlay } = prepared(f, 2);
+    for (const generation of generations) {
+      corruptManifest(repoDir, generation);
+      expect(fs.existsSync(path.join(repoDir, 'bases', generation, 'codegraph.db'))).toBe(true);
+    }
+    const pointer = fs.readFileSync(newest);
+    const status = f.run(['status', '--json']);
+    expect(status.status, status.stdout + status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({ mode: 'shared', state: 'base-missing', repo });
+    expect(JSON.parse(status.stdout).generation ?? null).toBeNull();
+    expect(expectBaseMissing(f, ['init', '--yes'])).toContain(generations.at(-1));
+    expect(fs.existsSync(overlay)).toBe(false);
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+  }, 120_000);
+
   test.each(['its manifest', 'its directory'])(
     'refuses when newest has no database and %s in the next generation is a link out of the store', arm => {
       const f = fixture();

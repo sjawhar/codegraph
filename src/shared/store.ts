@@ -886,25 +886,36 @@ export function checkLocalBase(checkout: SharedCheckout, generation: string): vo
 /**
  * The generation that `init` with no `--base` opens (architect ruling 205), and
  * that `status` reports before `init`. It is the generation that `newest` names
- * (`pointer`). When the store is missing that generation's files, it is the
- * newest usable generation of the store in index order, or still the one
- * `newest` names when none is usable, so that the caller reports `base-missing`
- * for it. This never writes `newest`: only `codegraph-bases prepare` moves it,
- * under `fetch.lock`.
+ * (`pointer`). When that generation is {@link damaged}, it is the newest usable
+ * generation of the store in index order, or null when none is usable, so that
+ * the caller reports `base-missing` (spec lines 345 and 943). This never writes
+ * `newest`: only `codegraph-bases prepare` moves it, under `fetch.lock`.
  */
 export function initialGeneration(checkout: SharedCheckout, pointer = newest(checkout.repoDir)): string | null {
   if (!pointer) return null;
   try {
     checkLocalBase(checkout, pointer);
+    readManifest(checkout.repoDir, pointer);
     return pointer;
   } catch (error) {
-    if (!missing(error)) throw error;
+    // A manifest of another engine or shape is reported when the base opens.
+    if (error instanceof SharedIndexError && error.state === 'incompatible') return pointer;
+    if (!damaged(error)) throw error;
   }
   const ranked = storedGenerations(checkout.repoDir)
     .filter(generation => usableBase(checkout, generation))
     .map(generation => ({ generation, publishedAt: indexPublishedAt(checkout.repoDir, generation) }))
     .sort(compareIndexOrder);
-  return ranked[0]?.generation ?? pointer;
+  return ranked[0]?.generation ?? null;
+}
+
+/**
+ * Whether an error from reading a base shows that the store holds it only in
+ * part: a file is missing, or the manifest is not JSON. Such a base is not
+ * usable, and `init` with no `--base` moves past it (spec line 943).
+ */
+function damaged(error: unknown): boolean {
+  return missing(error) || error instanceof SyntaxError;
 }
 
 function storedGenerations(repoDir: string): string[] {
@@ -919,16 +930,16 @@ function storedGenerations(repoDir: string): string[] {
 /**
  * The test the store applies to a base it opens: complete, with no withdrawal
  * mark that the store holds ({@link checkLocalBase}), and a manifest of this
- * engine ({@link readManifest}) for this repository. A manifest that is not
- * JSON fails that test as one of the wrong shape does (spec line 943). An
- * unsafe path still throws.
+ * engine ({@link readManifest}) for this repository. A {@link damaged} base
+ * fails that test as one with a manifest of the wrong shape does (spec line
+ * 943). An unsafe path still throws.
  */
 function usableBase(checkout: SharedCheckout, generation: string): boolean {
   try {
     checkLocalBase(checkout, generation);
     return readManifest(checkout.repoDir, generation).repo === checkout.repository.repo;
   } catch (error) {
-    if (missing(error) || error instanceof SyntaxError ||
+    if (damaged(error) ||
         (error instanceof SharedIndexError && (error.state === 'base-withdrawn' || error.state === 'incompatible'))) {
       return false;
     }
@@ -1195,24 +1206,24 @@ function applyBaseReadFailure(status: SharedIndex, error: unknown): boolean {
 }
 
 function withoutOverlay(checkout: SharedCheckout, status: SharedIndex): { status: SharedIndex; connection: null } {
-  const pointer = newest(checkout.repoDir);
-  if (pointer) {
-    let generation = pointer;
-    try {
-      generation = initialGeneration(checkout, pointer) ?? pointer;
+  let generation = newest(checkout.repoDir);
+  try {
+    // Null when the store has no usable generation.
+    generation = generation && initialGeneration(checkout, generation);
+    if (generation) {
       checkLocalBase(checkout, generation);
       refreshBaseMarks(checkout, generation);
       checkLocalBase(checkout, generation);
       status.generation = generation;
       status.state = 'not-initialized';
       return { status, connection: null };
-    } catch (error) {
-      if (applyBaseReadFailure(status, error)) {
-        status.generation = generation;
-        return { status, connection: null };
-      }
-      if (!missing(error)) throw error;
     }
+  } catch (error) {
+    if (applyBaseReadFailure(status, error)) {
+      status.generation = generation;
+      return { status, connection: null };
+    }
+    if (!missing(error)) throw error;
   }
   status.state = missingBaseState(checkout);
   return { status, connection: null };

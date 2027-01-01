@@ -22,7 +22,8 @@ import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } fr
 import { beginVerification, beginWalVerification, bindRefusalMarker, checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration,
   checkLocalBase, checkOverlayEntry, checkOverlayHandle, checkOverlayOwner, checkWalVerificationMarker,
   classifyNewOverlayOwner, clearCommittedWalVerification, engineHash, generationDirectory, legacyOverlayOwnerForRebuild,
-  initialGeneration, lockOverlay, missingBaseState, newOverlayOwner, openLockedSharedIndex, openSharedIndex, META, overlayFileIdentity,
+  initialGeneration, lockOverlay, missingBaseState, newest, newOverlayOwner, openLockedSharedIndex, openSharedIndex, META,
+  overlayFileIdentity,
   overlayLocation, overlaySidecars, OverlayOwnershipError, overlayOwnerPath, readFailure, readManifest, readOverlayBinding,
   readOverlayMetadata, readOverlayOwner, readOverlayOwnerRecord, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership,
   refreshBaseMarks, requireLocalOverlayForRebuild, retainOverlayPublicationRevision, SharedIndexError, updateOverlayBinding,
@@ -52,7 +53,7 @@ export async function initShared(checkout: SharedCheckout, options: {
       let { indexIdentity } = admission;
       if (indexIdentity === undefined) {
         selected ??= initialGeneration(checkout) ?? undefined;
-        if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
+        if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: newest(checkout.repoDir) }, checkout);
         initialBaseLease = lockBase(checkout, selected);
         prepared = prepareOverlay(checkout, selected, baseDatabase(checkout, selected));
         admission.verifyDirectory();
@@ -114,7 +115,7 @@ export async function initShared(checkout: SharedCheckout, options: {
       }
     }
     selected ??= initialGeneration(checkout) ?? undefined;
-    if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
+    if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: newest(checkout.repoDir) }, checkout);
     if (!replacing && binding?.update) updateOverlayBinding(checkout, locked, binding.id);
     let nextOwner: OverlayOwner;
     if (owner === undefined) {
