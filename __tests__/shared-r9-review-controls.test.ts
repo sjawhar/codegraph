@@ -316,9 +316,14 @@ test.runIf(process.platform === 'linux')('B4: stays keyed on a base whose React 
     const result = next.runs.at(-1)!.result;
     steps.push({ route: dependencyExecution(result) ?? null, attempts: next.attempts.length });
   }
-  console.log(`R9_REVIEW_REACT_TABLE ${JSON.stringify({ postExtractRefs, tableRoutes, steps })}`);
+  // Repair plan 2.1 row B4: an unchanged sync on that base keeps the overlay, with no replay and no resolver attempt.
+  const unchanged = await observeSync(checkout);
+  if (unchanged.outcome.kind === 'refused') throw unchanged.outcome.error;
+  const kept = { replays: unchanged.runs.length, attempts: unchanged.attempts.length };
+  console.log(`R9_REVIEW_REACT_TABLE ${JSON.stringify({ postExtractRefs, tableRoutes, steps, kept })}`);
   expect(postExtractRefs).toBeGreaterThan(0);
   for (const step of steps) expect(step.route, JSON.stringify(steps)).toMatchObject({ route: 'keyed' });
+  expect(kept, JSON.stringify({ steps, kept })).toEqual({ replays: 0, attempts: 0 });
 }, 120_000);
 
 // B6, review control review-controls-3.
