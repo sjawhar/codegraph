@@ -1,5 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { InputOperation, InputWitness } from '../resolution/input-reader';
+import { UnprovedOverlayPatch } from './replay-patch-proof';
 import { inputOperationKey } from './witnesses';
 
 export type ResolutionDependency = readonly [kind: string, key: string, empty: boolean];
@@ -349,10 +350,11 @@ export class ResolutionDependencyCapture {
     if (!reads) {
       // No fill of this capture saved reads for the entry: it was filled through
       // a context without captureDependencyMemo, or by another capture. Its reads
-      // have no key to post, so a hit that records reads fails loudly.
+      // have no key to post, so a hit that records reads refuses the keyed patch,
+      // which then takes its recorded fallback (C2Review M2), rather than crash.
       if (this.inputMemo) this.inputMemo.complete = false;
       if (!this.active) return;
-      throw new Error(`Dependency memo entry ${JSON.stringify(key)} was hit with no saved reads while an occurrence records reads`);
+      throw new UnprovedOverlayPatch(`Dependency memo entry ${JSON.stringify(key)} was hit with no saved reads while an occurrence records reads`);
     }
     for (const dependency of reads) {
       if (dependency[0] === INPUT_OPERATION_POSTING_KIND) this.readInputKey(dependency[1]);
