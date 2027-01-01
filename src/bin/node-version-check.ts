@@ -74,3 +74,16 @@ export function buildNodeTooOldBanner(nodeVersion: string): string {
     sep,
   ].join('\n');
 }
+
+/**
+ * The banner the CLI shows before it refuses to start on Node.js `version`
+ * (`process.versions.node`, such as `22.16.0`), or undefined where it runs:
+ * the Node 25 banner on 25.x and later, the too-old banner below the floor.
+ * The CLI bootstrap exits after it unless `CODEGRAPH_ALLOW_UNSAFE_NODE` is set.
+ */
+export function unsupportedNodeBanner(version: string): string | undefined {
+  const major = parseInt(version.split('.')[0] ?? '0', 10);
+  if (major >= 25) return buildNode25BlockBanner(version);
+  if (major < MIN_NODE_MAJOR) return buildNodeTooOldBanner(version);
+  return undefined;
+}
