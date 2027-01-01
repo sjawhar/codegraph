@@ -4488,130 +4488,147 @@ async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): P
 }
 
 async function erlangBehaviourDispatchEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  let scanned255 = 0;
-  // Cheap language gate: no Erlang modules → no cost beyond one streamed
-  // kind scan (never a materialized array of every namespace — #1212).
-  const erlangModules: Node[] = [];
-  for (const n of queries.iterateNodesByKindIn('namespace', ['erlang'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    erlangModules.push(n);
-  }
-  if (erlangModules.length === 0) return [];
+  return channelPassEdges(
+    erlangBehaviourDomain(queries, ctx),
+    (file) => erlangBehaviourSites(file, ctx),
+    (key, files, sitesOf) => erlangBehaviourCallbackEdges(key, files, queries, ctx, sitesOf),
+    onYield,
+  );
+}
 
-  // Pass 1 — scan every Erlang file with `-callback` decls: behaviour module →
-  // its (name, arity) callback set, and the global `name/arity` → declaring
-  // behaviours map that drives the ambiguity gate.
-  const moduleByFile = new Map<string, Node>();
-  for (const ns of erlangModules) {
-    if (!moduleByFile.has(ns.filePath)) moduleByFile.set(ns.filePath, ns);
+/**
+ * A site of erlangBehaviourEdges, keyed by the callback's `name/arity`: a
+ * `-callback` declaration in a behaviour module, or a `Var:fn(…)` dispatch.
+ * The key is the callback, not the behaviour, because which behaviour a
+ * dispatch reaches depends on every declaration of that `name/arity`.
+ */
+export type ErlangBehaviourSite = ChannelSite & { fn: string; arity: number } & (
+  | { kind: 'callback'; behaviour: Node }
+  | { kind: 'dispatch'; line: number }
+);
+
+/**
+ * The Erlang files erlangBehaviourEdges reads, in path order: its domain. None
+ * when the index holds no Erlang module (no behaviour, so no edge).
+ */
+export function erlangBehaviourDomain(queries: QueryBuilder, ctx: ResolutionContext): string[] {
+  for (const _ of queries.iterateNodesByKindIn('namespace', ['erlang'])) {
+    return ctx.getAllFiles().filter((file) => ERLANG_EXT.test(file));
   }
-  const declaringBehaviours = new Map<string, Node[]>(); // `fn/arity` → behaviour namespaces
-  const callbackNames = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!ERLANG_EXT.test(file)) continue;
-    const behaviour = moduleByFile.get(file);
-    if (!behaviour) continue; // a .hrl or module-less file can't be a behaviour
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('-callback')) continue;
-    const safe = stripCommentsForRegex(content, 'erlang');
+  return [];
+}
+
+/** erlangBehaviourEdges's sites in one Erlang file: its module's `-callback` declarations and its `Var:fn(…)` calls. */
+export function erlangBehaviourSites(file: string, ctx: ResolutionContext): ErlangBehaviourSite[] {
+  const sites: ErlangBehaviourSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  const hasCallbacks = content.includes('-callback');
+  const hasDispatches = /[A-Z][A-Za-z0-9_@]*:[a-z]/.test(content);
+  if (!hasCallbacks && !hasDispatches) return sites;
+  const safe = stripCommentsForRegex(content, 'erlang');
+  // A .hrl or module-less file can't be a behaviour.
+  const behaviour = hasCallbacks
+    ? ctx.getNodesInFile(file).find((n) => n.kind === 'namespace' && n.language === 'erlang')
+    : undefined;
+  if (behaviour) {
     ERLANG_CALLBACK_DECL_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = ERLANG_CALLBACK_DECL_RE.exec(safe))) {
-      const name = m[2]!.replace(/^'|'$/g, '');
+      const fn = m[2]!.replace(/^'|'$/g, '');
       const arity = erlangArityAt(safe, m.index + m[0].length - 1);
       if (arity < 0) continue;
-      const key = `${name}/${arity}`;
-      const arr = declaringBehaviours.get(key);
-      if (arr) {
-        if (!arr.some((b) => b.id === behaviour.id)) arr.push(behaviour);
-      } else {
-        declaringBehaviours.set(key, [behaviour]);
-      }
-      callbackNames.add(name);
+      sites.push({ key: `${fn}/${arity}`, file, offset: m.index, fn, arity, kind: 'callback', behaviour });
     }
   }
-  if (declaringBehaviours.size === 0) return [];
-
-  // Implementer target lookup, lazy per (behaviour, fn, arity): implementers
-  // come from the `implements` edges extraction resolved, and the target is
-  // the implementer module's own exported `fn` node OF THE SITE'S ARITY —
-  // function qualifiedNames carry arity (`mod::fn/2`, #1610), so the arity the
-  // dispatch site used selects among same-named definitions.
-  const targetCache = new Map<string, Node[]>();
-  const qnArity = (qn: string): number => {
-    const m = /\/(\d{1,3})$/.exec(qn);
-    return m ? Number(m[1]) : -1;
-  };
-  const targetsOf = (behaviour: Node, fn: string, arity: number): Node[] => {
-    const cacheKey = `${behaviour.id}#${fn}/${arity}`;
-    let targets = targetCache.get(cacheKey);
-    if (targets) return targets;
-    targets = [];
-    for (const e of queries.getIncomingEdges(behaviour.id, ['implements'])) {
-      const impl = queries.getNodeById(e.source);
-      if (!impl || impl.language !== 'erlang' || impl.kind !== 'namespace') continue;
-      const fnNode = ctx
-        .getNodesInFile(impl.filePath)
-        .find(
-          (n) =>
-            n.kind === 'function' &&
-            n.name === fn &&
-            qnArity(n.qualifiedName) === arity &&
-            n.isExported !== false,
-        );
-      if (fnNode) targets.push(fnNode);
-    }
-    targetCache.set(cacheKey, targets);
-    return targets;
-  };
-
-  // Pass 2 — dispatch sites. Only files containing a var-module call shape are
-  // scanned in full.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!ERLANG_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !/[A-Z][A-Za-z0-9_@]*:[a-z]/.test(content)) continue;
-    const safe = stripCommentsForRegex(content, 'erlang');
-    const nodesInFile = ctx.getNodesInFile(file);
+  if (hasDispatches) {
     ERLANG_DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = ERLANG_DISPATCH_RE.exec(safe))) {
       const fn = m[3]!;
-      if (!callbackNames.has(fn)) continue;
-      const openIdx = m.index + m[0].length - 1;
-      const arity = erlangArityAt(safe, openIdx);
+      const arity = erlangArityAt(safe, m.index + m[0].length - 1);
       if (arity < 0) continue;
-      const behaviours = declaringBehaviours.get(`${fn}/${arity}`);
-      if (!behaviours || behaviours.length !== 1) continue; // unknown or ambiguous
-      const behaviour = behaviours[0]!;
-      const targets = targetsOf(behaviour, fn, arity);
-      if (targets.length === 0 || targets.length > ERLANG_BEHAVIOUR_FANOUT_CAP) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+      sites.push({ key: `${fn}/${arity}`, file, offset: m.index, fn, arity, kind: 'dispatch', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/**
+ * erlangBehaviourEdges for one callback `name/arity`, from its sites in `files`
+ * (in path order): when exactly one behaviour declares it, each dispatch
+ * site's function → that callback in every implementer of the behaviour that
+ * defines and exports it with that arity. Implementers are keyed lookups (the
+ * behaviour's `implements` edges and the implementer's own nodes).
+ */
+export function erlangBehaviourCallbackEdges(
+  key: string,
+  files: readonly string[],
+  queries: QueryBuilder,
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<ErlangBehaviourSite> = channelSitesOf((file) => erlangBehaviourSites(file, ctx)),
+): ChannelEdge[] {
+  const behaviours: Node[] = [];
+  const dispatches: Array<ErlangBehaviourSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (!behaviours.some((b) => b.id === site.behaviour.id)) behaviours.push(site.behaviour);
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  // Unknown or ambiguous: a name+arity two behaviours declare bails.
+  if (behaviours.length !== 1 || dispatches.length === 0) return edges;
+  const behaviour = behaviours[0]!;
+  const { fn, arity } = dispatches[0]!;
+  // The target is the implementer module's own exported `fn` node OF THE
+  // SITE'S ARITY — function qualifiedNames carry arity (`mod::fn/2`, #1610),
+  // so the arity the dispatch site used selects among same-named definitions.
+  const qnArity = (qn: string): number => {
+    const m = /\/(\d{1,3})$/.exec(qn);
+    return m ? Number(m[1]) : -1;
+  };
+  const targets: Node[] = [];
+  for (const e of queries.getIncomingEdges(behaviour.id, ['implements'])) {
+    const impl = queries.getNodeById(e.source);
+    if (!impl || impl.language !== 'erlang' || impl.kind !== 'namespace') continue;
+    const fnNode = ctx
+      .getNodesInFile(impl.filePath)
+      .find(
+        (n) =>
+          n.kind === 'function' &&
+          n.name === fn &&
+          qnArity(n.qualifiedName) === arity &&
+          n.isExported !== false,
+      );
+    if (fnNode) targets.push(fnNode);
+  }
+  if (targets.length === 0 || targets.length > ERLANG_BEHAVIOUR_FANOUT_CAP) return edges;
+  const seen = new Set<string>();
+  for (const site of dispatches) {
+    const disp = enclosingFn(ctx.getNodesInFile(site.file), site.line);
+    if (!disp) continue;
+    for (const target of targets) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
           metadata: {
             synthesizedBy: 'erlang-behaviour',
             via: `${behaviour.name}:${fn}/${arity}`,
-            registeredAt: `${file}:${line}`,
+            registeredAt: `${site.file}:${site.line}`,
           },
-        });
-      }
+        },
+        file: site.file,
+        offset: site.offset,
+      });
     }
   }
   return edges;

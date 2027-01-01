@@ -16,6 +16,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { CodeGraph } from '../src';
+import {
+  erlangBehaviourCallbackEdges, erlangBehaviourDomain, erlangBehaviourSites,
+} from '../src/resolution/callback-synthesizer';
+import { expectChannelsFromSiteFiles, indexedView, passRun } from './synthesis-channel-split';
 
 describe('erlang-behaviour synthesizer', () => {
   let dir: string;
@@ -38,11 +42,9 @@ describe('erlang-behaviour synthesizer', () => {
     return rows;
   }
 
-  it('bridges Var:fn(...) dispatch to every implementer, gated on behaviour + export + arity', async () => {
-    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-    fs.writeFileSync(
-      path.join(dir, 'src', 'worker_behaviour.erl'),
-      `-module(worker_behaviour).
+  /** The first test's project: a behaviour, two implementers, a non-implementer and a second dispatcher, under `src/`. */
+  const WORKER_PROJECT: Record<string, string> = {
+    'worker_behaviour.erl': `-module(worker_behaviour).
 
 -callback handle_thing(Arg :: term()) -> ok | {error, term()}.
 -callback init(list()) -> {ok, term()}.
@@ -51,43 +53,31 @@ describe('erlang-behaviour synthesizer', () => {
 
 dispatch(Mod, Arg) ->
     Mod:handle_thing(Arg).
-`
-    );
+`,
     // Two real implementers, exporting the callback.
-    fs.writeFileSync(
-      path.join(dir, 'src', 'worker_a.erl'),
-      `-module(worker_a).
+    'worker_a.erl': `-module(worker_a).
 -behaviour(worker_behaviour).
 -export([handle_thing/1, init/1]).
 
 handle_thing(X) -> {ok, X}.
 init(_) -> {ok, state}.
-`
-    );
-    fs.writeFileSync(
-      path.join(dir, 'src', 'worker_b.erl'),
-      `-module(worker_b).
+`,
+    'worker_b.erl': `-module(worker_b).
 -behaviour(worker_behaviour).
 -export([handle_thing/1, init/1]).
 
 handle_thing(X) -> {done, X}.
 init(_) -> {ok, state}.
-`
-    );
+`,
     // Defines + exports the same function name but does NOT implement the behaviour.
-    fs.writeFileSync(
-      path.join(dir, 'src', 'freeloader.erl'),
-      `-module(freeloader).
+    'freeloader.erl': `-module(freeloader).
 -export([handle_thing/1]).
 
 handle_thing(X) -> X.
-`
-    );
+`,
     // A second dispatcher in another module, plus an arity-mismatched site and a
     // macro-module site — neither of the latter two may produce edges.
-    fs.writeFileSync(
-      path.join(dir, 'src', 'runner.erl'),
-      `-module(runner).
+    'runner.erl': `-module(runner).
 -export([run/2, wrong/2, self_call/1]).
 
 run(Mod, Arg) ->
@@ -98,8 +88,16 @@ wrong(Mod, Arg) ->
 
 self_call(X) ->
     ?MODULE:handle_thing(X).
-`
-    );
+`,
+  };
+
+  const writeProject = (files: Record<string, string>): void => {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, 'src', name), text);
+  };
+
+  it('bridges Var:fn(...) dispatch to every implementer, gated on behaviour + export + arity', async () => {
+    writeProject(WORKER_PROJECT);
 
     const rows = await synthEdges(dir);
     const targets = (src: string) =>
@@ -113,6 +111,35 @@ self_call(X) ->
     expect(targets('self_call')).toEqual([]);
     // Provenance metadata names the contract.
     expect(rows.every((r) => r.via === 'worker_behaviour:handle_thing/1')).toBe(true);
+  });
+
+  // INFRA-6812 R9 (D6, PR c4): a callback re-run is given only the files that
+  // hold its sites. The first test's project plus a dispatcher of `init/1`.
+  it('gives each callback its edges from only the files that hold its sites', async () => {
+    writeProject({
+      ...WORKER_PROJECT,
+      'starter.erl': `-module(starter).
+-export([start/1]).
+
+start(Mod) ->
+    Mod:init([]).
+`,
+    });
+    const cg = await CodeGraph.init(dir, { silent: true });
+    try {
+      await cg.indexAll();
+      const { queries, ctx } = indexedView(cg);
+      expectChannelsFromSiteFiles({
+        ctx,
+        domain: erlangBehaviourDomain(queries, ctx),
+        scan: (file, view) => erlangBehaviourSites(file, view),
+        channel: (key, files, view) => erlangBehaviourCallbackEdges(key, files, queries, view),
+        run: await passRun('erlangBehaviourEdges', cg),
+        minChannels: 2,
+      });
+    } finally {
+      cg.destroy();
+    }
   });
 
   it('bails when two behaviours declare the same callback name and arity', async () => {
