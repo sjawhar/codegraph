@@ -91,11 +91,11 @@ it('draws each template from its own parameters, and the pass is the templates i
       'Pair::Last > FancyTxn::Get',
     ]);
 
-    const domain = await cppTemplateDomain(queries, ctx, () => undefined);
+    const domain = cppTemplateDomain(queries, ctx);
     expect(domain.keys).toHaveLength(2);
     let drawn = 0;
     for (const key of domain.keys) {
-      const own = (await cppTemplateKeyEdges(key, domain, () => undefined)).map((e) => e.edge);
+      const own = cppTemplateKeyEdges(key, queries, ctx, domain.files, domain.refFiles(key)).map((e) => e.edge);
       expect(own.length, key).toBeGreaterThan(0);
       // The template is the class its edges' sources are members of.
       const template = name(own[0]!.source).split('::')[0]!;

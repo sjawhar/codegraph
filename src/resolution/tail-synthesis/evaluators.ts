@@ -7,6 +7,7 @@
 import type { SynthPassEvaluator } from '../synthesis-pass-evaluators';
 import { CHANNEL_EVALUATORS } from './channel';
 import { CHANNEL_JVM_EVALUATORS } from './channel-jvm';
+import { CPP_TEMPLATE_EVALUATORS } from './cpp-template';
 import { FILE_EVALUATORS } from './file';
 import { OWNER_EVALUATORS } from './owner';
 import { SVELTEKIT_EVALUATORS } from './sveltekit';
@@ -17,4 +18,5 @@ export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = {
   ...SVELTEKIT_EVALUATORS,
   ...CHANNEL_JVM_EVALUATORS,
   ...CHANNEL_EVALUATORS,
+  ...CPP_TEMPLATE_EVALUATORS,
 };
