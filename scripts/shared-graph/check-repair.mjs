@@ -379,11 +379,51 @@ async function runCase(cls, name, options) {
   }
 }
 
-const DEFAULT_CASES = {
+export const DEFAULT_CASES = {
   A: ['cargo-target-empty', 'cargo-member-added', 'cargo-alias-order', 'csharp-list-order', 'vbproj-ignored',
     'next-app-manifest', 'workspace-exports-order', 'supported-untracked', 'package-location', 'read-audit'],
-  B: ['sync-controls'], C: ['order', 'optin'], D: ['harness-codes'], E: ['physical-ids'],
+  B: ['symlink-loop', 'mode-000', 'sync-controls'], C: ['order', 'optin'], D: ['harness-codes'], E: ['physical-ids'],
 };
+
+// A class run without --case must run every case runCase handles, or it could
+// pass while a case that would fail never ran. The labels are read from
+// runCase's own source, and labels that fall through to one body are one case.
+// One exception, stated by the code it applies to: a case whose body runs the
+// ordinal sweep (runOrdinalSweep) only takes the census for a later fault sweep
+// and gives no verdict, so no default runs it.
+const caseLabel = /^\s*case '([A-Z]):([^']+)':(.*)$/;
+export function runCaseGroups(source = runCase.toString()) {
+  const start = source.indexOf('switch (`${cls}:${name}`)');
+  const end = start < 0 ? -1 : source.indexOf('default:', start);
+  if (end < 0) throw new Error('runCase has no case switch to read');
+  const groups = [];
+  let labels = [];
+  let body = '';
+  const close = () => {
+    if (labels.length) groups.push({ labels, census: /\brunOrdinalSweep\b/.test(body) });
+    labels = [];
+    body = '';
+  };
+  for (const line of source.slice(start, end).split('\n').slice(1)) {
+    const label = caseLabel.exec(line);
+    if (!label) {
+      body += `${line}\n`;
+      continue;
+    }
+    if (body.trim()) close();
+    labels.push(`${label[1]}:${label[2]}`);
+    body += `${label[3]}\n`;
+  }
+  close();
+  return groups;
+}
+
+/** Each case group of runCase that its class's default list does not run. */
+export function uncoveredDefaults(defaults = DEFAULT_CASES, groups = runCaseGroups()) {
+  if (groups.length === 0) throw new Error('read no case label from runCase');
+  return groups.filter(({ labels, census }) => !census && !labels.some((label) => defaults[label[0]]?.includes(label.slice(2))))
+    .map(({ labels }) => labels.join(' = '));
+}
 
 async function main(argv) {
   const { values } = parseArgs({ args: argv, options: {
@@ -403,6 +443,11 @@ async function main(argv) {
     source: values.source && resolve(values.source), scratch, caseName: values.case,
     orderDriver: resolve(values['order-driver']), orderPinned: resolve(values['order-pinned']), orderLine: values['order-line'] };
   const cases = values.case ? [values.case] : DEFAULT_CASES[values.class];
+  const uncovered = values.case ? [] : uncoveredDefaults().filter((group) => group[0] === values.class);
+  if (uncovered.length) {
+    console.log(JSON.stringify({ class: values.class, result: 'unknown', reason: `the ${values.class} default list does not run ${uncovered.join(', ')}` }));
+    return 2;
+  }
   if (cases.length === 0) {
     console.log(JSON.stringify({ class: values.class, result: 'unknown', reason: `class ${values.class} has no driver case yet; see README` }));
     return 2;

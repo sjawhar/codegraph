@@ -1,0 +1,169 @@
+// Self-checks of check-repair.mjs on a scripted CLI. Each case plants the fault a
+// class check exists to find in a stand-in for the product, runs the driver as a
+// person would, and requires the driver to name that fault; a twin without the
+// fault must pass, so the driver could have passed.
+//
+//   node --test scripts/shared-graph/check-repair.test.mjs
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const driver = fileURLToPath(new URL('./check-repair.mjs', import.meta.url));
+const cells = [];
+const cell = () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'check-repair-test-'));
+  cells.push(dir);
+  return dir;
+};
+after(() => {
+  if (process.env.CHECK_TOOLS_KEEP !== '1') {
+    for (const dir of cells) {
+      spawnSync('chmod', ['-R', 'u+rwX', dir]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+// A stand-in CLI. It indexes the readable files of its checkout into
+// .codegraph/stub-index.json (stub-shared.json when it finds a shared.json
+// naming a repository) and answers `query <name> --json` from that file.
+// `sync` meets an unreadable file the way `mode` says:
+//   stale        refuses, and keeps the old index readable (the STALE_READ defect)
+//   correct      refuses, and removes the index, so no read answers
+//   silent       succeeds and drops the file (the missing refusal)
+//   no-recovery  refuses as `correct` does, then refuses every later sync
+// `base build` succeeds only in the class B fixture (a source with staleAnchor),
+// so the driver's other fixtures stop early as UNKNOWN.
+// `config` says how `status --json` finds shared.json:
+//   opt-in    only CODEGRAPH_SHARED_CONFIG, shared only where it is set (plan v22)
+//   fallback  CODEGRAPH_SHARED_CONFIG, else $XDG_CONFIG_HOME/codegraph/shared.json
+//   xdg       $XDG_CONFIG_HOME/codegraph/shared.json always (the engine before s1 CLI 1)
+function stubCli({ mode = 'correct', config = 'opt-in' } = {}) {
+  const dir = cell();
+  const cli = join(dir, 'codegraph');
+  writeFileSync(cli, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const mode = ${JSON.stringify(mode)};
+const config = ${JSON.stringify(config)};
+const args = process.argv.slice(2);
+const cwd = process.cwd();
+const broken = path.join(cwd, '.codegraph', 'stub-broken');
+function scan() {
+  const names = [];
+  const unreadable = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name.startsWith('.codegraph')) continue;
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(file); continue; }
+      let text;
+      try { text = fs.readFileSync(file, 'utf8'); } catch (error) { unreadable.push(path.relative(cwd, file)); continue; }
+      for (const [, name] of text.matchAll(/function (\\w+)/g)) names.push(name);
+    }
+  };
+  walk(cwd);
+  return { names, unreadable };
+}
+const write = (names) => {
+  fs.mkdirSync(path.dirname(index), { recursive: true });
+  fs.writeFileSync(index, JSON.stringify(names));
+};
+function sharedConfigPath() {
+  const xdg = path.join(process.env.XDG_CONFIG_HOME || '/nonexistent', 'codegraph', 'shared.json');
+  if (config === 'xdg') return xdg;
+  if (process.env.CODEGRAPH_SHARED_CONFIG) return process.env.CODEGRAPH_SHARED_CONFIG;
+  return config === 'fallback' && process.env.CODEGRAPH_SHARED_CONFIG === undefined ? xdg : null;
+}
+function shared() {
+  const file = sharedConfigPath();
+  if (file === null || !fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, 'utf8')).repositories[0].repo;
+}
+// A read in shared mode uses the shared index, else the checkout's own.
+const index = path.join(cwd, '.codegraph', shared() ? 'stub-shared.json' : 'stub-index.json');
+const [command, subcommand] = args;
+if (command === 'base' && subcommand === 'build') {
+  if (!scan().names.includes('staleAnchor')) { console.error('stub: not the class B fixture'); process.exit(1); }
+  process.exit(0);
+}
+if (command === 'init') { write(scan().names); process.exit(0); }
+if (command === 'sync') {
+  if (fs.existsSync(broken)) process.exit(1);
+  const { names, unreadable } = scan();
+  if (unreadable.length === 0) { write(names); process.exit(0); }
+  if (mode === 'silent') { write(names); process.exit(0); }
+  if (mode !== 'stale') fs.rmSync(index, { force: true });
+  if (mode === 'no-recovery') fs.writeFileSync(broken, '');
+  console.error('stub: cannot read ' + unreadable.join(', '));
+  process.exit(1);
+}
+if (command === 'status') {
+  const repo = shared();
+  console.log(JSON.stringify(repo ? { initialized: false, mode: 'shared', repo, state: 'base-missing' } : { initialized: fs.existsSync(index) }));
+  process.exit(0);
+}
+if (command === 'query') {
+  if (!fs.existsSync(index)) { console.error('stub: not indexed'); process.exit(1); }
+  const names = JSON.parse(fs.readFileSync(index, 'utf8')).filter((name) => name === subcommand);
+  console.log(JSON.stringify(names.map((name) => ({ node: { name } })), null, 2));
+  process.exit(0);
+}
+console.error('stub: unsupported ' + args.join(' '));
+process.exit(64);
+`);
+  chmodSync(cli, 0o755);
+  return cli;
+}
+
+// The driver prints one pretty JSON object per case.
+function driverRun(cls, cli, { caseName, env } = {}) {
+  const scratch = join(cell(), 'scratch');
+  const run = spawnSync(process.execPath, [driver, '--class', cls, '--cli', cli, '--scratch', scratch,
+    ...(caseName ? ['--case', caseName] : [])], { encoding: 'utf8', timeout: 300_000, env: { ...process.env, ...env } });
+  assert.equal(run.error, undefined);
+  const results = run.stdout.split(/\n(?=\{)/).filter((chunk) => chunk.trim()).map((chunk) => JSON.parse(chunk));
+  return { status: run.status, results, stderr: run.stderr, byCase: Object.fromEntries(results.map((entry) => [entry.case, entry])) };
+}
+
+const nonRoot = process.getuid?.() !== 0;
+
+test('--class B without --case runs both unreadable-source cases and names a planted stale read', { skip: !nonRoot && 'mode 000 needs a non-root identity' }, () => {
+  const planted = driverRun('B', stubCli({ mode: 'stale' }));
+  const twin = driverRun('B', stubCli({ mode: 'correct' }));
+  for (const name of ['symlink-loop', 'mode-000']) {
+    const result = planted.byCase[name];
+    assert.equal(result?.result, 'fail', `${name} did not run or did not fail: ${JSON.stringify(result ?? Object.keys(planted.byCase))}`);
+    assert.equal(result.code, 'STALE_READ');
+    assert.equal(result.detail.subject, name);
+    assert.equal(twin.byCase[name]?.result, 'pass', `twin ${name}: ${JSON.stringify(twin.byCase[name])}`);
+  }
+});
+
+test('each class default runs every case runCase handles, except a census', async () => {
+  const { DEFAULT_CASES, runCaseGroups, uncoveredDefaults } = await import('./check-repair.mjs');
+  const groups = runCaseGroups();
+  assert(groups.length > 0, 'read no case label from runCase');
+  for (const { labels } of groups) for (const label of labels) assert(label[0] in DEFAULT_CASES, `${label} names no class`);
+  assert.deepEqual(uncoveredDefaults(), []);
+});
+
+test('the default self-check names a planted case, follows an alias and excepts a census', async () => {
+  const { DEFAULT_CASES, runCaseGroups, uncoveredDefaults } = await import('./check-repair.mjs');
+  const source = readFileSync(driver, 'utf8');
+  const anchor = "    case 'C:order':";
+  assert(source.includes(anchor));
+  assert.deepEqual(uncoveredDefaults(DEFAULT_CASES, runCaseGroups(source)), []);
+  const planted = source.replace(anchor, `    case 'B:planted': return plantedCase(options);\n${anchor}`);
+  assert.deepEqual(uncoveredDefaults(DEFAULT_CASES, runCaseGroups(planted)), ['B:planted']);
+  const alias = source.replace(anchor, `    case 'C:planted-alias':\n${anchor}`);
+  assert.deepEqual(uncoveredDefaults(DEFAULT_CASES, runCaseGroups(alias)), []);
+  const census = source.replace(anchor,
+    `    case 'B:planted-census': return delegated('sync-controls.mjs', 'runOrdinalSweep', options, 'fault-sweep-census');\n${anchor}`);
+  assert.deepEqual(uncoveredDefaults(DEFAULT_CASES, runCaseGroups(census)), []);
+  assert.throws(() => runCaseGroups('async function runCase() {}'), /no case switch/);
+});
