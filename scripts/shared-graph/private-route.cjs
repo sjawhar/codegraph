@@ -1542,6 +1542,13 @@ async function run({
     ? ['agent-infra.cases.json', 'agent-infra cases needs its case list, agent-infra.cases.json, among the input files']
     : ['agent-infra.pins.json', 'agent-infra needs its pins file, agent-infra.pins.json, among the input files'];
   need(target !== 'agent-infra' || (files ?? []).some((file) => path.basename(file) === privateInput), 'run', missing);
+  // The rehearsal runs the generator's two rehearsal modes (cluster-job.cjs refuses every other). Its cases Job takes
+  // its case list, the input codegraph.cases.json, as agent-infra cases does; D8: its seal takes the canary commit
+  // from its own pins file, which the stage step writes below.
+  need(profile !== 'rehearsal' || mode === 'seal' || mode === 'cases', 'run', 'the rehearsal runs mode seal or cases only');
+  need(profile !== 'rehearsal' || mode !== 'cases' || (files ?? []).some((file) => path.basename(file) === 'codegraph.cases.json'), 'run',
+    'the rehearsal cases needs its case list, codegraph.cases.json, among the input files');
+  const rehearsalPins = profile === 'rehearsal' && mode === 'seal' ? path.join(dir, 'codegraph.pins.json') : null;
   const limits = { podCert: [10_000, 180], wait: [30_000, 960], collect: [5_000, 120], collectEnd: [5_000, 120], logging: [10_000, 12], ...polls };
   const steps = [];
   const record = { route: ROUTE, run: runId, profile, target, mode, head, startedAt: now(), steps };
@@ -1605,7 +1612,12 @@ async function run({
     // Review 5: the worker Job's events too, through its own cluster.
     early.push(['harness-worker-job-events-early', kubectl(exec, found.context, eventsArgs(jobs.harness.name))]);
     await step('stage', async () => {
-      const staged = await stage({ privateDir: dir, profile, run: runId, repositoryId, podUid: found.podUid, podCert: certFile, files, canary, storage });
+      // D8: "from" = "to" = --rehearsal-from, keyed by the rehearsal's repository; 0600 and never over a file.
+      if (rehearsalPins) writeJson(rehearsalPins, { 'github.com/sjawhar/codegraph': { from: rehearsalFrom, to: rehearsalFrom } }, 'wx');
+      const staged = await stage({
+        privateDir: dir, profile, run: runId, repositoryId, podUid: found.podUid, podCert: certFile,
+        files: rehearsalPins ? [...files, rehearsalPins] : files, canary, storage,
+      });
       receipt('stage.json', { object: gsUrl({ bucket: route.input.bucket, object: staged.object }), generation: staged.generation, size: staged.size, sha256: staged.sha256 });
     });
     outcome = await step('wait', async () => {

@@ -1860,18 +1860,29 @@ async function runWorld(storage, {
 
 // The collect pod is the real script (python3), so it takes longer to serve or end when the machine is loaded: the
 // collect rounds (20 ms each, whatever the interval) allow about 30 s; a test's polls replace them.
-async function runCase(storage, { world: options = {}, deleteJobs = false, polls: given = {} } = {}) {
+const runCaseFrom = '426559e2'.padEnd(40, '0');
+async function runCase(storage, { world: options = {}, deleteJobs = false, polls: given = {}, mode = 'seal', extraFiles = [], onUpload = null, plant = null } = {}) {
   const polls = { collect: [5_000, 1_500], collectEnd: [5_000, 1_500], ...given };
   const world = await runWorld(storage, options);
   const data = inputs();
   world.privateDir = privateDir();
+  plant?.(world.privateDir);
   world.canaryValue = data.canaryValue;
   const session = plainDir('session');
+  // onUpload sees the bytes of each file the session uploads (the staged envelope), before the fake server takes it.
+  const client = storage.client();
+  if (onUpload) {
+    const upload = client.upload.bind(client);
+    client.upload = async (target, file) => {
+      onUpload(fs.readFileSync(file));
+      return upload(target, file);
+    };
+  }
   try {
     const record = await lib().run({
-      privateDir: world.privateDir, sessionDir: session, profile: 'rehearsal', run: RUN, target: 'codegraph', mode: 'seal', head: HEAD,
-      archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: Object.values(data.files), canary: data.canary,
-      rehearsalFrom: '426559e2'.padEnd(40, '0'), deleteJobs, exec: world.exec, storage: storage.client(), follow: world.follow, polls,
+      privateDir: world.privateDir, sessionDir: session, profile: 'rehearsal', run: RUN, target: 'codegraph', mode, head: HEAD,
+      archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: [...Object.values(data.files), ...extraFiles], canary: data.canary,
+      rehearsalFrom: runCaseFrom, deleteJobs, exec: world.exec, storage: client, follow: world.follow, polls,
       forward: async () => ({ url: `http://127.0.0.1:${world.port || boundPort(world.collectScratch)}`, stop() {} }),
       pause: () => { world.pauses += 1; return new Promise((resolve) => setTimeout(resolve, 20)); },
     });
@@ -1953,6 +1964,102 @@ test('run refuses agent-infra cases without agent-infra.cases.json among its inp
   const record = await attempt([...Object.values(data.files), input('agent-infra.cases.json')]).promise;
   assert.deepEqual(record.steps.slice(0, 2).map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'failed']]);
   assert.deepEqual(calls, [process.execPath]);
+}));
+
+// The staged inputs of one upload: the pod key opens the envelope; returns the manifest and a reader of each member.
+function openStaged(bytes) {
+  const out = plainDir('opened');
+  fs.writeFileSync(path.join(out, 'inputs.p7m'), bytes);
+  execFileSync('openssl', ['cms', '-decrypt', '-binary', '-inform', 'DER', '-in', path.join(out, 'inputs.p7m'),
+    '-recip', podKey().cert, '-inkey', podKey().key, '-out', path.join(out, 'inputs.tar')]);
+  execFileSync('tar', ['-xf', path.join(out, 'inputs.tar'), '-C', out]);
+  return { manifest: JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8')), read: (name) => fs.readFileSync(path.join(out, name)) };
+}
+
+// D8: the rehearsal seal takes its public canary commit through the pins path, as agent-infra takes its pair: the
+// session writes codegraph.pins.json in its private dir (0600, never over a file) with "from" and "to" equal to
+// --rehearsal-from, keyed by the rehearsal's repository, and stages it with the other inputs.
+test('the rehearsal seal run stages codegraph.pins.json with "from" and "to" equal to --rehearsal-from (D8)', () => withStorage(async (storage) => {
+  const uploads = [];
+  const { world, data, record } = await runCase(storage, { onUpload: (bytes) => uploads.push(bytes) });
+  assert.equal(record.status, 'PASS', stepsOf(record));
+  assert.equal(uploads.length, 1);
+  const { manifest, read } = openStaged(uploads[0]);
+  assert.deepEqual(Object.keys(manifest.files).sort(), ['canary.txt', 'codegraph.pins.json', ...Object.keys(data.files)].sort());
+  const pinsBytes = read('codegraph.pins.json');
+  assert.deepEqual(JSON.parse(pinsBytes), { 'github.com/sjawhar/codegraph': { from: runCaseFrom, to: runCaseFrom } });
+  assert.deepEqual(manifest.files['codegraph.pins.json'], { size: pinsBytes.length, sha256: sha256(pinsBytes) });
+  const kept = path.join(world.privateDir, 'codegraph.pins.json');
+  assert.equal(fs.statSync(kept).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readFileSync(kept), pinsBytes);
+}));
+
+test('the rehearsal seal run writes its pins file only as a new file: one already in the private dir fails the stage step (D8)', () => withStorage(async (storage) => {
+  const planted = '{"planted":true}\n';
+  const uploads = [];
+  const { world, record } = await runCase(storage, {
+    plant: (dir) => fs.writeFileSync(path.join(dir, 'codegraph.pins.json'), planted),
+    onUpload: (bytes) => uploads.push(bytes),
+  });
+  assert.equal(record.steps.find((s) => s.step === 'stage')?.status, 'failed', stepsOf(record));
+  assert.equal(uploads.length, 0);
+  assert.equal(fs.readFileSync(path.join(world.privateDir, 'codegraph.pins.json'), 'utf8'), planted);
+}));
+
+// The rehearsal runs the generator's two rehearsal modes. Its cases Job takes its case list, codegraph.cases.json, as
+// agent-infra cases takes agent-infra.cases.json, and no pins file; a cases run without its case list, or a mode the
+// generator refuses for the rehearsal, is refused before keygen or any Job.
+test('run refuses the rehearsal cases without codegraph.cases.json, and any rehearsal mode but seal and cases, before keygen or any Job', () => withStorage(async (storage) => {
+  const data = inputs();
+  const calls = [];
+  const exec = (command) => {
+    calls.push(command);
+    return { status: 1, stdout: '', stderr: 'no cluster in this test' };
+  };
+  const attempt = (mode, files) => {
+    const dir = privateDir();
+    const promise = lib().run({
+      privateDir: dir, sessionDir: plainDir('session'), profile: 'rehearsal', run: RUN, target: 'codegraph', mode, head: HEAD,
+      archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files, canary: data.canary, rehearsalFrom: runCaseFrom,
+      exec, storage: storage.client(),
+    });
+    return { dir, promise };
+  };
+  const input = (name) => {
+    const file = path.join(plainDir(name), name);
+    fs.writeFileSync(file, '{}\n');
+    return file;
+  };
+  const refusedBeforeKeygen = async (label, { dir, promise }, text) => {
+    await assert.rejects(promise, (error) => error instanceof lib().RouteError && error.step === 'run' && error.message.includes(text), label);
+    assert.deepEqual(calls, [], label);
+    assert.deepEqual(fs.readdirSync(dir), [], label);
+  };
+  // Another repository's case list, or a pins file, does not stand in for the case list.
+  for (const name of ['agent-infra.cases.json', 'codegraph.pins.json']) {
+    await refusedBeforeKeygen(name, attempt('cases', [...Object.values(data.files), input(name)]), 'codegraph.cases.json');
+  }
+  for (const mode of ['graph', 'performance', 'measure-first', 'c-r2', 'allocation', 'read-timing', 'c-r3']) {
+    await refusedBeforeKeygen(mode, attempt(mode, [...Object.values(data.files), input('codegraph.cases.json')]), 'seal or cases');
+  }
+  // Controls: cases with its case list, and seal, start: keygen, then the generator.
+  for (const [mode, files] of [['cases', [...Object.values(data.files), input('codegraph.cases.json')]], ['seal', Object.values(data.files)]]) {
+    const record = await attempt(mode, files).promise;
+    assert.deepEqual(record.steps.slice(0, 2).map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'failed']], mode);
+  }
+  assert.deepEqual(calls, [process.execPath, process.execPath]);
+}));
+
+test('the rehearsal cases run stages its case list and writes no pins file', () => withStorage(async (storage) => {
+  const caseList = path.join(plainDir('cases'), 'codegraph.cases.json');
+  fs.writeFileSync(caseList, '{"version":1}\n');
+  const uploads = [];
+  const { world, data } = await runCase(storage, { mode: 'cases', extraFiles: [caseList], onUpload: (bytes) => uploads.push(bytes) });
+  assert.equal(uploads.length, 1);
+  const { manifest, read } = openStaged(uploads[0]);
+  assert.deepEqual(Object.keys(manifest.files).sort(), ['canary.txt', 'codegraph.cases.json', ...Object.keys(data.files)].sort());
+  assert.deepEqual(read('codegraph.cases.json'), fs.readFileSync(caseList));
+  assert.equal(fs.existsSync(path.join(world.privateDir, 'codegraph.pins.json')), false);
 }));
 
 // Tester 4: --control leak-stdout makes the pod print the decrypted canary, a test of the canary check that the contract
