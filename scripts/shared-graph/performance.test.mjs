@@ -334,6 +334,59 @@ test('c-r9 times the pinned edit sample in alternating pairs from restored index
   assert(decisions(logs).some(decision => decision.controlRejected && decision.delaySeconds === delaySeconds));
 });
 
+// Census mode (L9Probe2 scratch harness, never for landing): one pair per edit of the shard, every
+// edit recorded even when its shared sync dies, and no c-r9 verdict.
+test('census records each edit of its shard, goes on after a dying shared sync, and judges nothing', t => {
+  const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
+  const { sample } = fixture;
+  const died = [];
+  const plant = (sync, real, options) => {
+    if (sync.name !== 'shared' || sync.number !== sample[1].number) return real();
+    died.push(sync.number);
+    return run('sh', ['-c', 'kill -ABRT $$'], options, { permitFailure: true, peakRss: plantedPeakRss });
+  };
+  let plantedPeakRss;
+  const { ctx, logs, syncs } = editSampleRun(fixture, { plant: (sync, real, options) => plant(sync, real, options) });
+  const observe = ctx.run;
+  ctx.run = (program, args, options, flags) => {
+    plantedPeakRss = flags?.peakRss;
+    return observe(program, args, options, flags);
+  };
+  t.mock.method(console, 'log', line => logs.push(line));
+  process.env.CG_CENSUS = '1';
+  process.env.CG_CENSUS_SHARD = '0/1';
+  t.after(() => { delete process.env.CG_CENSUS; delete process.env.CG_CENSUS_SHARD; });
+  assert.throws(() => runPerformance(ctx), /UNKNOWN: census mode \(CG_CENSUS=1\) makes no c-r9 verdict/);
+  assert.deepEqual(died, [sample[1].number], 'the planted shared sync must run once');
+  assert.deepEqual(syncs.map(({ name, number }) => [name, number]),
+    [['shared', sample[0].number], ['stock', sample[0].number], ['stock', sample[1].number], ['shared', sample[1].number]],
+    'one pair per edit, the order alternating by sample index');
+  const rows = readFileSync(join(ctx.scratch, 'census-newest-0of1.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(rows, logs.filter(line => line.startsWith('census {')).map(line => JSON.parse(line.slice('census '.length))));
+  assert.deepEqual(rows.map(({ number, size, index }) => [number, size, index]), sample.map((edit, index) => [edit.number, edit.paths.length, index]));
+  const [first, second] = rows;
+  assert(first.sharedSeconds > 0 && first.stockSeconds > 0 && first.sharedExit === 0 && first.stockExit === 0, JSON.stringify(first));
+  assert.equal(first.sampleMatches, true);
+  assert.equal(first.syncRecord?.complete, true, 'the shared sync wrote its sync record');
+  assert.equal(first.route, first.syncRecord.route);
+  assert.notEqual(first.route, null, 'the sync record names a route');
+  assert.equal(first.selectionWrapped, true, 'the selection probe wrapped selectChangedReaders');
+  if (first.route === 'keyed') {
+    assert(first.selection.length > 0 && first.selection.every(({ kind, producers, work }) => kind === 'selection'
+      && Number.isSafeInteger(producers) && Number.isSafeInteger(work?.postingRows)), JSON.stringify(first.selection));
+  }
+  assert.deepEqual(first.indexedEdits, { stock: 'PASS', generation: 'PASS', shared: 'PASS' });
+  assert.equal(first.peakRss.length, 2);
+  assert.equal(second.sharedSeconds, null);
+  assert.match(second.sharedError, /ended by SIGABRT/);
+  assert(second.stockSeconds > 0 && second.stockExit === 0, JSON.stringify(second));
+  assert.equal(second.noReason, true, 'a shared sync that left no record counts as no reason');
+  const [summary] = decisions(logs).filter(decision => decision.census);
+  assert.deepEqual({ edits: summary.edits, timed: summary.timed }, { edits: 2, timed: 1 });
+  assert.equal(summary.all.sharedMedian, first.sharedSeconds);
+  assert(!decisions(logs).some(decision => decision.trialsPerArm !== undefined || decision.controlRejected), 'a census times no c-r9 sample');
+});
+
 test('c-r9 edit sample rejects a same-count wrong-path shared overlay', t => {
   const fixture = performanceFixture(t, { editSizes: sampleShape.sizes });
   const { context, git, sample, paths } = fixture;

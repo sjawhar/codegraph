@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { constants, cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -142,6 +145,130 @@ export function measureAgeWitness(ctx, oldBase, newestBase, freshDatabasePath, f
   return { old, newest, qualifies: newest.effective.size > old.effective.size };
 }
 
+// Census mode (INFRA-6812 L9Probe2; scratch harness, never for landing). With CG_CENSUS=1 the
+// c-r9 edit sample is not judged: each edit of this Job's shard (CG_CENSUS_SHARD=i/n, the edits whose
+// sample index is i modulo n) is synced once on each arm, and one `census {json}` line per edit records
+// the shared route and reason (codegraph's sync record), every keyed-route exit (codegraph's
+// edit-shape census), the keyed selection counts (census-selection-probe.cjs), both arms' seconds,
+// exit, signal and peak RSS, and whether each arm indexed the sample's edits. A sync that dies or
+// exits nonzero is recorded and the census goes on to the next edit. No fresh index is built, so no
+// parity verdict is made. Only counts, codegraph reason codes and dist sites are written.
+const censusProbe = fileURLToPath(new URL('./census-selection-probe.cjs', import.meta.url));
+const firstLine = error => String(error?.message ?? error).split('\n')[0].slice(0, 600);
+const jsonLines = dir => existsSync(dir) ? readdirSync(dir).sort().flatMap(name => readFileSync(join(dir, name), 'utf8')
+  .split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return { unreadable: line.slice(0, 200) }; } })) : [];
+const middle = values => {
+  if (!values.length) return null;
+  const ordered = values.toSorted((a, b) => a - b);
+  const half = Math.floor(ordered.length / 2);
+  return ordered.length % 2 ? ordered[half] : (ordered[half - 1] + ordered[half]) / 2;
+};
+
+export function censusShard(edits, spec = process.env.CG_CENSUS_SHARD ?? '0/1') {
+  const match = /^(\d+)\/(\d+)$/.exec(spec);
+  assert(match && Number(match[1]) < Number(match[2]), `UNKNOWN: CG_CENSUS_SHARD ${spec} is not i/n with i < n`);
+  const [i, n] = [Number(match[1]), Number(match[2])];
+  return edits.map((edit, index) => ({ edit, index })).filter(({ index }) => index % n === i);
+}
+
+function measureEditCensus(ctx, selectedEdits, kind, base, shared, stock, reset, indexDir, record) {
+  const { checkout, scratch, run, cli, stockCli, compareSnapshot, readShared } = ctx;
+  const start = base.manifest.commit;
+  const spec = process.env.CG_CENSUS_SHARD ?? '0/1';
+  const picked = censusShard(selectedEdits, spec);
+  assert(picked.length, `UNKNOWN: census shard ${spec} of ${kind} holds no edit`);
+  const out = join(scratch, `census-${kind}-${spec.replace('/', 'of')}.jsonl`);
+  writeFileSync(out, '', { flag: 'wx' });
+  console.log(`census start ${JSON.stringify({ kind, shard: spec, edits: picked.map(({ edit, index }) => ({ index, number: edit.number, size: edit.paths.length })) })}`);
+  const rows = [];
+  for (const { edit, index } of picked) {
+    const row = { kind, shard: spec, index, number: edit.number, size: edit.paths.length, startedAt: new Date().toISOString() };
+    const tmp = mkdtempSync(join(tmpdir(), 'codegraph-census-'));
+    try {
+      reset();
+      const paths = applyMergeEdit(ctx, edit, start);
+      const expected = indexedEdit(compareSnapshot, checkout, base.manifest);
+      row.differenceCount = expected.size;
+      row.sampleMatches = isDeepStrictEqual(paths, edit.paths) && isDeepStrictEqual([...expected], edit.differences);
+      const recordFile = join(tmp, 'sync-record.json');
+      const exitsDir = join(tmp, 'exits');
+      const probeDir = join(tmp, 'selection');
+      mkdirSync(exitsDir);
+      mkdirSync(probeDir);
+      const sharedTarget = { ...shared, env: { ...shared.env, CODEGRAPH_SYNC_RECORD: recordFile,
+        CODEGRAPH_SYNC_RECORD_ID: `${kind}-${edit.number}`, CODEGRAPH_EDIT_SHAPE_CENSUS: exitsDir, CG_CENSUS_PROBE_DIR: probeDir,
+        NODE_OPTIONS: [shared.env.NODE_OPTIONS, `--require ${JSON.stringify(censusProbe)}`].filter(Boolean).join(' ') } };
+      ctx.syncMemory.drain();
+      ctx.syncMemory.mark(`${kind} PR ${edit.number} census`);
+      for (const name of index % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
+        const started = performance.now();
+        try {
+          const result = name === 'shared'
+            ? run(cli, ['sync'], sharedTarget, { permitFailure: true })
+            : run(stockCli, ['sync'], stock, { permitFailure: true });
+          Object.assign(row, { [`${name}Seconds`]: result.seconds, [`${name}Exit`]: result.status, [`${name}Signal`]: result.signal ?? null });
+        } catch (error) {
+          Object.assign(row, { [`${name}Seconds`]: null, [`${name}ElapsedSeconds`]: (performance.now() - started) / 1000,
+            [`${name}Error`]: firstLine(error) });
+        }
+      }
+      row.peakRss = ctx.syncMemory.drain().map(({ arm, exit, signal, seconds, maxRssBytes, heapLimitBytes }) =>
+        ({ arm, exit, signal, seconds, maxRssBytes, heapLimitBytes }));
+      const text = existsSync(recordFile) ? readFileSync(recordFile, 'utf8').trim() : '';
+      let syncRecord = null;
+      try { syncRecord = text ? JSON.parse(text) : null; } catch { syncRecord = { unreadable: text.slice(0, 200) }; }
+      row.syncRecord = syncRecord;
+      row.route = syncRecord?.route ?? null;
+      row.reason = syncRecord?.reason ?? null;
+      // F2 (C2Tester): the keyed attempt was left with no reason code.
+      row.noReason = !syncRecord || (row.reason === null && !['keyed', 'unchanged'].includes(row.route));
+      row.exits = jsonLines(exitsDir).map(({ class: exitClass, reason, condition, site, sink, syncing }) =>
+        ({ class: exitClass, reason, condition, site, sink, syncing }));
+      row.selection = jsonLines(probeDir).filter(line => line.kind !== 'wrapped');
+      row.selectionWrapped = jsonLines(probeDir).some(line => line.kind === 'wrapped');
+      const checks = {};
+      try {
+        const stockDb = new DatabaseSync(join(indexDir(stock), 'codegraph.db'), { readOnly: true });
+        try {
+          checks.stock = isDeepStrictEqual(fileDifferences(base.manifest.files, stockDb), expected) ? 'PASS' : 'stock indexed the wrong edits';
+        } finally { stockDb.close(); }
+      } catch (error) { checks.stock = `UNKNOWN: ${firstLine(error)}`; }
+      try {
+        const status = readShared(shared);
+        checks.generation = status.generation === base.manifest.generation ? 'PASS' : 'sync rebased onto another generation';
+        const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
+        if (overlays.length !== 1) checks.shared = `UNKNOWN: ${overlays.length} overlays`;
+        else {
+          const attached = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
+          try {
+            checks.shared = isDeepStrictEqual(fileDifferences(base.manifest.files, attached.getDb(), 'temp'), expected)
+              ? 'PASS' : 'shared indexed the wrong edits';
+          } finally { attached.close(); }
+        }
+      } catch (error) { checks.shared = `UNKNOWN: ${firstLine(error)}`; }
+      row.indexedEdits = checks;
+    } catch (error) {
+      row.error = firstLine(error);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+    row.endedAt = new Date().toISOString();
+    rows.push(row);
+    appendFileSync(out, `${JSON.stringify(row)}\n`);
+    console.log(`census ${JSON.stringify(row)}`);
+  }
+  reset();
+  const timed = rows.filter(row => row.sharedSeconds > 0 && row.stockSeconds > 0);
+  const summary = size => {
+    const group = timed.filter(row => size === undefined || row.size === size);
+    return { edits: group.length, sharedMedian: middle(group.map(row => row.sharedSeconds)), stockMedian: middle(group.map(row => row.stockSeconds)) };
+  };
+  record({ kind, census: true, shard: spec, edits: rows.length, timed: timed.length, all: summary(),
+    bySize: Object.fromEntries([...new Set(rows.map(row => row.size))].sort((a, b) => a - b).map(size => [size, summary(size)])),
+    routes: rows.reduce((counts, row) => ({ ...counts, [`${row.route}|${row.reason}`]: (counts[`${row.route}|${row.reason}`] ?? 0) + 1 }), {}) });
+  return null;
+}
+
 function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record) {
   const { checkout, scratch, run, cli, stockCli, arm, setRevision, compareSnapshot, compareCli, git } = ctx;
   const start = base.manifest.commit;
@@ -153,6 +280,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
     setRevision(start);
     restore();
   };
+  if (process.env.CG_CENSUS === '1') return measureEditCensus(ctx, selectedEdits, kind, base, shared, stock, reset, indexDir, record);
   const preflight = selectedEdits.map(edit => {
     try {
       const paths = applyMergeEdit(ctx, edit, start);
@@ -426,12 +554,13 @@ export function runPerformance(ctx) {
       continue;
     }
     if (selectedEdits) {
-      thresholds.push(measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record));
+      const threshold = measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record);
+      if (threshold) thresholds.push(threshold);
       if (kind === 'old-pinned') continue;
     }
     const paths = editableFiles(base.manifest, checkout, unchanged);
     const editCounts = selectedEdits ? [] : (measureFirst ? [1, 30] : [1, 10, 30]).map(n => [n, 0]);
-    if (!measureFirst && kind === 'newest') {
+    if (!measureFirst && kind === 'newest' && process.env.CG_CENSUS !== '1') {
       assert(paths.length >= 101, 'UNKNOWN: 1-file edit over 100 differences requires 101 editable indexed paths');
       editCounts.push([1, 100]);
     }
@@ -537,6 +666,8 @@ export function runPerformance(ctx) {
   }
   console.log(`performance summary ${JSON.stringify(summaries)}`);
   if (measureFirst) return;
+  // A census judges nothing: say so, so that no one reads its exit as a c-r9 verdict.
+  assert(process.env.CG_CENSUS !== '1', 'UNKNOWN: census mode (CG_CENSUS=1) makes no c-r9 verdict; read the census lines');
   const failures = [];
   for (const [label, times, count] of thresholds) {
     try {
