@@ -10,12 +10,16 @@ import {
 } from '../resolution/go-method-contains-synthesizer';
 import { isManualMockPath } from '../resolution/name-matcher';
 import {
-  DOMAIN_PARTITION, RECEIPT_PARTITION, type SynthesisChange, type SynthesisSelection,
+  DOMAIN_PARTITION, readSynthPassReceipt, RECEIPT_PARTITION, SYNTH_PASS_BOUNDARY, SYNTH_PASS_GATE_KIND, synthPassEvaluators,
+  type CapturedView, type SynthesisChange, type SynthesisProposalEmit, type SynthesisSelection, type SynthPassEvaluator,
 } from '../resolution/synthesis-pass-evaluators';
+import { captureQueries } from '../resolution/synthesis-queries';
+import { SynthesisReads } from '../resolution/synthesis-reads';
 import type { ResolutionContext } from '../resolution/types';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Edge, Node } from '../types';
-import { priorDerivedReads } from './replay-derived-dependencies';
+import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
+import { requirePatch } from './replay-patch-proof';
 import { derivedLookupKindSeek, type DerivedRead } from './resolution-dependencies';
 import { compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalReplacement } from './synthesis-proposals';
 
@@ -124,19 +128,84 @@ export function touchedByKind(touched: Iterable<Lookup>): ReadonlyMap<string, Re
  */
 export function metSynthesisPartitions(
   reads: SynthesisActivityReads, of: SynthesisReadsOf, touched: ReadonlyMap<string, ReadonlySet<string>>,
+  meets: (read: DerivedRead) => boolean = () => true,
 ): { met: boolean; partitions: Set<string> } {
   let met = false;
   const partitions = new Set<string>();
   for (const [kind, keys] of touched) {
     if (!reads.hasLookupKind(of, kind)) continue;
     for (const key of keys) {
-      for (const { partition } of reads.byLookup(of, kind, key)) {
+      for (const read of reads.byLookup(of, kind, key)) {
+        if (!meets(read)) continue;
+        const { partition } = read;
         met = true;
         if (partition !== RECEIPT_PARTITION && partition !== DOMAIN_PARTITION) partitions.add(partition);
       }
     }
   }
   return { met, partitions };
+}
+
+export interface SynthesisPassActivity {
+  /** The settlement must settle the pass: re-run it, or refuse. */
+  readonly active: boolean;
+  /** The prior holds no current receipt of the pass. */
+  readonly unproved: boolean;
+  /** The partitions the edit's touched addresses meet, never '' or '#domain'. */
+  readonly met: ReadonlySet<string>;
+}
+
+/**
+ * The language of a pass's gate read, or undefined for any other read: a gate
+ * read is a row of kind `SYNTH_PASS_GATE_KIND` with key `JSON[language, 'file']`
+ * in `RECEIPT_PARTITION` under `SYNTH_PASS_BOUNDARY` (`synthPassReceiptReads`).
+ */
+function gateReadLanguage(boundary: string, read: DerivedRead): string | undefined {
+  if (boundary !== SYNTH_PASS_BOUNDARY || read.partition !== RECEIPT_PARTITION || read.lookupKind !== SYNTH_PASS_GATE_KIND) {
+    return undefined;
+  }
+  const key: unknown = JSON.parse(read.lookupKey);
+  return Array.isArray(key) && key.length === 2 && typeof key[0] === 'string' && key[1] === 'file' ? key[0] : undefined;
+}
+
+/**
+ * Pass activity by lookup (design 3.2; replaces activity by language). A pass is
+ * active when the prior holds no current receipt of it, or when a stored read of it
+ * is keyed at a touched address, under `SYNTH_PASS_BOUNDARY` or a boundary its
+ * receipt lists. A gate read (`gateReadLanguage`) meets the edit only when its
+ * language's presence differs between the two views: the gate's answer depends on
+ * nothing else, and every changed file node touches its address. Every other read,
+ * a `language-kind` read in a pass's own partition included, meets the edit when
+ * its address is touched. A partitioner's `candidates` are the driver's, not this
+ * function's.
+ */
+export function activeSynthesisPasses(
+  reads: SynthesisActivityReads, prior: Pick<ScopedSynthesisInput['prior'], 'byPartition'>, change: SynthesisChange,
+  languages: { previous: ReadonlySet<string>; next: ReadonlySet<string> },
+  evaluators: readonly SynthPassEvaluator[] = synthPassEvaluators(),
+): Map<string, SynthesisPassActivity> {
+  const touched = touchedByKind(change.touched);
+  const meetsIn = (boundary: string) => (read: DerivedRead) => {
+    const language = gateReadLanguage(boundary, read);
+    return language === undefined || languages.previous.has(language) !== languages.next.has(language);
+  };
+  const activity = new Map<string, SynthesisPassActivity>();
+  for (const { pass, version } of evaluators) {
+    const receipt = readSynthPassReceipt(prior, pass);
+    if (!receipt || receipt.version !== version) {
+      activity.set(pass, { active: true, unproved: true, met: new Set() });
+      continue;
+    }
+    let active = false;
+    const met = new Set<string>();
+    for (const boundary of new Set([SYNTH_PASS_BOUNDARY, ...receipt.boundaries])) {
+      const found = metSynthesisPartitions(reads, { pass, boundary }, touched, meetsIn(boundary));
+      active ||= found.met;
+      for (const partition of found.partitions) met.add(partition);
+    }
+    activity.set(pass, { active, unproved: false, met });
+  }
+  return activity;
 }
 
 /**
@@ -167,6 +236,186 @@ export function synthesisSelection(
       return reads;
     },
   };
+}
+
+/**
+ * The lookup kind of a partitioned pass's pair row: key `JSON[source, target]`,
+ * one row in a partition for each pair the partition proposes. It lets a scoped
+ * run find the pairs a partition proposed before, as the emitter's pair rows do.
+ * No edit touches this kind, so it never makes a pass active.
+ */
+export const SYNTH_PASS_PAIR_KIND = 'synthesis-pass-pair';
+
+/**
+ * A partitioner's emits as they are stored, the same at a base build and in a
+ * scoped run. Each proposal carries its partition in `order`, so replacing a
+ * partition masks exactly its stored proposals, and the pass's winner at a pair
+ * is its lowest emit ordinal, as the fresh run's sort by ordinal gives it
+ * (`compareSynthesisProposals`). Each partition gets one `SYNTH_PASS_PAIR_KIND`
+ * read per pair it proposes, after `reads`. Proposals are in ordinal order (emit
+ * order breaks a tie), and `ordinal` is the proposal's place in that order.
+ */
+export function partitionerCapture(
+  of: SynthesisReadsOf, emits: readonly SynthesisProposalEmit[], reads: readonly DerivedRead[],
+): { reads: DerivedRead[]; proposals: SynthesisProposal[] } {
+  const stored = [...reads];
+  const pairs = new Set<string>();
+  // A programming error in the evaluator: the base build's capture throws, and
+  // c4's capture test (every proposal is ordered, or none is) catches it.
+  if (emits.some(emit => emit.ordered !== emits[0]!.ordered)) throw new Error(`Synthesis pass ${of.pass} mixed ordered and unordered proposals`);
+  const sorted = emits.map((emit, i) => ({ emit, i })).sort((a, b) => a.emit.ordinal - b.emit.ordinal || a.i - b.i);
+  const proposals = sorted.map(({ emit }, ordinal): SynthesisProposal => {
+    const { partition, source, target, edge } = emit;
+    if (partition === RECEIPT_PARTITION || partition === DOMAIN_PARTITION) {
+      throw new Error(`Synthesis pass ${of.pass} emitted a proposal in a reserved partition`);
+    }
+    if (source !== edge.source || target !== edge.target) throw new Error(`Synthesis pass ${of.pass} emitted a pair its edge does not hold`);
+    const pair = JSON.stringify([source, target]);
+    const address = JSON.stringify([partition, pair]);
+    if (!pairs.has(address)) {
+      pairs.add(address);
+      stored.push({ ...of, partition, lookupKind: SYNTH_PASS_PAIR_KIND, lookupKey: pair, empty: false });
+    }
+    return { pass: of.pass, ordinal, edge, order: { partition, file: '', offset: 0, ordinal: emit.ordinal } };
+  });
+  return { reads: stored, proposals };
+}
+
+/** A pass's counters in a scoped sync (`ReplayWork.synthesis.passes`, less `active`). */
+export interface PartitionedPassWork {
+  partitionsSelected: string[];
+  partitionsEvaluated: string[];
+  evaluatorCalls: number;
+}
+
+export interface PartitionedSynthesisInput {
+  queries: QueryBuilder;
+  context: ResolutionContext;
+  prior: ScopedSynthesisInput['prior'];
+  /** Effective prior proposals at a pair, in every registry slot (`PriorSynthesisProposals.seek`). */
+  seekProposals(source: string, target: string): readonly SynthesisProposal[] | undefined;
+  change: SynthesisChange;
+  activity: ReadonlyMap<string, SynthesisPassActivity>;
+  onYield: MaybeYield;
+}
+
+export interface PartitionedSynthesis {
+  /** The passes this driver settled, in registry order. */
+  settledPasses: string[];
+  derivedPartitions: DerivedPartitionUpdate[];
+  proposalReplacements: SynthesisProposalReplacement[];
+  /** The pass's complete proposals at each pair a replaced partition proposed before or proposes now. */
+  registryUpdates: { source: string; target: string; pass: string; proposals: SynthesisProposal[] }[];
+  work: Record<string, PartitionedPassWork>;
+}
+
+/** `SynthesisReads` with capture on, that lists the partitions an evaluation entered. */
+function partitionListingReads(of: SynthesisReadsOf): { reads: SynthesisReads; entered: Set<string> } {
+  const reads = new SynthesisReads(of.boundary, of.pass);
+  const entered = new Set<string>();
+  const inPartition = reads.inPartition.bind(reads);
+  const inPartitionAsync = reads.inPartitionAsync.bind(reads);
+  reads.inPartition = <T>(partition: string, run: () => T): T => {
+    entered.add(partition);
+    return inPartition(partition, run);
+  };
+  reads.inPartitionAsync = <T>(partition: string, run: () => Promise<T>): Promise<T> => {
+    entered.add(partition);
+    return inPartitionAsync(partition, run);
+  };
+  return { reads, entered };
+}
+
+/**
+ * The scoped driver (design 3.5). For each pass with a current receipt and a
+ * `partitioner`: selected = the partitions its met reads are in, plus
+ * `candidates(change, view)`, minus `RECEIPT_PARTITION` and `DOMAIN_PARTITION`.
+ * The pass is settled here when a read of it is met or a candidate remains.
+ * With nothing selected the pass is settled and its evaluator is not called.
+ * Otherwise `evaluate` runs once over the selection, with capture on, and the
+ * driver replaces exactly the selected partitions: their reads (an empty update
+ * for a partition that now reads nothing), their proposals, and the pass's
+ * registry proposals at every pair those partitions proposed before or propose
+ * now. The pass's winner at a pair is its lowest emit ordinal, as in the fresh
+ * merge, so an ordered pass gives a proposal the same ordinal in every run that
+ * evaluates its partition. An unordered pass's ordinals are run order, so when
+ * it proposes one pair from a re-run partition and from another, the sync
+ * refuses with `unordered-synthesis-shared-pair: <pass>`. A read or an emit
+ * outside the selection, or a mix of ordered and unordered emits, throws (an
+ * evaluator bug). An active pass with no
+ * partitioner, or with no current receipt, is not settled here: it refuses with
+ * `unproved-synthesis-passes`.
+ */
+export async function settleSynthesisPartitioners(
+  input: PartitionedSynthesisInput, evaluators: readonly SynthPassEvaluator[] = synthPassEvaluators(),
+): Promise<PartitionedSynthesis> {
+  const result: PartitionedSynthesis = { settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [], work: {} };
+  for (const { pass, boundary, partitioner } of evaluators) {
+    const activity = input.activity.get(pass);
+    if (!partitioner || !activity || activity.unproved) continue;
+    const of = { pass, boundary };
+    const { reads, entered } = partitionListingReads(of);
+    const view: CapturedView = { reads, ctx: reads.context(input.context), queries: captureQueries(input.queries, reads) };
+    const candidates = new Set(partitioner.candidates(input.change, view));
+    candidates.delete(RECEIPT_PARTITION);
+    candidates.delete(DOMAIN_PARTITION);
+    // Design 3.2 (c): a candidate makes the pass active, as a met read does.
+    if (!activity.active && !candidates.size) continue;
+    const selected = new Set([...activity.met, ...candidates]);
+    const order = [...selected].sort();
+    const work: PartitionedPassWork = { partitionsSelected: order, partitionsEvaluated: [], evaluatorCalls: 0 };
+    result.work[pass] = work;
+    result.settledPasses.push(pass);
+    if (!order.length) continue;
+
+    const emits: SynthesisProposalEmit[] = [];
+    await partitioner.evaluate(synthesisSelection(input.prior, of, order, input.change), view, emit => { emits.push(emit); }, input.onYield);
+    work.evaluatorCalls = 1;
+    work.partitionsEvaluated = order;
+    const outside = [...entered].filter(partition => !selected.has(partition) && reads.reads(partition).length > 0);
+    if (outside.length) throw new Error(`Synthesis pass ${pass} recorded reads outside its selection: ${outside.join(', ')}`);
+    if (emits.some(emit => !selected.has(emit.partition))) throw new Error(`Synthesis pass ${pass} emitted outside its selection`);
+    const ordered = emits[0]?.ordered;
+
+    const captured = partitionerCapture(of, emits, order.flatMap(partition => reads.reads(partition)));
+    const readsOf = new Map(order.map(partition => [partition, [] as DerivedRead[]]));
+    for (const read of captured.reads) readsOf.get(read.partition)!.push(read);
+    const proposalsOf = new Map(order.map(partition => [partition, [] as SynthesisProposal[]]));
+    const next = new Map<string, SynthesisProposal[]>();
+    const pairs = new Map<string, Pair>();
+    for (const proposal of captured.proposals) {
+      proposalsOf.get(proposal.order!.partition)!.push(proposal);
+      const key = JSON.stringify([proposal.edge.source, proposal.edge.target]);
+      pairs.set(key, [proposal.edge.source, proposal.edge.target]);
+      const atPair = next.get(key);
+      if (atPair) atPair.push(proposal);
+      else next.set(key, [proposal]);
+    }
+    for (const partition of order) {
+      for (const row of input.prior.byPartition(boundary, pass, partition)) {
+        if (row.lookupKind === SYNTH_PASS_PAIR_KIND) pairs.set(row.lookupKey, readPair(row.lookupKey));
+      }
+      result.derivedPartitions.push({ boundary, pass, partition, reads: readsOf.get(partition)! });
+      result.proposalReplacements.push({ pass, partition, proposals: proposalsOf.get(partition)! });
+    }
+    for (const [key, [source, target]] of pairs) {
+      const prior = input.seekProposals(source, target);
+      if (!prior) throw new Error('Unavailable synthesis proposals for an affected pair');
+      const kept = prior.filter(proposal => {
+        if (proposal.pass !== pass) return false;
+        if (!proposal.order) throw new Error(`A stored proposal of partitioned synthesis pass ${pass} names no partition`);
+        return !selected.has(proposal.order.partition);
+      });
+      // A run-order ordinal ranks nothing outside its own run (risk 7.1): when an
+      // unordered pass proposes one pair from a re-run partition and another, the
+      // winner cannot be decided here, and the sync falls back.
+      requirePatch(!(ordered === false && kept.length && next.has(key)), `unordered-synthesis-shared-pair: ${pass}`);
+      result.registryUpdates.push({ source, target, pass, proposals: [...kept, ...next.get(key) ?? []] });
+      const pause = input.onYield();
+      if (pause) await pause;
+    }
+  }
+  return result;
 }
 
 /** A pass gated out in both views has no proposals to carry or produce. */

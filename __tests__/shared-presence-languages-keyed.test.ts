@@ -39,20 +39,20 @@ const title = (arm: string) => `tester item 1: an ordinary Python edit stays key
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
-// deletes its entry. Route: the sync refuses the passes the language gates
-// (`unproved-synthesis-passes`, read at 5dc91581); the fallback publishes a graph
-// equal to a fresh index.
+// deletes its entry. With synthesis activity by lookup (c3, Job c3-act2-green1) the
+// Python edit meets no read of the gated passes and stays keyed; beside a Ruby file
+// the keyed route then leaves the Ruby parameter-flow record unwritten, where a
+// fresh index writes it (the sidekiqEdges refusal hid this before).
+const rubyRecordParity = (arm: string) => new RegExp(
+  `^not keyed with parity: routes \\[\\{"route":"keyed"\\}\\]; refused no; parity differs: ${arm} overlay: project_metadata parameter_flow_record_ruby reads null; `);
+// Beside a Kotlin file the Python edit meets a read of closureCollEdges, which has
+// no partitioner yet, so the sync refuses it (Job c3-act2-green2).
 const refuses = (passes: string) => new RegExp(
   `^not keyed with parity: routes \\[\\{"route":"fallback","reason":"unproved-synthesis-passes: ${passes}"\\}\\]; refused no; parity equal$`);
 const EXPECTED_RED: ExpectedRedTable = {
-  [title('a java file')]: { pr: 'c3', reason: refuses('springEdges') },
-  [title('a kotlin file')]: { pr: 'c3', reason: refuses('closureCollEdges, kotlinExpectActual') },
-  [title('a cpp file')]: { pr: 'c3', reason: refuses('cppEdges, cppTemplateEdges') },
-  [title('a ruby file')]: { pr: 'c3', reason: refuses('sidekiqEdges') },
-  [title('a nix file')]: { pr: 'c3', reason: refuses('nixOptionEdges') },
-  [title('all five')]: {
-    pr: 'c3', reason: refuses('closureCollEdges, cppEdges, kotlinExpectActual, springEdges, sidekiqEdges, cppTemplateEdges, nixOptionEdges'),
-  },
+  [title('a kotlin file')]: { pr: 'c3', reason: refuses('closureCollEdges') },
+  [title('a ruby file')]: { pr: 'c3', reason: rubyRecordParity('a ruby file') },
+  [title('all five')]: { pr: 'c3', reason: refuses('closureCollEdges') },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

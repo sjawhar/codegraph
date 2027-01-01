@@ -18,8 +18,8 @@ import { requireIntact } from './replay-refusals';
 import { openPriorSynthesisProposals, type PriorSynthesisProposals } from './replay-synthesis-proposals';
 import type { ScopedConstAliasWork } from './scoped-const-alias-synthesis';
 import {
-  activeUnscopedSynthesisPasses, planScopedEmitterSynthesis, planScopedGoOwnership,
-  synthesisRegistryWinnerProposal, type ScopedEmitterSynthesis, type ScopedGoOwnership, type ScopedSynthesisInput,
+  activeSynthesisPasses, activeUnscopedSynthesisPasses, planScopedEmitterSynthesis, planScopedGoOwnership, settleSynthesisPartitioners,
+  synthesisActivityReads, synthesisRegistryWinnerProposal, type ScopedEmitterSynthesis, type ScopedGoOwnership, type ScopedSynthesisInput,
   type SynthesisPair, type SynthesisRegistryDelta,
 } from './scoped-synthesis';
 import { planGoFuncFieldSynthesis, type GoFuncFieldChangedInputs } from './synthesis-dependencies';
@@ -129,7 +129,8 @@ export async function settleBundleSynthesis(
   requireIntact(prior, 'unproved-synthesis-proposal-receipt');
   const priorReads = priorDerivedReads(db);
   const remaining = new Set(activeUnscopedSynthesisPasses(input.previousLanguages, input.nextLanguages));
-  const initiallyActive = new Set(remaining);
+  const settled = new Set<string>();
+  const activityReads = synthesisActivityReads(db, priorReads);
   const globalPasses = new Set<string>();
   const changedFiles = [...new Set(input.changedFiles)];
   const changedNodes = [...input.changedNodes];
@@ -183,7 +184,10 @@ export async function settleBundleSynthesis(
       if (!passes.has(replacement.pass)) throw new Error('Synthesis provider wrote a proposal in a pass it did not settle');
       proposalReplacements.push(replacement);
     }
-    for (const pass of passes) remaining.delete(pass);
+    for (const pass of passes) {
+      remaining.delete(pass);
+      settled.add(pass);
+    }
   }
 
   const ownership = await planScopedGoOwnership(queries, {
@@ -207,12 +211,30 @@ export async function settleBundleSynthesis(
     } else {
       const changes = await input.goFuncFieldChangesFromBase(providerInputs());
       goFuncFieldReuse = planGoFuncFieldSynthesis(db, changes).result;
-      if (goFuncFieldReuse === 'unaffected') remaining.delete(GO_FUNC_FIELD_PASS);
+      if (goFuncFieldReuse === 'unaffected') {
+        remaining.delete(GO_FUNC_FIELD_PASS);
+        settled.add(GO_FUNC_FIELD_PASS);
+      }
     }
   }
 
+  // D6 step 2: the touched set as the structural phases left it decides which
+  // registry passes must settle; a pass no stored read of which meets the edit
+  // keeps its prior proposals and reads.
+  const change = { changedFiles, changedNodes, touched: changedLookups };
+  const activity = activeSynthesisPasses(activityReads, priorReads, change, { previous: input.previousLanguages, next: input.nextLanguages });
+  // D6 step 3: an active pass with a partitioner re-runs only its selected partitions.
+  const partitioned = await settleSynthesisPartitioners({
+    queries, context, prior: priorReads, seekProposals: prior.seek, change, activity, onYield: input.onYield,
+  });
+  for (const update of partitioned.derivedPartitions) derivedPartitions.push(update);
+  for (const replacement of partitioned.proposalReplacements) proposalReplacements.push(replacement);
+  for (const pass of partitioned.settledPasses) {
+    remaining.delete(pass);
+    settled.add(pass);
+  }
   const registryOutput = await input.settleRegistry?.(providerInputs());
-  let registryUpdates: ScopedSynthesisInput['registryUpdates'] = undefined;
+  let registryUpdates: ScopedSynthesisInput['registryUpdates'] = partitioned.registryUpdates.length ? partitioned.registryUpdates : undefined;
   if (registryOutput) {
     const passes = new Set(registryOutput.settledPasses);
     if (passes.has('goImplements')) throw new Error('Registry synthesis cannot settle the earlier Go interfaces pass');
@@ -221,7 +243,7 @@ export async function settleBundleSynthesis(
     // Keep route membership current while both views have the tier pass gated off.
     const passiveTier = prior.scopedTier === true && !remaining.has(TIER_PASS);
     record(registryOutput, passes, passiveTier);
-    registryUpdates = updates;
+    registryUpdates = [...updates, ...partitioned.registryUpdates];
   }
   const emitter = await planScopedEmitterSynthesis(queries, context, {
     changedFiles, changedLookups, competingPairs: competingPairs.values(), prior: priorReads,
@@ -239,21 +261,30 @@ export async function settleBundleSynthesis(
     if (!partitions) evaluatedBy.set(pass, partitions = new Set());
     partitions.add(partition);
   }
-  const synthesis: SynthesisWork = { passes: {}, activitySeeks: 0 };
+  const synthesis: SynthesisWork = { passes: {}, activitySeeks: activityReads.work.activitySeeks };
   for (const { name } of SYNTH_PASSES) {
     const evaluated = [...evaluatedBy.get(name) ?? []].sort();
     // The emitter selects, then evaluates every selected channel in one call.
     const emitterRan = name === EMITTER_PASS && emitter.work.partitions > 0;
-    synthesis.passes[name] = {
-      active: name === EMITTER_PASS ? emitterRan : initiallyActive.has(name),
-      partitionsSelected: evaluated,
-      partitionsEvaluated: evaluated,
-      evaluatorCalls: name === EMITTER_PASS ? Number(emitterRan) : Number(evaluated.length > 0),
-    };
+    const scoped = partitioned.work[name];
+    synthesis.passes[name] = name === EMITTER_PASS
+      ? { active: emitterRan, partitionsSelected: evaluated, partitionsEvaluated: evaluated, evaluatorCalls: Number(emitterRan) }
+      : scoped ? { active: true, ...scoped } : {
+        // A legacy settler selects its own partitions until it becomes a
+        // partitioner (item 6): what it re-captured is what it selected.
+        active: activity.get(name)?.active ?? true,
+        partitionsSelected: evaluated,
+        partitionsEvaluated: evaluated,
+        evaluatorCalls: Number(evaluated.length > 0),
+      };
   }
+  // A pass outside the registry (goImplements) settles by its own provider; a
+  // registry pass refuses when it is active by lookup and no provider settled it.
+  const unscopedPasses = [...remaining].filter(pass => !registry.includes(pass));
+  for (const [pass, { active }] of activity) if (active && pass !== EMITTER_PASS && !settled.has(pass)) unscopedPasses.push(pass);
 
   return {
-    derivedPartitions, proposalReplacements, writes, unscopedPasses: [...remaining], globalPasses: [...globalPasses],
+    derivedPartitions, proposalReplacements, writes, unscopedPasses, globalPasses: [...globalPasses],
     work: {
       priorProposals: prior.work, derivedPostings: priorReads.work, goOwnership: ownership.work,
       emitter: emitter.work, goFuncFieldReuse, constAlias: registryOutput?.constAliasWork, synthesis,
