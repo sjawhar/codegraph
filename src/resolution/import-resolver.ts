@@ -5,7 +5,7 @@
  */
 
 import * as crypto from 'crypto';
-import { createInputReader, readAbsoluteInputKind, unownedInputReads, type InputReader } from './input-reader';
+import { createInputReader, readAbsoluteInputKind, unpostedMemoFill, type InputReader } from './input-reader';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
@@ -781,10 +781,14 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   let rootsFingerprint: string | undefined;
   let fingerprint: string | undefined;
   layout = {
-    // Concrete Python lookups own their path probes. The project-wide root
-    // discovery has no per-reference proof for its external configuration.
-    get index() { return index ??= unownedInputReads(context.input, () => buildPythonModuleIndex(context)); },
-    get folderSuffixes() { return folderSuffixes ??= buildProjectFolderSuffixes(context); },
+    // The index and the folder suffixes are whole-project memos. Each reader posts the
+    // keys of the lookups it makes on them (observePythonLookup: module file, module
+    // directory, root heads, folder suffix, and the root set by its fingerprint), and the
+    // change side touches exactly those (dependency-selection.ts). So the fill posts
+    // nothing: posted for the reader that fills it, it would make every file added or
+    // deleted anywhere re-resolve that reader, and the readers after it would miss it.
+    get index() { return index ??= unpostedMemoFill(context.input, () => buildPythonModuleIndex(context)); },
+    get folderSuffixes() { return folderSuffixes ??= unpostedMemoFill(context.input, () => buildProjectFolderSuffixes(context)); },
     get rootsFingerprint() {
       const { projectRoots, localRoots } = this.index;
       return rootsFingerprint ??= crypto.createHash('sha256').update(JSON.stringify([

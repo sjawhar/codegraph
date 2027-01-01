@@ -113,6 +113,12 @@ export interface PostingLookup {
    * reader and probes it first, so only such a JSON file can change an alias map.
    */
   inputRead(path: string): boolean;
+  /**
+   * Added (L9, census item 7): every key the predecessor posted under `kind`, readers live or
+   * not, each once. The root-set readers key `python-root-set` by the roots fingerprint they
+   * read, and the change side touches each posted fingerprint the target's differs from.
+   */
+  postedKeys(kind: string): Iterable<string>;
 }
 
 /**
@@ -133,6 +139,12 @@ export interface ChangeSet {
   readonly nodeFields: readonly string[];
   /** Added: the framework sets that the resolver's `framework-set` reads answer from, before and after the edit. */
   readonly frameworks: FrameworkSets;
+  /**
+   * Added (L9, census item 7): the target's Python root-set key, the roots fingerprint its
+   * resolver reads (PythonModuleLayout.rootsFingerprint). Read only when a root input changed.
+   * Absent: unknown, and every posted root-set key is touched.
+   */
+  readonly targetPythonRoots?: () => string;
 }
 
 export type SelectionResult =
@@ -149,6 +161,8 @@ export interface ParentBaseInput {
   readonly changedInputOperations?: readonly string[];
   /** The target's resolving frameworks: getDetectedFrameworks of a resolver that detected over T. */
   readonly targetFrameworks: readonly string[];
+  /** As ChangeSet.targetPythonRoots: a resolver over T (ReferenceResolver.pythonRootSetKey). */
+  readonly targetPythonRoots?: () => string;
 }
 
 /** The resolving frameworks that `schema` recorded (CodeGraph.stampIndexedFrameworks), or null when it recorded none. */
@@ -244,6 +258,9 @@ function deriveChangedReaders(
   // or retargets one of their extends or implements references.
   const hierarchyOwners = new Set<string>();
   let changedOccurrences = 0;
+  // A change that can move the Python root set: a build or tool config, or (in
+  // addPythonMembershipContacts) a package top, a setup.py or a Python directory.
+  const rootInputs = { changed: false };
   if (change.sourceOrderChanged) add('source-order', '');
   for (const operation of change.changedInputOperations) add(INPUT_OPERATION_POSTING_KIND, operation);
   // The resolver posts ('framework-set', language) for the frameworks that resolve a reference
@@ -254,9 +271,7 @@ function deriveChangedReaders(
     if (isDeclarationFile(file)) add('ambient', 'declaration-files');
     add('path-exists', file);
     const basename = file.slice(file.lastIndexOf('/') + 1);
-    if (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg') {
-      add('python-root-set', '');
-    }
+    if (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg') rootInputs.changed = true;
     if (isManualMockPath(file)) add('manual-mocks', '');
     if (/(?:^|\/)package\.json$/.test(file)) {
       add('workspace-set', '');
@@ -332,7 +347,15 @@ function deriveChangedReaders(
   }
   // Prior receipts and resolvers with unkeyed reads still rely on this contact.
   if (change.changedPaths.length || change.inputPaths.length) add('scope', 'project');
-  const candidateRows = retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges);
+  const candidateRows = retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges, rootInputs);
+  // A root-set reader posts the fingerprint of the roots it read, so it re-runs only when
+  // the target's roots are not the ones it saw. A target whose fingerprint is unknown
+  // touches every posted key.
+  if (rootInputs.changed) {
+    const posted = [...postings.postedKeys('python-root-set')];
+    const target = posted.length ? change.targetPythonRoots?.() : undefined;
+    for (const key of posted) if (key !== target) add('python-root-set', key);
+  }
   // Hierarchy reads (section 6 kind table, read through hierarchyFeed). A type's
   // supertype answer can change when it extends or implements a changed node, when a
   // replaced bundle adds, removes or retargets one of its extends or implements
@@ -407,6 +430,7 @@ function first<T>(rows: Iterable<T>): T | undefined {
 function retainChangedCandidateAnswers(
   { before, after }: { before: SelectionView; after: SelectionView }, fields: readonly string[],
   contacts: Map<string, LookupAddress>, paths: readonly string[], membershipChanges: ReadonlyMap<string, boolean>,
+  rootInputs: { changed: boolean },
 ): number {
   let visited = 0;
   // Scope the JavaScript fold to the edited files. SQLite's lower() is ASCII
@@ -425,7 +449,7 @@ function retainChangedCandidateAnswers(
     }
   }
   const indexed = (file: string) => [before.fileIndexed(file), after.fileIndexed(file)] as const;
-  visited += addPythonMembershipContacts({ before, after }, contacts, membershipChanges);
+  visited += addPythonMembershipContacts({ before, after }, contacts, membershipChanges, rootInputs);
   const equal = (lookup: CandidateLookup, { requireHit = false } = {}): boolean => {
     const old = before.candidates(lookup)[Symbol.iterator]();
     const next = after.candidates(lookup)[Symbol.iterator]();
@@ -513,10 +537,14 @@ function retainChangedCandidateAnswers(
   return visited;
 }
 
-/** The Python import memo records the concrete probes made from its importer. */
+/**
+ * The Python import memo records the concrete probes made from its importer. A change
+ * that can move the root set sets `rootInputs.changed`; the caller touches the root-set
+ * keys the target's roots differ from.
+ */
 function addPythonMembershipContacts(
   { before, after }: { before: SelectionView; after: SelectionView }, contacts: Map<string, LookupAddress>,
-  changes: ReadonlyMap<string, boolean>,
+  changes: ReadonlyMap<string, boolean>, rootInputs: { changed: boolean },
 ): number {
   if (changes.size === 0) return 0;
   let visited = 0;
@@ -531,7 +559,7 @@ function addPythonMembershipContacts(
       contacts.set(`python-root-head\0${head}`, ['python-root-head', head]);
       if (basename === '__init__.py' || basename === 'setup.py') {
         // Regular packages affect local roots. setup.py makes a service root.
-        contacts.set('python-root-set\0', ['python-root-set', '']);
+        rootInputs.changed = true;
       }
     }
     for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
@@ -564,7 +592,7 @@ function addPythonMembershipContacts(
     const head = dir.slice(dir.lastIndexOf('/') + 1);
     contacts.set(`python-root-head\0${head}`, ['python-root-head', head]);
     // A namespace directory can expose a configured root.
-    contacts.set('python-root-set\0', ['python-root-set', '']);
+    rootInputs.changed = true;
   }
   for (const [suffix, { sides, paths }] of suffixes) {
     if (sides === 3 || [...paths].some(dir => presence('any', dir).every(Boolean))) continue;
@@ -673,11 +701,31 @@ export function inputReadIn(db: SqliteDatabase, schemas: readonly string[]): (pa
   });
 }
 
+/**
+ * PostingLookup.postedKeys over the postings of `schemas`: a skip scan of the primary key
+ * (kind, key, producer), one index seek per distinct key, not one row per reader.
+ */
+export function postedKeysIn(db: SqliteDatabase, schemas: readonly string[]): (kind: string) => Iterable<string> {
+  let seeks: Array<{ first: SqliteStatement; next: SqliteStatement }> | undefined;
+  return kind => {
+    seeks ??= schemas.map(schema => ({
+      first: db.prepare(`SELECT key FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key >= '' ORDER BY key LIMIT 1`),
+      next: db.prepare(`SELECT key FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key > ? ORDER BY key LIMIT 1`),
+    }));
+    const keys = new Set<string>();
+    for (const { first, next } of seeks) {
+      for (let row = first.get(kind); row !== undefined; row = next.get(kind, row.key)) keys.add(String(row.key));
+    }
+    return keys;
+  };
+}
+
 /** The source of a predecessor whose receipts cannot be read. */
 export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPaths: readonly string[] = []): SelectionSource {
   return {
     views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
-    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false },
+    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false,
+      postedKeys: () => [] },
     change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
       postExtractChanges: [], withdrawn: new Set(), nodeFields: [], frameworks: { before: [], after: [] } },
   };
@@ -841,6 +889,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
     subtypes: hierarchy.subtypes,
     wiredSubtypes: hierarchy.basalWiring,
     inputRead: inputReadIn(db, ['base']),
+    postedKeys: postedKeysIn(db, ['base']),
   };
   return {
     views: { before, after },
@@ -851,6 +900,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       changedInputOperations: [...(input.changedInputOperations ?? [])],
       sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: ANSWER_FACT_FIELDS,
       frameworks: { before: recordedResolverFrameworks(db, 'base'), after: [...input.targetFrameworks] },
+      targetPythonRoots: input.targetPythonRoots,
     },
   };
 }

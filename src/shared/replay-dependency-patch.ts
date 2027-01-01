@@ -464,6 +464,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       let unprovedInputOperation: UnprovedInputOperation | undefined;
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
         { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
+          targetPythonRoots: () => resolver.pythonRootSetKey(),
           changedInputOperations, onUnprovedInputOperation: reason => { unprovedInputOperation ??= reason; },
           liveBaseFrameworkReference: stage.liveBaseFrameworkReference,
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
