@@ -12,6 +12,7 @@ import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChild
 import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
+import { readCheckoutInput } from '../resolution/manifest-scope';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
 import { getAllFrameworkResolvers, getApplicableFrameworks } from '../resolution/frameworks';
@@ -466,6 +467,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
           changedInputOperations, onUnprovedInputOperation: reason => { unprovedInputOperation ??= reason; },
           liveBaseFrameworkReference: stage.liveBaseFrameworkReference,
+          readInput: file => readCheckoutInput(checkoutRoot, file),
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, unprovedInputOperation ?? 'missing-touched-dependency-reads');
       work.dependencySelection = selection;

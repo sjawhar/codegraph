@@ -5,6 +5,10 @@ import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolv
 import type { InputOperation } from '../resolution/input-reader';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isManualMockPath } from '../resolution/name-matcher';
+import {
+  declaredClass, declaredPackagePrefix, DECLARED_PACKAGE_KIND, inventoryNames, isScopeManifest, manifestNames,
+  PACKAGE_INVENTORY_KIND, parseDeclaredPackageKey, parseInventoryKey,
+} from '../resolution/manifest-scope';
 import { isObjectDataMember, OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { parseListedMemberId } from '../search/object-member-names';
 import { LANGUAGES } from '../types';
@@ -113,6 +117,8 @@ export interface PostingLookup {
    * reader and probes it first, so only such a JSON file can change an alias map.
    */
   inputRead(path: string): boolean;
+  /** Added (L9): the distinct keys of `kind` the predecessor posted that start with `prefix`, live reader or not. */
+  postedKeys(kind: string, prefix: string): Iterable<string>;
 }
 
 /**
@@ -133,6 +139,11 @@ export interface ChangeSet {
   readonly nodeFields: readonly string[];
   /** Added: the framework sets that the resolver's `framework-set` reads answer from, before and after the edit. */
   readonly frameworks: FrameworkSets;
+  /**
+   * Added (L9): the target's bounded text of a changed input (readCheckoutInput), or null when it is
+   * absent. Without it a manifest's edit re-runs every reader of the manifest's names.
+   */
+  readonly readInput?: (path: string) => string | null;
 }
 
 export type SelectionResult =
@@ -149,6 +160,8 @@ export interface ParentBaseInput {
   readonly changedInputOperations?: readonly string[];
   /** The target's resolving frameworks: getDetectedFrameworks of a resolver that detected over T. */
   readonly targetFrameworks: readonly string[];
+  /** As ChangeSet.readInput, over T. */
+  readonly readInput?: (path: string) => string | null;
 }
 
 /** The resolving frameworks that `schema` recorded (CodeGraph.stampIndexedFrameworks), or null when it recorded none. */
@@ -258,6 +271,10 @@ function deriveChangedReaders(
       add('python-root-set', '');
     }
     if (isManualMockPath(file)) add('manual-mocks', '');
+    // No reference reader posts `workspace-set`, `declared-package` or `alias-config` at the key ''
+    // (L9): a reader posts the derived workspace map and alias map inputs, and what each scope
+    // manifest says of its name (below). The keys stay for the synthesis passes, which still post
+    // these whole-domain reads (synthesis-reads.ts), and for a predecessor built before.
     if (/(?:^|\/)package\.json$/.test(file)) {
       add('workspace-set', '');
       add('declared-package', '');
@@ -268,11 +285,26 @@ function deriveChangedReaders(
     if (/\.jsonc?$/i.test(file) && postings.inputRead(file)) add('alias-config', '');
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
   }
+  // A scope manifest's edit re-runs the readers whose name it now classes otherwise
+  // (declaredPackageKey): each posted class against the one the target's text gives. A version
+  // bump or another dependency changes no class. With no target text, every reader of it re-runs.
+  for (const file of new Set([...change.inputPaths, ...change.changedPaths])) {
+    if (!isScopeManifest(file)) continue;
+    const names = change.readInput && manifestNames(file, change.readInput(file));
+    for (const key of postings.postedKeys(DECLARED_PACKAGE_KIND, declaredPackagePrefix(file))) {
+      const posted = parseDeclaredPackageKey(key);
+      if (!names || !posted || posted.file !== file || declaredClass(names, posted.name) !== posted.declared) {
+        add(DECLARED_PACKAGE_KIND, key);
+      }
+    }
+  }
   const inputs = new Set(change.inputPaths);
+  const membership: string[] = [];
   for (const file of change.changedPaths) {
     const old = before.bundle(file);
     const current = after.bundle(file);
     if (old.exists !== current.exists) {
+      membership.push(file);
       add('path-exists', file);
       membershipChanges.set(file, current.exists);
       add('graph-file', file);
@@ -308,6 +340,7 @@ function deriveChangedReaders(
       changedOccurrences++;
     }
   }
+  addInventoryContacts({ before, after }, postings, change, membership, add);
   const comparedPaths = new Set(change.changedPaths);
   for (const { before: old, after: current } of change.postExtractChanges) {
     if (old && current && fields.every(field => (old as Record<string, unknown>)[field] === (current as Record<string, unknown>)[field])) continue;
@@ -371,6 +404,46 @@ function deriveChangedReaders(
     route: 'keyed', producers: [...producers].sort((a, b) => a - b), touchedKeys: [...contacts.values()],
     changedNodes, changedOccurrences, work: { keys: contacts.size, postingRows, candidateRows },
   };
+}
+
+/**
+ * The readers of the project's own package names (inventoryKey) whose name an edit can move in or out
+ * of them. projectPackageNames reads the package.json of every folder at or above an indexed file:
+ * a changed package.json can add a name its target text holds or drop any name it does not hold, and
+ * a folder that gains its first indexed file (or loses its last) adds (or drops) its package.json's
+ * names. With no target text every posted name is touched.
+ */
+function addInventoryContacts(
+  { before, after }: { before: SelectionView; after: SelectionView }, postings: PostingLookup, change: ChangeSet,
+  membership: readonly string[], add: (kind: string, key: string) => void,
+): void {
+  const read = (file: string) => change.readInput ? inventoryNames(change.readInput(file)) : undefined;
+  // Each source of names: the names it holds in T (undefined: unknown), whether it can add one of
+  // them, and which owned names it can drop: those its target text lacks, or those it holds.
+  const sources: Array<{ names: ReadonlySet<string> | undefined; gains: boolean; drops: 'lacked' | 'held' | null }> = [];
+  for (const file of new Set([...change.inputPaths, ...change.changedPaths])) {
+    if (file === 'package.json' || file.endsWith('/package.json')) sources.push({ names: read(file), gains: true, drops: 'lacked' });
+  }
+  const folders = new Set<string>();
+  for (const file of membership) {
+    for (let at = file; at.includes('/');) {
+      at = at.slice(0, at.lastIndexOf('/'));
+      if (folders.has(at)) break;
+      folders.add(at);
+      const was = before.anyFileUnder(at, 'any');
+      const is = after.anyFileUnder(at, 'any');
+      if (was !== is) sources.push({ names: read(`${at}/package.json`), gains: is, drops: was ? 'held' : null });
+    }
+  }
+  if (!sources.length) return;
+  for (const key of postings.postedKeys(PACKAGE_INVENTORY_KIND, '[')) {
+    const posted = parseInventoryKey(key);
+    if (!posted || sources.some(({ names, gains, drops }) => !names || (posted.own
+      ? drops !== null && (drops === 'held') === names.has(posted.name)
+      : gains && names.has(posted.name)))) {
+      add(PACKAGE_INVENTORY_KIND, key);
+    }
+  }
 }
 
 const HIERARCHY_REFERENCE_KINDS: ReadonlySet<string> = new Set(['extends', 'implements']);
@@ -673,11 +746,32 @@ export function inputReadIn(db: SqliteDatabase, schemas: readonly string[]): (pa
   });
 }
 
+/** PostingLookup.postedKeys over the postings of `schemas`: one index range per schema. */
+export function postedKeysIn(db: SqliteDatabase, schemas: readonly string[]): PostingLookup['postedKeys'] {
+  const ranges = schemas.map(schema => db.prepare(`SELECT key FROM ${schema}.${DEPENDENCY_POSTINGS}
+    WHERE kind = ? AND key >= ? AND key < ? GROUP BY key`));
+  return function* (kind, prefix) {
+    if (!prefix) throw new Error('postedKeys needs a key prefix');
+    const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    const seen = new Set<string>();
+    for (const range of ranges) {
+      for (const { key } of range.iterate(kind, prefix, end) as Iterable<{ key: string }>) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        yield key;
+      }
+    }
+  };
+}
+
 /** The source of a predecessor whose receipts cannot be read. */
 export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPaths: readonly string[] = []): SelectionSource {
   return {
     views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
-    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false },
+    postings: {
+      sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false,
+      postedKeys: () => [],
+    },
     change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
       postExtractChanges: [], withdrawn: new Set(), nodeFields: [], frameworks: { before: [], after: [] } },
   };
@@ -841,6 +935,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
     subtypes: hierarchy.subtypes,
     wiredSubtypes: hierarchy.basalWiring,
     inputRead: inputReadIn(db, ['base']),
+    postedKeys: postedKeysIn(db, ['base']),
   };
   return {
     views: { before, after },
@@ -851,6 +946,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       changedInputOperations: [...(input.changedInputOperations ?? [])],
       sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: ANSWER_FACT_FIELDS,
       frameworks: { before: recordedResolverFrameworks(db, 'base'), after: [...input.targetFrameworks] },
+      readInput: input.readInput,
     },
   };
 }

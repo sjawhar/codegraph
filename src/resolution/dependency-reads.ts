@@ -21,6 +21,10 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const isOutOfRepoImport = context.isOutOfRepoImport;
   const classifyImport: ResolutionContext['isOutOfRepoImport'] = isOutOfRepoImport &&
     ((source, file, language, view) => isOutOfRepoImport(source, file, language, view ?? observed));
+  // The resolver posts what each scope manifest says of the name (declaredPackageKey) through the view.
+  const isDeclaredPackage = context.isDeclaredPackage;
+  const declaredPackage: ResolutionContext['isDeclaredPackage'] = isDeclaredPackage &&
+    ((source, file, view) => isDeclaredPackage(source, file, view ?? observed));
   const observed: ResolutionContext = observeResolutionView(context, {
     get(target, property) {
       if (property === 'input') return input;
@@ -31,6 +35,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       if (property === 'getDeclarationFiles') return declarationFiles;
       if (property === 'observePythonLookup') return observePythonLookup;
       if (property === 'isOutOfRepoImport') return classifyImport;
+      if (property === 'isDeclaredPackage') return declaredPackage;
       const method = property as keyof ResolutionContext;
       const original = target[method];
       if (typeof original !== 'function') return original;
@@ -106,10 +111,14 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
         break;
       case 'getAmbientDeclaration': capture.read('ambient', 'declaration-files', empty); break;
       case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
-      case 'getWorkspacePackages': capture.read('workspace-set', '', empty); break;
+      // The answers are resolver inputs: the workspace map (the derived `workspace-fingerprint`
+      // input) and the alias map of each config folder (the derived `alias-map` input). Each
+      // reader posts the input operation, also from the memo (captureInputMemo), and the keyed
+      // sync compares the operation's digest: a manifest version or a tsconfig option that moves
+      // neither map re-runs no reader.
+      case 'getWorkspacePackages':
       case 'getProjectAliases':
-      case 'getNearestAliases': capture.read('alias-config', '', empty); break;
-      case 'isDeclaredPackage': capture.read('declared-package', '', empty); break;
+      case 'getNearestAliases': break;
       default: capture.read('scope', 'project'); break;
     }
   }

@@ -2,7 +2,7 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { readInputWitness, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
-  ANSWER_FACT_FIELDS, hierarchyFeed, inputReadIn, recordedResolverFrameworks, refusedSelectionSource,
+  ANSWER_FACT_FIELDS, hierarchyFeed, inputReadIn, postedKeysIn, recordedResolverFrameworks, refusedSelectionSource,
   selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
   type ExtractionBundle, type LookupAddress, type NodeFacts, type PostingLookup, type ProducerId, type SelectionSource,
   type SqlSelectionSide,
@@ -102,6 +102,8 @@ export interface SchemaSelectionOptions {
   frameworks: readonly string[];
   /** A base producer with no raw row is a sealed framework reference; true while the stage keeps it live. */
   liveBaseFrameworkReference?: (id: number) => boolean;
+  /** The target's text of a changed input (ChangeSet.readInput). */
+  readInput?: (path: string) => string | null;
 }
 
 interface SchemaSelection {
@@ -125,7 +127,7 @@ export function schemaSelectionSource(db: SqliteDatabase, options: SchemaSelecti
 
 function openSchemaSelection(db: SqliteDatabase, {
   hasPrior, paths, bundles, inputPaths = paths, sourceOrderChanged = false, changedInputOperations = [], postExtractIds = [],
-  frameworks, liveBaseFrameworkReference,
+  frameworks, liveBaseFrameworkReference, readInput,
 }: SchemaSelectionOptions): SchemaSelection {
   if (dependencyReceipt(db, 'base') !== 'sealed') {
     return { source: refusedSelectionSource(new IncompatibleOrDamaged('damaged-dependency-receipt'), paths) };
@@ -249,6 +251,7 @@ function openSchemaSelection(db: SqliteDatabase, {
     wiredSubtypes: producer => priorHierarchy && reranInPrior(producer)
       ? priorHierarchy.attemptWiring(producer) : baseHierarchy.basalWiring(producer),
     inputRead: inputReadIn(db, hasPrior ? ['base', 'prior_overlay'] : ['base']),
+    postedKeys: postedKeysIn(db, hasPrior ? ['base', 'prior_overlay'] : ['base']),
     *readers(address) {
       for (const { producer } of readBase.iterate(...address)) {
         rows.base++;
@@ -278,6 +281,7 @@ function openSchemaSelection(db: SqliteDatabase, {
         changedPaths: paths, inputPaths, changedInputOperations, sourceOrderChanged, postExtractChanges,
         withdrawn: bundles.withdrawn, nodeFields: ANSWER_FACT_FIELDS,
         frameworks: { before: recordedResolverFrameworks(db, hasPrior ? 'prior_overlay' : 'base'), after: [...frameworks] },
+        readInput,
       },
     },
     detail: { before, after, rows },
@@ -295,6 +299,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   hasPrior: boolean, {
     bundles, inputPaths = paths, sourceOrderChanged = false,
     changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [], frameworks, liveBaseFrameworkReference,
+    readInput,
   }: {
     bundles: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
@@ -303,10 +308,12 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
     /** As SchemaSelectionOptions.frameworks. */
     frameworks: readonly string[];
+    /** As SchemaSelectionOptions.readInput. */
+    readInput?: (path: string) => string | null;
   }): DependencySelection | undefined {
   const { source, detail } = openSchemaSelection(db,
     { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds, frameworks,
-      liveBaseFrameworkReference });
+      liveBaseFrameworkReference, readInput });
   const result = selectChangedReaders(source.views, source.postings, source.change);
   // A typed refusal (D1) leaves the keyed route as itself: the caller routes damage or an older
   // receipt format to the rebuild from the base, never to a missing selection (an edit shape).
