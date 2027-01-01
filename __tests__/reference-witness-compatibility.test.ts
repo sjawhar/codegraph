@@ -362,9 +362,13 @@ it('records bare import manifest reads through an independently observed context
   dependencies.end(true);
   dependencies.flush();
 
+  // Each reader posts what app/package.json says of the name (declared-package [manifest, name,
+  // class], L9 INFRA-6812 item 3), the memo hit included (ruling 190), and not the manifest text.
   expect(base.prepare(`SELECT producer FROM resolution_dependency_posting
-    WHERE kind = 'source' AND key = 'app/package.json' ORDER BY producer`).all())
+    WHERE kind = 'declared-package' AND key = ? ORDER BY producer`).all(JSON.stringify(['app/package.json', 'example-helpers', 'dep'])))
     .toEqual([{ producer: 1 }, { producer: 2 }]);
+  expect(base.prepare(`SELECT producer FROM resolution_dependency_posting
+    WHERE kind = 'source' AND key = 'app/package.json'`).all()).toEqual([]);
 });
 
 it('scans ambient declarations once while preserving each occurrence’s dependencies', () => {
