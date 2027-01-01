@@ -1672,13 +1672,16 @@ async function sealObservations() {
 // object before the collect pod starts, so the collect pod fails its metadata read; collectPortTaken has another
 // server listen on the collect pod's port, so the pod's bind raises and it ends with COLLECT_EXIT 1 alone;
 // collectPrints(world) is the text a stand-in collect pod prints before it exits 1, in place of the real script.
+// High 2: deadline is the activeDeadlineSeconds the generated Job carries (cluster-job.cjs sets 10,800 for seal; null:
+// none); world.clock is the virtual time in ms that run's pauses add up to, and harnessRunsAtSeconds holds the harness
+// pod's end until that much virtual time has passed since the first poll after stage.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
   lag = false, streamCut = false, harnessRunsOnPoll = 1, removeAtRun = false, collectPod: makeCollectPod = true, stranger = false, completeDelay = 0,
   managerCondition = 'Complete', workerCondition = 'Complete', podExit = null, streamExit = 0, streamStepFailed = null,
   observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {}, outputGone = false, collectPortTaken = false,
-  collectPrints = null,
+  collectPrints = null, deadline = 10_800, harnessRunsAtSeconds = 0,
 } = {}) {
   const holder = collectPortTaken ? await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -1693,6 +1696,7 @@ async function runWorld(storage, {
   const world = {
     calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null,
     streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0, pauses: 0, loggingReads: {}, holder,
+    clock: 0, stagedClock: null, stopClock: null,
     observations: observations ? await sealObservations() : randomBytes(3000),
   };
   const terminate = (pod, exitCode) => {
@@ -1740,7 +1744,13 @@ async function runWorld(storage, {
     // A stream on a pod that is gone reads nothing (kubectl logs answers NotFound).
     if (!west.pods.some((p) => p.metadata.name === pod)) finish(stream, 1);
     else world.flush();
-    return { ended: stream.ended, stop: () => finish(stream, null) };
+    return {
+      ended: stream.ended,
+      stop: () => {
+        if (pod === podName) world.stopClock ??= world.clock;
+        finish(stream, null);
+      },
+    };
   };
   const ok = (value) => ({ status: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
   const runHarnessPod = () => {
@@ -1833,6 +1843,7 @@ async function runWorld(storage, {
       call.kind = 'generate';
       const job = JSON.parse(input);
       job.metadata.generateName = 'infra-6812-t2b-codegraph-seal-';
+      if (deadline !== null) job.spec.activeDeadlineSeconds = deadline;
       return ok(job);
     }
     if (command === process.execPath && path.basename(args[0]) === 'route-canary.cjs') {
@@ -1896,9 +1907,11 @@ async function runWorld(storage, {
       // The pod runs on poll harnessRunsOnPoll after stage; the next poll sees the Job complete, and
       // MultiKueue removes its worker Job and pod; with lag the stream's bytes arrive on the poll after that.
       world.polls += 1;
+      world.stagedClock ??= world.clock;
       if (!world.ran) {
-        if (world.polls >= harnessRunsOnPoll) {
+        if (world.polls >= harnessRunsOnPoll && world.clock - world.stagedClock >= harnessRunsAtSeconds * 1000) {
           world.ran = world.polls;
+          world.ranClock = world.clock;
           runHarnessPod();
           if (removeAtRun) completeHarness();
         }
@@ -1934,9 +1947,11 @@ async function runWorld(storage, {
 }
 
 // The collect pod is the real script (python3), so it takes longer to serve or end when the machine is loaded: the
-// collect rounds (20 ms each, whatever the interval) allow about 30 s; a test's polls replace them.
+// collect rounds (20 ms each, whatever the interval) allow about 30 s; a test's polls replace them. fast: each pause
+// only adds its interval to world.clock and yields, until MultiKueue removed the harness pod (the collect pod is a real
+// script, which needs time).
 const runCaseFrom = '426559e2'.padEnd(40, '0');
-async function runCase(storage, { world: options = {}, deleteJobs = false, polls: given = {}, mode = 'seal', extraFiles = [], onUpload = null, plant = null } = {}) {
+async function runCase(storage, { world: options = {}, deleteJobs = false, polls: given = {}, mode = 'seal', extraFiles = [], onUpload = null, plant = null, fast = false } = {}) {
   const polls = { collect: [5_000, 1_500], collectEnd: [5_000, 1_500], ...given };
   const world = await runWorld(storage, options);
   const data = inputs();
@@ -1959,7 +1974,11 @@ async function runCase(storage, { world: options = {}, deleteJobs = false, polls
       archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: [...Object.values(data.files), ...extraFiles], canary: data.canary,
       rehearsalFrom: runCaseFrom, deleteJobs, exec: world.exec, storage: client, follow: world.follow, polls,
       forward: async () => ({ url: `http://127.0.0.1:${world.port || boundPort(world.collectScratch)}`, stop() {} }),
-      pause: () => { world.pauses += 1; return new Promise((resolve) => setTimeout(resolve, 20)); },
+      pause: (ms) => {
+        world.pauses += 1;
+        world.clock += ms;
+        return new Promise((resolve) => (fast && !world.removed.includes(podName) ? setImmediate(resolve) : setTimeout(resolve, 20)));
+      },
     });
     // The collect pod exits 0 once it proved its generation deleted (also after a refused readback, D2).
     const collected = path.join(session, 'collect.json');
@@ -2653,6 +2672,43 @@ test('a run whose stage refuses an input records only the fixed code in run.json
   assert.equal(runJson.includes(plantedName), false);
   for (const [file, bytes] of treeBytes(session)) assert.equal(bytes.includes(plantedName), false, file);
   assert.equal(JSON.parse(fs.readFileSync(path.join(world.privateDir, 'stage-refusal.json'), 'utf8')).input, plantedName);
+}));
+
+// High 2 (review finding 2): the wait covers the harness Job's own activeDeadlineSeconds, as the generated Job carries
+// it, plus a bounded margin (at most an hour here) for the pod to end, MultiKueue to copy the Job's end and the log
+// stream to end. The clock is virtual: world.clock is the sum of the intervals run paused for.
+test('run waits for a harness Job that ends after 10 hours when the generated Job\'s deadline is 12 hours, as the cases Job\'s is (high 2)', () => withStorage(async (storage) => {
+  const { world, record } = await runCase(storage, { world: { deadline: 43_200, harnessRunsAtSeconds: 36_000 }, fast: true });
+  assert.equal(record.status, 'PASS', stepsOf(record));
+  // Control: the harness pod ended only after 36,000 s of virtual time, more than the 28,800 s that bounded every wait.
+  assert.ok(world.ranClock - world.stagedClock >= 36_000_000, `${world.ranClock - world.stagedClock} ms`);
+}));
+
+test('run stops waiting within a bounded margin after the generated Job\'s own deadline, and a caller\'s polls.wait still decides (high 2)', async () => {
+  // [label, world options, polls, lowest and highest virtual seconds the wait may take]
+  const cases = [
+    ['deadline 43200', { deadline: 43_200 }, {}, 43_200, 43_200 + 3_600],
+    ['deadline 10800', { deadline: 10_800 }, {}, 10_800, 10_800 + 3_600],
+    ['deadline 43200, polls.wait [30 s, 10]', { deadline: 43_200 }, { wait: [30_000, 10] }, 270, 300],
+  ];
+  const waits = {};
+  // Each case in its own bucket: the input copy stays while the pod runs (D11).
+  for (const [label, options, polls] of cases) {
+    await withStorage(async (storage) => {
+      const { world, record } = await runCase(storage, { world: { ...options, harnessRunsAtSeconds: Infinity }, polls, fast: true });
+      assert.equal(record.steps.find((s) => s.step === 'wait')?.status, 'failed', `${label}: ${stepsOf(record)}`);
+      waits[label] = (world.stopClock - world.stagedClock) / 1000;
+    });
+  }
+  assert.deepEqual(Object.fromEntries(cases.map(([label, , , low, high]) => [label, waits[label] >= low && waits[label] <= high])),
+    Object.fromEntries(cases.map(([label]) => [label, true])), `waited (virtual s): ${JSON.stringify(waits)}`);
+});
+
+test('run refuses a generated Job without activeDeadlineSeconds at generate, before any Job is made (high 2)', () => withStorage(async (storage) => {
+  const { world, record } = await runCase(storage, { world: { deadline: null } });
+  assert.deepEqual(record.steps.slice(0, 2).map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'failed']], stepsOf(record));
+  assert.equal(world.calls.some((c) => ['dry-run', 'create'].includes(c.kind)), false);
+  assert.equal(record.status, 'FAIL');
 }));
 
 // D11 (review 10): a run whose wait ended (polls: one round) while the harness pod may still read its input. `job` is

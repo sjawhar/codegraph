@@ -1506,6 +1506,19 @@ function leakControl(profile, control) {
   return control;
 }
 
+// Review finding 2: the wait for the harness Job covers that Job's own activeDeadlineSeconds, read from the generated
+// Job (cluster-job.cjs sets it per check; a template sets it for the other modes), plus a bounded margin for the pod to
+// end after the deadline, MultiKueue to copy the Job's end to the manager Job and the log stream to end. The wait
+// starts after the pod printed its certificate, so the Job's clock had already started. A Job with no deadline could
+// run, and hold its input copy (D11), without end: it is refused at generate.
+const WAIT_INTERVAL_MS = 30_000;
+const WAIT_MARGIN_SECONDS = 1_800;
+function waitLimit(job) {
+  const deadline = job?.spec?.activeDeadlineSeconds;
+  need(Number.isSafeInteger(deadline) && deadline > 0, 'generate', 'the generated Job has no activeDeadlineSeconds, so its wait would have no bound');
+  return [WAIT_INTERVAL_MS, Math.ceil(((deadline + WAIT_MARGIN_SECONDS) * 1000) / WAIT_INTERVAL_MS)];
+}
+
 // D11 (review 10): the harness pod may read its input until it is terminal. It is terminal when the manager Job has a
 // terminal condition or is gone (or is now another Job), or the pod's phase is Succeeded or Failed, or the pod is gone.
 // A read that failed proves nothing.
@@ -1557,7 +1570,8 @@ async function run({
   need(profile !== 'rehearsal' || mode !== 'cases' || (files ?? []).some((file) => path.basename(file) === 'codegraph.cases.json'), 'run',
     'the rehearsal cases needs its case list, codegraph.cases.json, among the input files');
   const rehearsalPins = profile === 'rehearsal' && mode === 'seal' ? path.join(dir, 'codegraph.pins.json') : null;
-  const limits = { podCert: [10_000, 180], wait: [30_000, 960], collect: [5_000, 120], collectEnd: [5_000, 120], logging: [10_000, 12], ...polls };
+  // limits.wait comes from the generated Job's deadline (waitLimit) unless the caller gives polls.wait.
+  const limits = { podCert: [10_000, 180], collect: [5_000, 120], collectEnd: [5_000, 120], logging: [10_000, 12], ...polls };
   const steps = [];
   const record = { route: ROUTE, run: runId, profile, target, mode, head, startedAt: now(), steps };
   const receipt = (name, value) => writeJson(path.join(session, name), value, 'wx');
@@ -1594,6 +1608,8 @@ async function run({
       const job = parsedJson(exec(process.execPath, [clusterJob, target, mode, head, archiveSha256, String(scratchGiB), ...routeArgs],
         { input: JSON.stringify(template) }));
       need(job?.kind === 'Job', 'generate', 'cluster-job.cjs printed no Job for this route');
+      const wait = waitLimit(job);
+      limits.wait = polls.wait ?? wait;
       writeJson(harnessFile, job, 'wx');
     });
     await step('dry-run', () => dryRun(exec, harnessFile, 'dry-run'));
