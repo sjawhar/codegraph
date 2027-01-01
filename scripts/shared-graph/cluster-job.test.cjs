@@ -6,6 +6,7 @@ const {
 } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { after, before, describe, test } = require('node:test');
 
 const generator = process.env.CLUSTER_JOB_GENERATOR ?? join(__dirname, 'cluster-job.cjs');
@@ -439,6 +440,116 @@ test('agent-infra Jobs name no fixture commit, from source or from a pins file i
   }
 });
 
+// Review 2 (private c-r2): the harness refuses the historical Agent Infrastructure c-r2 control without --legacy-cli
+// (run.mjs: "UNKNOWN: c-r2 requires --legacy-cli ..."). This probe runs the real run.mjs runHarness on the arguments
+// the generated Job gives the harness, with the pod's shell expanding them (route_from and route_to from generated
+// pins, CODEGRAPH_PRIVATE_PINS set), a fake bundle, a fake fixture whose git answers the scenario checks, and a
+// configure step that throws "reached": the harness calls it right after it checks and resolves --legacy-cli.
+const legacyProbe = String.raw`
+const { runHarness } = await import(process.env.PROBE_RUN);
+const { argv, from, scenario } = JSON.parse(process.env.PROBE_INPUT);
+// parseArgs takes an eval script's arguments from process.argv after the executable.
+process.argv = [process.execPath, ...argv];
+const reached = new Error('reached');
+const parents = Object.fromEntries(scenario.pullRequests.map(pr => [pr.merge, pr.parent]));
+const git = (...args) => {
+  const line = args.join(' ');
+  let match;
+  if ((match = /^rev-parse --verify ([0-9a-f]{40})\^\{commit\}$/.exec(line))) return match[1];
+  if ((match = /^rev-parse ([0-9a-f]{40})\^1$/.exec(line)) && parents[match[1]]) return parents[match[1]];
+  if (/^diff --no-renames --name-only -z [0-9a-f]{40} [0-9a-f]{40}$/.test(line)) return 'src/a.ts\0';
+  if (/^--literal-pathspecs diff --no-renames --no-abbrev --raw -z [0-9a-f]{40} [0-9a-f]{40} -- src\/a\.ts$/.test(line)) {
+    return ':100644 100644 ' + '1'.repeat(40) + ' ' + '2'.repeat(40) + ' M\0src/a.ts\0';
+  }
+  throw new Error('fake git: ' + line);
+};
+try {
+  await runHarness({
+    isolatedEnv: () => ({}),
+    fixture: (scratch) => ({ checkout: scratch + '/checkout', repo: 'github.com/theorem-labs/agent-infra', source: scratch + '/source', commit: from, git }),
+    configure: () => { throw reached; },
+  });
+  process.stdout.write('\nPROBE_RESULT no error');
+} catch (error) {
+  process.stdout.write('\nPROBE_RESULT ' + (error === reached ? 'reached' : 'error: ' + error.message));
+}
+`;
+
+// Runs the harness arguments of the generated agent-infra Job for `mode` through legacyProbe in a pod-like directory.
+function probeHarness(t, mode) {
+  const dir = mkdtempSync(join(tmpdir(), 'codegraph-legacy-probe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = manifest('agent-infra', mode, route, repository).containers[0].args[0];
+  const commands = joinedHarnessCommands(script);
+  assert.equal(commands.length, 1, `${mode}: one harness command`);
+  const text = commands[0].slice(0, commands[0].indexOf(' > /scratch/results/run.log')).replaceAll('/scratch', join(dir, 'scratch'));
+  const pinsFile = join(dir, 'agent-infra.pins.json');
+  writeFileSync(pinsFile, pinsJson);
+  const expanded = spawnSync('/bin/bash', ['-c', `printf '%s\\0' ${text}`], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, route_from: generatedPins.from, route_to: generatedPins.to },
+  });
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const argv = expanded.stdout.split('\0').slice(0, -1);
+  // The pod's layout: the candidate with its bundle, the stock CLIs the Job extracts, the scenario and the scratch.
+  for (const [file, body, mode = 0o644] of [
+    ['codegraph-linux-x64/bin/codegraph', '#!/bin/sh\nexit 97\n', 0o755],
+    ['codegraph-linux-x64/lib/dist/db/index.js', 'module.exports = { DatabaseConnection: { openShared() {} } };'],
+    ['codegraph-linux-x64/lib/dist/db/queries.js', 'module.exports = { QueryBuilder: class {} };'],
+    ['codegraph-linux-x64/lib/dist/shared/config.js', 'module.exports = { normalizeOrigin: x => x };'],
+    ['stock-1.6.7/bin/codegraph', '#!/bin/sh\nexit 98\n', 0o755],
+    ['stock-1.6.4/bin/codegraph', '#!/bin/sh\nexit 99\n', 0o755],
+    ['agent-infra.git/HEAD', 'ref: refs/heads/main\n'],
+  ]) {
+    mkdirSync(join(dir, file, '..'), { recursive: true });
+    writeFileSync(join(dir, file), body, { mode });
+  }
+  mkdirSync(join(dir, 'scratch', 'results'), { recursive: true });
+  const pullRequests = Array.from({ length: 5 }, (_, index) => ({ number: index + 1, merge: hex(20), parent: hex(20) }));
+  const scenario = { pullRequests, highFanIn: 'src/a.ts',
+    samples: ['changed', 'caller', 'third-file', 'unchanged'].map(role => ({ role, symbol: `s${role}`, file: 'src/a.ts' })) };
+  writeFileSync(join(dir, 'scenario.json'), JSON.stringify(scenario));
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', legacyProbe], {
+    cwd: dir, encoding: 'utf8',
+    env: { PATH: process.env.PATH, CODEGRAPH_PRIVATE_PINS: pinsFile, PROBE_RUN: pathToFileURL(join(__dirname, 'run.mjs')).href,
+      PROBE_INPUT: JSON.stringify({ argv, from: generatedPins.from, scenario }) },
+  });
+  assert.ifError(probe.error);
+  // The harness logs to stdout too; the probe's result is its last line, after PROBE_RESULT.
+  const at = probe.stdout.lastIndexOf('\nPROBE_RESULT ');
+  return { argv, result: at < 0 ? `no result: ${probe.stdout}` : probe.stdout.slice(at + '\nPROBE_RESULT '.length), stderr: probe.stderr };
+}
+
+test('the private c-r2 Job reaches the harness --legacy-cli check and passes it, as the graph Job does', t => {
+  // Control: the graph Job already passes --legacy-cli; the same probe reaches the step after the check.
+  const graph = probeHarness(t, 'graph');
+  assert.equal(graph.result, 'reached', `graph: ${graph.result} ${graph.stderr}`);
+  const cR2 = probeHarness(t, 'c-r2');
+  assert.equal(cR2.result, 'reached', `c-r2: ${cR2.result}`);
+  assert.equal(cR2.argv[cR2.argv.indexOf('--part') + 1], 'c-r2');
+});
+
+// Every extracted CLI a command names is an encrypted archive of the Job, and the private c-r2 Job stages the
+// historical stock 1.6.4 and passes it with --legacy-cli (review 2).
+test('every ./X/bin/codegraph an envelope command names is an archive of the Job; private c-r2 stages stock-1.6.4', () => {
+  const jobs = [...allModes.map(mode => ['agent-infra', mode, route]), ['agent-infra', 'cases', route],
+    ['codegraph', 'seal', rehearsal]];
+  let named = 0;
+  for (const [target, mode, args] of jobs) {
+    const script = manifest(target, mode, args, repository).containers[0].args[0];
+    const archives = /^route_archives=\(([^)]*)\)$/m.exec(script)[1].split(' ').filter(Boolean).map(name => name.replaceAll("'", ''));
+    for (const command of joinedHarnessCommands(script)) {
+      for (const [, dir] of command.matchAll(/\.\/([A-Za-z0-9._-]+)\/bin\/codegraph/g)) {
+        named++;
+        assert(archives.includes(`${dir}.tgz`) || archives.includes(`${dir}.tar.gz`), `${target} ${mode}: ./${dir}/bin/codegraph has no archive`);
+      }
+    }
+  }
+  assert(named > jobs.length, 'control: the search found the CLIs the commands name');
+  const cR2 = manifest('agent-infra', 'c-r2', route, repository).containers[0].args[0];
+  assert(/^route_archives=\([^)]*'stock-1\.6\.4\.tgz'[^)]*\)$/m.test(cR2), 'stock-1.6.4.tgz is not among the c-r2 archives');
+  assert.match(joinedHarnessCommands(cR2)[0], / --legacy-cli \.\/stock-1\.6\.4\/bin\/codegraph /);
+});
+
 test('codegraph rehearsal emits a seal Job on the template account with the envelope', () => {
   const job = emitted('codegraph', 'seal', rehearsal, null);
   const pod = job.spec.template.spec;
@@ -695,7 +806,8 @@ let tracerFixtureSha;
 function inputNames(target, mode) {
   const names = ['codegraph-linux-x64.tar.gz', 'harness.tgz', `${target}.git.tgz`];
   if (['graph', 'performance', 'measure-first', 'c-r2', 'cases'].includes(mode)) names.push('stock-1.6.7.tgz');
-  if (target === 'agent-infra' && mode === 'graph') names.push('stock-1.6.4.tgz');
+  // Review 2: the historical control (graph and the private c-r2) runs the stock 1.6.4 CLI.
+  if (target === 'agent-infra' && ['graph', 'c-r2'].includes(mode)) names.push('stock-1.6.4.tgz');
   if (['graph', 'c-r2', 'allocation', 'read-timing'].includes(mode)) names.push(`${target}.scenario.json`);
   if (target === 'agent-infra' && mode === 'performance') {
     names.push('agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json');

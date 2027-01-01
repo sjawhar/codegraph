@@ -117,7 +117,9 @@ function main(argv) {
   const [a, b] = privatePins ? [] : route.from ? [route.from] : pins[target];
   const fromArgument = fromPins ? '"$route_from"' : `'${a}'`;
   const toArgument = fromPins ? '"$route_to"' : `'${b}'`;
-  const legacy = target === 'agent-infra' && mode === 'graph';
+  // The historical Agent Infrastructure control runs stock 1.6.4 (--legacy-cli) in the graph Job and in the private
+  // c-r2 Job (review 2; the harness refuses agent-infra c-r2 without it).
+  const legacy = target === 'agent-infra' && (mode === 'graph' || mode === 'c-r2');
   const privateSample = target === 'agent-infra' && mode === 'performance';
   // Ruling 112 finding 1: on the private route no harness output reaches pod stdout.
   const harnessOutput = route.profile
@@ -149,7 +151,7 @@ python3 -V`;
   // the private envelope reads it into route_started before keygen, so its input wait counts as spent.
   const cR3Start = route.profile ? '$route_started' : '$(date +%s)';
   const perCheckCommand = {
-    'c-r2': `${pair} --part c-r2 --scenario ./scenario.json --stock-cli ./stock-1.6.7/bin/codegraph \\\n  ${harnessOutput} || status=$?`,
+    'c-r2': `${pair} --part c-r2 --scenario ./scenario.json --stock-cli ./stock-1.6.7/bin/codegraph${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''} \\\n  ${harnessOutput} || status=$?`,
     allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
     'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
     seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
