@@ -16,6 +16,21 @@ const OBSERVER_ANSWERED: Readonly<Record<Exclude<keyof ResolutionContext, Observ
   isDeclaredPackage: true, narrowSourceRead: true,
 };
 
+/**
+ * Members whose reads the resolver's capture posts as derived input operations (the
+ * `workspace-fingerprint` and `alias-map` inputs; dependency-reads.ts posts no key for them).
+ * The input reader posts those operations for the resolver's capture only, so a pass reading
+ * through this view posts the whole-domain key instead, as the view did before the readers
+ * were keyed by their answer. The change side still touches these keys for synthesis passes
+ * (dependency-selection.ts: `workspace-set` for a workspace manifest, `alias-config` for a
+ * read JSON config).
+ */
+const WHOLE_DOMAIN_READS: Readonly<Partial<Record<ObservedContextMethod, string>>> = {
+  getWorkspacePackages: 'workspace-set',
+  getProjectAliases: 'alias-config',
+  getNearestAliases: 'alias-config',
+};
+
 /** A lookup made while computing a memo is also a read of every partition that uses it. */
 export class SynthesisReads implements ResolutionReadCapture {
   private readonly partitions = new Map<string, Map<string, Read>>();
@@ -149,6 +164,15 @@ export class SynthesisReads implements ResolutionReadCapture {
     for (const member of Object.keys(OBSERVER_ANSWERED) as Array<keyof typeof OBSERVER_ANSWERED>) {
       const answer = observed[member];
       if (answer !== undefined) view[member] = answer;
+    }
+    for (const [member, kind] of Object.entries(WHOLE_DOMAIN_READS) as Array<[ObservedContextMethod, string]>) {
+      const method = observed[member] as ((...args: never[]) => unknown) | undefined;
+      if (typeof method !== 'function') continue;
+      view[member] = (...args: never[]) => {
+        const answer = method(...args);
+        this.read(kind, '', answer == null || answer === false || Array.isArray(answer) && answer.length === 0);
+        return answer;
+      };
     }
     return view as unknown as ResolutionContext;
   }
