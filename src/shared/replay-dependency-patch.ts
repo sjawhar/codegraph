@@ -498,9 +498,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         hierarchyReaderChecks: bundleRun.visibility.work.readerChecks,
         hierarchyVisibilityChecks: bundleRun.visibility.work.visibilityChecks,
         hierarchyContributionPostsWritten: bundleRun.visibility.work.contributionPostsWritten,
-      } : {}),
-      ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
-        overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
+      } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
       scan.paths.filter(file => file.endsWith('.py')), scan.paths);
     const owners = new Map(bundle.edgeOwners);
