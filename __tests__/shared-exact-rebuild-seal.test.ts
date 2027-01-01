@@ -47,6 +47,11 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
   '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'b3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
+  // Review2 finding 4: the keyed route takes a base without a synthesis span for an edit shape (its derived edges never close).
+  'a rebuild over a base without a synthesis span leaves for its format': { pr: 'b2',
+    reason: /^the next edit after the rebuild over a base without a synthesis span is no format exit: .*EditShapeFallback: unproved-predecessor-derived-output/s },
+  'a first edit over a base without a synthesis span leaves for its format': { pr: 'b2',
+    reason: /^the first edit over a base without a synthesis span is no format exit: .*EditShapeFallback: unproved-predecessor-derived-output/s },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -633,6 +638,26 @@ test.runIf(process.platform === 'linux')('a rebuild over a base without a synthe
     .toMatchObject({ kind: 'ready' });
   expect(next.record?.route, `the next edit does not leave as IncompatibleOrDamaged: ${evidence}`).toMatch(/^rebuild:/);
   await expectFreshParity(checkout, generation, directory, 'after a base without a synthesis span');
+}, 180_000);
+
+// Review2 finding 4: the keyed route itself leaves a base without a synthesis span for its format. Over such a base no
+// predecessor closes its derived edges, whatever the edit, so the first edit from it leaves as IncompatibleOrDamaged (its
+// sync record says `rebuild:`), never as an edit-shape exit, and the sync rebuilds exactly and publishes.
+test.runIf(process.platform === 'linux')('a first edit over a base without a synthesis span leaves for its format', async () => {
+  const { checkout, generation, directory } = await fixture(spanFiles);
+  mutateBase(checkout, generation, db => {
+    expect(db.prepare('UPDATE resolution_dependency_schedule SET synthesis_span = NULL WHERE synthesis_span IS NOT NULL').run().changes).toBe(1);
+    expect(db.prepare('UPDATE synthesis_edge_span SET closed = 0 WHERE closed = 1').run().changes).toBe(1);
+  });
+  write(checkout.root, 'reader.py', spanReader('alternate_action'));
+  const first = await recordedSync(checkout, directory);
+  const evidence = JSON.stringify(first);
+  console.log(`R9_B2_SPANLESS_FIRST ${evidence}`);
+  expect(first.outcome, `the first edit over a base without a synthesis span is no format exit: ${evidence}`)
+    .toMatchObject({ kind: 'ready' });
+  expect(first.runs.length, `the first edit replayed nothing: ${evidence}`).toBeGreaterThan(0);
+  expect(first.record?.route ?? '', `the first edit does not leave as IncompatibleOrDamaged: ${evidence}`).toMatch(/^rebuild:/);
+  await expectFreshParity(checkout, generation, directory, 'a first edit over a base without a synthesis span');
 }, 180_000);
 
 // Review2 finding 6: a base whose synthesis proposal receipt has an older version (a base built before the current
