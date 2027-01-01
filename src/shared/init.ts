@@ -7,7 +7,7 @@ import { replayInput } from '../resolution/input-reader';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
+import { isRefusal, leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
@@ -230,10 +230,11 @@ function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean
     requireProvenPriorReceipts(db, 'main', { inPlace: false, sourcePaths: paths });
     return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
-  } catch {
+  } catch (error) {
     // Older or damaged overlays take the replay path, which rebuilds from the
-    // base and reports the reason.
-    return false;
+    // base and reports the reason. Any other error is a defect (M5).
+    if (isRefusal(error)) return false;
+    throw error;
   }
 }
 
