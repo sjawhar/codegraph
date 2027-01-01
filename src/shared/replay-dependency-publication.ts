@@ -374,6 +374,17 @@ type CarriedEdge = { edge: Row; owner: { phase: string; raw_id: number; attempt:
  * through it, and its edge is then withdrawn, not carried. Any other incident
  * edge is the selection's miss, an invariant failure, never an edit-shape route.
  */
+/** An edge a synthesis pass wrote: its metadata names the pass (SYNTHESIZED_EDGE in src/db/synthesis-stage.ts). */
+function synthesizedEdge(edge: Row): boolean {
+  if (typeof edge.metadata !== 'string') return false;
+  try {
+    return (JSON.parse(edge.metadata) as { synthesizedBy?: unknown } | null)?.synthesizedBy != null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+}
+
 function carryIncidentEdges(
   stage: SqliteDatabase, oldNodes: readonly string[], withdrawn: ReadonlySet<number>, touchedKeys: readonly LookupAddress[],
 ): CarriedEdge[] {
@@ -417,8 +428,10 @@ function carryIncidentEdges(
           // A prior overlay row stays in place; a base row is re-published.
           if (id > 0) continue;
           const winners = baseWinner.all(-id);
-          // Post-extract framework edges have no reference winner (D5, PR b3).
-          requirePatch(winners.length === 1, 'unselected-post-extract-incident-edge');
+          // An edge no reference produced: a synthesis pass's, which that pass's scoped settlement keeps or
+          // replaces (repair plan section 3 step 3, PR c3), or a post-extract framework's (D5, PR b3).
+          requirePatch(winners.length === 1,
+            synthesizedEdge(edge) ? 'unselected-synthesis-incident-edge' : 'unselected-post-extract-incident-edge');
           const winner = winners[0]!;
           const { id: _baseId, ...payload } = edge;
           carried.push({ edge: payload, owner: { phase: String(winner.phase), raw_id: Number(winner.raw_id),
