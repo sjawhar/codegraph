@@ -362,6 +362,31 @@ export function judgeSyncRecords({ gate, engineNamesRecord, verdict, controls = 
   return { state: 'PASS', reason: `every timed shared sync's record passed; the scorer rejected ${controls.map(({ name }) => name).join(', ')}`, ...scored };
 }
 
+// Ruling 112: a CLI command's bytes are evidence only when the fresh arm answered
+// it. Every success path of the CLI exits 0 and prints its answer, a notice
+// included, on stdout; an error goes to stderr with exit 1 (src/bin/codegraph.ts
+// success, info, warn, error). One command's nonzero exit is its answer:
+// `cycles` "exits 1 when there are any" circular imports, and with --json its
+// stdout is then { count, cycles } with count > 0. Returns null for an answer,
+// else why the result is not one.
+export function cliUnanswered(args, result) {
+  const exit = `exit ${result.status ?? result.signal}`;
+  if (args[0] === 'cycles' && args.includes('--json')) {
+    let answer;
+    try {
+      answer = JSON.parse(result.stdout.toString());
+    } catch {
+      return `${exit} without its JSON`;
+    }
+    if (!isCount(answer?.count) || !Array.isArray(answer.cycles) || answer.cycles.length !== answer.count) {
+      return `${exit} without a count of its cycles`;
+    }
+    return result.status === (answer.count > 0 ? 1 : 0) ? null : `${exit} with ${answer.count} cycles`;
+  }
+  if (result.status !== 0) return exit;
+  return result.stdout.length > 0 ? null : `${exit} with no output`;
+}
+
 function executable(file) {
   const path = realpathSync(file);
   accessSync(path, constants.X_OK);
@@ -789,12 +814,18 @@ function runCase(ctx, entry, index) {
       mkdirSync(streams);
       let mismatches = 0;
       let firstMismatch = null;
+      // A command whose fresh arm did not answer (cliUnanswered) is not compared:
+      // two identical failures are no parity. A mismatch on an answered command is
+      // FAIL; else any unanswered command leaves the boundary UNKNOWN.
+      const unanswered = [];
       for (const [i, args] of commands.entries()) {
         const a = run(cli, args, fresh, { permitFailure: true });
         const b = run(cli, args, shared, { permitFailure: true });
+        writeFileSync(join(streams, `${i}-fresh.argv`), JSON.stringify(args));
         for (const [side, result] of [['fresh', a], ['shared', b]]) {
           writeFileSync(join(streams, `${i}-${side}.stdout`), result.stdout);
           writeFileSync(join(streams, `${i}-${side}.stderr`), result.stderr);
+          writeFileSync(join(streams, `${i}-${side}.status`), String(result.status ?? result.signal));
         }
         if (i === 0) {
           assert.equal(a.status, 0, 'UNKNOWN: the fresh files command failed');
@@ -806,6 +837,11 @@ function runCase(ctx, entry, index) {
               error => isCheckFailure(error, 'BYTE_MISMATCH'), 'UNKNOWN: the CLI byte comparator accepted a change');
           }
         }
+        const missing = cliUnanswered(args, a);
+        if (missing) {
+          unanswered.push(`command ${i} (${args[0]}) ${missing}`);
+          continue;
+        }
         try {
           compareStreams(a, b, `cli: ${args[0]} (command ${i})`);
         } catch (error) {
@@ -815,6 +851,7 @@ function runCase(ctx, entry, index) {
         }
       }
       if (firstMismatch) throw firstMismatch;
+      assert.equal(unanswered.length, 0, `UNKNOWN: the fresh arm did not answer ${unanswered.join('; ')}`);
       return { commands: commands.length, mismatches };
     });
   } catch (error) {

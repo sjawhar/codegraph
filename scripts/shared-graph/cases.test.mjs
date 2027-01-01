@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -55,7 +55,7 @@ const git = (cwd, ...args) => {
 // call that never resolves (unresolved_refs after linking) and an object literal
 // whose members are indexed by name (object_members_fts), as in the public
 // fixture of test-shared-graph.mjs.
-function fixture(root) {
+function fixture(root, { cycle = false } = {}) {
   const repo = join(root, 'fixture');
   mkdirSync(join(repo, 'src'), { recursive: true });
   git(root, 'init', '--quiet', '--initial-branch', 'main', repo);
@@ -83,6 +83,11 @@ function fixture(root) {
       `export function second${i}(value: number) { return third${i}(value) * 2; }`,
       `export function third${i}(value: number) { return value - ${i}; }`,
     ]);
+  }
+  if (cycle) {
+    // Two modules that import each other: a circular import the merge does not touch.
+    write('src/ring-a.ts', ['import { ringB } from "./ring-b";', 'export function ringA(): number { return ringB() + 1; }']);
+    write('src/ring-b.ts', ['import { ringA } from "./ring-a";', 'export function ringB(): number { return ringA() - 1; }']);
   }
   git(repo, 'add', '--all');
   git(repo, 'commit', '--quiet', '-m', 'Cases fixture base');
@@ -263,6 +268,47 @@ fi`);
   assert(record.reasons.some(reason => reason.startsWith('resolve-and-link: FAIL')), describe(run));
   assert.equal(run.summary.state, 'FAIL');
   assert.equal(run.status, 1);
+});
+
+// Ruling 112: a CLI command's bytes count only when the fresh arm answered it. The wrapper makes `implementations`
+// print the same error and exit 1 on both arms, as a CLI without the command does; identical bytes must not pass.
+// The fixture's circular import makes the real `cycles --json` exit 1 with its cycles, the one exit 1 that is an
+// answer (src/bin/codegraph.ts cycles), so that command must count.
+test('control 5: a CLI command that fails alike on both arms leaves the cli boundary UNKNOWN, and cycles exit 1 is an answer', t => {
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root, { cycle: true });
+  const cli = wrapper(root, 'unanswered-command', clis.cli, `if [ "$1" = implementations ]; then
+  echo "error: unknown command 'implementations'" >&2
+  exit 1
+fi`);
+  const run = runCases(root, { ...clis, cli, stockCli: null }, caseList(root, [{ label: 'unanswered', base: fx.base, merge: fx.merge }]), fx.repo);
+  const { record } = run;
+  assert(record, describe(run));
+  const boundary = record.boundaries.cli;
+  assert.equal(boundary.state, 'UNKNOWN', describe(run));
+  assert.notEqual(boundary.code, 'BYTE_MISMATCH', describe(run));
+  assert.equal(boundary.check, null, describe(run));
+  assert.match(boundary.reason, /\(implementations\)/, describe(run));
+  assert.doesNotMatch(boundary.reason, /cycles/, describe(run));
+  for (const name of boundaries.filter(name => name !== 'cli')) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
+  // Control: the fresh `cycles --json` exited 1 with the fixture's cycle, and the wrapped command failed alike on both arms.
+  const streams = join(run.retained, 'case-1', 'cli');
+  const saved = (i, side, stream) => readFileSync(join(streams, `${i}-${side}.${stream}`), 'utf8');
+  const commandIndex = name => readdirSync(streams).map(file => /^([0-9]+)-fresh\.argv$/.exec(file)?.[1]).filter(Boolean)
+    .map(Number).find(i => JSON.parse(saved(i, 'fresh', 'argv'))[0] === name);
+  const cycles = commandIndex('cycles');
+  const wrapped = commandIndex('implementations');
+  assert(cycles !== undefined && wrapped !== undefined, `the cli streams name no cycles or implementations command\n${describe(run)}`);
+  assert.equal(saved(cycles, 'fresh', 'status'), '1');
+  assert(JSON.parse(saved(cycles, 'fresh', 'stdout')).count > 0, 'the fixture has no circular import');
+  for (const side of ['fresh', 'shared']) {
+    assert.equal(saved(wrapped, side, 'status'), '1');
+    assert.match(saved(wrapped, side, 'stderr'), /unknown command 'implementations'/);
+  }
+  assert.equal(saved(wrapped, 'fresh', 'stdout'), saved(wrapped, 'shared', 'stdout'));
+  // The case names the unanswered boundary; its state is the harness's fold of every part (no 191a scorer here).
+  assert(record.reasons.some(reason => reason.startsWith('cli: UNKNOWN')), describe(run));
 });
 
 test('control 2: an empty case list is UNKNOWN, never PASS', t => {
@@ -593,4 +639,35 @@ test('each shared time must be under 1.5 times its paired stock, and a shared me
     const verdict = judgeTiming(samples, true);
     assert.deepEqual([verdict.timing.state, verdict.ratio.state, verdict.estimate.state], ['UNKNOWN', 'UNKNOWN', 'UNKNOWN']);
   }
+});
+
+// cases.mjs cliUnanswered: a command's fresh result is an answer only when it exited 0 with output, or, for
+// `cycles --json`, exited 1 with its cycles (src/bin/codegraph.ts: `exits 1 when there are any`).
+test('a CLI command counts only when the fresh arm answered it: exit 0 with output, or cycles exit 1 with its cycles', async () => {
+  const { cliUnanswered } = await cases();
+  const result = (status, stdout = '', stderr = '') => ({ status, signal: status === null ? 'SIGKILL' : null,
+    stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) });
+  const cyclesJson = count => JSON.stringify({ count, cycles: Array.from({ length: count }, (_, i) => [`src/a${i}.ts`, `src/b${i}.ts`]) });
+  const callers = ['callers', 'anchor', '--file', 'src/core.ts'];
+  const cycles = ['cycles', '--json'];
+  const answered = [
+    ['callers exit 0 with output', callers, result(0, 'Callers of anchor\n')],
+    ['cycles exit 0 with no cycle', cycles, result(0, cyclesJson(0))],
+    ['cycles exit 1 with two cycles', cycles, result(1, cyclesJson(2))],
+  ];
+  const unanswered = [
+    ['callers exit 1 with an error', callers, result(1, '', "error: unknown command 'callers'\n")],
+    ['callers exit 1 with output', callers, result(1, 'Callers of anchor\n')],
+    ['callers exit 0 with no output', callers, result(0)],
+    ['callers killed', callers, result(null, 'Callers of anchor\n')],
+    ['cycles exit 1 with an error', cycles, result(1, '', 'cycles failed: database is locked\n')],
+    ['cycles exit 1 with no cycle', cycles, result(1, cyclesJson(0))],
+    ['cycles exit 0 with two cycles', cycles, result(0, cyclesJson(2))],
+    ['cycles exit 2 with two cycles', cycles, result(2, cyclesJson(2))],
+  ];
+  const problems = [
+    ...answered.filter(([, args, value]) => cliUnanswered(args, value) !== null).map(([what]) => `${what}: not an answer`),
+    ...unanswered.filter(([, args, value]) => typeof cliUnanswered(args, value) !== 'string').map(([what]) => `${what}: an answer`),
+  ];
+  assert.deepEqual(problems, []);
 });
