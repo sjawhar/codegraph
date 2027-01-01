@@ -102,6 +102,13 @@ const INTACT_REASONS = {
   'unrecorded-predecessor-edge-order': 'receipt-format',
   /** The prior overlay's coverage row records a synthesis edge span other than its base's sealed span. */
   'damaged-predecessor-synthesis-span': 'verified-corruption',
+  /** The prior overlay's coverage table has no edge_closure column: a row written before the derived edge closure was recorded. */
+  'unrecorded-predecessor-derived-output': 'receipt-format',
+  /**
+   * The prior overlay's coverage row records another edge order version than its own base edge order
+   * table gives; the seal writes the version from that table, and no later publication changes either.
+   */
+  'damaged-predecessor-edge-order': 'verified-corruption',
   /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
   'missing-prior-extraction-receipt': 'receipt-format',
   /** The keyed route was given neither a prior overlay nor the base; with no overlay, the base is the predecessor. */

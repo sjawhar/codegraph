@@ -94,7 +94,10 @@ function provenSourcePaths(row: { source_order?: unknown; source_paths?: unknown
 /**
  * Read the prior overlay's coverage row after its receipts are proven. The row
  * must close the derived edges over the base's current synthesis span and
- * record the edge order that the overlay stores.
+ * record the edge order that the overlay stores. Every coverage writer of this
+ * engine writes both columns, and the seal writes the edge order from the
+ * overlay's own base edge order table, so a missing column or another edge
+ * order is a receipt format or damage (repair plan D2), not an edit shape.
  */
 export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) {
   // requireProvenPriorReceipts, which every caller runs first, required a seal trigger on raw_files: a miss is a defect.
@@ -106,19 +109,22 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
     'unproved-post-extract-reference-delta');
   const columns = new Set(db.prepare(`PRAGMA ${prior}.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
-  requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
-  // Every coverage writer of this engine creates the column (sealInitialOverlayDependencySchedule).
+  // Every coverage writer of this engine creates both columns (sealInitialOverlayDependencySchedule).
+  requireIntact(columns.has('edge_closure'), 'unrecorded-predecessor-derived-output');
   requireIntact(columns.has('edge_order'), 'unrecorded-predecessor-edge-order');
   const graph = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
   // Read before edge_closure: a predecessor staged from a base whose sealed span is damaged stores 0 (F9).
   const synthesis = readProvenBaseSynthesisEdgeSpan(db);
-  // The writer stores edge_closure 0 when it cannot close the derived edges: an edit shape.
-  requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
   // The row records the span of the base it was sealed over, and a base does not change after
   // its seal: a different span is damage.
-  requireIntact((graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
-    (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'damaged-predecessor-synthesis-span');
+  requireIntact((graph?.synthesis_after ?? null) === (synthesis?.after ?? null) &&
+    (graph?.synthesis_through ?? null) === (synthesis?.through ?? null), 'damaged-predecessor-synthesis-span');
+  // The writer records the base's span on every row, and stores edge_closure 0 when it cannot close
+  // the derived edges over that healthy span: an edit shape.
+  requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
+  // The seal writes the version from the overlay's own base edge order table, which only exact
+  // replay creates, before the seal; no later publication changes either.
   const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
-  requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
+  requireIntact(graph.edge_order === (shifted ? 2 : 1), 'damaged-predecessor-edge-order');
   return graph;
 }
