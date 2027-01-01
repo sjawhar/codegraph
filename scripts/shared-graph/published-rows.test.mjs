@@ -415,6 +415,7 @@ function openAttachedFixture(t) {
     CREATE TABLE base.object_members AS SELECT * FROM main.object_members WHERE 0;
     CREATE TABLE base.name_segment_vocab AS SELECT * FROM main.name_segment_vocab WHERE 0;
     CREATE TABLE main.mask_node (node_id TEXT PRIMARY KEY);
+    CREATE TEMP VIEW shared_node_masks AS SELECT node_id FROM main.mask_node;
     CREATE VIRTUAL TABLE base.nodes_fts USING fts5(id, name, qualified_name, docstring, signature);
     CREATE VIRTUAL TABLE base.object_members_fts USING fts5(names, detail=none);
     CREATE TEMP VIEW nodes AS SELECT * FROM main.nodes;
@@ -423,6 +424,8 @@ function openAttachedFixture(t) {
     CREATE TEMP VIEW unresolved_refs AS SELECT * FROM main.unresolved_refs;
     CREATE TEMP VIEW name_segment_vocab AS SELECT * FROM main.name_segment_vocab UNION SELECT * FROM base.name_segment_vocab;
   `);
+  // A published reader must read each project_metadata key a fresh index holds.
+  for (const db of [fresh, published]) db.exec("INSERT INTO project_metadata VALUES ('fixture', 'attached', 0)");
   return { fresh, published };
 }
 
