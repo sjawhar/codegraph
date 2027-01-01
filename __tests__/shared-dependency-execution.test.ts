@@ -1948,3 +1948,122 @@ test.runIf(process.platform === 'linux')('detinput: a manifest that gates next, 
   expect(ungated.map(({ path }) => path)).toEqual(['apps/web/pages/about.tsx', 'pages/index.tsx']);
 }, 120_000);
 
+// ---- Null resolver reads on the keyed route (b3: B3RevFix2 F2-M1 and F2-M2, B3RevDet M-a) ----
+// A resolver read that answers null, a file over the source limit or an absent codegraph.json, is an input
+// like any other: an edit that changes its answer reaches its readers on the keyed route, with parity with a
+// fresh index of the checkout, and the next unchanged sync runs nothing. Each row's oracle is a fresh index.
+const inputfixLimit = 4 * 1024 * 1024;
+// 80 bytes a line, a comment in Python and in Ruby alike.
+const inputfixFiller = (bytes: number) => `# ${'x'.repeat(77)}\n`.repeat(Math.ceil(bytes / 80));
+const inputfixLarge = `NOTE = 'add_to'\n${inputfixFiller(inputfixLimit + 8192)}`;
+const inputfixSmall = "NOTE = 'add_to'\n";
+// The Ruby flow's definitions with no write of `add_to` (B3RevFix2's fixture): the flow reads every Ruby file.
+const inputfixRubyFlow = {
+  ...Object.fromEntries(Object.entries(RUBY_FLOW_FILES).filter(([file]) => file !== 'lib/mention.rb')),
+  'lib/mention.rb': "NOTE = 'unrelated'\n",
+};
+let inputfixCopies = 0;
+
+/** One sync: it proves every changed input operation, stays keyed, and publishes a fresh index's graph. */
+async function inputfixSyncKeyed(label: string, checkout: SharedCheckout, generation: string, directory: string) {
+  // Dynamic imports keep the file's import block untouched.
+  const selection = await import('../src/shared/replay-dependency-selection');
+  const seek = selection.seekChangedReferenceDependencies;
+  const unproved: string[] = [];
+  const spy = vi.spyOn(selection, 'seekChangedReferenceDependencies').mockImplementation((db, paths, hasPrior, options) =>
+    seek(db, paths, hasPrior, { ...options, onUnprovedInputOperation: (reason, operation) => {
+      unproved.push(`${reason} ${operation}`);
+      options.onUnprovedInputOperation?.(reason, operation);
+    } }));
+  const { measured, summary, error } = await rev2Sync(label, checkout, generation).finally(() => spy.mockRestore());
+  const outcome = error ? `${error.name}: ${error.message}`.slice(0, 1200) : 'ready';
+  // A thrown message keeps the whole operation text in the report (an assertion diff cuts it).
+  if (unproved.length || outcome !== 'ready') throw new Error(`${label}: not keyed: ${JSON.stringify({ unproved, outcome })}`);
+  expect(measured.runs.length, summary).toBe(1);
+  expect(dependencyExecution(measured.runs[0]!.result), summary).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try {
+    const fresh = path.join(directory, `fresh-${label}-${++inputfixCopies}`);
+    fs.cpSync(checkout.root, fresh, { recursive: true, filter: source => path.basename(source) !== '.codegraph' });
+    await expectFresh(fresh, directory, latest.getDb(), undefined, []);
+  } finally { latest.close(); }
+}
+
+/** The next sync of the same checkout keeps the overlay: no replay and no resolution. */
+async function inputfixUnchanged(label: string, checkout: SharedCheckout) {
+  const before = fs.statSync(overlayPath(checkout), { bigint: true });
+  const unchanged = await observeSync(checkout);
+  if (unchanged.outcome.kind === 'refused') throw unchanged.outcome.error;
+  expect(unchanged.runs.map(run => dependencyExecution(run.result) ?? null), `${label}: the next unchanged sync replays`).toEqual([]);
+  expect(unchanged.attempts, `${label}: the next unchanged sync resolves`).toEqual([]);
+  const after = fs.statSync(overlayPath(checkout), { bigint: true });
+  expect({ ino: after.ino, mtime: after.mtimeNs }, `${label}: the next unchanged sync rewrites the overlay`)
+    .toEqual({ ino: before.ino, mtime: before.mtimeNs });
+}
+
+// F2-M1: the base stores lib/big.<ext> over the limit (no graph rows; a resolver reads it as null), and the
+// sync shrinks it under the limit. Arm `.py`: no Ruby reader. Arm `.rb`: the Ruby flow reads it too.
+test.runIf(process.platform === 'linux').each(['py', 'rb'] as const)(
+  'inputfix shrink: a .%s file stored over the source limit that shrinks under it stays keyed with parity', async extension => {
+    const file = `lib/big.${extension}`;
+    const { checkout, generation, directory } = await fixture(4, false, { ...inputfixRubyFlow, [file]: inputfixLarge }, 'clean');
+    write(checkout.root, file, inputfixSmall);
+    await inputfixSyncKeyed(`shrink-${extension}`, checkout, generation, directory);
+    await inputfixUnchanged(`shrink-${extension}`, checkout);
+  }, 600_000);
+
+// F2-M1, both directions on a keyed predecessor: the file grows over the limit (the overlay reads it as null),
+// then shrinks back. kept.py stays changed, so the second sync does not return the checkout to the base.
+test.runIf(process.platform === 'linux').each(['py', 'rb'] as const)(
+  'inputfix grow: a .%s file that grows over the source limit and shrinks back stays keyed with parity', async extension => {
+    const file = `lib/big.${extension}`;
+    const { checkout, generation, directory } = await fixture(4, false, { ...inputfixRubyFlow, [file]: inputfixSmall }, 'clean');
+    write(checkout.root, 'kept.py', 'def kept():\n    return 1\n');
+    write(checkout.root, file, inputfixLarge);
+    await inputfixSyncKeyed(`grow-${extension}`, checkout, generation, directory);
+    await inputfixUnchanged(`grow-${extension}`, checkout);
+    write(checkout.root, file, inputfixSmall);
+    await inputfixSyncKeyed(`grow-back-${extension}`, checkout, generation, directory);
+    await inputfixUnchanged(`grow-back-${extension}`, checkout);
+  }, 600_000);
+
+// F2-M2: codegraph.json maps `.cgx` to a language, so tools/tool.cgx is indexed and src/use.ts's import and
+// call reach it. The sync adds the mapping (the file joins the index), changes the language it maps to (the
+// file stays, in another language), or removes the mapping file (the file leaves the index).
+const inputfixConfig = (language: string) => JSON.stringify({ extensions: { '.cgx': language } });
+const inputfixConfigFiles = {
+  'tools/tool.cgx': 'export function tool() {\n  return 1;\n}\n',
+  'src/use.ts': "import { tool } from '../tools/tool.cgx';\n\nexport function use() {\n  return tool();\n}\n",
+};
+test.runIf(process.platform === 'linux').each(['added', 'changed', 'removed'] as const)(
+  'inputfix config: a codegraph.json mapping %s in the sync stays keyed with parity', async arm => {
+    const { checkout, generation, directory } = await fixture(0, false, {
+      ...inputfixConfigFiles, ...(arm === 'added' ? {} : { 'codegraph.json': inputfixConfig('typescript') }),
+    }, 'clean');
+    if (arm === 'removed') fs.rmSync(path.join(checkout.root, 'codegraph.json'));
+    else write(checkout.root, 'codegraph.json', inputfixConfig(arm === 'added' ? 'typescript' : 'javascript'));
+    await inputfixSyncKeyed(`config-${arm}`, checkout, generation, directory);
+    await inputfixUnchanged(`config-${arm}`, checkout);
+  }, 120_000);
+
+// B3RevDet M-a (ruling 190): framework detection reads package.json through the resolver's file cache, and
+// manifestScope('src') reads it again through that cache, as the parent of src/package.json. Each reader of
+// the `src` scope reads both files, so each posts both reads (the ignored manifest is read, not covered).
+test.runIf(process.platform === 'linux')('inputfix memo: each reader of src/package.json posts its read of the package.json detection memoized', async () => {
+  const { base } = await fixture(0, false, {
+    '.gitignore': '/package.json\n',
+    'package.json': JSON.stringify({ name: 'app', dependencies: { react: '18.0.0' } }),
+    'src/util.ts': 'export function helper() {\n  return 1;\n}\n',
+    'src/main.ts': "import { helper } from 'extlib';\n\nexport function run() {\n  return helper();\n}\n",
+  }, 'clean');
+  const db = createDatabase(base, { readOnly: true }).db;
+  try {
+    const readers = (file: string) => db.prepare(`SELECT producer FROM resolution_dependency_posting
+      WHERE kind = 'input-operation' AND key = ? AND producer > 0 ORDER BY producer`)
+      .all(JSON.stringify(['readText', file, 'resolver', inputfixLimit])).map(({ producer }) => producer as number);
+    const nested = readers('src/package.json');
+    expect(nested.length, 'the fixture has readers of src/package.json').toBeGreaterThan(0);
+    const root = readers('package.json');
+    expect({ nested, missing: nested.filter(producer => !root.includes(producer)) }).toEqual({ nested, missing: [] });
+  } finally { db.close(); }
+}, 60_000);
