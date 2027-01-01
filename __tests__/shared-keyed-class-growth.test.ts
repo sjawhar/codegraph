@@ -125,3 +125,36 @@ describe.runIf(process.platform === 'linux')('adding unrelated files of a langua
     expect((await grow(name)).selectedAt, 'readers the added files select (their posting), by the number of files added').toEqual(none);
   }, 900_000);
 });
+
+// The listing rustFilesIn reads (name-matcher rustPlacedByName): a crate root in the directory of a Rust
+// file may declare it by name. src/zz_loader.rs loads src/bg0.rs by `#[path]`, so bg0's `super` is
+// zz_loader and `pick` is src/zz_loader/impl_x.rs's helper1. A src/main.rs that declares `mod bg0;` places
+// bg0 by name, so its `super` is the crate root and `pick` is src/impl_x.rs's helper1. Only the listing of
+// src/ finds src/main.rs, so the reader must be selected through the directory it listed (ruling 206 in
+// the resolver view), and the sync must publish a fresh index's graph.
+const rustListed = {
+  'src/lib.rs': 'mod zz_loader;\nmod impl_x;\n',
+  'src/impl_x.rs': 'pub fn helper1() {}\n',
+  'src/zz_loader.rs': '#[path = "bg0.rs"]\nmod first_mod;\n',
+  'src/zz_loader/impl_x.rs': 'pub fn helper1() {}\n',
+  'src/bg0.rs': 'pub fn bg0() {\n    use super::impl_x::helper1 as pick;\n    pick();\n}\n',
+};
+const crateRoot = 'mod bg0;\nfn main() {}\n';
+const listedCases: Record<string, MemoCase> = {
+  'a crate root enters the listed directory': { before: rustListed, change: { 'src/main.rs': crateRoot } },
+  'a crate root leaves the listed directory': { before: { ...rustListed, 'src/main.rs': crateRoot }, change: { 'src/main.rs': null } },
+};
+
+describe.runIf(process.platform === 'linux')('a Rust file entering or leaving a listed directory selects its listing reader (C2Review M4)', () => {
+  test.each(Object.keys(listedCases))('%s', async name => {
+    const lookups = captureSelections();
+    const run = await runMemoCase(listedCases[name]!, { disabledPasses: ['tauriEdges'] });
+    expect(keyed(run), `the sync took the keyed route: ${JSON.stringify(run.routes)}`).toBe(true);
+    expect(run.parent, 'the change moves the fresh graph').not.toEqual(run.target);
+    const changed = new Set(lookups.flat().map(([kind, key]) => `${kind}\0${key}`));
+    expect(selectedReaders(run, ['src/bg0.rs'], changed).filter(row => row.includes(' pick <- ')),
+      'the reader is selected').not.toEqual([]);
+    expect(run.synced.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
+    expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
+  }, 300_000);
+});
