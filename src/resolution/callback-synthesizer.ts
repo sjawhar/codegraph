@@ -4043,7 +4043,7 @@ const SPRING_PUBLISH_RE = /\.publishEvent\s*\(\s*new\s+([A-Z][A-Za-z0-9_]*)/g;
 const SPRING_LISTENER_ANNO_RE = /@(?:EventListener|TransactionalEventListener)\b/;
 const SPRING_ANNO_TYPE_RE = /@(?:EventListener|TransactionalEventListener)\s*\(\s*([A-Z][A-Za-z0-9_]*)\.class/;
 const SPRING_APP_LISTENER_RE = /\bApplicationListener\s*</;
-const SPRING_JAVA_EXT = /\.java$/;
+export const SPRING_JAVA_EXT = /\.java$/;
 export const SPRING_FANOUT_CAP = 80;
 
 /** The first parameter's type from a Java method `signature` (`"void (XEvent e)"` → `XEvent`).
