@@ -109,8 +109,14 @@ export interface SecondReaderOptions {
    * than the filler in the filler's own file, for a memo whose key holds the
    * reader's own file (no reader in another file can hit it). A hit by the
    * filler itself still fails; the default is strict (plan 1.6).
+   * 'direct-post': the read is cached outside the dependency memos, in a cache
+   * that posts the read's key for the reader on every call, a hit included
+   * (ruling 190; GO_FILE_HEADERS, name-matcher.ts goFileHeaderOf), so no memo
+   * event carries it. The memo clause is replaced by: at least two later
+   * readers in different files, each posting a key that names a changed file
+   * (checked above), so the one that did not fill the cache posted it on a hit.
    */
-  memoHit?: 'same-file-producer';
+  memoHit?: 'same-file-producer' | 'direct-post';
 }
 
 export interface GraphRows {
@@ -469,7 +475,12 @@ export function expectSecondReaderPostings(run: MemoRun, spec: MemoCase,
     }
   }
   const memo = base!.memo;
-  if (!memo) {
+  if (options.memoHit === 'direct-post') {
+    const files = new Set([...readers.values()].map(reader => reader.file));
+    if (files.size < 2) {
+      problems.push(`a cache that posts on every call needs later readers in two files, one of them hitting the cache (ruling 190): readers in ${[...files].join(', ')}`);
+    }
+  } else if (!memo) {
     problems.push('the base build began no occurrence in this process, so no memo fill or hit was read (plan 1.6)');
   } else {
     const fills = new Map<string, MemoEvent[]>();

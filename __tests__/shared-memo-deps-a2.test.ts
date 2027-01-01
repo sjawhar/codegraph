@@ -1029,11 +1029,12 @@ expectedRedTableTest(EXPECTED_RED);
       expectSecondReaderPostings(run, buildTwins);
     }, 120_000);
 
-    // GO_FILE_HEADERS (goPackageClause), read by isGoNameVisible for the candidate's file.
+    // GO_FILE_HEADERS (goPackageClause), read by isGoNameVisible for the candidate's file. The header cache is no
+    // dependency memo: each call, a hit included, posts ('go-header', [file, clause, ...]) for the reader (L9 wide-go).
     test('Go: a type whose file joins the package reaches the later embedding', async () => {
       const run = await runMemoCase(packageClause);
       expectKeyedTargetParity(run);
-      expectSecondReaderPostings(run, packageClause);
+      expectSecondReaderPostings(run, packageClause, [], { memoHit: 'direct-post' });
     }, 120_000);
 
     // GO_DOT_IMPORTS (goDotImports), read by goDotImportedSupertype through goBareTypeDir.
@@ -1041,8 +1042,9 @@ expectedRedTableTest(EXPECTED_RED);
       const run = await runMemoCase(dotImportEmbeds);
       expectKeyedTargetParity(run);
       // Same-file producers (H1b): GO_DOT_IMPORTS's key holds the reader's file (goDotImports); the fill reads go.mod
-      // through getGoPackageDir, which posts ('go-module-layout', '').
-      expectSecondReaderPostings(run, dotImportEmbeds, [['go-module-layout', '']], { memoHit: 'same-file-producer' });
+      // through getGoPackageDir, which posts the go-module-layout keys of the module it matched (goModuleLayoutKeys).
+      // The root go.mod's module rename touches ['dir', ''] (dependency-selection.ts addGoModuleLayoutContacts).
+      expectSecondReaderPostings(run, dotImportEmbeds, [['go-module-layout', JSON.stringify(['dir', ''])]], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     // GO_DOT_IMPORTS (goDotImports), read by goTypePositionTarget through goBareTypeDir.
@@ -1050,8 +1052,9 @@ expectedRedTableTest(EXPECTED_RED);
       const run = await runMemoCase(dotImportLiterals);
       expectKeyedTargetParity(run);
       // Same-file producers (H1b): GO_DOT_IMPORTS's key holds the reader's file (goDotImports); the fill reads go.mod
-      // through getGoPackageDir, which posts ('go-module-layout', '').
-      expectSecondReaderPostings(run, dotImportLiterals, [['go-module-layout', '']], { memoHit: 'same-file-producer' });
+      // through getGoPackageDir, which posts the go-module-layout keys of the module it matched (goModuleLayoutKeys).
+      // The root go.mod's module rename touches ['dir', ''] (dependency-selection.ts addGoModuleLayoutContacts).
+      expectSecondReaderPostings(run, dotImportLiterals, [['go-module-layout', JSON.stringify(['dir', ''])]], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     // GO_UNREAD_FILES (goUnreadPackageFiles) and GO_PACKAGE_FILES (filled at name-matcher.ts:32611),
