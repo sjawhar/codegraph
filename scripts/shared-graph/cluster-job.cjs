@@ -309,16 +309,17 @@ route_wait() {
     sleep "\${ROUTE_POLL_SECONDS:-10}"
   done
 }
-# route_pin <object JSON> <object name>: the name must match; sets route_generation and route_size.
+# route_pin <object JSON> <object name>: the name must match; sets route_generation and route_size. Each check
+# returns on its own, so a caller may test route_pin in a condition (where bash ignores errexit).
 route_pin() {
   local json re_name='"name": *"([^"]*)"'
   local re_generation='"generation": *"?([1-9][0-9]*)"?[,}[:space:]]' re_size='"size": *"?([0-9]+)"?[,}[:space:]]'
-  json=$(< "$1")
-  [[ $json =~ $re_name ]]
-  [[ \${BASH_REMATCH[1]} == "$2" ]]
-  [[ $json =~ $re_generation ]]
+  json=$(< "$1") || return 1
+  [[ $json =~ $re_name ]] || return 1
+  [[ \${BASH_REMATCH[1]} == "$2" ]] || return 1
+  [[ $json =~ $re_generation ]] || return 1
   route_generation=\${BASH_REMATCH[1]}
-  [[ $json =~ $re_size ]]
+  [[ $json =~ $re_size ]] || return 1
   route_size=\${BASH_REMATCH[1]}
 }
 route_download() {
@@ -484,19 +485,30 @@ route_encrypt() {
   route_auth_envelope /scratch/private/results.p7m
 }
 # Create-only upload (ifGenerationMatch=0) through the JSON API; the response names the generation it made.
+# Review 12: a lost reply (a curl error), a 5xx or a 200 whose reply is unreadable may follow a committed create.
+# Then the pod reads the object by its name, pins that generation, downloads it, and accepts it only when its
+# bytes are the local results.p7m. A definite refusal (400, 401, 403, 404, 412) fails as it is.
 route_upload() {
-  local bucket object token code
+  local bucket object token code size
   route_check_env
   bucket=\${route_output_url#gs://}
   object=\${bucket#*/}
   bucket=\${bucket%%/*}
+  size=$(stat -c %s /scratch/private/results.p7m)
   token=$(gcloud auth print-access-token)
   code=$(curl -sS -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/pkcs7-mime' \\
     --data-binary @/scratch/private/results.p7m -o "$route_state/upload.json" -w '%{http_code}' \\
-    "https://storage.googleapis.com/upload/storage/v1/b/$bucket/o?uploadType=media&ifGenerationMatch=0&name=\${object//\\//%2F}")
-  [[ $code == 200 ]]
-  route_pin "$route_state/upload.json" "$object"
-  [[ $route_size == "$(stat -c %s /scratch/private/results.p7m)" ]]
+    "https://storage.googleapis.com/upload/storage/v1/b/$bucket/o?uploadType=media&ifGenerationMatch=0&name=\${object//\\//%2F}") || code=000
+  if [[ $code == 200 ]] && route_pin "$route_state/upload.json" "$object"; then
+    [[ $route_size == "$size" ]]
+  else
+    [[ ! $code =~ ^(400|401|403|404|412)$ ]]
+    gcloud storage objects describe "$route_output_url" '--format=json(name,generation,size)' > "$route_state/upload-recovery.json"
+    route_pin "$route_state/upload-recovery.json" "$object"
+    [[ $route_size == "$size" ]]
+    gcloud storage cp "$route_output_url#$route_generation" /scratch/private/results-readback.p7m
+    [[ $(route_sha256 /scratch/private/results-readback.p7m) == "$(route_sha256 /scratch/private/results.p7m)" ]]
+  fi
   printf 'RESULT_OBJECT %s %s %s %s %s' "$bucket" "$object" "$route_generation" "$route_size" \\
     "$(route_sha256 /scratch/private/results.p7m)" > "$route_state/result"
 }

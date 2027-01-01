@@ -863,6 +863,8 @@ const fakeGcloud = String.raw`
 const fs = require('node:fs');
 const storage = require(process.env.FAKE_STORAGE_MODULE)(process.env.FAKE_STORAGE);
 const args = process.argv.slice(2);
+// Every call, in order, for tests that ask which reads the pod made.
+fs.appendFileSync(storage.root + '/gcloud-calls', JSON.stringify(args) + '\n');
 const fail = (code, message) => { process.stderr.write(message + '\n'); process.exit(code); };
 if (args.length === 5 && args[0] === 'storage' && args[1] === 'objects' && args[2] === 'describe'
   && args[4] === '--format=json(name,generation,size)') {
@@ -928,9 +930,25 @@ const query = new URLSearchParams(match[2]);
 if (query.get('uploadType') !== 'media' || !query.get('name')) respond(400, { error: { code: 400 } });
 const bucket = match[1];
 const name = query.get('name');
-const result = storage.put(bucket, name, fs.readFileSync(body.slice(1)),
+// FAKE_CURL_MODE (review 12): a reply lost or unreadable around the commit of the create.
+const mode = process.env.FAKE_CURL_MODE || '';
+const drop = () => { process.stderr.write('curl: (52) Empty reply from server\n'); process.exit(52); };
+if (mode === 'drop-before-commit') drop();
+const data = fs.readFileSync(body.slice(1));
+// Bytes of the same size that are not the pod's: what a recovery without its sha256 check would accept.
+if (mode === 'commit-other-bytes') data[data.length - 1] ^= 1;
+const result = storage.put(bucket, name, data,
   query.has('ifGenerationMatch') ? query.get('ifGenerationMatch') : undefined);
 if (result.status === 412) respond(412, { error: { code: 412, message: 'At least one of the pre-conditions you specified did not hold.' } });
+if (mode === 'commit-then-drop' || mode === 'commit-other-bytes') drop();
+if (mode === 'commit-then-503') respond(503, { error: { code: 503, message: 'Service Unavailable' } });
+// A 200 whose reply names another object and generation: a pod that trusted it would report the wrong generation.
+if (mode === 'commit-then-wrong-reply') respond(200, { name: name + '.other', generation: String(Number(result.generation) + 7), size: String(result.size) });
+if (mode === 'commit-then-garbled') {
+  fs.writeFileSync(out, '{"kind": "storage#object", "name": ');
+  process.stdout.write('200');
+  process.exit(0);
+}
 respond(200, {
   kind: 'storage#object', id: bucket + '/' + name + '/' + result.generation, name, bucket,
   generation: result.generation, metageneration: '1', contentType: 'application/pkcs7-mime',
@@ -1237,6 +1255,14 @@ function inputObjectKey(pod) {
   return `${pod.sink.inBucket}/${pod.sink.inPrefix}${pod.uid}/inputs.p7m`;
 }
 
+// The gcloud describe calls the pod made for its results object (the fake gcloud logs every call).
+function resultsDescribes(pod) {
+  const file = join(pod.storage, 'gcloud-calls');
+  const calls = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  assert(calls.length > 0, 'control: the fake gcloud logged no call');
+  return calls.filter(args => args[2] === 'describe' && args[3].endsWith(`${pod.uid}/results.p7m`));
+}
+
 const phaseModes = ['graph', 'c-r2'];
 
 // Each run is its own pod, storage and scratch; four run at once.
@@ -1476,6 +1502,8 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     assert.equal(denied.status, 1);
     assert.deepEqual(denied.lines.slice(1), ['PRIVATE_STEP_FAILED upload', 'Harness exit: 0']);
     assert.deepEqual(storedObjects(denied), [inputObjectKey(denied)]);
+    // Review 12: a definite refusal is not an ambiguous reply, so the pod does not look for a committed object.
+    assert.deepEqual(resultsDescribes(denied), [], 'a 403 made a recovery read');
 
     // Another writer created the results object first: create-only must not replace it.
     const earlier = join(denied.work, 'earlier.p7m');
@@ -1495,6 +1523,37 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     assert.deepEqual(storedObjects(taken), [inputObjectKey(taken), `${taken.sink.bucket}/${object}`].sort());
     assert.equal(openStorage(taken.storage).live(taken.sink.bucket, object).generation, first.generation);
     assert.deepEqual(openStorage(taken.storage).load().objects[`${taken.sink.bucket}/${object}`].generations, [first.generation]);
+    assert.deepEqual(resultsDescribes(taken), [], 'a 412 made a recovery read');
+  });
+
+  // Review 12, pod side: a create whose reply is lost or unreadable may have committed. The pod then reads the
+  // results object by its name, pins that generation, downloads it, and accepts it only when its bytes are the local
+  // ciphertext. RESULT_OBJECT names the committed generation, and the collector decrypts it.
+  test('an upload reply that is lost or unreadable: the pod recovers the committed generation only when its bytes are its own', async t => {
+    for (const mode of ['commit-then-drop', 'commit-then-503', 'commit-then-wrong-reply', 'commit-then-garbled']) {
+      const pod = await runPod(t, { mode: 'seal', env: { FAKE_CURL_MODE: mode } });
+      assert.equal(pod.stderr, '', mode);
+      assertNoLeak(pod.stdout);
+      assert.equal(pod.status, 0, `${mode}: ${pod.stdout}`);
+      const results = collect(pod);
+      assert.deepEqual(pod.lines.slice(1), [
+        `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+        'Harness exit: 0',
+      ], mode);
+      assert.deepEqual(results.receipt, expectedReceipt(pod, results, 0, null), mode);
+      assert.deepEqual(storedObjects(pod), [inputObjectKey(pod), `${pod.sink.bucket}/${results.object}`].sort(), mode);
+      // Control for the 4xx checks above: the same search finds this pod's one recovery read.
+      assert.equal(resultsDescribes(pod).length, 1, `${mode}: recovery reads`);
+    }
+    for (const [mode, committed] of [['drop-before-commit', false], ['commit-other-bytes', true]]) {
+      const pod = await runPod(t, { mode: 'seal', env: { FAKE_CURL_MODE: mode } });
+      assert.equal(pod.stderr, '', mode);
+      assertNoLeak(pod.stdout);
+      assert.equal(pod.status, 1, `${mode}: a pod passed`);
+      assert.deepEqual(pod.lines.slice(1), ['PRIVATE_STEP_FAILED upload', 'Harness exit: 0'], mode);
+      const object = `${pod.sink.bucket}/${pod.sink.prefix}${pod.uid}/results.p7m`;
+      assert.deepEqual(storedObjects(pod), [inputObjectKey(pod), ...(committed ? [object] : [])].sort(), mode);
+    }
   });
 
   // D5: the key step (environment check and keygen) fails with its own fixed word, input-key.
