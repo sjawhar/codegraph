@@ -1,0 +1,21 @@
+/**
+ * Capture tests for the c4 file-keyed evaluators (INFRA-6812 R9, D6, PR c4;
+ * wave B tests 1a-1d, tail-synthesis-harness.ts). A key is a file, and each
+ * pass's meeting edit edits a file that already exists, so it creates no key:
+ * each pass names a creating edit for test 1d, a new file the pass's domain takes.
+ */
+import { describeTailPassCapture } from './tail-synthesis-harness';
+
+const lines = (...text: string[]): string => `${text.join('\n')}\n`;
+
+describeTailPassCapture('sidekiqEdges', {
+  creatingEdit: {
+    'app/services/account_service.rb': lines(
+      'class AccountService',
+      '  def close(user)',
+      '    DestroyUserWorker.perform_in(60, user.id)',
+      '  end',
+      'end',
+    ),
+  },
+});
