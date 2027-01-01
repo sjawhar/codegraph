@@ -301,10 +301,20 @@ const receipt = (mode, harnessExit = 0, extra = {}) => ({ route: 't2b-private-ro
   target: 'codegraph', mode, pod: 'route-pod-a', podUid: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
   input: { object: 'in/infra/run-1/0f1e/inputs.p7m', generation: '1', sha256: 'b'.repeat(64), plainSha256: 'c'.repeat(64) },
   harnessExit, failedStep: null, files: {}, ...extra });
-// Stage names as the harness README lists them (scripts/shared-graph/README.md, per-check parts table).
-const sealStages = ['base-build', 'seal-stage-record', 'summary-tables'];
-const readTimingStages = ['base-build', 'overlay', 'fresh-a', 'effective-status', 'oracle-status', 'point-plans',
-  'sample-roles', 'cli-bytes', 'timing', 'inputs-unchanged'];
+// Stage and action names come from the harness's own exports (stages.mjs declaredStages, read-timing.mjs
+// timingAction and pooledAction), never from a list copied into this test (D1).
+let sealStages;
+let readTimingStages;
+let timingAction;
+let pooledAction;
+test.before(async () => {
+  const { pathToFileURL } = require('node:url');
+  const { declaredStages } = await import(pathToFileURL(join(__dirname, 'stages.mjs')).href);
+  ({ timingAction, pooledAction } = await import(pathToFileURL(join(__dirname, 'read-timing.mjs')).href));
+  sealStages = declaredStages('seal');
+  readTimingStages = declaredStages('read-timing');
+  assert(sealStages.length > 0 && readTimingStages.length > 0, 'the harness declares no seal or read-timing stages');
+});
 const privatePath = 'src/private/leaked-file-name.ts';
 const freeText = 'free text detail of what the check saw';
 
@@ -356,14 +366,12 @@ test('summary keeps the seal stages and numbers and drops a planted path, canary
   assert.equal(summary.harnessExit, 0);
   assert.equal(summary.status, 'PASS');
   assert.deepEqual(summary.parts, [{ part: 'seal', stages: sealStages.map(name => ({ name, status: 'PASS' })) }]);
-  assert.equal(summary.timings['seal-stage.wallMs'], 16899.5);
-  assert.equal(summary.timings['seal-stage.databasePageBytesAdded'], 409600);
-  assert.equal(summary.timings['seal-stage.tables.shared_file_edge_totals'], 12);
-  assert.equal(summary.timings['seal-stage.tables.shared_node_fts_tokens'], 34);
+  // D1: only timings stay; the seal's database page bytes and table row counts are counts, not timings.
+  assert.deepEqual(summary.timings, { 'seal-stage.wallMs': 16899.5 });
   for (const leaked of [privatePath, 'leaked-file-name', canary, freeText, 'records removed']) {
     assert(!text.includes(leaked), 'the summary carries a planted value');
   }
-  for (const key of ['path', 'message', 'detail', 'controls', 'memory', 'stage']) {
+  for (const key of ['path', 'message', 'detail', 'controls', 'memory', 'stage', 'databasePageBytesAdded', 'tables']) {
     assert(droppedKeys(summary, 'seal-stage.json').includes(key), `${key} not reported as dropped`);
   }
   assert.match(result.stdout, /^SUMMARY PASS /m);
@@ -374,9 +382,9 @@ test('summary keeps declared stage names and fixed statuses only', (t) => {
     top: {
       'receipt.json': receipt('seal', 1),
       'seal-stages.json': { part: 'seal', stages: [
-        { name: 'base-build', status: 'PASS' },
-        { name: 'seal-stage-record', status: 'FAIL', code: 'SEAL_RECORD', check: 'seal.record', reason: `saw ${privatePath}` },
-        { name: 'summary-tables', status: 'UNKNOWN', reason: 'not run: seal-stage-record did not pass' },
+        { name: sealStages[0], status: 'PASS' },
+        { name: sealStages[1], status: 'FAIL', code: 'SEAL_RECORD', check: 'seal.record', reason: `saw ${privatePath}` },
+        { name: sealStages[2], status: 'UNKNOWN', reason: 'not run: seal-stage-record did not pass' },
         { name: privatePath, status: 'PASS' },
       ] },
     },
@@ -385,8 +393,8 @@ test('summary keeps declared stage names and fixed statuses only', (t) => {
   assert.equal(status, 0);
   assert.equal(summary.status, 'FAIL');
   assert.deepEqual(summary.parts, [{ part: 'seal', stages: [
-    { name: 'base-build', status: 'PASS' }, { name: 'seal-stage-record', status: 'FAIL' },
-    { name: 'summary-tables', status: 'UNKNOWN' }] }]);
+    { name: sealStages[0], status: 'PASS' }, { name: sealStages[1], status: 'FAIL' },
+    { name: sealStages[2], status: 'UNKNOWN' }] }]);
   assert(!text.includes(privatePath) && !text.includes('SEAL_RECORD') && !text.includes('not run'));
   for (const key of ['code', 'check', 'reason', 'name']) assert(droppedKeys(summary, 'seal-stages.json').includes(key), key);
 });
@@ -398,26 +406,29 @@ test('summary keeps read-timing numbers and harness action names, not case argum
       'read-timing-stages.json': { part: 'read-timing', stages: readTimingStages.map(name => ({ name, status: 'PASS' })) },
       'r6-timing.result.json': { stage: 'read-timing', event: 'complete', fixture: 'full', limit: 1.5, caseCount: 2,
         pairCount: 10, rawSha256: 'd'.repeat(64), actions: [
-          { action: 'query --json', cases: [{ index: 0, args: ['query', 'privateSymbolName', '--json'], ratio: 1.1 }], p95: 1.1,
+          { action: timingAction(['query', 'privateSymbolName', '--json']), cases: [{ index: 0, args: ['query', 'privateSymbolName', '--json'], ratio: 1.1 }], p95: 1.1,
             controls: { args: ['query', 'privateSymbolName', '--json'], equalP95: 1, equalMedianRatio: 1, delayP95: 2.1,
               doubleDelayP95: 3.2 } },
           { action: 'privateActionName', cases: [], p95: 1.2 },
-        ], nativePooled: [{ action: 'query', p95: 1.05 }] },
+        ], nativePooled: [{ action: pooledAction(['query', 'privateSymbolName']), p95: 1.05 }] },
     },
   });
   const { summary, text } = summarize('read-timing', dir);
   assert.equal(summary.status, 'PASS');
   assert.deepEqual(summary.parts[0].stages.map(({ name }) => name), readTimingStages);
   assert.equal(summary.timings['r6-timing.result.limit'], 1.5);
+  // D1: caseCount stays (the compared population was not empty); pairCount is a count and goes.
+  assert.equal(summary.timings['r6-timing.result.caseCount'], 2);
+  assert.equal(summary.timings['r6-timing.result.pairCount'], undefined);
   assert.equal(summary.timings['r6-timing.result.actions[0].p95'], 1.1);
   assert.equal(summary.timings['r6-timing.result.actions[0].controls.doubleDelayP95'], 3.2);
   assert.equal(summary.timings['r6-timing.result.actions[1].p95'], 1.2);
   assert.equal(summary.timings['r6-timing.result.nativePooled[0].p95'], 1.05);
-  assert.equal(summary.labels['r6-timing.result.actions[0]'], 'query --json');
-  assert.equal(summary.labels['r6-timing.result.nativePooled[0]'], 'query');
+  assert.equal(summary.labels['r6-timing.result.actions[0]'], timingAction(['query', 'privateSymbolName', '--json']));
+  assert.equal(summary.labels['r6-timing.result.nativePooled[0]'], pooledAction(['query', 'privateSymbolName']));
   assert.equal(summary.labels['r6-timing.result.actions[1]'], undefined);
   assert(!text.includes('privateSymbolName') && !text.includes('privateActionName') && !text.includes('d'.repeat(64)));
-  for (const key of ['cases', 'args', 'action', 'rawSha256', 'fixture']) {
+  for (const key of ['cases', 'args', 'action', 'rawSha256', 'fixture', 'pairCount']) {
     assert(droppedKeys(summary, 'r6-timing.result.json').includes(key), key);
   }
 });
@@ -436,6 +447,7 @@ test('summary reads the c-r9 numbers from run.log and nothing else of it', (t) =
     `debug ${privatePath} ${freeText}`,
     'c-r9 newest 1: {"stockMedian":2.5,"sharedMedian":1.25}',
     `c-r9 ${privatePath}: {"stockMedian":9.5,"sharedMedian":9.25}`,
+    'c-r9 newest: {"stockMedian":3.5,"sharedMedian":2.25}',
     `performance summary ${JSON.stringify(records)}`, ''].join('\n');
   const dir = resultsDir(t, { top: { 'receipt.json': receipt('performance') }, runLog });
   const { summary, text } = summarize('performance', dir);
@@ -447,13 +459,20 @@ test('summary reads the c-r9 numbers from run.log and nothing else of it', (t) =
   assert.equal(summary.timings['performance-summary[2].delaySeconds'], 0.5);
   assert.equal(summary.labels['performance-summary[0]'], 'main-15m');
   assert.equal(summary.timings['c-r9[0].sharedMedian'], 1.25);
-  assert.equal(summary.labels['c-r9[0]'], 'newest 1');
+  // D1: a label is kept only when every word is a harness word; a number is not one.
+  assert.equal(summary.labels['c-r9[0]'], undefined);
+  assert.equal(summary.labels['c-r9[2]'], 'newest');
+  // D1: change and trial counts and sizes are counts, not timings.
+  for (const key of ['performance-summary[0].changed', 'performance-summary[0].effectiveDifferenceCount',
+    'performance-summary[1].trialsPerArm', 'performance-summary[2].size']) {
+    assert.equal(summary.timings[key], undefined, key);
+  }
   assert.equal(summary.timings['c-r9[1].sharedMedian'], 9.25);
   assert.equal(summary.labels['c-r9[1]'], undefined);
   for (const leaked of [privatePath, freeText, 'e'.repeat(40), 'theorem-labs', 'codegraph-shared-x1y2z3']) {
     assert(!text.includes(leaked), 'the summary carries run.log or record text');
   }
-  for (const key of ['repo', 'base', 'from', 'to', 'edited', 'number']) {
+  for (const key of ['repo', 'base', 'from', 'to', 'edited', 'number', 'changed', 'effectiveDifferenceCount', 'trialsPerArm', 'size']) {
     assert(droppedKeys(summary, 'run.log').includes(key), key);
   }
 });

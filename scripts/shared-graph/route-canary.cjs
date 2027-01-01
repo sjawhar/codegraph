@@ -358,14 +358,13 @@ const harnessDir = __dirname;
 
 async function harnessVocabulary() {
   const { declaredStages } = await import(pathToFileURL(join(harnessDir, 'stages.mjs')).href);
-  const { summaryTables } = await import(pathToFileURL(join(harnessDir, 'seal.mjs')).href);
   const sources = [join(harnessDir, '..', 'test-shared-graph.mjs'), ...readdirSync(harnessDir)
     .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs')).map(name => join(harnessDir, name))];
   const words = new Set();
   for (const file of sources) {
     for (const word of readFileSync(file, 'utf8').match(/--?[A-Za-z][A-Za-z0-9_-]*|[A-Za-z][A-Za-z0-9_-]*/g) ?? []) words.add(word);
   }
-  return { declaredStages, summaryTables, words };
+  return { declaredStages, words };
 }
 
 // The stage names a part may report: every name of its declared lists, over the
@@ -468,13 +467,15 @@ function collectResultFiles(dir, reasons) {
 const num = { number: true };
 const label = { label: true };
 const fields = (spec) => ({ fields: spec });
+// D1: timings and the numbers that show a population was measured (caseCount) stay; other counts
+// (changed, difference counts, trial counts, sizes, pair counts, page bytes, row counts) do not.
 const PERFORMANCE_RECORD = fields({
-  kind: label, changed: num, effectiveDifferenceCount: num, differenceCount: num, sharedSeconds: num, stockSeconds: num,
-  trialsPerArm: num, stockMedian: num, sharedMedian: num, delaySeconds: num, separationSeconds: num, size: num,
+  kind: label, sharedSeconds: num, stockSeconds: num, stockMedian: num, sharedMedian: num, delaySeconds: num,
+  separationSeconds: num,
   bySize: { keys: key => /^[1-9][0-9]{0,5}$/.test(key), value: fields({ stockMedian: num, sharedMedian: num }) },
 });
 const READ_TIMING_RESULT = fields({
-  limit: num, caseCount: num, pairCount: num,
+  limit: num, caseCount: num,
   actions: { items: fields({ action: label, p95: num,
     controls: fields({ equalP95: num, equalMedianRatio: num, delayP95: num, doubleDelayP95: num }) }) },
   nativePooled: { items: fields({ action: label, p95: num }) },
@@ -494,8 +495,9 @@ function createSummary({ mode, vocabulary }) {
       summary.dropped.push({ file, key: name });
     }
   };
+  // D1: every word of a label is a word of the public harness source; a number is not a word.
   const publicLabel = value => typeof value === 'string' && value.length <= 80
-    && value.split(' ').every(word => words.has(word) || /^[0-9]{1,9}$/.test(word));
+    && value.split(' ').every(word => words.has(word));
   // Keeps what the spec allows at this node; `key` names the node for a drop.
   const pick = (file, value, spec, path, key, labelPath = path) => {
     if (spec.number) {
@@ -604,9 +606,7 @@ async function buildSummary({ mode, results }) {
       summary.parts.push({ part: ledger[1], stages });
       ledgers.add(ledger[1]);
     } else if (name === 'seal-stage.json') {
-      const tables = new Set(vocabulary.summaryTables);
-      pick(name, value, fields({ wallMs: num, databasePageBytesAdded: num,
-        tables: { keys: key => tables.has(key), value: num } }), 'seal-stage', name);
+      pick(name, value, fields({ wallMs: num }), 'seal-stage', name);
     } else if (name === 'r6-timing.result.json') {
       pick(name, value, READ_TIMING_RESULT, 'r6-timing.result', name);
     } else if (name === 'measure-first-summary.json') {
