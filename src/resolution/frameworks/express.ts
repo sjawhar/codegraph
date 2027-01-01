@@ -14,7 +14,7 @@ import { escapeRegExp } from '../../utils';
 import { importsBoundTo } from '../import-lookup';
 import { evaluateRouteMounts, type RouteMount } from './post-extract-mounts';
 import type { PostExtractPartitions } from './post-extract-partitions';
-import { EXPRESS_MARKED, isExpressMarkerPath } from '../content-classes';
+import { EXPRESS_MARKED, EXPRESS_MARKERS, isExpressMarkerPath } from '../content-classes';
 
 /** The languages a route file is read in here and by the Elysia resolver, which shares these readers. */
 export type ScriptLanguage = 'typescript' | 'javascript' | 'tsx' | 'jsx';
@@ -373,7 +373,7 @@ export const expressResolver: FrameworkResolver = {
     const files = context.filesInContentClass?.(EXPRESS_MARKED) ?? context.getAllFiles().filter(isExpressMarkerPath);
     const contains = context.fileContains ?? ((path, text) => context.readFile(path)?.includes(text) ?? false);
     for (const file of files) {
-      if (contains(file, 'express') || contains(file, 'app.get') || contains(file, 'router.get')) return true;
+      if (EXPRESS_MARKERS.some(marker => contains(file, marker))) return true;
     }
 
     return false;

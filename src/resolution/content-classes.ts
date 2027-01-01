@@ -83,15 +83,15 @@ export function hasSpringMarker(text: string): boolean {
 /** The class of `.java` files whose text {@link hasSpringMarker} accepts. */
 export const SPRING_MARKED_JAVA = 'spring-marked-java';
 
-/** The markers Express's detector looks for (frameworks/express.ts). */
-const EXPRESS_MARKERS = ['express', 'app.get', 'router.get'];
+/** The markers Express's detector looks for in each express-marked file (frameworks/express.ts), and the class's needles. */
+export const EXPRESS_MARKERS = ['express', 'app.get', 'router.get'];
 
 /** Whether Express's detector looks in a file, by its path alone: a path that holds `routes`, `controllers` or `middleware`. */
 export function isExpressMarkerPath(file: string): boolean {
   return file.includes('routes') || file.includes('controllers') || file.includes('middleware');
 }
 
-/** Whether a file's text carries one of Express's markers: the one test Express's detector and the express-marked class make. */
+/** Whether a file's text carries one of {@link EXPRESS_MARKERS}: the express-marked class's test, which Express's detector makes marker by marker. */
 export function hasExpressMarker(text: string): boolean {
   return EXPRESS_MARKERS.some(marker => text.includes(marker));
 }
