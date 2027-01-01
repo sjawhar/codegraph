@@ -1,24 +1,30 @@
 #!/usr/bin/env node
 // Read audit: every fs read, stat or listing under the checkout root, in the
-// main thread and in workers, must map to one witness category:
+// main thread and in workers, and every Git child process that starts there,
+// must map to one witness category:
 //   tracked  a tracked file (or the kind of a directory above one) whose read
 //            bytes match the checkout snapshot;
 //   traced   a top-level input-trace operation with a manifest witness of the
 //            same operation descriptor and digest;
 //   nested   a traced operation inside a derived evaluation whose top-level
 //            ancestor has such a witness;
-//   allowed  an explicit allow entry with a reason.
+//   allowed  an explicit allow entry with a reason ({path, op?} for an fs
+//            read, {git: [arguments], path?} for a Git call), or a stamped stat
+//            that found nothing or whose path's bytes a witness covers.
 // Anything else fails UNRECORDED_READ with the path and operation. An empty
-// inventory, or an empty trace for a subject that writes one, is UNKNOWN.
+// inventory, an empty trace for a subject that writes one, an inventory with a
+// record that names no operation, or one whose reads under the root are all
+// allowed, is UNKNOWN.
 //
 // Inputs: faults.cjs call records, including descriptor identities and bounded
 // content receipts, CODEGRAPH_INPUT_TRACE lines with operation descriptors,
 // manifest witnesses ({op, digest}), and snapshot {files:{<path>: <sha256>}}.
 //
 //   node audit-reads.mjs --root <checkout> --snapshot <json> --inventory <file|dir>...
-//     --trace <jsonl> --manifest <json> [--allow <json>] [--subject-without-trace]
+//     --trace <jsonl> --manifest <json> [--allow <json>] [--exclude <path>]... [--subject-without-trace]
 //   node audit-reads.mjs --write-snapshot <checkout> <out.json>
-// Exit 0 pass, 1 UNRECORDED_READ, 2 UNKNOWN.
+// Exit 0 pass, 1 UNRECORDED_READ, 2 UNKNOWN (including an input the audit
+// cannot read and an option it does not know).
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
@@ -27,23 +33,36 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { CheckFailure, isCheckFailure } from './check-failure.mjs';
 
-// fs operations that observe the tree, by name without `promises.`, `Sync`
-// or `.native`. Writes and watchers are outside the read population.
-const READ_OPS = new Map([
-  ['readFile', 'content'], ['open', 'content'], ['read', 'content'], ['createReadStream', 'content'],
+// fs operations that observe the tree, by name without `promises.`,
+// `FileHandle.`, `Sync` or `.native`. `copyFile`, `cp` and `link` read their
+// source (the recorded path): the bytes can then be read at a path outside
+// the root.
+export const READ_OPS = new Map([
+  ['readFile', 'content'], ['open', 'content'], ['read', 'content'], ['readv', 'content'], ['createReadStream', 'content'],
+  ['openAsBlob', 'content'], ['copyFile', 'content'], ['cp', 'content'], ['link', 'content'],
   ['stat', 'kind'], ['lstat', 'kind'], ['fstat', 'kind'], ['exists', 'kind'], ['access', 'kind'], ['statfs', 'kind'],
   ['realpath', 'location'], ['readlink', 'location'],
   ['readdir', 'list'], ['opendir', 'list'], ['glob', 'list'],
 ]);
-// Input-trace operations that witness each kind of fs read.
+// fs operations that observe nothing of the tree: writes, descriptor
+// bookkeeping and watchers. An operation in neither set is an unrecorded
+// read, so an fs function added to Node cannot pass as a write.
+export const WRITE_OPS = new Set([
+  'appendFile', 'chmod', 'chown', 'close', 'createWriteStream', 'fchmod', 'fchown', 'fdatasync', 'fsync', 'ftruncate',
+  'futimes', 'lchmod', 'lchown', 'lutimes', 'mkdir', 'mkdtemp', 'mkdtempDisposable', 'rename', 'rm', 'rmdir', 'symlink',
+  'truncate', 'unlink', 'utimes', 'write', 'writeFile', 'writev', 'watch', 'watchFile', 'unwatchFile',
+]);
+// Input-trace operations that witness each kind of fs read. The product
+// traces only readText, kind, list and derived (InputOperation in
+// src/resolution/input-reader.ts). A realpath is covered as a detection
+// operation's containment probe, or by the snapshot's locations.
 const TRACE_OPS = {
-  content: new Set(['readText', 'readBytes', 'read']),
-  kind: new Set(['kind', 'stat', 'exists']),
-  location: new Set(['realpath']),
-  list: new Set(['list', 'readdir']),
+  content: new Set(['readText']),
+  kind: new Set(['kind']),
+  list: new Set(['list']),
 };
 
-const baseOp = (op) => op === 'FileHandle.stat' ? 'fstat'
+export const baseOp = (op) => op === 'FileHandle.stat' ? 'fstat'
   : op.replace(/^(?:promises|FileHandle)\./, '').replace(/\.native$/, '').replace(/Sync$/, '');
 
 // A witness is the whole operation descriptor and its digest, not a path. A
@@ -59,9 +78,34 @@ function witnessKey(descriptor, digest) {
   return `${canonical(descriptor)}|${digest}`;
 }
 
+// A Git call's start directory and its arguments without the binary and the
+// global `-C <dir>` options. `-C` counts only before the subcommand, and each
+// one is relative to the directory before it. The start directory is unknown
+// (undefined) when the record has no `cwd` and no absolute `-C`.
+function gitCall(record) {
+  const argv = Array.isArray(record.argv) ? record.argv : [];
+  let dir = typeof record.cwd === 'string' ? record.cwd : undefined;
+  const args = [];
+  let command = false;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = String(argv[i]);
+    if (!command && (arg === '-C' || arg === '-c') && i + 1 < argv.length) {
+      const value = String(argv[++i]);
+      if (arg === '-c') args.push(arg, value);
+      else dir = dir === undefined ? (isAbsolute(value) ? value : undefined) : resolve(dir, value);
+      continue;
+    }
+    if (!command && !arg.startsWith('-')) command = true;
+    args.push(arg);
+  }
+  return { dir, args };
+}
+const sameArgs = (a, b) => Array.isArray(a) && a.length === b.length && a.every((value, i) => value === b[i]);
+
 /**
  * @param {{ root: string, snapshot: { files: Record<string, string> }, inventory: object[], trace: object[],
- *   manifest: object[], subjectWithoutTrace?: boolean, allow?: { path: string, op?: string, reason: string }[],
+ *   manifest: object[], subjectWithoutTrace?: boolean,
+ *   allow?: ({ path: string, op?: string, reason: string } | { git: string[], path?: string, reason: string })[],
  *   exclude?: string[] }} input
  */
 export function auditReads({
@@ -84,8 +128,12 @@ export function auditReads({
     for (let dir = dirname(file); dir !== '.' && !trackedDirs.has(dir); dir = dirname(dir)) trackedDirs.add(dir);
   }
   for (const entry of allow) {
-    if (typeof entry.reason !== 'string' || !entry.reason) throw new TypeError(`allow entry ${entry.path} needs a reason`);
+    if (typeof entry.reason !== 'string' || !entry.reason) {
+      throw new TypeError(`allow entry ${entry.path ?? JSON.stringify(entry.git)} needs a reason`);
+    }
   }
+  const fsAllow = allow.filter((entry) => entry.git === undefined);
+  const gitAllow = allow.filter((entry) => entry.git !== undefined);
   const witnesses = new Set(manifest.map((entry) => witnessKey(descriptorOf(entry.op ?? entry), entry.digest ?? entry.answer))
     .filter((key) => key !== null));
   // seq counts per (pid, thread): each isolate has its own counter.
@@ -117,25 +165,33 @@ export function auditReads({
     return false;
   };
 
+  // A call or content record that names no operation cannot be classified;
+  // the audit leaves it out and ends UNKNOWN.
+  const named = (record) => (record.kind !== 'call' && record.kind !== 'content') || typeof record.op === 'string';
+  const malformed = inventory.filter((record) => !named(record)).length;
+
   // Each fileId identifies one observed open, including after numeric fd reuse.
   const fileKey = (record) => JSON.stringify([record.pid, readerThread(record), record.fileId, record.path]);
   const fullReads = new Map();
   const boundedReads = new Map();
-  const scopedPrefixes = new Map();
+  const openStats = new Map();
   for (const record of inventory) {
-    if (record.fileId === undefined) continue;
+    if (record.fileId === undefined || !named(record)) continue;
     const key = fileKey(record);
     if (record.kind === 'content' && baseOp(record.op) === 'read' && typeof record.sha256 === 'string' &&
         Number.isSafeInteger(record.throughReadIndex)) {
       boundedReads.set(key, record);
     } else if (record.kind === 'call' && !record.threw) {
       if (baseOp(record.op) === 'readFile' && typeof record.sha256 === 'string') fullReads.set(key, record.sha256);
-      if (baseOp(record.op) === 'read' && record.readIndex === 1 && record.position === 0 &&
-          Number.isSafeInteger(record.inputSeq) && Number.isSafeInteger(record.bytesRead) && record.bytesRead > 0 &&
-          typeof record.chunkSha256 === 'string') scopedPrefixes.set(key, record);
+      if (baseOp(record.op) === 'fstat' && record.stat && typeof record.stat === 'object') {
+        openStats.set(key, [...(openStats.get(key) ?? []), record.stat]);
+      }
     }
   }
 
+  // Bytes count only from a receipt the preload wrote after it saw all of them
+  // (a full readFile, or a bounded read through end of file); a first chunk
+  // without one is not the file's bytes.
   function completeBytes(record, op) {
     if (record.threw || record.fileId === undefined) return record.sha256;
     const key = fileKey(record);
@@ -148,33 +204,58 @@ export function auditReads({
     return record.sha256;
   }
 
-  function witnessedPrefix(record, op) {
-    if (record.threw || !Number.isSafeInteger(record.inputSeq) || record.fileId === undefined ||
-        (op !== 'open' && op !== 'fstat' && !(op === 'read' && record.readIndex === 1))) return undefined;
-    const prefix = scopedPrefixes.get(fileKey(record));
-    return prefix?.inputSeq === record.inputSeq ? prefix : undefined;
-  }
+  // A bounded readText that answers no bytes (src/resolution/input-reader.ts
+  // readTextBytes) opens the file and stats it, then stops: the file is not a
+  // regular file, or is larger than maxBytes. The same open's fstat shows which.
+  const stoppedBeforeBytes = (record, entry) => (openStats.get(fileKey(record)) ?? []).some((stat) => stat.regular === false ||
+    (Number.isSafeInteger(entry.maxBytes) && Number.isSafeInteger(stat.size) && stat.size > entry.maxBytes));
 
   const categories = { tracked: 0, traced: 0, nested: 0, allowed: 0 };
-  const ignored = { outside: 0, excluded: 0, writes: 0, git: 0, fd: 0 };
+  const ignored = { outside: 0, excluded: 0, writes: 0, fd: 0 };
   const unrecorded = [];
   let population = 0;
+  // Paths whose bytes a traced or nested read witnessed, and stamped stats of
+  // existing paths that wait for that answer until every record is seen.
+  const witnessedContent = new Set();
+  const stamps = [];
+  const excluded = (path) => exclude.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 
   for (const record of inventory) {
-    if (record.kind !== 'call') continue;
-    if (record.op.startsWith('child_process.')) { ignored.git++; continue; }
+    if (record.kind !== 'call' || !named(record)) continue;
+    if (record.op.startsWith('child_process.')) {
+      // Git reads the tree where the preload cannot see, so a call that starts
+      // inside the root needs an allow entry for its exact arguments. One with
+      // no known start directory counts as inside.
+      const { dir, args } = gitCall(record);
+      const rel = dir === undefined ? '' : inRoot(dir);
+      if (rel === undefined) { ignored.outside++; continue; }
+      const path = rel === '' ? '.' : rel.split(sep).join('/');
+      if (excluded(path)) { ignored.excluded++; continue; }
+      population++;
+      if (gitAllow.some((entry) => sameArgs(entry.git, args) && (entry.path === undefined || entry.path === path))) {
+        categories.allowed++;
+        continue;
+      }
+      unrecorded.push({ path, op: record.op, thread: record.thread ?? 0, argv: args,
+        reason: `git ${args.join(' ')}: a Git child process under the root, and no allow entry names these arguments` });
+      continue;
+    }
     const op = baseOp(record.op);
     const observed = completeBytes(record, op);
-    const prefix = observed === undefined ? witnessedPrefix(record, op) : undefined;
-    const kind = op === 'fstat' && (observed !== undefined || prefix) ? 'content' : READ_OPS.get(op);
-    if (kind === undefined) { ignored.writes++; continue; }
+    const classified = READ_OPS.get(op) ?? (WRITE_OPS.has(op) ? 'write' : undefined);
+    const kind = op === 'fstat' && observed !== undefined ? 'content' : classified;
+    if (kind === 'write') { ignored.writes++; continue; }
     if (typeof record.path !== 'string') { ignored.fd++; continue; }
     const rel = inRoot(record.path);
     if (rel === undefined) { ignored.outside++; continue; }
     const path = rel === '' ? '.' : rel.split(sep).join('/');
-    if (exclude.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) { ignored.excluded++; continue; }
+    if (excluded(path)) { ignored.excluded++; continue; }
     population++;
     const miss = (reason) => unrecorded.push({ path, op: record.op, thread: record.thread ?? 0, reason });
+    if (kind === undefined) {
+      miss('an fs operation the audit does not classify as a read or a write');
+      continue;
+    }
 
     const trackedFile = Object.hasOwn(files, path);
     if (trackedFile && kind === 'content' && observed !== undefined && observed !== files[path]) {
@@ -182,7 +263,7 @@ export function auditReads({
       continue;
     }
     if ((trackedFile && kind === 'content' && observed !== undefined && observed === files[path]) ||
-        (kind === 'kind' && (trackedFile || trackedDirs.has(path))) ||
+        (kind === 'kind' && !record.threw && (trackedFile || trackedDirs.has(path))) ||
         (op === 'realpath' && typeof record.resolvedPath === 'string' &&
           snapshot?.locations?.[path] === relativePath(record.resolvedPath))) {
       categories.tracked++;
@@ -193,50 +274,64 @@ export function auditReads({
       : traceByPath.get(traceKey(record, path)) ?? [];
     const matches = reads.filter((entry) => {
       if (entry.path !== path) return false;
+      if (scoped && (op === 'open' || op === 'fstat') && observed === undefined && !record.threw && entry.op === 'readText') {
+        return entry.bytesDigest === undefined && stoppedBeforeBytes(record, entry);
+      }
       if (kind === 'location') {
         // Detection's containment probe is part of its read, list or kind answer.
-        return op === 'realpath' && (entry.op === 'realpath' ||
-          (scoped && entry.profile === 'detection' && ['readText', 'kind', 'list'].includes(entry.op)));
+        return op === 'realpath' && scoped && entry.profile === 'detection' && ['readText', 'kind', 'list'].includes(entry.op);
       }
       if (!TRACE_OPS[kind].has(entry.op)) return false;
       if (kind !== 'content') return true;
       if (observed !== undefined) return entry.bytesDigest === observed;
-      if (record.threw) return entry.bytesDigest === undefined;
-      // A prefix can match the exact bounded operation that delivered it.
-      // It cannot establish the bytes of the tracked file.
-      return prefix !== undefined && Number.isSafeInteger(entry.maxBytes) &&
-        entry.maxBytes >= prefix.bytesRead && entry.bytesDigest === prefix.chunkSha256;
+      return record.threw === true && entry.bytesDigest === undefined;
     });
     if (matches.some((entry) => entry.parent == null && witnessed(entry))) {
       categories.traced++;
+      if (kind === 'content') witnessedContent.add(path);
       continue;
     }
     if (matches.some(ancestorWitnessed)) {
       categories.nested++;
+      if (kind === 'content') witnessedContent.add(path);
       continue;
     }
-    // These stats seed the standalone invalidation cache and do not supply a
-    // resolver answer. The boundary tags the stat call itself.
-    if (op === 'stat' && record.inputSeq === 'standalone-config-stamp') {
-      categories.allowed++;
+    const allowed = fsAllow.some((entry) => entry.path === path && (entry.op === undefined || entry.op === op));
+    // A stat the product tags as a standalone invalidation stamp supplies no
+    // resolver answer. It is allowed when it found nothing (it shows only an
+    // absence) or when the same path's bytes are a witnessed input of this
+    // run (decided after the loop). A stamp on any other path needs the
+    // evidence any stat needs.
+    if (op === 'stat' && record.inputSeq === 'standalone-config-stamp' && !record.threw && !allowed) {
+      if (record.found === false) categories.allowed++;
+      else stamps.push({ path, miss });
       continue;
     }
-    if (allow.some((entry) => entry.path === path && (entry.op === undefined || entry.op === op))) {
+    if (allowed) {
       categories.allowed++;
       continue;
     }
     miss(matches.length ? 'traced, but no manifest witness for it or its derived parent' : 'no tracked file, trace entry or allow entry');
   }
+  for (const { path, miss } of stamps) {
+    if (witnessedContent.has(path)) categories.allowed++;
+    else miss('a stamped stat of a path that exists, with no tracked file, witnessed read of its bytes or allow entry');
+  }
 
-  const report = { result: 'pass', population, categories, ignored, unrecorded };
+  const report = { result: 'pass', population, categories, ignored, malformed, unrecorded };
   if (population === 0) return { ...report, result: 'unknown', reason: 'the inventory holds no read under the root' };
   if (trace.length === 0 && !subjectWithoutTrace) {
     return { ...report, result: 'unknown', reason: 'the input trace is empty; pass subjectWithoutTrace for a subject with no trace' };
   }
   if (unrecorded.length) {
     const [first] = unrecorded;
-    throw new CheckFailure('UNRECORDED_READ', { path: first.path, subject: first.op },
+    const failure = new CheckFailure('UNRECORDED_READ', { path: first.path, subject: first.op },
       `${unrecorded.length} unrecorded read(s); first ${first.op} ${first.path}: ${first.reason}`);
+    throw Object.assign(failure, { unrecorded });
+  }
+  if (malformed) return { ...report, result: 'unknown', reason: `${malformed} inventory record(s) name no operation` };
+  if (categories.tracked + categories.traced + categories.nested === 0) {
+    return { ...report, result: 'unknown', reason: 'no read under the root has snapshot or witness evidence; allowed reads alone prove nothing' };
   }
   return report;
 }
@@ -275,24 +370,30 @@ export function writeSnapshot(root, out) {
   return Object.keys(files).length;
 }
 
-function main(argv) {
-  const { values } = parseArgs({
+const usage = 'usage: audit-reads.mjs --root <checkout> --snapshot <json> --inventory <file|dir>... --manifest <json> ' +
+  '[--trace <jsonl>] [--allow <json>] [--exclude <path>]... [--subject-without-trace] | --write-snapshot <checkout> <out.json>';
+
+function run(argv) {
+  const { values, positionals } = parseArgs({
     args: argv,
     options: {
       root: { type: 'string' }, snapshot: { type: 'string' }, inventory: { type: 'string', multiple: true },
       trace: { type: 'string' }, manifest: { type: 'string' }, allow: { type: 'string' },
-      'subject-without-trace': { type: 'boolean' }, 'write-snapshot': { type: 'string', multiple: true },
+      exclude: { type: 'string', multiple: true }, 'subject-without-trace': { type: 'boolean' },
+      'write-snapshot': { type: 'string' },
     },
     allowPositionals: true,
-    strict: false,
+    strict: true,
   });
-  if (values['write-snapshot']) {
-    const [root, out] = argv.slice(argv.indexOf('--write-snapshot') + 1);
-    console.log(JSON.stringify({ snapshot: out, files: writeSnapshot(root, out) }));
+  if (values['write-snapshot'] !== undefined) {
+    if (positionals.length !== 1) throw new TypeError(`--write-snapshot needs <checkout> and one <out.json>; ${usage}`);
+    const [out] = positionals;
+    console.log(JSON.stringify({ snapshot: out, files: writeSnapshot(values['write-snapshot'], out) }));
     return 0;
   }
+  if (positionals.length) throw new TypeError(`unexpected argument ${positionals[0]}; ${usage}`);
   for (const name of ['root', 'snapshot', 'inventory', 'manifest']) {
-    if (!values[name]) { console.error(`audit-reads: --${name} is required`); return 2; }
+    if (!values[name]) throw new TypeError(`--${name} is required; ${usage}`);
   }
   try {
     const report = auditReads({
@@ -302,14 +403,28 @@ function main(argv) {
       trace: values.trace ? jsonLines(values.trace) : [],
       manifest: readManifest(values.manifest),
       allow: values.allow ? JSON.parse(readFileSync(values.allow, 'utf8')) : [],
+      exclude: ['.codegraph', ...(values.exclude ?? [])],
       subjectWithoutTrace: Boolean(values['subject-without-trace']),
     });
     console.log(JSON.stringify(report, null, 2));
     return report.result === 'pass' ? 0 : 2;
   } catch (error) {
     if (!isCheckFailure(error)) throw error;
-    console.log(JSON.stringify({ result: 'fail', code: error.code, detail: error.detail, message: error.message }, null, 2));
+    console.log(JSON.stringify({ result: 'fail', code: error.code, detail: error.detail, message: error.message,
+      unrecorded: error.unrecorded }, null, 2));
     return 1;
+  }
+}
+
+// Exit 1 means UNRECORDED_READ and nothing else: an input the audit cannot
+// read, or an option it does not know, is UNKNOWN (exit 2) with the reason.
+function main(argv) {
+  try {
+    return run(argv);
+  } catch (error) {
+    console.error(error?.stack ?? error);
+    console.log(JSON.stringify({ result: 'unknown', reason: `audit-reads could not run: ${error?.message ?? String(error)}` }, null, 2));
+    return 2;
   }
 }
 
