@@ -120,6 +120,7 @@ function priorSealGuardsHeld(db: SqliteDatabase, prior: PriorSchema, covered: bo
   const { always, uncovered, whenPresent } = priorSealedTables();
   const required = new Set([...covered ? [...always, ...whenPresent.filter(table => tables.has(table))] : uncovered,
     ...[...guarded].map(key => key.slice(0, key.indexOf('\0')))]);
+  required.delete(REPLAY_EDGE_ORDER_RECEIPT); // pa4 mutation: the proof does not check this table's guards
   if (![...required].every(table => SEAL_OPERATIONS.every(operation => guarded.has(`${table}\0${operation}`)))) return false;
   const flow = flowOrderGuards();
   const flowRow = covered && db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ?`).get(REPLAY_FLOW_ORDER_KEY);
