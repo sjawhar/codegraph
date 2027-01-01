@@ -3,7 +3,7 @@
 // generations) and kubectl/gcloud are faked. Every test datum is generated here
 // and public; the canary is a planted random string.
 const assert = require('node:assert/strict');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -1076,7 +1076,8 @@ function cloudLogging(args, logs) {
 // A fake cluster for `run`, every call recorded: MultiKueue (server dry-run, create),
 // the harness pod (its INPUT_CERT line, then the pod's end of the route with real
 // openssl and tar on what stage uploaded), and the real collect Job script running
-// here once the collect Job is created. route-canary.cjs and gcloud are faked.
+// here once the collect Job is created. gcloud is faked; route-canary.cjs is the real CLI
+// and reads what the fake pods printed (their markers), Cloud Logging as JSON and their events.
 async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null } = {}) {
   const port = await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
@@ -1116,6 +1117,16 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
     pod.metadata.ownerReferences[0].name = collectName;
     west.pods.push(pod);
   };
+  // The Kubernetes events of each route object, as `kubectl get events -o json` lists them.
+  const event = (kind, name, reason) => ({
+    apiVersion: 'v1', kind: 'Event', metadata: { name: `${name}.181a2b3c4d5e6f70`, namespace: 'builds' },
+    involvedObject: { apiVersion: kind === 'Pod' ? 'v1' : 'batch/v1', kind, name, namespace: 'builds' },
+    reason, message: `${kind} ${reason}`, type: 'Normal', count: 1, source: { component: kind === 'Pod' ? 'kubelet' : 'job-controller' },
+  });
+  world.events = {
+    [jobName]: [event('Job', jobName, 'SuccessfulCreate')], [podName]: [event('Pod', podName, 'Started')],
+    [collectName]: [event('Job', collectName, 'SuccessfulCreate')], [collectPodName]: [event('Pod', collectPodName, 'Started')],
+  };
   world.exec = (command, args, { input } = {}) => {
     const call = { command, args, input };
     world.calls.push(call);
@@ -1128,9 +1139,14 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
     if (command === process.execPath && path.basename(args[0]) === 'route-canary.cjs') {
       call.kind = args[1];
       if (args[1] === 'canary-check') world.manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--sources') + 1], 'utf8'));
-      fs.writeFileSync(args[args.indexOf('--out') + 1], JSON.stringify({ status: 'PASS', reasons: [] }));
-      if (args[1] === 'canary-check' && canaryAnswer) return canaryAnswer;
-      return ok(args[1] === 'canary-check' ? 'CANARY_CHECK PASS sources=1 unknown=0 findings=0\n' : '');
+      if (args[1] === 'canary-check' && canaryAnswer) {
+        fs.writeFileSync(args[args.indexOf('--out') + 1], '{}\n');
+        return canaryAnswer;
+      }
+      // The real route-canary CLI, as run spawns it.
+      const answer = spawnSync(command, args, { encoding: 'utf8' });
+      call.stdout = answer.stdout;
+      return { status: answer.status, stdout: answer.stdout, stderr: answer.stderr };
     }
     if (command === 'gcloud') {
       call.kind = 'logging';
@@ -1170,7 +1186,11 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
     }
     if (rest === `logs ${collectPodName} -c build` || rest === `logs ${collectPodName} --all-containers=true`) return ok(world.server?.run.stdout ?? '');
     if (rest === `logs ${podName} --all-containers=true`) return ok(west.logs[podName]);
-    if (rest.startsWith('get events ')) return ok({ kind: 'List', items: [] });
+    const events = /^get events --field-selector involvedObject\.name=(\S+) -o json$/.exec(rest);
+    if (events) {
+      call.kind = 'events';
+      return ok({ apiVersion: 'v1', kind: 'List', items: world.events[events[1]] ?? [], metadata: { resourceVersion: '' } });
+    }
     return kube.handle(state, args);
   };
   return world;
@@ -1206,6 +1226,9 @@ test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect
     'keygen', 'generate', 'dry-run', 'create', 'pod-cert', 'stage', 'wait', 'collect-job', 'collect', 'delete', 'summary', 'canary-check',
   ].map((step) => [step, 'ok']));
   assert.equal(record.status, 'PASS');
+  // The real canary check read every source and found no canary form.
+  assert.deepEqual([record.canaryCheck.verdict, record.canaryCheck.found, record.canaryCheck.unknown], ['PASS', [], []]);
+  assert.equal(record.canaryCheck.sources, world.manifest.sources.length);
   const acts = world.calls.filter((c) => ['generate', 'dry-run', 'create', 'summary', 'canary-check', 'delete-job'].includes(c.kind)).map((c) => [c.kind, c.job ?? null]);
   assert.deepEqual(acts, [
     ['generate', null], ['dry-run', 'infra-6812-t2b-codegraph-seal-'], ['create', 'infra-6812-t2b-codegraph-seal-'],

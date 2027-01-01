@@ -1060,11 +1060,13 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage })
     sources.push({ id: `receipt-${name}`, kind: 'receipt', file: `receipt-${name}` });
   }
   // A prefix that cannot be listed stays a source with no allowEmpty: UNKNOWN, never PASS.
+  // The names are a JSON array: an empty listing is `[]`, which route-canary reads as a listing with no
+  // names; an empty file would be a source that read nothing.
   for (const [id, prefix] of [['object-names-input', route.input], ['object-names-output', route.output]]) {
     let names = '';
     let listed = false;
     try {
-      names = (await storage.list(prefix.bucket, prefix.prefix)).map((name) => `gs://${prefix.bucket}/${name}\n`).join('');
+      names = `${JSON.stringify((await storage.list(prefix.bucket, prefix.prefix)).map((name) => `gs://${prefix.bucket}/${name}`))}\n`;
       listed = true;
     } catch {
       listed = false;
