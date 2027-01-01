@@ -53,7 +53,7 @@ const STABLE_REASONS = {
   'unreadable-required-input': 'unreadable-input',
 } as const satisfies Record<string, StableCondition>;
 
-export type IntactReason = keyof typeof INTACT_REASONS;
+export type IntactReason = string; // pa4 mutation: open union
 export type StableReason = keyof typeof STABLE_REASONS;
 
 /** The base or the prior overlay cannot be kept: rebuild from the base, or rebase. */
@@ -62,7 +62,7 @@ export class IncompatibleOrDamaged extends Error {
   readonly condition: IntactCondition;
   constructor(readonly reason: IntactReason) {
     super(reason);
-    this.condition = INTACT_REASONS[reason];
+    this.condition = INTACT_REASONS[reason as keyof typeof INTACT_REASONS]; // pa4 mutation: compiles with the open union
   }
 }
 
