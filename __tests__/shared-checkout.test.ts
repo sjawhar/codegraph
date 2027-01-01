@@ -116,7 +116,11 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
       env: { ...environment(true), CODEGRAPH_AMBIGUOUS_NAME_CEILING: AMBIGUOUS_NAME_CEILING === 1 ? '2' : '1' },
     });
     expect(otherPolicy.status, otherPolicy.stdout + otherPolicy.stderr).toBe(1);
-    expect(otherPolicy.stdout + otherPolicy.stderr).toContain('incompatible');
+    // Ruling 218: the store's only generation is of another engine than this run's, so it is not
+    // usable, and init with no --base refuses with base-missing, naming it and that reason.
+    const otherEngineNewest = fs.readFileSync(path.join(store, repo, 'newest'), 'utf8').trim();
+    expect(otherPolicy.stdout + otherPolicy.stderr)
+      .toMatch(new RegExp(`base-missing: [^\\n]*\\b${otherEngineNewest}\\b[^\\n]*\\bengine\\b`));
     expect(fs.statSync(path.join(root, '.codegraph', 'codegraph.db')).mtimeMs).toBe(before.mtimeMs);
     const repoDir = path.join(store, repo);
     const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();

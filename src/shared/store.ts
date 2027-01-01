@@ -102,9 +102,13 @@ function readManifestFile(repoDir: string, generation: string): BaseManifest {
   return value;
 }
 
+function ofThisEngine(manifest: BaseManifest): boolean {
+  return JSON.stringify(manifest.engine) === engineId;
+}
+
 export function readManifest(repoDir: string, generation: string): BaseManifest {
   const value = readManifestFile(repoDir, generation);
-  if (JSON.stringify(value.engine) !== engineId) {
+  if (!ofThisEngine(value)) {
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;
@@ -884,41 +888,22 @@ export function checkLocalBase(checkout: SharedCheckout, generation: string): vo
 }
 
 /**
- * The generation that `init` with no `--base` opens (architect ruling 205), and
- * that `status` reports before `init`. It is the generation that `newest` names
- * (`pointer`). When that generation is {@link damaged}, it is the newest usable
- * generation of the store in index order, or null when none is usable, so that
- * the caller reports `base-missing` (spec lines 345 and 943). This never writes
- * `newest`: only `codegraph-bases prepare` moves it, under `fetch.lock`.
+ * The generation that `init` with no `--base` opens, and that `status` reports before `init`
+ * (architect rulings 205 and 218). It is the generation that `newest` names (`pointer`) when that
+ * generation is usable ({@link baseUsability}). Otherwise it is the newest usable generation of the
+ * store in index order, or null when none is usable, so that the caller reports `base-missing` (spec
+ * lines 345 and 943). This never writes `newest`: only `codegraph-bases prepare` moves it, under
+ * `fetch.lock`.
  */
 export function initialGeneration(checkout: SharedCheckout, pointer = newest(checkout.repoDir)): string | null {
   if (!pointer) return null;
-  try {
-    checkLocalBase(checkout, pointer);
-    readManifest(checkout.repoDir, pointer);
-    return pointer;
-  } catch (error) {
-    // A manifest of another engine or shape is reported when the base opens.
-    if (error instanceof SharedIndexError && error.state === 'incompatible') return pointer;
-    if (!damaged(error)) throw error;
-  }
-  const ranked = storedGenerations(checkout.repoDir)
-    .filter(generation => usableBase(checkout, generation))
-    .flatMap(generation => {
-      const publishedAt = indexPublishedAt(checkout.repoDir, generation);
-      return publishedAt === null ? [] : [{ generation, publishedAt }];
-    })
-    .sort(compareIndexOrder);
+  if (baseUsability(checkout, pointer).usable) return pointer;
+  const ranked = storedGenerations(checkout.repoDir).flatMap(generation => {
+    if (generation === pointer) return [];
+    const usability = baseUsability(checkout, generation);
+    return usability.usable ? [{ generation, publishedAt: usability.publishedAt }] : [];
+  }).sort(compareIndexOrder);
   return ranked[0]?.generation ?? null;
-}
-
-/**
- * Whether an error from reading a base shows that the store holds it only in
- * part: a file is missing, or the manifest is not JSON. Such a base is not
- * usable, and `init` with no `--base` moves past it (spec line 943).
- */
-function damaged(error: unknown): boolean {
-  return missing(error) || error instanceof SyntaxError;
 }
 
 function storedGenerations(repoDir: string): string[] {
@@ -930,24 +915,43 @@ function storedGenerations(repoDir: string): string[] {
   }
 }
 
+/** A usable generation with its place in index order, or the reason that a generation is not usable. */
+export type BaseUsability = { usable: true; publishedAt: bigint } | { usable: false; reason: string };
+
 /**
- * The test the store applies to a base it opens: complete, with no withdrawal
- * mark that the store holds ({@link checkLocalBase}), and a manifest of this
- * engine ({@link readManifest}) for this repository. A {@link damaged} base
- * fails that test as one with a manifest of the wrong shape does (spec line
- * 943). An unsafe path still throws.
+ * The one test of a usable generation for this engine (spec Terms; architect rulings 205 and 218).
+ * `init` and `status` apply it to the generation that `newest` names, to each generation that they
+ * can fall back to, and to a generation that `init --base` names, so these cannot differ. A usable
+ * generation has no withdrawal mark that the store holds, has all of its objects
+ * ({@link checkLocalBase}), has a valid index entry or none ({@link indexPublishedAt}), and has a
+ * manifest that is JSON of the expected shape and names this engine and this checkout's repository.
+ * For any other generation the result gives the reason. An unsafe path still throws.
  */
-function usableBase(checkout: SharedCheckout, generation: string): boolean {
+export function baseUsability(checkout: SharedCheckout, generation: string): BaseUsability {
+  const baseDir = generationDirectory(checkout.repoDir, generation);
+  const unusable = (reason: string): BaseUsability => ({ usable: false, reason });
+  let manifest: BaseManifest;
   try {
     checkLocalBase(checkout, generation);
-    return readManifest(checkout.repoDir, generation).repo === checkout.repository.repo;
+    manifest = readManifestFile(checkout.repoDir, generation);
   } catch (error) {
-    if (damaged(error) ||
-        (error instanceof SharedIndexError && (error.state === 'base-withdrawn' || error.state === 'incompatible'))) {
-      return false;
+    if (missing(error)) {
+      const part = (error as NodeJS.ErrnoException).path;
+      return unusable(part && part !== baseDir ? `its ${path.relative(baseDir, part)} is missing` : 'its directory is missing');
+    }
+    if (error instanceof SyntaxError) return unusable('its manifest is not JSON');
+    if (error instanceof SharedIndexError && error.state === 'base-withdrawn') return unusable('it has been withdrawn');
+    // After the checks above, readManifestFile gives this state only for a manifest of the wrong shape.
+    if (error instanceof SharedIndexError && error.state === 'incompatible') {
+      return unusable('its manifest does not have the shape of a base manifest');
     }
     throw error;
   }
+  if (!ofThisEngine(manifest)) return unusable('its manifest names another engine');
+  if (manifest.repo !== checkout.repository.repo) return unusable('its manifest names another repository');
+  const publishedAt = indexPublishedAt(checkout.repoDir, generation);
+  if (publishedAt === null) return unusable('its index entry is not valid');
+  return { usable: true, publishedAt };
 }
 
 /** Go's zero `time.Time`, which `prepare` gives a base that has no index entry. */
@@ -1442,12 +1446,20 @@ export function openLockedSharedIndex(
   }
 }
 
-export function readFailure(status: Pick<SharedIndex, 'state' | 'repo' | 'generation' | 'refusal'>, checkout?: SharedCheckout): SharedIndexError {
+/**
+ * The error for a checkout that cannot read its index. For `base-missing`, `reason` says why the
+ * generation that it names is not usable ({@link baseUsability}); with none, the base is missing.
+ */
+export function readFailure(
+  status: Pick<SharedIndex, 'state' | 'repo' | 'generation' | 'refusal'>, checkout?: SharedCheckout, reason?: string,
+): SharedIndexError {
   if (status.state === 'base-missing' || status.state === 'base-withdrawn') {
     const command = checkout && !checkout.repository.sourceClone
       ? 'Run "codegraph-bases prepare" for this checkout'
       : `Run "codegraph base build --repo ${status.repo}" on the host`;
-    const base = status.generation ? `Base ${status.generation} ${status.state === 'base-withdrawn' ? 'has been withdrawn' : 'is missing'}. ` : '';
+    const fault = status.state === 'base-withdrawn' ? 'has been withdrawn'
+      : reason === undefined ? 'is missing' : `is not usable: ${reason}`;
+    const base = status.generation ? `Base ${status.generation} ${fault}. ` : '';
     return new SharedIndexError(status.state, base + command);
   }
   if (status.state === 'disk-low') return new SharedIndexError(status.state, 'There is not enough free space to download a base');

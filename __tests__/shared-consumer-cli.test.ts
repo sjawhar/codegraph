@@ -2348,6 +2348,152 @@ process.exit(0);
       expect(fs.readFileSync(newest)).toEqual(pointer);
     }, 120_000);
 
+  // Ruling 218: one test of usability decides for `newest`, for the generations that `init` with no
+  // `--base` falls back to, and for a generation that `init --base` names.
+  const unusableKinds = [
+    'is not JSON', 'is JSON null', 'has the wrong shape', 'is of another engine',
+    'is withdrawn in the store', 'is withdrawn in its directory',
+  ] as const;
+  type UnusableKind = typeof unusableKinds[number];
+
+  /** Words that a reason given for each kind uses: the ruling's own name for the fault. */
+  const reasonWords: Record<UnusableKind, RegExp> = {
+    'is not JSON': /\bmanifest\b.*\bJSON\b|\bJSON\b.*\bmanifest\b/i,
+    'is JSON null': /\bmanifest\b/i,
+    'has the wrong shape': /\bmanifest\b/i,
+    'is of another engine': /\bengine\b/i,
+    'is withdrawn in the store': /\bwithdrawn\b/i,
+    'is withdrawn in its directory': /\bwithdrawn\b/i,
+  };
+
+  /** A complete base of another engine, built before `prepared` lists the consumer store. */
+  function foreignBase(f: Fixture): { generation: string; dir: string } {
+    const buildStore = path.join(f.root, 'build-another-engine');
+    jsonFile(f.shared, { store: buildStore, repositories: [{ repo, defaultBranch: 'main', sourceClone: f.source }] });
+    f.success(['base', 'build', '--repo', repo], { CODEGRAPH_PARSE_TIMEOUT_MS: '12345' });
+    const generation = fs.readFileSync(path.join(buildStore, repo, 'newest'), 'utf8').trim();
+    const dir = path.join(buildStore, repo, 'bases', generation);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).engine)
+      .not.toEqual(engineIdentity(f).engine);
+    return { generation, dir };
+  }
+
+  /**
+   * Makes `generation` unusable in the way `kind` names. Each kind keeps the generation's database,
+   * so only that fault makes it unusable. Returns the message that parsing the manifest raises, if any.
+   */
+  function makeUnusable(
+    repoDir: string, generation: string, kind: UnusableKind, foreign?: { generation: string; dir: string },
+  ): string | undefined {
+    const dir = path.join(repoDir, 'bases', generation);
+    const manifest = path.join(dir, 'manifest.json');
+    if (kind === 'is of another engine') {
+      expect(foreign?.generation).toBe(generation);
+      fs.cpSync(foreign!.dir, dir, { recursive: true });
+    } else if (kind === 'is not JSON' || kind === 'is JSON null') {
+      corruptManifest(repoDir, generation, kind);
+    } else if (kind === 'has the wrong shape') {
+      const value = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+      jsonFile(manifest, { ...value, files: { count: value.files.length } });
+      expect(JSON.parse(fs.readFileSync(manifest, 'utf8'))).toMatchObject({ generation });
+    } else if (kind === 'is withdrawn in the store') {
+      fs.mkdirSync(path.join(repoDir, 'withdrawn'), { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'withdrawn', generation), '');
+    } else {
+      fs.writeFileSync(path.join(dir, 'withdrawn'), '');
+    }
+    expect(fs.existsSync(path.join(dir, 'codegraph.db'))).toBe(true);
+    try {
+      JSON.parse(fs.readFileSync(manifest, 'utf8'));
+      return undefined;
+    } catch (error) {
+      expect(kind).toBe('is not JSON');
+      return (error as Error).message;
+    }
+  }
+
+  /** A listed store whose `newest` generation is unusable as `kind` says, beside `usable` complete generations. */
+  function unusableNewest(f: Fixture, kind: UnusableKind, usable: 0 | 1) {
+    const foreign = kind === 'is of another engine' ? foreignBase(f) : undefined;
+    const base = prepared(f, foreign ? 1 : usable + 1);
+    const { repoDir, generations, newest } = base;
+    let unusable = generations.at(-1)!;
+    if (foreign) {
+      if (!usable) fs.renameSync(path.join(repoDir, 'bases', generations[0]!), path.join(f.root, 'collected'));
+      unusable = foreign.generation;
+      fs.writeFileSync(newest, `${unusable}\n`);
+    }
+    const parseError = makeUnusable(repoDir, unusable, kind, foreign);
+    const older = usable ? generations[0]! : undefined;
+    expect(fs.readdirSync(path.join(repoDir, 'bases')).filter(name => name !== unusable)).toEqual(older ? [older] : []);
+    expect(fs.readFileSync(newest, 'utf8')).toBe(`${unusable}\n`);
+    return { ...base, unusable, older, parseError };
+  }
+
+  /** The line of a command's output that reports `base-missing`. */
+  function baseMissingLine(output: string): string {
+    const lines = output.split('\n').filter(line => line.includes('base-missing:'));
+    expect(lines).toHaveLength(1);
+    return lines[0]!;
+  }
+
+  test.each(unusableKinds)('falls back from a newest generation that %s to the older usable one', kind => {
+    const f = fixture();
+    const { newest, overlay, unusable, older } = unusableNewest(f, kind, 1);
+    const pointer = fs.readFileSync(newest);
+    const pointerFile = fs.statSync(newest, { bigint: true });
+    // Before init, status reports the generation that init then uses.
+    const before = f.run(['status', '--json']);
+    expect(before.status, before.stdout + before.stderr).toBe(0);
+    expect(JSON.parse(before.stdout)).toMatchObject({ mode: 'shared', repo, state: 'not-initialized', generation: older });
+    const init = f.run(['init', '--yes']);
+    expect(init.status, init.stdout + init.stderr).toBe(0);
+    expect(fs.existsSync(overlay)).toBe(true);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: older });
+    expect(older).not.toBe(unusable);
+    // Only prepare moves newest: the bytes and the file are the ones from before init.
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+    const after = fs.statSync(newest, { bigint: true });
+    expect([after.ino, after.mtimeNs]).toEqual([pointerFile.ino, pointerFile.mtimeNs]);
+  }, 120_000);
+
+  test.each(unusableKinds)('reports base-missing when newest %s and no other generation is usable', kind => {
+    const f = fixture();
+    const { newest, overlay, unusable, parseError } = unusableNewest(f, kind, 0);
+    const pointer = fs.readFileSync(newest);
+    const status = f.run(['status', '--json']);
+    expect(status.status, status.stdout + status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({ mode: 'shared', state: 'base-missing', repo });
+    expect(JSON.parse(status.stdout).generation ?? null).toBeNull();
+    const output = expectBaseMissing(f, ['init', '--yes']);
+    expect(baseMissingLine(output)).toContain(unusable);
+    if (parseError !== undefined) expect(output).not.toContain(parseError);
+    expect(fs.existsSync(overlay)).toBe(false);
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+  }, 120_000);
+
+  test.each(unusableKinds)('reports base-missing with the reason when init names a generation that %s', kind => {
+    const f = fixture();
+    const foreign = kind === 'is of another engine' ? foreignBase(f) : undefined;
+    const { repoDir, generations, newest, overlay } = prepared(f, foreign ? 1 : 2);
+    const named = foreign?.generation ?? generations[0]!;
+    const usable = generations.at(-1)!;
+    const parseError = makeUnusable(repoDir, named, kind, foreign);
+    // The store's newest generation is usable, so a fallback would succeed.
+    expect(fs.readFileSync(newest, 'utf8')).toBe(`${usable}\n`);
+    expect(usable).not.toBe(named);
+    const pointer = fs.readFileSync(newest);
+    const output = expectBaseMissing(f, ['init', '--yes', '--base', named]);
+    const line = baseMissingLine(output);
+    expect(line).toContain(named);
+    expect(line).toMatch(reasonWords[kind]);
+    if (parseError !== undefined) expect(output).not.toContain(parseError);
+    expect(output).not.toContain('SyntaxError');
+    expect(fs.existsSync(overlay)).toBe(false);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'not-initialized', generation: usable });
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+  }, 120_000);
+
   test('keeps the previous database when writing its replacement registration fails', () => {
     const f = fixture();
     const { engine, repoDir, generations: [first, second], overlay } = prepared(f, 2);
@@ -2575,9 +2721,10 @@ process.exit(0);
     expect(f.log()).toEqual([marks, marks, marks]);
     jsonFile(path.join(store, 'marks-read'), { 'test-fallback': Date.now() });
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'base-withdrawn', generation: first });
+    // Ruling 218 item 2: a named generation that is withdrawn gives base-missing with the reason.
     const refused = f.run(['init', '--yes', '--force', '--base', first!]);
     expect(refused.status).toBe(1);
-    expect(refused.stderr).toContain('base-withdrawn:');
+    expect(refused.stderr).toMatch(new RegExp(`base-missing: [^\\n]*\\b${first}\\b[^\\n]*\\bwithdrawn\\b`));
     const quietSync = f.run(['sync', '--quiet']);
     expect(quietSync.status).toBe(1);
     expect(quietSync.stderr).toContain('base-withdrawn:');
@@ -2942,7 +3089,9 @@ process.exit(0);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'base-withdrawn', generation });
   }, 60_000);
 
-  test('reports withdrawal on the selected generation even when no overlay was initialized', () => {
+  // Ruling 218 item 1: before init, a withdrawn newest generation is one that is not usable, so with
+  // no other usable generation status and reads report base-missing, with no generation.
+  test('reports base-missing before init when the only generation is withdrawn and collected', () => {
     const f = fixture();
     const { repoDir, generations: [generation] } = prepared(f);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'not-initialized', generation });
@@ -2950,11 +3099,13 @@ process.exit(0);
     fs.mkdirSync(tombstones);
     fs.writeFileSync(path.join(tombstones, generation!), '');
     fs.renameSync(path.join(repoDir, 'bases', generation!), path.join(f.root, 'collected'));
-    expect.soft(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'base-withdrawn', generation });
+    const status = JSON.parse(f.success(['status', '--json']));
+    expect.soft(status).toMatchObject({ state: 'base-missing' });
+    expect.soft(status.generation ?? null).toBeNull();
     const result = f.run(['query', 'sharedConsumerFixture', '--json']);
     expect(result.status).toBe(1);
     expect(result.stdout).toBe('');
-    expect(result.stderr).toContain('base-withdrawn:');
+    expect(result.stderr).toContain('base-missing:');
   }, 60_000);
 
   test('checks overlay contents only when explicitly requested in JSON status', () => {

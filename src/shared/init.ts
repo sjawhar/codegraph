@@ -19,7 +19,7 @@ import { observeProducerGitIgnore, type ProducerGitIgnore } from './retirement-g
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fileIdentity, fsyncPath, holdLock, missing, openOwnedDirectory, ownedEntry, type HeldFileLock } from './files';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { beginVerification, beginWalVerification, bindRefusalMarker, checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration,
+import { baseUsability, beginVerification, beginWalVerification, bindRefusalMarker, checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration,
   checkLocalBase, checkOverlayEntry, checkOverlayHandle, checkOverlayOwner, checkWalVerificationMarker,
   classifyNewOverlayOwner, clearCommittedWalVerification, engineHash, generationDirectory, legacyOverlayOwnerForRebuild,
   initialGeneration, lockOverlay, missingBaseState, newest, newOverlayOwner, openLockedSharedIndex, openSharedIndex, META,
@@ -38,7 +38,6 @@ export async function initShared(checkout: SharedCheckout, options: {
 } = {}): Promise<string> {
   const location = overlayLocation(checkout);
   const local = location.directory;
-  const repo = checkout.repository.repo;
   let selected = options.base;
   let locked = lockOverlay(location, 'wait-exclusive');
   let initialBaseLease: HeldFileLock | undefined;
@@ -52,8 +51,7 @@ export async function initShared(checkout: SharedCheckout, options: {
       admission = classifyNewOverlayOwner(checkout, location);
       let { indexIdentity } = admission;
       if (indexIdentity === undefined) {
-        selected ??= initialGeneration(checkout) ?? undefined;
-        if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: newest(checkout.repoDir) }, checkout);
+        selected = selectBase(checkout, options.base);
         initialBaseLease = lockBase(checkout, selected);
         prepared = prepareOverlay(checkout, selected, baseDatabase(checkout, selected));
         admission.verifyDirectory();
@@ -114,8 +112,8 @@ export async function initShared(checkout: SharedCheckout, options: {
         if (binding.update) updateOverlayBinding(checkout, locked, binding.id, legacyOwner);
       }
     }
-    selected ??= initialGeneration(checkout) ?? undefined;
-    if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: newest(checkout.repoDir) }, checkout);
+    // A forced rebuild with no `--base` keeps the overlay's own generation; the first path above selected already.
+    selected ??= selectBase(checkout, undefined);
     if (!replacing && binding?.update) updateOverlayBinding(checkout, locked, binding.id);
     let nextOwner: OverlayOwner;
     if (owner === undefined) {
@@ -124,6 +122,9 @@ export async function initShared(checkout: SharedCheckout, options: {
     } else {
       nextOwner = { id: owner };
     }
+    // A generation that `--base` names is checked where `init` first needs its base, as before ruling 218, so a
+    // failed `init` leaves what it left before; only the refusal changes, to `base-missing` with the reason.
+    if (options.base !== undefined && !initialBaseLease) selectBase(checkout, options.base);
     const forced = options.force || replacing || olderOverlayFiles(overlay).length > 0;
     const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'wait-exclusive') : undefined;
     try {
@@ -151,6 +152,26 @@ function existsOverlay(overlay: string): boolean {
     if (missing(error)) return false;
     throw error;
   }
+}
+
+/**
+ * The generation that `init` builds on. A generation that `--base` names must be usable
+ * ({@link baseUsability}): otherwise `init` refuses with `base-missing`, naming the generation and
+ * the reason, and does not fall back (architect rulings 205 item 4 and 218 item 2). With no `--base`,
+ * it is the generation that `status` reports before `init` ({@link initialGeneration}), and the
+ * refusal names the generation that `newest` names.
+ */
+function selectBase(checkout: SharedCheckout, named: string | undefined): string {
+  let generation = named ?? null;
+  if (named === undefined) {
+    generation = newest(checkout.repoDir);
+    const selected = initialGeneration(checkout, generation);
+    if (selected) return selected;
+  }
+  const usability = generation === null ? undefined : baseUsability(checkout, generation);
+  if (generation !== null && usability?.usable) return generation;
+  throw readFailure({ state: missingBaseState(checkout), repo: checkout.repository.repo, generation }, checkout,
+    usability && !usability.usable ? usability.reason : undefined);
 }
 
 function lockBase(checkout: SharedCheckout, generation: string): HeldFileLock {
