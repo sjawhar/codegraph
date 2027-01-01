@@ -3239,42 +3239,45 @@ const LUA_MEMBERS = new WeakMap<ResolutionContext, Map<string, Node | null | und
  * to its end, in a loop: each module leads to one place, so a chain has one
  * answer wherever it's entered, which every module the walk passes gets, and a
  * chain that comes back to itself has none.
+ *
+ * The walk fills the memo under the first member it asks (ruling 190), so a
+ * later reader that hits it posts each walked module's reads; the reader's own
+ * `require` is read outside the memo, since the answer does not depend on it.
  */
 function luaModuleMember(name: string, path: string[], decl: Node, context: ResolutionContext): Node | null | undefined {
   let memo = LUA_MEMBERS.get(context);
   if (!memo) LUA_MEMBERS.set(context, (memo = new Map()));
+  const file = luaModuleFile(name, decl, context);
+  if (!file) return null;
+  if (path.length === 0) return undefined;
+  const first = `${file}\0${path.join('.')}`;
   const walked = new Set<string>();
-  let found: Node | null | undefined = null;
-  let at: { name: string; path: string[]; decl: Node } | null = { name, path, decl };
-  while (at) {
-    const file = luaModuleFile(at.name, at.decl, context);
-    if (!file) {
-      found = null;
-      break;
+  const found = readDependencyMemo(context, memo, first, (): Node | null | undefined => {
+    let at = { file, path };
+    for (;;) {
+      const key = `${at.file}\0${at.path.join('.')}`;
+      if (memo.has(key)) {
+        context.replayDependencyMemo?.(memo, key);
+        return memo.get(key);
+      }
+      if (walked.has(key)) return null;
+      walked.add(key);
+      const step = luaMemberIn(at.file, at.path, context);
+      if (!('member' in step)) return step.done;
+      const next = luaModuleFile(step.member.name, step.member.decl, context);
+      if (!next) return null;
+      if (step.member.path.length === 0) return undefined;
+      at = { file: next, path: step.member.path };
     }
-    if (at.path.length === 0) {
-      found = undefined;
-      break;
-    }
-    const key = `${file}\0${at.path.join('.')}`;
-    if (memo.has(key)) {
-      found = memo.get(key);
-      break;
-    }
-    if (walked.has(key)) {
-      found = null;
-      break;
-    }
-    walked.add(key);
-    const step = luaMemberIn(file, at.path, context);
-    if ('member' in step) {
-      at = step.member;
-    } else {
-      found = step.done;
-      at = null;
-    }
+  });
+  // Every other member the walk passed gets the answer, and the reads behind it.
+  const replay = (): Node | null | undefined => {
+    context.replayDependencyMemo?.(memo, first);
+    return found;
+  };
+  for (const key of walked) {
+    if (key !== first) memo.set(key, context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, replay) : found);
   }
-  for (const key of walked) memo.set(key, found);
   return found;
 }
 
