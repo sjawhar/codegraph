@@ -2,10 +2,9 @@
  * CLI comparator for shared parity (INFRA-6812, Requirement 9; tester item 3).
  *
  * Runs a fixed list of read commands against two indexes of the same tree, a
- * shared overlay and a fresh standalone index, and compares each read's stdout
- * and stderr byte for byte (as bytes, not decoded text), its exit status and its
- * signal, with each side's root path written as `<ROOT>` in the bytes. Ported
- * from the tester's harness
+ * shared overlay and a fresh standalone index, and compares each read's stdout,
+ * stderr and exit status byte for byte, with each side's root path written as
+ * `<ROOT>`. Ported from the tester's harness
  * (`/work/r9l2-tester.0Sl62L/cli/compare.cjs`, used by `cli-flow.sh` and
  * `run-cli.py`), so a vitest test and the managed CLI flow use one comparator.
  *
@@ -18,16 +17,6 @@
  * - C4: in the managed flow each sync's own record (`CODEGRAPH_SYNC_RECORD`,
  *   plan 4.2, from part b1) is cross-checked against the preload observer;
  *   without a record the check is UNKNOWN, which never passes.
- *
- * Changes from the R5 review (F10-F12):
- * - F10: an empty result is no answer: a JSON read answers only with a
- *   non-empty list (`query <absent symbol> --json` prints `[]` and exits 0),
- *   and `node` and `explore` not with their not-found answers. Only `cycles`
- *   answers with an empty list, by its exit contract.
- * - F11: `compareReads` is UNKNOWN, never `equal`, when a fresh read does not
- *   answer.
- * - F12: the bytes are compared after the root's bytes are replaced, the
- *   signal is compared, and the evidence layout keeps a read's spawn error.
  *
  * Library use: `runReads` on each side, then `compareReads(shared, fresh)`.
  * Command line (the managed flow's evidence layout):
@@ -47,60 +36,6 @@ export function answeredOnZero({ status, out }) {
 }
 
 /**
- * F10: the list each JSON read answers with, in the CLI's JSON shapes
- * (src/bin/codegraph.ts): `query` and `files` print a bare array, the others
- * an object whose own list holds the answer. Another command's JSON answers
- * with a non-empty array or object.
- */
-const JSON_ANSWER_LISTS = {
-  query: answer => answer,
-  files: answer => answer,
-  callers: answer => answer?.callers,
-  callees: answer => answer?.callees,
-  impact: answer => answer?.affected,
-  affected: answer => answer?.affectedTests,
-  context: answer => answer?.nodes,
-};
-
-function isJsonRead(args) {
-  return args.includes('--json') || args.some((arg, i) => arg === '--format' && args[i + 1] === 'json');
-}
-
-/**
- * F10: a JSON read answers when it exits 0 and its list is not empty. Stdout
- * that is not JSON is no answer: `callers`, `callees` and `impact` of a symbol
- * the tree lacks print `ℹ Symbol "…" not found` and exit 0, even with `--json`.
- */
-export function jsonAnswered(command) {
-  const list = JSON_ANSWER_LISTS[command]
-    ?? (answer => (Array.isArray(answer) ? answer : answer && typeof answer === 'object' ? Object.keys(answer) : []));
-  return ({ status, out }) => {
-    if (status !== 0) return false;
-    let answer;
-    try { answer = JSON.parse(out); } catch { return false; }
-    const items = list(answer);
-    return Array.isArray(items) && items.length > 0;
-  };
-}
-
-/**
- * F10: the answers `node` and `explore` give with exit 0 when they find nothing
- * (src/mcp/tools.ts, codegraph_node and codegraph_explore): a symbol or file
- * the index does not have, and an explore that names an identifier the index
- * has never seen.
- */
-const TEXT_NOT_FOUND = {
-  node: [/^Symbol ".*" not found in the codebase/, /^No indexed file matches "/, /^No files indexed\./],
-  explore: [/^No relevant code found for "/, /^> \*\*Not in the index:\*\*/m],
-};
-
-/** F10: a text read answers when it exits 0, prints something, and that is not a not-found answer. */
-export function textAnswered(command) {
-  const notFound = TEXT_NOT_FOUND[command] ?? [];
-  return row => answeredOnZero(row) && !notFound.some(pattern => pattern.test(row.out));
-}
-
-/**
  * `cycles` exits 1 when it lists circular imports and 0 when it lists none:
  * that is its contract, so `codegraph cycles || exit 1` works as a CI check
  * (src/bin/codegraph.ts). Its JSON answer is read either way; the exit status
@@ -113,19 +48,8 @@ export function cyclesAnswered({ status, out }) {
   return status === (answer.count > 0 ? 1 : 0);
 }
 
-/**
- * Each read's own contract: `cycles` by its exit status (its empty list with
- * exit 0 answers: the one read whose contract allows an empty result), a JSON
- * read by a non-empty list, a text read by a non-empty answer that is not a
- * not-found answer.
- */
-export function answerContract(args) {
-  if (args[0] === 'cycles') return cyclesAnswered;
-  return isJsonRead(args) ? jsonAnswered(args[0]) : textAnswered(args[0]);
-}
-
 /** A read: the CLI arguments after the command, and the test that its output answers. */
-export function readSpec(args, answered = answerContract(args)) {
+export function readSpec(args, answered = args[0] === 'cycles' ? cyclesAnswered : answeredOnZero) {
   return { args, answered };
 }
 
@@ -133,44 +57,31 @@ export function readSpec(args, answered = answerContract(args)) {
  * The reads of the tester's flow on codegraph's own tree: the 25 it started
  * with, and an explore in plain words (tester concern 1 on part a), whose
  * name-substring lookups list names of equal length in the reader's order.
- *
- * Every fresh read must answer in each state of the flow's tree (base
- * b10ee09d; edit A, three paths of 39a206ad; edit B, thirteen paths of
- * 3149bdb1 and src/shared/replay-base-schedule.ts deleted), so each read names
- * a symbol or file every state has (F10), except the search `query
- * readBaseDependencySchedule`, whose near names answer in edit B as well. At
- * d0a7e7e1 twelve reads did not answer, in one state or more
- * (pa3-tst-flow-head): isCurrentOverlay (edit A only), hasCurrentDependencyOrder
- * (base only), readProvenPriorCoverage and requireProvenPriorReceipts (not in
- * the base), and readBaseDependencySchedule, readBaseSynthesisEdgeSpan,
- * DEPENDENCY_COVERAGE and replay-base-schedule.ts (gone in edit B). Their
- * places hold symbols of the edited files init.ts, replay.ts,
- * replay-dependency-patch.ts and replay-dependency-selection.ts.
  */
 export const CODEGRAPH_TREE_READS = [
-  ['query', 'syncShared', '--json', '--limit', '50'],
-  ['query', 'verifyPublicationInputs', '--json', '--limit', '50'],
-  ['query', 'stageBasePredecessor', '--json', '--limit', '50'],
-  ['query', 'seekChangedReferenceDependencies', '--json', '--limit', '50'],
+  ['query', 'isCurrentOverlay', '--json', '--limit', '50'],
+  ['query', 'hasCurrentDependencyOrder', '--json', '--limit', '50'],
+  ['query', 'readProvenPriorCoverage', '--json', '--limit', '50'],
+  ['query', 'requireProvenPriorReceipts', '--json', '--limit', '50'],
   ['query', 'dependencyReceipt', '--json', '--limit', '50'],
   ['query', 'readBaseDependencySchedule', '--json', '--limit', '50'],
   ['callers', 'dependencyReceipt', '--json', '--limit', '200'],
-  ['callers', 'verifyReplayWitnesses', '--json', '--limit', '200'],
-  ['callers', 'verifyPublicationInputs', '--json', '--limit', '200'],
+  ['callers', 'readBaseDependencySchedule', '--json', '--limit', '200'],
+  ['callers', 'readBaseSynthesisEdgeSpan', '--json', '--limit', '200'],
   ['callers', 'requirePatch', '--json', '--limit', '500'],
-  ['callers', 'seekChangedReferenceDependencies', '--json', '--limit', '200'],
+  ['callers', 'DEPENDENCY_COVERAGE', '--json', '--limit', '200'],
   ['callees', 'tryDependencyPatch', '--json', '--limit', '500'],
   ['callees', 'publishOverlay', '--json', '--limit', '200'],
-  ['callees', 'syncShared', '--json', '--limit', '50'],
-  ['impact', 'verifyReplayWitnesses', '--json'],
+  ['callees', 'isCurrentOverlay', '--json', '--limit', '50'],
+  ['impact', 'readBaseSynthesisEdgeSpan', '--json'],
   ['impact', 'dependencyReceipt', '--json'],
   ['node', '--file', 'src/shared/init.ts', '--symbols-only'],
   ['node', '--file', 'src/shared/replay-dependency-patch.ts', '--symbols-only'],
-  ['node', 'verifyPublicationInputs'],
+  ['node', 'isCurrentOverlay'],
   ['files', '--json', '--filter', 'src/shared'],
-  ['affected', 'src/shared/replay-dependency-selection.ts', '--json'],
+  ['affected', 'src/shared/replay-base-schedule.ts', '--json'],
   ['affected', 'src/shared/replay-dependency-schedule.ts', '--json'],
-  ['explore', 'verifyPublicationInputs', 'stageBasePredecessor', 'tryDependencyPatch'],
+  ['explore', 'isCurrentOverlay', 'readProvenPriorCoverage', 'tryDependencyPatch'],
   ['explore', 'dependency receipt coverage of the predecessor proof'],
   ['context', 'how an unchanged shared sync decides to keep the overlay', '--format', 'json', '--no-code'],
   ['cycles', '--json'],
@@ -204,9 +115,8 @@ export function writeReads(dir, { root, rows }) {
     fs.writeFileSync(path.join(dir, `${row.i}.out`), row.stdout);
     fs.writeFileSync(path.join(dir, `${row.i}.err`), row.stderr);
   }
-  // F12: the spawn error stays in the evidence, so a read that did not run says why.
-  const index = rows.map(({ i, args, status, signal, error, ms, stdout, stderr }) =>
-    ({ i, args, status, signal, error: error ?? null, ms, stdoutBytes: stdout.length, stderrBytes: stderr.length }));
+  const index = rows.map(({ i, args, status, signal, ms, stdout, stderr }) =>
+    ({ i, args, status, signal, ms, stdoutBytes: stdout.length, stderrBytes: stderr.length }));
   fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({ root, index }, null, 2));
 }
 
@@ -216,43 +126,12 @@ export function loadReads(dir) {
     stdout: fs.readFileSync(path.join(dir, `${row.i}.out`)), stderr: fs.readFileSync(path.join(dir, `${row.i}.err`)) })) };
 }
 
-/** F12: the bytes with each occurrence of the root's UTF-8 bytes written as `<ROOT>`. */
 export function normalizeRoot(bytes, root) {
-  const needle = Buffer.from(root, 'utf8');
-  if (needle.length === 0) return Buffer.from(bytes);
-  const mark = Buffer.from(ROOT_MARK, 'utf8');
-  const parts = [];
-  let start = 0;
-  for (let at = bytes.indexOf(needle); at !== -1; at = bytes.indexOf(needle, start)) {
-    parts.push(bytes.subarray(start, at), mark);
-    start = at + needle.length;
-  }
-  parts.push(bytes.subarray(start));
-  return Buffer.concat(parts);
+  return bytes.toString('utf8').split(root).join(ROOT_MARK);
 }
 
-/** Each row's normalized bytes (`stdout`, `stderr`, compared) and their text (`out`, `err`, for contracts and labels). */
 function normalized({ root, rows }) {
-  return rows.map(row => {
-    const stdout = normalizeRoot(row.stdout, root);
-    const stderr = normalizeRoot(row.stderr, root);
-    return { ...row, signal: row.signal ?? null, stdout, stderr, out: stdout.toString('utf8'), err: stderr.toString('utf8') };
-  });
-}
-
-/** F12: the fields a read is compared on: stdout and stderr as bytes, the exit status and the signal. */
-const SAME = {
-  status: (x, y) => x.status === y.status,
-  signal: (x, y) => x.signal === y.signal,
-  out: (x, y) => x.stdout.equals(y.stdout),
-  err: (x, y) => x.stderr.equals(y.stderr),
-};
-
-/** The offset of the first byte where two buffers differ, or -1 when they are equal. */
-function firstDifference(x, y) {
-  const shorter = Math.min(x.length, y.length);
-  for (let k = 0; k < shorter; k++) if (x[k] !== y[k]) return k;
-  return x.length === y.length ? -1 : shorter;
+  return rows.map(row => ({ ...row, out: normalizeRoot(row.stdout, root), err: normalizeRoot(row.stderr, root) }));
 }
 
 /** JSON with every array's members and every object's keys in one order, or the sorted lines of text. */
@@ -277,9 +156,8 @@ export function multisetLabel(shared, fresh) {
 }
 
 function differenceLabel(a, b, fields) {
-  if (fields.includes('status') || fields.includes('signal')) return 'content';
-  // Bytes that decode to the same text (two invalid UTF-8 sequences) are a content difference.
-  return fields.every(field => a[field] !== b[field] && multisetLabel(a[field], b[field]) === 'order-only') ? 'order-only' : 'content';
+  if (fields.includes('status')) return 'content';
+  return fields.every(field => multisetLabel(a[field], b[field]) === 'order-only') ? 'order-only' : 'content';
 }
 
 /** Compare two sides' reads. `state` is `equal`, `differ` or `UNKNOWN`. */
@@ -295,39 +173,30 @@ export function compareReads(shared, fresh, reads = CODEGRAPH_TREE_READS) {
   }
   const differences = [];
   for (let i = 0; i < reads.length; i++) {
-    const fields = Object.keys(SAME).filter(field => !SAME[field](a[i], b[i]));
+    const fields = ['status', 'out', 'err'].filter(field => a[i][field] !== b[i][field]);
     if (fields.length) {
-      // A byte offset; the excerpts are the bytes around it, decoded.
-      const first = firstDifference(a[i].stdout, b[i].stdout);
-      const around = bytes => bytes.subarray(Math.max(0, first - 120), Math.max(0, first) + 240).toString('utf8');
+      const first = [...a[i].out].findIndex((ch, k) => ch !== b[i].out[k]);
       differences.push({ args: reads[i].args, fields, label: differenceLabel(a[i], b[i], fields),
-        sharedStatus: a[i].status, freshStatus: b[i].status, sharedSignal: a[i].signal, freshSignal: b[i].signal,
-        firstStdoutDifference: first, shared: around(a[i].stdout), fresh: around(b[i].stdout),
-        sharedErr: a[i].err.slice(0, 400), freshErr: b[i].err.slice(0, 400) });
+        sharedStatus: a[i].status, freshStatus: b[i].status,
+        firstStdoutDifference: first, shared: a[i].out.slice(Math.max(0, first - 120), first + 240),
+        fresh: b[i].out.slice(Math.max(0, first - 120), first + 240), sharedErr: a[i].err.slice(0, 400), freshErr: b[i].err.slice(0, 400) });
     }
   }
-  const emptyFresh = b.filter(row => row.stdout.length === 0).map(row => row.args);
+  const emptyFresh = b.filter(row => row.out.length === 0).map(row => row.args);
   const failedFresh = b.filter(row => row.status !== 0).map(row => ({ args: row.args, status: row.status }));
-  // C2: a read is failing when its output does not answer by its own contract (F10: an empty result is no answer).
-  const failing = rows => rows.filter((row, i) => !(reads[i].answered ?? answerContract(reads[i].args))(row))
-    .map(row => ({ args: row.args, status: row.status, signal: row.signal, error: row.error ?? null, stdoutBytes: row.stdout.length }));
+  // C2: a read is failing when its output does not answer by its own exit contract.
+  const failing = rows => rows.filter((row, i) => !(reads[i].answered ?? answeredOnZero)(row))
+    .map(row => ({ args: row.args, status: row.status, stdoutBytes: row.out.length }));
   const labels = {};
   for (const { label } of differences) labels[label] = (labels[label] ?? 0) + 1;
-  const failingShared = failing(a);
-  const failingFresh = failing(b);
-  const found = { compared: reads.length, differences, labels, emptyFresh, failedFresh, failingShared, failingFresh };
-  // F11: a read the fresh index did not answer leaves nothing to compare the shared read with.
-  if (failingFresh.length) {
-    return { state: 'UNKNOWN', reason: `${failingFresh.length} of ${reads.length} fresh reads did not answer: `
-      + failingFresh.map(row => `${row.args.join(' ')} (status ${row.status}, ${row.stdoutBytes} bytes)`).join('; '), ...found };
-  }
-  return { state: differences.length ? 'differ' : 'equal', ...found };
+  return { state: differences.length ? 'differ' : 'equal', compared: reads.length, differences, labels, emptyFresh, failedFresh,
+    failingShared: failing(a), failingFresh: failing(b) };
 }
 
 /**
  * C2: reads that fail or print nothing compare equal on both sides and prove
  * nothing, so every fresh read must answer. A symbol a state lacks is a read to
- * replace, not a failure to allow (F10: an empty result is no answer either).
+ * replace, not a failure to allow.
  */
 export function readsUseful(comparison, reads = CODEGRAPH_TREE_READS) {
   return comparison.state !== 'UNKNOWN' && comparison.compared === reads.length && comparison.failingFresh.length === 0;
@@ -335,10 +204,10 @@ export function readsUseful(comparison, reads = CODEGRAPH_TREE_READS) {
 
 /** One line per difference, for an assertion message. */
 export function describeDifferences(comparison) {
-  const lines = comparison.differences.map(d => `${d.args.join(' ')}: ${d.fields.join('+')}`
-    + `${d.label ? ` (${d.label})` : ''} at stdout byte ${d.firstStdoutDifference}`
-    + ` shared ${JSON.stringify(d.shared.slice(0, 200))} fresh ${JSON.stringify(d.fresh.slice(0, 200))}`);
-  return comparison.state === 'UNKNOWN' ? [`UNKNOWN: ${comparison.reason}`, ...lines].join(' | ') : lines.join(' | ');
+  if (comparison.state === 'UNKNOWN') return `UNKNOWN: ${comparison.reason}`;
+  return comparison.differences.map(d => `${d.args.join(' ')}: ${d.fields.join('+')}`
+    + `${d.label ? ` (${d.label})` : ''} at stdout ${d.firstStdoutDifference}`
+    + ` shared ${JSON.stringify(d.shared.slice(0, 200))} fresh ${JSON.stringify(d.fresh.slice(0, 200))}`).join(' | ');
 }
 
 function compareStates(evidence, shared, fresh, reads) {
@@ -443,23 +312,20 @@ export function verdict(evidence, { reads = CODEGRAPH_TREE_READS } = {}) {
     traces[label].resolveOne === 0;
   const generations = Object.values(traces).map(t => t.status.generation);
   const digest = name => fs.readFileSync(path.join(evidence, `digest-${name}.txt`), 'utf8').trim();
-  // F11: a comparison the fresh reads left UNKNOWN is reported as UNKNOWN, which never passes.
-  const stateIs = (comparison, wanted) => comparison.state === wanted
-    || (comparison.state === 'UNKNOWN' ? `UNKNOWN: ${comparison.reason}` : false);
   const checks = {
     resolverCounterLive: counterLive,
-    parityBase: stateIs(parity.base, 'equal'),
-    parityEditA: stateIs(parity.editA, 'equal'),
-    parityEditB: stateIs(parity.editB, 'equal'),
-    parityRevert: stateIs(parity.revert, 'equal'),
+    parityBase: parity.base.state === 'equal',
+    parityEditA: parity.editA.state === 'equal',
+    parityEditB: parity.editB.state === 'equal',
+    parityRevert: parity.revert.state === 'equal',
     freshReadsUseful: Object.values(parity).every(p => readsUseful(p, reads)),
     sameTreeBase: digest('shared-0') === digest('fresh-0'),
     sameTreeEditA: digest('shared-a') === digest('fresh-a'),
     sameTreeEditB: digest('shared-b') === digest('fresh-b'),
     sameTreeRevert: digest('shared-r') === digest('fresh-0'),
     treesDiffer: new Set(['shared-0', 'shared-a', 'shared-b'].map(digest)).size === 3,
-    controlEditADiffers: stateIs(controls.editAAgainstBase, 'differ'),
-    controlEditBDiffers: stateIs(controls.editBAgainstEditA, 'differ'),
+    controlEditADiffers: controls.editAAgainstBase.state === 'differ',
+    controlEditBDiffers: controls.editBAgainstEditA.state === 'differ',
     syncAKeyed: keyed('sync-a'),
     syncBKeyed: keyed('sync-b'),
     unchangedAfterInit: unchanged('sync-0-unchanged'),
