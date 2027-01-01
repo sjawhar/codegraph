@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync,
-  writeSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync,
+  writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -148,9 +148,17 @@ export function checkAllocationAndParsing(ctx, base, zero) {
   const zeroStatus = readShared(zero);
   assert.equal(zeroStatus.differences, 0);
   if (fixture === 'full') assert.equal(zeroStatus.generation, manifest.generation);
-  if (meter) writeBudget(zeroInit.writes);
   const planted = arm('allocation-control');
   const full = init(planted, 'allocation-control', Boolean(meter));
+  if (meter) {
+    // Positive arm, on every fixture and before the limit: the fresh control
+    // writes its whole database with write calls, so a meter that reads less
+    // than that database cannot bound the unchanged init.
+    const controlDatabase = statSync(join(checkout, planted.env.CODEGRAPH_DIR, 'codegraph.db')).size;
+    assert(typeof full.writes === 'bigint' && full.writes >= BigInt(controlDatabase),
+      `UNKNOWN: c-r3 the fresh control's write bound of ${full.writes} bytes is below its ${controlDatabase}-byte database`);
+    writeBudget(zeroInit.writes);
+  }
   assert(full.paths.length > 0, 'UNKNOWN: standalone parser control parsed no files');
   expectCheckFailure(() => expectParses(checkout, full.paths, [], 'full-parse control'),
     'PARSED_FILES', { check: 'acceptance.parse-trace' });
@@ -160,8 +168,7 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     const controlBytes = allocated(join(checkout, planted.env.CODEGRAPH_DIR), planted);
     expectCheckFailure(() => allocationBudget(controlBytes, size, 0), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
     expectCheckFailure(() => allocationBudget(size, size, 100), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
-    if (meter) assert(full.writes > 0n, 'UNKNOWN: c-r3 the fresh control measured no writes');
-    else console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
+    if (!meter) console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
   }
   verifyAllocation(zeroStatus, 0, 'unchanged');
   const plantedBytes = checkPlantedAllocation(zeroStatus.indexPath, size, path => allocated(path, zero));

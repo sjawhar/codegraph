@@ -566,6 +566,69 @@ test('--part init needs the strace mapping tracer and no longer takes a cgroup d
 
 const MiB = 1024 * 1024;
 
+// A stand-in for the c-r1/c-r3 allocation flow. Each init writes a real
+// codegraph.db into its state directory; `writes` sets each measured init's
+// write bound, and `sizes` (path to bytes) overrides an allocation reading.
+function allocationContext(t, { fixture = 'sparse', meter = true, writes = {} } = {}) {
+  const checkout = scratchDir(t, 'c-r1-allocation-');
+  const scratch = scratchDir(t, 'c-r1-allocation-scratch-');
+  const database = join(scratch, 'base.db');
+  writeFileSync(database, Buffer.alloc(MiB, 1));
+  const du = path => Number(/^(\d+)\s/.exec(spawnSync('du', ['-s', '-B1', '--', path], { encoding: 'utf8' }).stdout)[1]);
+  const sizes = {};
+  const events = [];
+  const databaseBytes = { unchanged: 64 * 1024, 'allocation-control': 256 * 1024 };
+  const bound = { unchanged: BigInt(MiB), 'allocation-control': 4n * BigInt(MiB), ...writes };
+  const ctx = {
+    checkout, scratch, fixture, meter: meter ? {} : null, scenario: { highFanIn: 'src/hub.ts', pullRequests: [] },
+    arm: (label, store) => ({ cwd: checkout, env: { CODEGRAPH_DIR: `.codegraph-${label}` }, store }),
+    init(target, label, io) {
+      events.push(`init ${label}${io ? ' measured' : ''}`);
+      const state = join(checkout, target.env.CODEGRAPH_DIR);
+      mkdirSync(state);
+      writeFileSync(join(state, 'codegraph.db'), Buffer.alloc(databaseBytes[label], 1));
+      const paths = label === 'allocation-control' ? [join(checkout, 'src', 'a.ts')] : [];
+      return { paths, seconds: 1, ...(io ? { writes: bound[label] } : {}) };
+    },
+    readShared: target => ({ differences: 0, generation: 'g', indexPath: join(checkout, target.env.CODEGRAPH_DIR) }),
+    allocated: path => sizes[path] ?? du(path),
+    setRevision: () => events.push('restore'),
+    stage: name => events.push(`stage ${name}`),
+  };
+  const base = { manifest: { generation: 'g', files: [] }, database, store: join(scratch, 'store') };
+  const zero = ctx.arm('unchanged', base.store);
+  const control = join(checkout, '.codegraph-allocation-control');
+  return { run: () => acceptanceChecks.checkAllocationAndParsing(ctx, base, zero), events, sizes, database, control };
+}
+
+test('c-r3 checks the fresh control\'s write bound against its database on every fixture, before the write limit', t => {
+  const blind = /UNKNOWN: c-r3 the fresh control's write bound of \d+ bytes is below its \d+-byte database/;
+  const wrong = [];
+  for (const [label, options] of [
+    ['sparse, blind meter', { writes: { unchanged: 0n, 'allocation-control': 0n } }],
+    ['sparse, fresh control below its database', { writes: { 'allocation-control': 4096n } }],
+    ['full, fresh control below its database', { fixture: 'full', writes: { 'allocation-control': 1n } }],
+    ['full, blind fresh control and an unchanged arm over the limit',
+      { fixture: 'full', writes: { unchanged: 65n * BigInt(MiB), 'allocation-control': 0n } }],
+  ]) {
+    try {
+      allocationContext(t, options).run();
+      wrong.push(`${label}: accepted`);
+    } catch (error) {
+      if (!blind.test(error.message)) wrong.push(`${label}: ${error.code ?? error.constructor.name}: ${error.message.split('\n')[0]}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+  // A fresh control that wrote at least its database lets the limit decide.
+  const { run, events } = allocationContext(t);
+  run();
+  assert.deepEqual(events, ['init unchanged measured', 'init allocation-control measured']);
+  expectCheckFailure(allocationContext(t, { writes: { unchanged: 65n * BigInt(MiB) } }).run, 'WRITE_BUDGET',
+    { check: 'acceptance.write-budget' });
+  // Without a meter there is no write bound to check.
+  allocationContext(t, { meter: false }).run();
+});
+
 function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 0, blindIncomplete = false, meter = true } = {}) {
   const checkout = scratchDir(t, 'c-r3-flow-');
   const files = Array.from({ length: 100 }, (_, i) => `src/f${String(i).padStart(3, '0')}.ts`);
