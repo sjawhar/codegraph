@@ -1660,19 +1660,36 @@ interface PostedRow extends SelectionCase {
 const isThrough = (address: string, through: string) =>
   through.includes('|') ? address === through : address.startsWith(`${through}|`);
 
+// Django is detected once manage.py or a setup.py that names it exists; before, python's framework
+// set is empty. Two classes are named Article: name matching alone takes lib/article.py's, and
+// Django's resolver prefers the one under models/ (djangoResolver.resolve, MODEL_DIRS), so the call's
+// target changes. With one class both answers were the same class (Job b2l4-kinds6b-red-4: its
+// control failed).
+const djangoArticles: Pick<SelectionCase, 'before' | 'readers'> = {
+  before: {
+    'models/article.py': 'class Article:\n    pass\n', 'lib/article.py': 'class Article:\n    pass\n',
+    'app/views.py': 'def show():\n    return Article()\n',
+  },
+  readers: [{ file: 'app/views.py', kind: 'calls', name: 'Article' }],
+};
+
 const postedRows: Record<string, PostedRow> = {
-  // Django is detected once manage.py exists; before, python's framework set is empty. Two classes
-  // are named Article: name matching alone takes lib/article.py's, and Django's resolver prefers the
-  // one under models/ (djangoResolver.resolve, MODEL_DIRS), so the call's target changes. With one
-  // class both answers were the same class (Job b2l4-kinds6b-red-4: its control failed).
+  // A framework with no `extract` for the reader's language, so that only the framework-set posting
+  // can select the reader: for one with an `extract` (Django, djangoArticles), the
+  // keyed patch re-extracts every file of its languages (frameworkChangeFiles), the reader's file
+  // among them, and the control below could not fail. Vue is detected once a .vue file exists and has
+  // no `extract`. With it, `defineProps()` in comp.ts is a compiler macro; without it the call
+  // resolves by name to lib/macros.ts. Vue's template synthesis pass posts no scoped reads yet and
+  // leaves the keyed route first (c3), so it is off for the case.
   'framework-set': {
     through: 'framework-set',
     before: {
-      'models/article.py': 'class Article:\n    pass\n', 'lib/article.py': 'class Article:\n    pass\n',
-      'app/views.py': 'def show():\n    return Article()\n',
+      'src/comp.ts': 'export function setup() {\n  return defineProps();\n}\n',
+      'src/lib/macros.ts': 'export function defineProps(): number { return 1; }\n',
     },
-    change: { 'manage.py': 'import os\n' },
-    readers: [{ file: 'app/views.py', kind: 'calls', name: 'Article' }],
+    change: { 'src/App.vue': '<template>\n  <div></div>\n</template>\n' },
+    readers: [{ file: 'src/comp.ts', kind: 'calls', name: 'defineProps' }],
+    disabledPasses: ['vueEdges'],
   },
   // node_modules/foo is installed, so the bare import is out of the repository until a package of the
   // project's own takes the name: lib/package.json is renamed to foo (isInstalledPackage reads
@@ -1840,12 +1857,12 @@ describe.runIf(process.platform === 'linux')('a posting kind outside the kind ta
  */
 const plainSetup = "from setuptools import setup\nsetup(name='app')\n";
 const recordedFrameworks: SelectionCase = {
-  before: { ...postedRows['framework-set']!.before, 'setup.py': plainSetup },
+  before: { ...djangoArticles.before, 'setup.py': plainSetup },
   change: {
     'setup.py': "from setuptools import setup\nsetup(name='app', install_requires=['django'])\n",
     'app/extra.py': 'def extra():\n    return 1\n',
   },
-  readers: postedRows['framework-set']!.readers,
+  readers: djangoArticles.readers,
 };
 
 describe.runIf(process.platform === 'linux')('a prior overlay that recorded another framework set', () => {

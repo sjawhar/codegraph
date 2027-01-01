@@ -315,7 +315,7 @@ test.runIf(process.platform === 'linux')('shared sync publishes an unrelated edi
   }
 }, 85_000);
 
-test.runIf(process.platform === 'linux')('shared init refuses installed packages and untracked config inputs outside the base', () => {
+test.runIf(process.platform === 'linux')('shared init replays resolver inputs outside the base keyed; a sync refuses an installed package', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-inputs-'));
   try {
     const source = path.join(tmp, 'source');
@@ -379,12 +379,34 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     }
     fs.writeFileSync(path.join(configOnly, 'codegraph.json'), '{"webRoot":"public"}\n');
     fs.writeFileSync(path.join(aliasParent, 'base-options.json'), '{"compilerOptions":{"baseUrl":".","paths":{"tokenlib":["./definition"]}}}\n');
+    // Each of these checkouts reads a resolver input that differs from the base's: an installed
+    // package, a parent's node_modules, an ignored codegraph.json, a tsconfig that extends a file
+    // outside the checkout, an ignored generated source. A first init replays keyed from the base
+    // (D5 resolver inputs; the route is asserted in shared-dependency-execution.test.ts, `rev2 init`),
+    // so it publishes, and caller.ts's references equal a fresh index of the same checkout.
+    const callerFacts = (db: ReturnType<typeof createDatabase>['db']) => ({
+      edges: db.prepare(`SELECT t.name AS name, t.file_path AS file, e.kind AS kind, e.line AS line, e.col AS col
+        FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+        WHERE s.file_path = 'caller.ts' ORDER BY e.kind, e.line, e.col, t.file_path, t.name`).all(),
+      unresolved: db.prepare(`SELECT reference_name AS name, reference_kind AS kind, line, col FROM unresolved_refs
+        WHERE file_path = 'caller.ts' ORDER BY line, col, reference_name`).all(),
+    });
     for (const checkout of [local, child, configOnly, alias, generated]) {
       expect(git('-C', checkout, 'status', '--porcelain')).toBe('');
-      const refused = run(checkout, 'init', '--yes');
-      expect(refused.status, refused.stdout + refused.stderr).toBe(1);
-      expect(refused.stdout + refused.stderr, checkout).toContain('needs-rebase');
-      expect(fs.existsSync(path.join(checkout, '.codegraph')), checkout).toBe(false);
+      const initialized = run(checkout, 'init', '--yes');
+      expect(initialized.status, `${checkout}: ${initialized.stdout}${initialized.stderr}`).toBe(0);
+      const published = openSharedIndex({ root: checkout, repoDir: path.join(store, repo), store,
+        repository: { repo, defaultBranch: 'main', sourceClone: source } }, 'verify');
+      try {
+        expect(published.status, checkout).toMatchObject({ mode: 'shared', state: 'ready' });
+        const fresh = runWithEnv(checkout, ['init', '--yes', '--local-only'],
+          { XDG_CONFIG_HOME: path.join(tmp, 'fresh-config'), CODEGRAPH_SHARED_DIR: '' });
+        expect(fresh.status, `${checkout}: ${fresh.stdout}${fresh.stderr}`).toBe(0);
+        const { db: oracle } = createDatabase(path.join(checkout, '.codegraph', 'codegraph.db'), { readOnly: true });
+        try {
+          expect(callerFacts(published.connection!.getDb()), `${checkout}: caller.ts against a fresh index`).toEqual(callerFacts(oracle));
+        } finally { oracle.close(); }
+      } finally { published.connection?.close(); }
     }
     const accepted = run(unrelated, 'init', '--yes');
     expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
