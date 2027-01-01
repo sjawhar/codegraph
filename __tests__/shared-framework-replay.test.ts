@@ -944,6 +944,9 @@ test.runIf(process.platform === 'linux').each<{
       return {
         receipts: db.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name IN (${SEALED_RECEIPTS.map(() => '?').join(', ')})
           ORDER BY name`).all(...SEALED_RECEIPTS).map(row => row.name as string),
+        // D (repair plan 4.3): every exact seed seals the edge order receipt, whose one row its writer inserts.
+        edgeOrder: db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'overlay_edge_order_receipt'`).get()
+          ? db.prepare('SELECT version FROM main.overlay_edge_order_receipt').all().map(row => row.version as number) : null,
         recordedReason: metadata('main', 'overlay_unordered_reason'),
         frameworks: metadata('main', 'resolver_frameworks_at_index'),
         baseFrameworks: metadata('base', 'resolver_frameworks_at_index'),
@@ -985,6 +988,7 @@ test.runIf(process.platform === 'linux').each<{
     .toBe(true);
   expect({ receipts: sealed.receipts, recordedReason: sealed.recordedReason }, `the exact rebuild published no keyed receipts: ${evidence({ sealed })}`)
     .toEqual({ receipts: SEALED_RECEIPTS, recordedReason: null });
+  expect(sealed.edgeOrder, `the exact rebuild sealed no edge order receipt: ${evidence({ sealed })}`).toEqual([1]);
   await parity('rebuilt');
   const nextStep = await sync(next);
   const unchanged = await sync({});
