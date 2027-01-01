@@ -12,11 +12,19 @@
  * builds the whole index, as a fresh index does, and selects the post-extract
  * partitions that read the root set. Both counters are read in the same runs,
  * so a zero means the reads were seen and not made.
+ *
+ * C2Review3 finding 1 (rulings 202 item 4 and 206 item 6): the set reads the
+ * other Python sources only for which folders hold one (`dirs`). So a `.py`
+ * source that enters or leaves a folder that holds Python before and after
+ * cannot move a root either, and its keyed sync holds the roots the same way,
+ * scoped post-extract included. A folder that gains its first Python source or
+ * loses its last one can move a root, and that sync still rebuilds them.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { pythonRootsDigest } from '../src/resolution/import-resolver';
 import { PostExtractPartitions } from '../src/resolution/frameworks/post-extract-partitions';
 import type { PythonRoots } from '../src/resolution/types';
+import * as rootsStage from '../src/shared/python-roots-stage';
 import type { DerivedRead } from '../src/shared/resolution-dependencies';
 import { expectKeyedParity, runSteps, type StepRun, type StepsCase, type StepsRun } from './shared-keyed-steps-fixture';
 
@@ -140,5 +148,65 @@ describe.runIf(process.platform === 'linux')('control: a root input added or rem
     const run = await runOnce(moved[name]!);
     expectRootsRebuilt(run, name);
     expect(run.rootReaders.length, `${name}: post-extract partitions selected by ('pythonSearchRoots','')`).toBeGreaterThan(0);
+  }, 240_000);
+});
+
+// ---- A Python source entering or leaving the list (C2Review3 finding 1) ----
+// On the bundle path, scoped post-extract runs before the selection (resolution/index.ts
+// resolveScopedExtraction). The roots must be staged before it, and no partition read again for the
+// root set, whenever the change cannot move a root: else FastAPI's partition for app/main.py finds
+// the router's module through the whole module index.
+const extra = 'def extra():\n    return 2\n';
+const SRC = 'svc/src/extra.py';
+const mainEdited = `${fastapiApp['app/main.py']}\n\ndef health():\n    return "ok"\n`;
+const held: Record<string, StepsCase> = {
+  'svc/extra.py added beside svc/items.py': { before: app, steps: [{ 'svc/extra.py': extra }] },
+  'svc/extra.py deleted, not staged': { before: { ...app, 'svc/extra.py': extra }, steps: [{ 'svc/extra.py': null }] },
+  'app/util.py added beside app/main.py': { before: app, steps: [{ 'app/util.py': extra }] },
+  'util.py added at the top beside main.py': { before: app, steps: [{ 'util.py': extra }] },
+  // app/main.py's own edit selects its partition by path, so only roots staged before scoped
+  // post-extract keep that pass off the whole index.
+  'svc/extra.py added, app/main.py edited': { before: app, steps: [{ 'svc/extra.py': extra, 'app/main.py': mainEdited }] },
+};
+// svc/setup.py makes svc a service, and a service's `src` folder that holds Python is its root.
+const movesRoots: Record<string, StepsCase> = {
+  'svc/src gains its first Python file': { before: app, steps: [{ [SRC]: extra }] },
+  'svc/src loses its last Python file, not staged': { before: { ...app, [SRC]: extra }, steps: [{ [SRC]: null }] },
+};
+
+describe.runIf(process.platform === 'linux')('a .py source enters or leaves a folder that keeps Python (C2Review3)', () => {
+  test.each(Object.keys(held))('%s: roots staged before post-extract, no whole index, no root-set reader selected', async name => {
+    const run = await runOnce(held[name]!);
+    const [step] = run.steps;
+    expect(step!.fresh[STAMP], `${name}: the fresh index has Python roots`).toMatch(/^[0-9a-f]{40}$/);
+    expect(run.parentMetadata[STAMP], `${name}: the root set holds`).toBe(step!.fresh[STAMP]);
+    expectRootsHeld(step!, name);
+    expect(run.rootReaders, `${name}: post-extract partitions selected by ('pythonSearchRoots','')`).toEqual([]);
+  }, 240_000);
+});
+
+describe.runIf(process.platform === 'linux')('a .py source that moves a folder\'s Python presence still moves the root set', () => {
+  test.each(Object.keys(movesRoots))('%s: the whole index, the fresh stamp, the root-set readers selected', async name => {
+    const run = await runOnce(movesRoots[name]!);
+    expectRootsRebuilt(run, name);
+    expect(run.rootReaders.length, `${name}: post-extract partitions selected by ('pythonSearchRoots','')`).toBeGreaterThan(0);
+  }, 240_000);
+});
+
+// C2Review3's control: the counter sees a whole index built in scoped post-extract. The route edit in
+// place (shared-keyed-scan-paths.test.ts) builds none while the roots are staged; with the staged set
+// withheld, FastAPI's partition for app/main.py builds it.
+describe.runIf(process.platform === 'linux')('control: the counter sees a whole index built in post-extract', () => {
+  test('route edit in place with the staged roots withheld', async () => {
+    vi.spyOn(rootsStage, 'stageReplayPythonRoots').mockImplementation(() => undefined);
+    const itemRoute = `${fastapiApp['svc/items.py']}\n@router.get("/items/{item_id}")\ndef get_item(item_id: int):\n    return item_id\n`;
+    const run = await runCounted({ before: app, steps: [{ 'svc/items.py': itemRoute }] });
+    const [step] = run.steps;
+    expectKeyedParity(step!, 'withheld roots');
+    expect(step!.stagedRoots, 'root sets staged').toBe(0);
+    const scans = step!.scans['python-module-index'];
+    expect(scans.length, `whole module index builds: ${JSON.stringify(scans)}`).toBeGreaterThan(0);
+    expect(scans.some(scan => /\bPostExtractPartitions\.evaluate \(/.test(scan)), `a build under post-extract: ${JSON.stringify(scans)}`)
+      .toBe(true);
   }, 240_000);
 });
