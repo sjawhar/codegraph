@@ -6,6 +6,7 @@ import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
 import { REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import { requirePatch } from './replay-patch-storage';
 import { requireIntact } from './replay-refusals';
+import { PRIOR_FRAMEWORK_REFERENCES } from './replay-reference-bundles';
 import { EDGE_PAYLOAD, PATCH_EDGE_FIELDS } from './replay-row-fields';
 import { openSynthesisEdgeOrder, synthesisAttempt, synthesisEdgePhase, synthesisOwnerPhase,
   type ReplaySynthesisEdgeOwner, type SynthesisEdgeOrder } from './replay-synthesis-edge-order';
@@ -64,6 +65,7 @@ export function openReferenceEdgeArbitration(
   const source = db.prepare('SELECT file_path FROM temp.nodes WHERE id = ?');
   const baseOwner = db.prepare(`SELECT NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path) AS live
     FROM base.raw_unresolved_refs r WHERE r.rowid = ?`);
+  const baseFramework = db.prepare(`SELECT 1 FROM temp.${PRIOR_FRAMEWORK_REFERENCES} WHERE basal = 1 AND id = ?`);
   const priorOverride = db.prepare('SELECT 1 FROM prior_overlay.resolution_reference_producers WHERE raw_id = ?');
   const readAttempts = (schema: 'main' | 'prior_overlay') => db.prepare(`SELECT ${PATCH_EDGE_FIELDS.split(', ').map(field => `a.${field}`).join(', ')},
     a.raw_id AS rawId, a.phase, a.attempt,
@@ -155,8 +157,9 @@ export function openReferenceEdgeArbitration(
     work.candidateRows += result.length + retained.length + base.length;
     for (const row of retained) if (!retired.has(row.rawId)) result.push(row);
     for (const row of base) {
-      if (row.rawId === null ||
-          retired.has(row.rawId) || priorOverride.get(row.rawId) || !baseOwner.get(row.rawId)?.live) continue;
+      if (row.rawId === null || retired.has(row.rawId) || priorOverride.get(row.rawId)) continue;
+      const owner = baseOwner.get(row.rawId);
+      if (!(owner ? owner.live : baseFramework.get(row.rawId))) continue;
       result.push({ rawId: row.rawId, phase: row.phase, attempt: row.attempt,
         order: baseOrder.get(row.rawId, row.phase, row.batch, row.attempt).ordinal,
         source: row.source, target: row.target, kind: row.kind, line: row.line, col: row.column,

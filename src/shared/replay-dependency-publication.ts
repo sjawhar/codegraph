@@ -15,7 +15,8 @@ import { initializeReplayDerivedReferenceOrder, initializeReplayEdgeOrder,
   REPLAY_EDGE_ORDER_WINNERS, sealReplayEdgeOrder } from './replay-logical-order';
 import { PATCH_EDGE_FIELDS, PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
 import { requireStable } from './replay-refusals';
-import { writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
+import { FRAMEWORK_REFERENCE_EDGE_CLOSURE, FRAMEWORK_REFERENCES, initializeFrameworkReferences,
+  writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { OVERLAY_POST_EXTRACT_NODES } from './replay-storage-names';
 import { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
@@ -54,6 +55,9 @@ export function dependencyPublication(
   if (stage.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(REPLAY_DERIVED_REFERENCE_ORDER)) {
     streamed.push(REPLAY_DERIVED_REFERENCE_ORDER);
   }
+  // The framework suffix references the stage reconciled (D5 framework-suffix), streamed as well.
+  const framework = replacements.bundles.framework;
+  if (framework) streamed.push(FRAMEWORK_REFERENCES);
   const counts = new Map(streamed.map(table =>
     [table, Number(stage.prepare(`SELECT count(*) AS n FROM main.${table}`).get().n)] as const));
   const ids = <T>(sql: string): T[] => Array.from(stage.prepare(sql).iterate() as Iterable<{ id: T }>, row => row.id);
@@ -154,13 +158,13 @@ export function dependencyPublication(
         ON CONFLICT(path) DO UPDATE SET ${fields.filter(field => field !== 'path').map(field => `${field}=excluded.${field}`).join(', ')}`,
         ...Object.values(file));
     }
+    for (const id of renamedNodes) {
+      rows.run('nodes', 'DELETE FROM main.nodes WHERE id = ?', id);
+      rows.run(OVERLAY_POST_EXTRACT_NODES, `INSERT OR IGNORE INTO main.${OVERLAY_POST_EXTRACT_NODES}
+        SELECT id FROM base.nodes b WHERE b.id = ?
+        AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = b.id)`, id);
+    }
     for (const node of stream('nodes')) {
-      if (renamedNodes.has(String(node.id))) {
-        rows.run('nodes', 'DELETE FROM main.nodes WHERE id = ?', node.id);
-        rows.run(OVERLAY_POST_EXTRACT_NODES, `INSERT OR IGNORE INTO main.${OVERLAY_POST_EXTRACT_NODES}
-          SELECT id FROM base.nodes b WHERE b.id = ?
-          AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = b.id)`, node.id);
-      }
       rows.insert('nodes', node);
       if (typeof node.name !== 'string' || node.kind === 'file' || node.kind === 'import') continue;
       for (const segment of splitIdentifierSegments(node.name)) {
@@ -179,6 +183,18 @@ export function dependencyPublication(
     for (const row of stream('raw_nodes')) rows.insert('raw_nodes', { ...row, raw_order: Number(row.raw_order) + nodeOffset });
     for (const row of stream('raw_edges')) rows.insert('raw_edges', { ...row, id: Number(row.id) + edgeOffset });
     for (const row of stream('raw_unresolved_refs')) rows.insert('raw_unresolved_refs', { ...row, id: Number(row.id) });
+    if (framework) {
+      initializeFrameworkReferences(db);
+      for (const { id } of framework.withdrawn) {
+        if (id <= replacements.orderPatch.after.baseRaw) continue;
+        requirePatch(rows.run(FRAMEWORK_REFERENCES, `DELETE FROM main.${FRAMEWORK_REFERENCES} WHERE id = ?`, id) === 1,
+          'missing-published-framework-reference');
+      }
+      for (const row of stream(FRAMEWORK_REFERENCES)) rows.insert(FRAMEWORK_REFERENCES, row);
+      // Readers unaware of the optional suffix table require edge_closure = 1.
+      rows.run(DEPENDENCY_COVERAGE, `UPDATE main.${DEPENDENCY_COVERAGE} SET edge_closure = ?
+        WHERE version = 1 AND edge_closure <> ?`, FRAMEWORK_REFERENCE_EDGE_CLOSURE, FRAMEWORK_REFERENCE_EDGE_CLOSURE);
+    }
     for (const row of stream('raw_object_members')) rows.insert('raw_object_members', { ...row, id: Number(row.id) + memberOffset });
     const memberGraphOffset = counts.get('object_members')
       ? db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.object_members').get().id as number : 0;
@@ -274,6 +290,7 @@ export function dependencyPublication(
     }
     const graphReceipts = [DEFERRED_PRODUCERS, REPLAY_DERIVED_REFERENCE_ORDER];
     if (hasNodeOverrides) graphReceipts.push(OVERLAY_POST_EXTRACT_NODES);
+    if (framework) graphReceipts.push(FRAMEWORK_REFERENCES);
     if (replacements.logicalEdges) {
       graphReceipts.push(REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS);
       if (replacements.logicalEdges.complete) {
