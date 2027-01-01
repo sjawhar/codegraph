@@ -53,6 +53,8 @@ export const ANSWER_FIELDS = [
   'language', 'start_line', 'end_line', 'start_column', 'end_column', 'docstring', 'signature',
   'visibility', 'is_exported', 'is_static', 'is_abstract', 'decorators', 'return_type',
 ] as const;
+/** The facts a line inserted above a declaration changes: its ID (which holds its line) and its position. */
+const MOVED_FIELDS: ReadonlySet<string> = new Set(['id', 'start_line', 'end_line', 'start_column', 'end_column']);
 /** The node facts that name a declaration (spec item S-f): ID, kind, name, qualified name and file. */
 export const IDENTITY_FIELDS = ['id', 'kind', 'name', 'qualified_name', 'file_path'] as const;
 /** Every fact whose change makes a declaration changed (S-f): the identity facts and ANSWER_FIELDS. */
@@ -332,7 +334,8 @@ function deriveChangedReaders(
   }
   // Prior receipts and resolvers with unkeyed reads still rely on this contact.
   if (change.changedPaths.length || change.inputPaths.length) add('scope', 'project');
-  const candidateRows = retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges);
+  const candidateRows = retainChangedCandidateAnswers(
+    { before, after }, fields, contacts, [...comparedPaths], membershipChanges, new Set(change.changedPaths));
   // Hierarchy reads (section 6 kind table, read through hierarchyFeed). A type's
   // supertype answer can change when it extends or implements a changed node, when a
   // replaced bundle adds, removes or retargets one of its extends or implements
@@ -407,6 +410,7 @@ function first<T>(rows: Iterable<T>): T | undefined {
 function retainChangedCandidateAnswers(
   { before, after }: { before: SelectionView; after: SelectionView }, fields: readonly string[],
   contacts: Map<string, LookupAddress>, paths: readonly string[], membershipChanges: ReadonlyMap<string, boolean>,
+  reextracted: ReadonlySet<string>,
 ): number {
   let visited = 0;
   // Scope the JavaScript fold to the edited files. SQLite's lower() is ASCII
@@ -464,6 +468,41 @@ function retainChangedCandidateAnswers(
     const next = rows(after);
     return old.length === next.length && old.every((row, i) => row === next[i]);
   };
+  // A row that differs between the sides only in its ID and position (MOVED_FIELDS), in a replaced
+  // bundle: a line inserted above a declaration. A reader whose answer is another declaration keeps
+  // it, because a declaration's ID and position decide no answer of a reference written in another
+  // file (__tests__/shared-selection-sources.test.ts, 'a declaration's ID and position never decide
+  // an answer in another file'), and every reference of a replaced bundle is withdrawn and resolved
+  // again. A reader whose answer is a moved row posted ('node', its old ID), which stays touched. So a
+  // name read whose rows differ only in this way selects no reader through its own key. A row of a
+  // file that only post-extraction changed keeps the key: that file's references are not re-resolved.
+  const factFields = fields.filter(field => !MOVED_FIELDS.has(field));
+  const onlyMoved = (lookup: CandidateLookup, skip?: (row: Readonly<Record<string, unknown>>) => boolean): boolean => {
+    const unmatched = new Map<string, { side: number; row: Readonly<Record<string, unknown>> }[]>();
+    const facts = new Map<string, number>();
+    for (const [side, view] of [before, after].entries()) {
+      for (const row of view.candidates(lookup) as Iterable<Readonly<Record<string, unknown>>>) {
+        visited++;
+        if (skip?.(row)) continue;
+        const fact = JSON.stringify(factFields.map(field => row[field]));
+        facts.set(fact, (facts.get(fact) ?? 0) + (side === 0 ? 1 : -1));
+        const whole = JSON.stringify(fields.map(field => row[field]));
+        const waiting = unmatched.get(whole) ?? [];
+        const match = waiting.findIndex(entry => entry.side !== side);
+        if (match >= 0) waiting.splice(match, 1);
+        else waiting.push({ side, row });
+        unmatched.set(whole, waiting);
+      }
+    }
+    for (const count of facts.values()) if (count !== 0) return false;
+    for (const waiting of unmatched.values()) {
+      for (const { side, row } of waiting) {
+        if (!reextracted.has(String(row.file_path))) return false;
+        if (side === 0 && !contacts.has(`node\0${String(row.id)}`)) return false;
+      }
+    }
+    return true;
+  };
   for (const [address, [kind, key]] of contacts) {
     switch (kind) {
       case 'folded-name': {
@@ -502,11 +541,12 @@ function retainChangedCandidateAnswers(
         if (!parseListedMemberId(key) && equal({ kind, key })) contacts.delete(address);
         break;
       case 'lower-name':
-        if (sameRows({ kind, key })) contacts.delete(address);
+        if (sameRows({ kind, key }) || onlyMoved({ kind, key }, row =>
+          isObjectDataMember(row as unknown as Parameters<typeof isObjectDataMember>[0]))) contacts.delete(address);
         break;
       case 'name':
       case 'qualified':
-        if (equal({ kind, key })) contacts.delete(address);
+        if (equal({ kind, key }) || onlyMoved({ kind, key })) contacts.delete(address);
         break;
     }
   }
