@@ -23,8 +23,12 @@
 //   rows at raw, post-extract, resolve-and-link and final, the reopened
 //   publication (the overlay attached to its base), and CLI bytes. A mismatch is
 //   FAIL and names its boundary;
-// - the ruling 191a record of each timed sync: UNKNOWN (never PASS) while this
-//   part neither binds nor scores one.
+// - the ruling 191a record of each timed shared sync, bound and scored by b1's
+//   timed-run-gate.mjs where the harness carries it: FAIL on a route or counter
+//   failure, and, as 191a item 2 says, FAIL when a record is missing, partial
+//   or unreadable, or the harness has no scorer to read it; PASS only when the
+//   item 3 controls (a whole-graph evaluation injected, a record removed, a
+//   record corrupted) each fail the run.
 // Every candidate and stock `sync` and `init` runs under sync-memory.mjs: a shared
 // one that ends by a signal or with V8 heap text is FAIL SYNC_ABORTED (C26), and
 // the case stops there. No run sets --max-old-space-size.
@@ -318,12 +322,38 @@ export function judgeTiming(samples, stock) {
 
 // Ruling 191a asks for a record of each timed shared sync. The engine names that
 // record's file with CODEGRAPH_SYNC_RECORD; a bundle without the name writes none.
-function syncRecordState(dist) {
+function engineNamesSyncRecord(dist) {
   const files = readdirSync(dist, { recursive: true }).filter(file => file.endsWith('.js'));
-  const named = files.some(file => readFileSync(join(dist, file), 'utf8').includes('CODEGRAPH_SYNC_RECORD'));
-  return { state: 'UNKNOWN', reason: named
-    ? 'the engine can write a CODEGRAPH_SYNC_RECORD record; this part neither binds nor scores it'
-    : 'the engine writes no ruling 191a record (its bundle has no CODEGRAPH_SYNC_RECORD)' };
+  return files.some(file => readFileSync(join(dist, file), 'utf8').includes('CODEGRAPH_SYNC_RECORD'));
+}
+
+// The record scorer is b1's timed-run-gate.mjs (infra-6812/r9-part-b1-refusals);
+// the harness loads it only where it carries the file.
+async function loadSyncRecordGate() {
+  try {
+    return await import('./timed-run-gate.mjs');
+  } catch (error) {
+    if (error?.code === 'ERR_MODULE_NOT_FOUND' && String(error.message).includes('timed-run-gate.mjs')) return null;
+    throw error;
+  }
+}
+
+const RULING_191A = 'ruling 191a item 2: a missing, partial or unreadable record makes the run UNKNOWN, and an UNKNOWN run fails the gate';
+// `verdict` is b1's syncRecordLedger(...).verdict() over the case's timed shared
+// syncs; `controls` the 191a item 3 controls, each `{ name, rejected }`.
+export function judgeSyncRecords({ gate, engineNamesRecord, verdict, controls = [] }) {
+  const engine = engineNamesRecord ? '' : '; the engine writes no record (its bundle has no CODEGRAPH_SYNC_RECORD)';
+  if (!gate) {
+    return { state: 'FAIL', reason: `${RULING_191A}; no timed sync's record was read: the harness has no ruling 191a scorer (timed-run-gate.mjs)${engine}` };
+  }
+  const scored = { failures: verdict.failures, unknowns: verdict.unknowns, syncs: verdict.syncs, controls };
+  if (verdict.state === 'FAIL') return { state: 'FAIL', reason: `ruling 191a: ${verdict.failures.join(', ')}`, ...scored };
+  if (verdict.state !== 'PASS') return { state: 'FAIL', reason: `${RULING_191A}: ${verdict.unknowns.join(', ')}${engine}`, ...scored };
+  const blind = controls.filter(({ rejected }) => rejected !== true).map(({ name }) => name);
+  if (!controls.length || blind.length) {
+    return { state: 'UNKNOWN', reason: `ruling 191a item 3: the record scorer did not reject ${blind.join(', ') || 'a control (none ran)'}`, ...scored };
+  }
+  return { state: 'PASS', reason: `every timed shared sync's record passed; the scorer rejected ${controls.map(({ name }) => name).join(', ')}`, ...scored };
 }
 
 function executable(file) {
@@ -349,7 +379,8 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
   console.log(`Private scratch retained at ${scratch}`);
   process.env.SQLITE_TMPDIR = scratch;
   const write = (name, value) => writeFileSync(join(scratch, name), `${JSON.stringify(value, null, 2)}\n`);
-  const summary = { version: 1, state: 'UNKNOWN', startedAt: new Date().toISOString(), cli, stockCli, cases: [] };
+  const summary = { version: 1, state: 'UNKNOWN', startedAt: new Date().toISOString(), cli, stockCli, cases: [],
+    sealAges: { state: 'UNKNOWN', reason: 'seal ages not defined in the sources' } };
   let stage = null;
   const memory = syncMemory({ run, cli, stockCli, stage: () => stage });
   const ctx = { run, memory, isolatedEnv, configure, branch, cli, dist, stockCli, DatabaseConnection, compareSnapshot,
@@ -363,7 +394,10 @@ export async function runCases({ run, isolatedEnv, configure, branch }, options)
     assert(ctx.repo, 'UNKNOWN: the clone origin names no canonical forge repository');
     const cases = readCaseList(options.cases, ctx.repo);
     ctx.redact = redactor(cases);
-    ctx.syncRecord = summary.syncRecord = syncRecordState(dist);
+    ctx.syncRecordGate = await loadSyncRecordGate();
+    ctx.engineNamesRecord = engineNamesSyncRecord(dist);
+    summary.syncRecord = ctx.syncRecordGate ? { state: 'SCORED_PER_CASE', scorer: 'timed-run-gate.mjs' }
+      : judgeSyncRecords({ gate: null, engineNamesRecord: ctx.engineNamesRecord });
     if (!cases.length) summary.reason = 'UNKNOWN: the case list holds no cases';
     for (const [i, entry] of cases.entries()) {
       const record = runCase(ctx, entry, i + 1);
@@ -393,7 +427,7 @@ function runCase(ctx, entry, index) {
     boundaries: Object.fromEntries(BOUNDARIES.map(name => [name, { state: 'NOT_RUN' }])),
     work: { state: 'NOT_RUN' }, timing: { state: 'NOT_RUN' },
     ratio: { state: 'NOT_RUN', limit: RATIO_LIMIT }, estimate: { state: 'NOT_RUN', limitSeconds: ESTIMATE_SECONDS },
-    syncRecord: ctx.syncRecord,
+    syncRecord: { state: 'NOT_RUN' },
   };
   const save = () => write(`case-${index}.json`, record);
   const stage = name => {
@@ -525,6 +559,17 @@ function runCase(ctx, entry, index) {
     stage('timing');
     const samples = [];
     record.timing = { state: 'UNKNOWN', samples };
+    const gate = ctx.syncRecordGate;
+    // Each timed shared sync gets its own 191a record in case-<n>/sync-records/.
+    const ledger = gate ? gate.syncRecordLedger(dir) : null;
+    const timedSync = (program, target, where, env = {}) => {
+      const options = { ...target, env: { ...target.env, ...env } };
+      assert(!Object.keys(options.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
+        'timed runs export no trace, snapshot or preload');
+      const result = memory.run(program, ['sync'], options, { permitFailure: true, where });
+      // The record names the CLI process the wrapper started, not the wrapper.
+      return { ...result, pid: result.childPid ?? result.pid };
+    };
     for (let trial = 1; trial <= trialsPerEdit; trial++) {
       reset(...seeded);
       const input = apply();
@@ -533,9 +578,10 @@ function runCase(ctx, entry, index) {
       samples.push(pair);
       for (const name of order) {
         const [program, target] = name === 'shared' ? [cli, shared] : [stockCli, stock];
-        assert(!Object.keys(target.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
-          'timed runs export no trace, snapshot or preload');
-        const result = memory.run(program, ['sync'], target, { permitFailure: true, where: `case ${index} timed trial ${trial}` });
+        const where = `case ${index} timed trial ${trial}`;
+        const result = name === 'shared' && ledger
+          ? ledger.sync(`trial-${trial}`, true, env => timedSync(program, target, where, env))
+          : timedSync(program, target, where);
         pair.arms[name] = { seconds: result.seconds, exit: result.status, signal: result.signal, maxRssBytes: result.peakRss.maxRssBytes };
         save();
         assert.equal(porcelain(), input, `UNKNOWN: the ${name} sync changed the case edit`);
@@ -551,6 +597,34 @@ function runCase(ctx, entry, index) {
       save();
     }
     Object.assign(record, judgeTiming(samples, stockCli));
+    save();
+    if (ledger) {
+      const verdict = ledger.verdict();
+      let controls = [];
+      if (verdict.state === 'PASS') {
+        // Ruling 191a item 3: one timed shared sync with a whole-graph evaluation
+        // injected, and the run scored with one record removed and one corrupted,
+        // must each fail while the other records stay clean.
+        stage('record-controls');
+        reset(shared);
+        apply();
+        const injected = gate.syncRecordLedger(dir);
+        injected.sync('record-control', true, env => timedSync(cli, shared, `case ${index} record control`,
+          { ...env, CODEGRAPH_HARNESS_FAULT: JSON.stringify({ wholeGraphSynthesis: 1 }) }));
+        const faulted = injected.verdict();
+        const [first, ...others] = verdict.syncs;
+        const clean = others.every(sync => gate.judgeSync(sync, gate.readRecordText(join(dir, sync.path))).state === 'PASS');
+        controls = [
+          { name: 'a whole-graph evaluation injected', rejected: faulted.state === 'FAIL'
+            && faulted.failures.some(finding => finding.includes('wholeGraphSynthesisCalls')), failures: faulted.failures, unknowns: faulted.unknowns },
+          { name: 'one record removed', rejected: clean && gate.judgeSync(first, null).state !== 'PASS' },
+          { name: 'one record corrupted', rejected: clean && gate.judgeSync(first, '{"complete":tr').state !== 'PASS' },
+        ];
+      }
+      record.syncRecord = judgeSyncRecords({ gate, engineNamesRecord: ctx.engineNamesRecord, verdict, controls });
+    } else {
+      record.syncRecord = judgeSyncRecords({ gate: null, engineNamesRecord: ctx.engineNamesRecord });
+    }
     save();
 
     stage('companion-trace');

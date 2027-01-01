@@ -189,7 +189,8 @@ export function syncMemory({ run, cli, stockCli, stage = () => null, note = () =
     if (!runFlags.permitFailure && exit !== 0) {
       throw new Error(`${program} ${args.join(' ')} exited ${exit ?? signal}\n${result.stdout}${result.stderr}`);
     }
-    return { ...result, seconds, status: exit, signal, peakRss: entry };
+    // `childPid` is the measured program's pid (the wrapper's record); `pid` stays the wrapper's.
+    return { ...result, seconds, status: exit, signal, childPid: measured.pid ?? null, peakRss: entry };
   }
 
   return {

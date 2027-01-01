@@ -200,12 +200,13 @@ test('a clean merge is parity at every boundary with positive incremental work, 
   assert.deepEqual(record.ratio.pairs.map(({ trial }) => trial), [1, 2, 3, 4, 5], describe(run));
   assert(['MET', 'MISSED'].includes(record.estimate.state) && record.estimate.limitSeconds === 20, describe(run));
   assert.equal(record.estimate.sharedMedianSeconds, record.timing.sharedMedianSeconds);
-  assert.equal(record.syncRecord.state, 'UNKNOWN', describe(run));
-  assert.match(record.syncRecord.reason, /CODEGRAPH_SYNC_RECORD/);
-  // Every part passes except the ratio (machine-dependent) and the 191a record.
-  assert.equal(record.state, record.ratio.state === 'FAIL' ? 'FAIL' : 'UNKNOWN', describe(run));
-  assert.equal(summary.state, record.state);
-  assert.equal(run.status, record.state === 'FAIL' ? 1 : 2);
+  // Ruling 191a item 2: this harness carries no record scorer and the release
+  // writes no record, so each timed run's record is missing: FAIL, never PASS.
+  assert.equal(record.syncRecord.state, 'FAIL', describe(run));
+  assert.match(record.syncRecord.reason, /ruling 191a item 2/);
+  assert.equal(record.state, 'FAIL', describe(run));
+  assert.equal(summary.state, 'FAIL');
+  assert.equal(run.status, 1);
   t.diagnostic(`work ${JSON.stringify({ state: record.work.state, reason: record.work.reason, replayWork: record.work.replayWork, synthesis: record.work.synthesis })}`);
   t.diagnostic(`timing ${JSON.stringify({ shared: record.timing.sharedMedianSeconds, stock: record.timing.stockMedianSeconds })}`);
   t.diagnostic(`ratio ${record.ratio.state}: ${record.ratio.reason}`);
@@ -308,6 +309,32 @@ test('the cases Job prints the case list digest, not the fixture pins', t => {
   assert.equal(printed.status, 0, printed.stderr);
   const digest = createHash('sha256').update(list).digest('hex');
   assert.deepEqual(printed.stdout.match(/[0-9a-f]{40,}/g), ['a'.repeat(40), digest], printed.stdout);
+});
+
+test('ruling 191a: a missing record or scorer fails the gate, and the record gate passes only after its controls reject', async t => {
+  const { judgeSyncRecords } = await cases();
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root);
+  const run = runCases(root, clis, caseList(root, []), fx.repo);
+  assert.equal(run.summary.syncRecord?.state, 'FAIL', describe(run));
+  assert.match(run.summary.syncRecord.reason, /ruling 191a item 2/);
+  // Verdicts in the shape b1's syncRecordLedger(...).verdict() returns (timed-run-gate.mjs at f397d53a).
+  const verdict = (state, failures = [], unknowns = []) => ({ state, failures, unknowns, syncs: [] });
+  const rejected = ['a whole-graph evaluation injected', 'one record removed', 'one record corrupted'].map(name => ({ name, rejected: true }));
+  for (const [name, input, state, reason] of [
+    ['a missing record', { verdict: verdict('UNKNOWN', [], ['trial-1: missing']) }, 'FAIL', /191a item 2: .*trial-1: missing/],
+    ['a refused route', { verdict: verdict('UNKNOWN', [], ['trial-2: refused:budget']) }, 'FAIL', /refused:budget/],
+    ['a whole-graph evaluation', { verdict: verdict('FAIL', ['trial-3: wholeGraphSynthesisCalls']) }, 'FAIL', /wholeGraphSynthesisCalls/],
+    ['no control ran', { verdict: verdict('PASS'), controls: [] }, 'UNKNOWN', /item 3/],
+    ['a control the scorer did not reject', { verdict: verdict('PASS'), controls: rejected.map((control, i) => ({ ...control, rejected: i !== 1 })) },
+      'UNKNOWN', /did not reject one record removed/],
+    ['every record clean and every control rejected', { verdict: verdict('PASS'), controls: rejected }, 'PASS', /one record corrupted/],
+  ]) {
+    const judged = judgeSyncRecords({ gate: {}, engineNamesRecord: true, controls: rejected, ...input });
+    assert.equal(judged.state, state, `${name}: ${JSON.stringify(judged)}`);
+    assert.match(judged.reason, reason, name);
+  }
 });
 
 test('control 3: a shared sync that dies with V8 heap text is FAIL SYNC_ABORTED', t => {
