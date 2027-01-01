@@ -98,6 +98,11 @@ interface CaseOptions {
   secondChange?: Record<string, string | null>;
   /** With `secondChange`: read the overlay the first sync published before the second sync runs. */
   readFirstOverlay?: boolean;
+  /**
+   * Name each edge's target by its qualified name and line, not by its name alone: two declarations
+   * of one name in one file are then two targets.
+   */
+  exactTargets?: boolean;
 }
 
 interface CaseRun {
@@ -319,18 +324,19 @@ function disablePasses(names: readonly string[]): () => void {
 }
 
 // Contains edges carry no resolution.
-const EDGES = (at: string) => `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
-  t.file_path || ':' || coalesce(t.name, '') AS target, e.line, e.col, e.provenance, e.metadata
+const EDGES = (at: string, exactTargets = false) => `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
+  t.file_path || ':' || ${exactTargets ? "coalesce(t.qualified_name, t.name, '') || '@' || t.start_line" : "coalesce(t.name, '')"} AS target,
+  e.line, e.col, e.provenance, e.metadata
   FROM ${at}edges e JOIN ${at}nodes s ON s.id = e.source JOIN ${at}nodes t ON t.id = e.target
   WHERE e.kind <> 'contains' ORDER BY 1, 2, 3, 4, 5, 6, 7`;
 const REFS = (at: string) => `SELECT file_path, line, col, reference_name, reference_kind, status
   FROM ${at}unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
 
 /** The graph of `db`, or of its attached `base` (P). */
-function readRows(db: SqliteDatabase, schema?: 'base'): GraphRows {
+function readRows(db: SqliteDatabase, schema?: 'base', exactTargets = false): GraphRows {
   const at = schema ? `${schema}.` : '';
   const rows = (sql: string) => db.prepare(sql).all().map(row => JSON.stringify(Object.values(row)));
-  return { edges: rows(EDGES(at)), refs: rows(REFS(at)) };
+  return { edges: rows(EDGES(at, exactTargets)), refs: rows(REFS(at)) };
 }
 
 /**
@@ -552,7 +558,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     if (!options.parentBaseOnly) {
       const { connection, status } = openSharedIndex(checkout);
       if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
-      try { published = readRows(connection.getDb()); } finally { connection.close(); }
+      try { published = readRows(connection.getDb(), undefined, options.exactTargets); } finally { connection.close(); }
     }
 
     // Arm U: a fresh index of T with P attached as `base`, as T3's base update holds them.
@@ -611,7 +617,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       const { references, appended, named, postings } = readParent(db, spec.readers);
       return {
         routes, schema, parentBase, preSeal, references, appended, appendedTargets: readAppendedTargets(db), named, postings,
-        failedInputs, published, fresh: readRows(db), parent: readRows(db, 'base'), withheld,
+        failedInputs, published, fresh: readRows(db, undefined, options.exactTargets), parent: readRows(db, 'base', options.exactTargets),
+        withheld,
         parentFrameworks: selection.recordedResolverFrameworks(db, 'base'), firstSync,
       };
     } finally { db.close(); }
@@ -1076,13 +1083,72 @@ describe.runIf(process.platform === 'linux')('a declaration that only moves sele
     expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
   }, 180_000);
 
-  // Control: the parity check above can fail. Without the `node` postings the reader whose answer is
-  // the moved declaration is not selected, keeps its edge to the old ID, and a fresh index rejects
-  // the sync.
-  test('moved declaration control: without node postings the reader of the moved answer is stale', async () => {
-    const run = await runCase({ before: movedDeclaration, change: moveChange, readers: [movedAnswer] }, { dropSchemaKind: 'node' });
-    expectUnselectedRejected(run);
+  // Control: the check above can fail. Selected through no posting, the reader whose answer is the
+  // moved declaration keeps its edge to the old ID, and the publication refuses that edge
+  // (carryIncidentEdges): the sync cannot publish the stale answer.
+  test('moved declaration control: unselected, the reader of the moved answer stops the publication', async () => {
+    await expect(runCase({ before: movedDeclaration, change: moveChange, readers: [movedAnswer] }, { namedThrough: null }))
+      .rejects.toThrow(/^Incident edge \S+ \(\S+ -> \S+, calls\) reaches a node whose answer changed, but no selected producer withdrew it;.*"\d+ d\.ts:2:calls:get"/s);
   }, 180_000);
+});
+
+/**
+ * Resolution binds a name to the first of its candidates in (file_path, start_line, id) order when
+ * nothing else ranks them (QueryBuilder.getNodesByName; findBestMatch keeps the first of equal
+ * scores). So a declaration that moves ahead of another of its name in one file takes that name's
+ * answer in another file, though the declaration that was the answer keeps its line, its ID and
+ * every fact. c.rb's bare `get` reads the name `get`, and Ruby's name match binds it to a.rb's first
+ * `get`. The edit moves a.rb's second `get` above the first, which stays on line 2: a fresh index of
+ * T answers with the moved one. The reader posted no address of a.rb but `name|get` and the `node` of
+ * its answer, which does not change, so only the name key selects it: dropping a name key because its
+ * candidates changed only in ID and position must keep their order. The second case gives the two
+ * declarations different qualified names; the first gives them the same facts.
+ */
+const aheadOfName: Record<string, { spec: SelectionCase; parent: string; target: string }> = {
+  'same facts': {
+    spec: {
+      before: { 'a.rb': '\ndef get; 1; end\ndef get; 2; end\n', 'c.rb': 'def use\n  get\nend\n' },
+      change: { 'a.rb': 'def get; 2; end\ndef get; 1; end\n' },
+      readers: [{ file: 'c.rb', kind: 'calls', name: 'get' }],
+      disabledPasses: ['sidekiqEdges'],
+    },
+    parent: 'a.rb:get@2', target: 'a.rb:get@1',
+  },
+  'other qualified names': {
+    spec: {
+      before: { 'a.rb': '\nclass B; def get; 1; end; end\nclass D; def get; 2; end; end\n', 'c.rb': 'def use\n  get\nend\n' },
+      change: { 'a.rb': 'class D; def get; 2; end; end\nclass B; def get; 1; end; end\n' },
+      readers: [{ file: 'c.rb', kind: 'calls', name: 'get' }],
+      disabledPasses: ['sidekiqEdges'],
+    },
+    parent: 'a.rb:B::get@2', target: 'a.rb:D::get@1',
+  },
+};
+
+/** The targets of c.rb's `use` calls in `rows`, read with `exactTargets`. */
+const useTargets = (rows: GraphRows | undefined) => (rows?.edges ?? []).map(row => JSON.parse(row) as unknown[])
+  .filter(([source, kind]) => source === 'c.rb:use' && kind === 'calls').map(([, , target]) => target);
+
+describe.runIf(process.platform === 'linux')('a declaration that moves ahead of another of its name', () => {
+  for (const [name, { spec, parent, target }] of Object.entries(aheadOfName)) {
+    test(`ahead of its name, ${name}: the reader whose answer it takes is selected`, async () => {
+      const run = await runCase(spec, { exactTargets: true });
+      expect(useTargets(run.parent), 'the answer in P').toEqual([parent]);
+      expect(useTargets(run.fresh), 'the answer in a fresh index of T').toEqual([target]);
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+
+    // Control: the parity check above sees the stale answer. Without the `name` postings, and the
+    // `qualified` ones (the reader also reads the names of the candidates' classes), the reader is not
+    // selected, keeps the answer it had in P, and a fresh index rejects the sync.
+    test(`ahead of its name, ${name} control: without its name and qualified postings the reader keeps its old answer`, async () => {
+      const run = await runCase(spec, { exactTargets: true, dropSchemaKinds: ['name', 'qualified'] });
+      expectUnselectedRejected(run);
+      expect(useTargets(run.published), 'the published answer').toEqual([parent]);
+    }, 180_000);
+  }
 });
 
 /**
