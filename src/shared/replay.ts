@@ -26,7 +26,8 @@ import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
-import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
+import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
+import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-refusals';
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
 import { countSyncWork } from './sync-record';
@@ -240,6 +241,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false);
     let captureInitialOrder = false;
+    // S-e (repair plan 1.3 D3): every base this engine seals has the raw reference bundle index,
+    // and the keyed route refuses a base without it. A sync's exact rebuild cannot order bundles on
+    // it either, so it refuses as an incompatible base instead of publishing without bundle order.
+    if (options.discovery !== undefined) requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     // Exact replay rebuilds from the base whether or not a prior overlay exists, so it seeds the
     // keyed receipts (bundle order, schedule coverage, dependency seal) in both cases.
     const initialOrderEligible = options.discovery !== undefined &&
