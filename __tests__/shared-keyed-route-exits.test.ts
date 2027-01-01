@@ -427,8 +427,10 @@ test('entries for skipped, todo and filtered-out tests, and for a file that does
   ];
   expect(entries).toHaveLength(4);
   const filtered = runPendingFixture(directory, 'collected.fixture.ts', entries, ['-t', 'first passes']);
-  expect(filtered.status, filtered.stdout + filtered.stderr).toBe(0);
+  // The nested run's summary, without the colour codes vitest adds under a colour terminal.
+  const output = (filtered.stdout + filtered.stderr).replace(/\u001b\[[0-9;]*m/g, '');
+  expect(filtered.status, output).toBe(0);
   // The filter ran exactly one test, so the other three were collected and not run.
-  expect(filtered.stdout + filtered.stderr).toMatch(/\b1 passed\b/);
-  expect(filtered.stdout + filtered.stderr).not.toContain('has no test of that name');
+  expect(output).toMatch(/\b1 passed\b/);
+  expect(output).not.toContain('has no test of that name');
 }, 300_000);
