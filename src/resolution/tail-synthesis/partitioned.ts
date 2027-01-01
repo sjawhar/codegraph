@@ -146,3 +146,83 @@ export function partitionedEvaluator(pass: KeyedPass): PartitionedEvaluator {
     },
   };
 }
+
+/**
+ * A keyed pass whose items all read one table built from the whole domain (a
+ * route table, a component map): design rule 2's "moves to `#domain` with
+ * `candidates` answering its changes". The table's reads belong to the domain, so
+ * no key's partition records them, and each item records by key what it asked of
+ * the table.
+ */
+export interface KeyedTablePass<T> {
+  /** The `SYNTH_PASSES` name. */
+  readonly pass: string;
+  /**
+   * The table every item reads. `evaluateAll` builds it inside `DOMAIN_PARTITION`;
+   * `evaluate` builds it with no partition active, so a scoped re-run records no
+   * domain read (the stored domain reads stay the base build's). It must make all
+   * its reads before its first `await`: `inPartition` stops recording when `run`
+   * returns its promise.
+   */
+  table(view: CapturedView, onYield: MaybeYield): T | Promise<T>;
+  /**
+   * The partition keys, in the pass's order, each once; runs inside
+   * `DOMAIN_PARTITION`. `evaluateAll` passes the table it built; the evaluator's
+   * own `domain(view)` passes none, and a pass whose keys come from the table then
+   * builds it here, synchronously.
+   */
+  domain(view: CapturedView, table?: T): readonly string[];
+  /** As {@link KeyedPass.item}, with the table: synchronous, keyed reads only. */
+  item(key: string, table: T, view: CapturedView): readonly Edge[];
+  /** As {@link KeyedPass.candidates}. */
+  candidates(change: SynthesisChange, view: CapturedView): Iterable<string>;
+}
+
+/** The domain's partition keys of a table pass, read inside `DOMAIN_PARTITION`. */
+function tableDomainKeys<T>(pass: KeyedTablePass<T>, view: CapturedView, table?: T): string[] {
+  const keys = view.reads.inPartition(DOMAIN_PARTITION, () => [...pass.domain(view, table)]);
+  for (const key of keys) assertPartitionKey(pass.pass, key);
+  return keys;
+}
+
+/**
+ * The table, built synchronously or by a promise. The `then` callback gets it as
+ * `T` (an `await` of a generic table would type it `Awaited<T>`).
+ */
+async function builtTable<T>(built: T | Promise<T>): Promise<T> {
+  return await built;
+}
+
+/** The table pass's items over one built table, as the shared loop runs them. */
+function withTable<T>(pass: KeyedTablePass<T>, table: T): KeyedPass {
+  return {
+    pass: pass.pass,
+    domain: (view) => pass.domain(view, table),
+    item: (key, view) => pass.item(key, table, view),
+    candidates: (change, view) => pass.candidates(change, view),
+  };
+}
+
+/**
+ * The evaluator of a keyed table pass: `evaluateAll` builds the table and the
+ * keys inside `DOMAIN_PARTITION` and runs `runKeys` over the keys; `evaluate`
+ * builds the table with no partition active and runs `runKeys` over the selected
+ * partitions in sorted order. Each item gets the table; no other code path.
+ */
+export function partitionedTableEvaluator<T>(pass: KeyedTablePass<T>): PartitionedEvaluator {
+  return {
+    pass: pass.pass,
+    boundary: TAIL_SYNTH_PASS_BOUNDARY,
+    version: TAIL_SYNTH_PASS_VERSION,
+    domain: (view) => tableDomainKeys(pass, view),
+    evaluateAll: (view, emit, onYield) =>
+      builtTable<T>(view.reads.inPartition(DOMAIN_PARTITION, () => pass.table(view, onYield)))
+        .then((table) => runKeys(withTable(pass, table), tableDomainKeys(pass, view, table), view, emit, onYield)),
+    partitioner: {
+      candidates: (change, view) => pass.candidates(change, view),
+      evaluate: (selection: SynthesisSelection, view, emit, onYield) =>
+        builtTable<T>(pass.table(view, onYield))
+          .then((table) => runKeys(withTable(pass, table), [...selection.partitions].sort(), view, emit, onYield)),
+    },
+  };
+}
