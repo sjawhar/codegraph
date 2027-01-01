@@ -388,30 +388,44 @@ function statIfThere(abs: string): fs.Stats | undefined {
 /**
  * One folder's listing entry, 'absent' for no folder: a digest of what
  * resolution reads from the folder's project files (C#: every `.csproj` and
- * `.props`, as a set; VB.NET: the first `.vbproj` in directory order), and a
- * stamp of the folder and of each of those files by name. Adding, removing or
- * renaming a file moves the folder's stamp, so a folder whose stamp hasn't
- * moved isn't listed again; when no stamp moved, the digest carries on
- * unread. A file resolution doesn't read, such as a `.vbproj` after the first,
+ * `.props`, as a set; VB.NET: the first `.vbproj` in directory order), then
+ * the folder's stamp and, for each of those files by name, its stamp and a
+ * digest of what resolution reads from it. Adding, removing or renaming a
+ * file moves the folder's stamp, so a folder whose stamp hasn't moved isn't
+ * listed again, and a file whose stamp hasn't moved keeps its digest unread:
+ * an edit to one project file reads that file, not every project file beside
+ * it. A file resolution doesn't read, such as a `.vbproj` after the first,
  * counts for nothing.
  */
 function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): string {
   const stat = statIfThere(dir);
   if (!stat?.isDirectory()) return 'absent';
   const folder = projectInputStamp(stat);
-  let listed: string[] | undefined;
+  let was: unknown;
   try {
-    const was: unknown = previous ? JSON.parse(previous.slice(previous.indexOf('@') + 1)) : undefined;
-    if (Array.isArray(was) && was[0] === folder) listed = was.slice(1).map((file: unknown) => (file as [string])[0]);
+    was = previous ? JSON.parse(previous.slice(previous.indexOf('@') + 1)) : undefined;
   } catch { /* an entry an older engine wrote lists the folder again */ }
-  const names = listed?.every((name) => typeof name === 'string') ? listed
+  // Each file the entry before listed, by name: its stamp and digest then.
+  const known = new Map<string, readonly [string, string]>();
+  if (Array.isArray(was)) {
+    for (const file of was.slice(1)) {
+      if (Array.isArray(file) && file.length === 3 && file.every((part) => typeof part === 'string')) known.set(file[0], [file[1], file[2]]);
+    }
+  }
+  const names = Array.isArray(was) && was[0] === folder && known.size === was.length - 1 ? [...known.keys()]
     : csharp ? csharpProjectFileNames(dir).sort()
     : [firstVbProjectFile(dir)].filter((name): name is string => name !== null);
-  const stamp = JSON.stringify([folder, ...names.map((name) => [name, projectInputStamp(statIfThere(path.join(dir, name)))])]);
-  if (previous?.endsWith(`@${stamp}`)) return previous;
-  const read = names.map((name) => [name, (csharp ? csharpProjectDigestText : vbProjectDigestText)(path.join(dir, name))]);
-  const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(read)).digest('hex').slice(0, 16);
-  return `${digest}@${stamp}`;
+  const files = names.map((name) => {
+    const abs = path.join(dir, name);
+    const stamp = projectInputStamp(statIfThere(abs));
+    const kept = known.get(name);
+    const read = kept?.[0] === stamp ? kept[1]
+      : createHash('sha256').update((csharp ? csharpProjectDigestText : vbProjectDigestText)(abs)).digest('hex').slice(0, 16);
+    return [name, stamp, read] as const;
+  });
+  const digest = names.length === 0 ? 'absent'
+    : createHash('sha256').update(JSON.stringify(files.map(([name, , read]) => [name, read]))).digest('hex').slice(0, 16);
+  return `${digest}@${JSON.stringify([folder, ...files])}`;
 }
 
 /**

@@ -22,6 +22,9 @@ import CodeGraph from '../src/index';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { ExtractionOrchestrator } from '../src/extraction';
 
+// Spying on `fs.openSync` needs a module object whose members can be replaced.
+vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
+
 type Files = Record<string, string>;
 
 let roots: string[] = [];
@@ -842,6 +845,14 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     fs.symlinkSync('../inputs/link.txt', props);
     const graph = await index(root);
     expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+    // A full index of the same files, with the props link and the far link pointing where `links` says.
+    const fresh = async (links: Files): Promise<string[]> => {
+      const fullRoot = tempRoot();
+      ignoredProject(fullRoot, CS_SOURCES, { 'src/Fixture.csproj': csproj(), 'inputs/a.txt': STATIC_USING_PROPS, 'inputs/b.txt': other },
+        ['src/Directory.Build.props', 'inputs/link.txt']);
+      for (const [file, target] of Object.entries(links)) fs.symlinkSync(target, path.join(fullRoot, file));
+      return stateOf(fullRoot, await index(fullRoot));
+    };
 
     // The far end of the chain moves; src/ and the props link stay as they were.
     fs.rmSync(link);
@@ -849,12 +860,14 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
     await graph.sync();
     expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(await fresh({ 'inputs/link.txt': 'b.txt', 'src/Directory.Build.props': '../inputs/link.txt' }));
 
     // The props link itself is replaced by one to the first file.
     fs.rmSync(props);
     fs.symlinkSync('../inputs/a.txt', props);
     await graph.sync();
     expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+    expect(stateOf(root, graph)).toEqual(await fresh({ 'inputs/link.txt': 'b.txt', 'src/Directory.Build.props': '../inputs/a.txt' }));
   }, 120_000);
 
   it('a VB.NET project file no longer first in its folder re-opens nothing when edited', async () => {
@@ -863,15 +876,26 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     const graph = await index(root);
     expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual(['lib/Worker.vb::DoWork']);
     // A new project file listed first in directory order, as this filesystem lists them, displaces Lib.vbproj.
-    const firstListed = () => fs.readdirSync(path.join(root, 'lib')).find((name) => name.endsWith('.vbproj'));
+    const firstListed = (dir: string) => fs.readdirSync(path.join(dir, 'lib')).find((name) => name.endsWith('.vbproj'));
+    // A filesystem that lists files in the order they were made lists Lib.vbproj after one made before it.
+    const remakeLib = (dir: string) => {
+      fs.rmSync(path.join(dir, 'lib/Lib.vbproj'));
+      write(dir, { 'lib/Lib.vbproj': vbproj('WorkerRoot') });
+    };
     let first: string | undefined;
-    for (const name of [...'ABCDEFGHIJKLMNOP'].map((letter) => `${letter}.vbproj`)) {
+    for (const name of [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((letter) => `${letter}.vbproj`)) {
       write(root, { [`lib/${name}`]: vbproj('NewRoot') });
-      if (firstListed() === name) {
+      if (firstListed(root) === name) {
         first = name;
         break;
       }
       fs.rmSync(path.join(root, 'lib', name));
+    }
+    const remade = first === undefined;
+    if (remade) {
+      write(root, { 'lib/A.vbproj': vbproj('NewRoot') });
+      remakeLib(root);
+      if (firstListed(root) === 'A.vbproj') first = 'A.vbproj';
     }
     expect(first).toBeDefined();
     await graph.sync();
@@ -885,5 +909,41 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
       reopen.mockRestore();
     }
     expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual([]);
+    // A full index of the same files, made in the same order so this filesystem lists them the same way.
+    const fullRoot = tempRoot();
+    ignoredProject(fullRoot, VB_SOURCES, VB_PROJECTS, ['lib/*.vbproj']);
+    write(fullRoot, { [`lib/${first}`]: vbproj('NewRoot') });
+    if (remade) remakeLib(fullRoot);
+    write(fullRoot, { 'lib/Lib.vbproj': vbproj('UnusedRoot') });
+    expect(firstListed(fullRoot)).toBe(first);
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
+  }, 120_000);
+
+  it('an edit to one C# project file reads that file again, not the unchanged project files beside it', async () => {
+    const root = tempRoot();
+    const siblings = Object.fromEntries([0, 1, 2].map((i) => [`src/Generated${i}.props`, '<Project></Project>\n']));
+    ignoredProject(root, CS_SOURCES, { ...CS_PROJECT, ...siblings });
+    const graph = await index(root);
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    const open = vi.spyOn(fs, 'openSync');
+    // The project files of src/ opened for reading, by name.
+    const opened = () => [...new Set(open.mock.calls.flatMap(([file, flags]) =>
+      typeof file === 'string' && path.dirname(file) === path.join(root, 'src') && /\.(?:csproj|props)$/.test(file) &&
+      typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0 ? [path.basename(file)] : []))];
+    try {
+      await graph.sync();
+      expect(opened()).toEqual([]);
+      write(root, { 'src/Directory.Build.props': STATIC_USING_PROPS + '<!-- a comment moves no using -->\n' });
+      expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      open.mockClear();
+      await graph.sync();
+      expect(opened()).toEqual(['Directory.Build.props']);
+      expect(reopen).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+      reopen.mockRestore();
+    }
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
   }, 120_000);
 });
