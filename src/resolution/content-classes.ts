@@ -17,8 +17,9 @@
  * A shared base stores each class's members, one row per member keyed by
  * the class (shared/content-class-stage.ts), so one class is read with one
  * range probe; a keyed sync derives the current members from those rows and
- * the files changed since the base, and selection touches
- * ('content-class', id) for each class a changed file is in now.
+ * the files changed since the base. Selection touches ('content-class', id)
+ * for each class a changed file is in now, and for a class the path alone
+ * decides, only when a path enters or leaves the indexed set, either way.
  *
  * The registry imports no module that imports it, directly or not: on such a
  * cycle, a module that calls contentClass() as it loads (cpp-namespaces.ts)

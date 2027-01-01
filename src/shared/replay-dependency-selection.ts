@@ -1,6 +1,6 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
-import { contentClassesNamed, mayBeInContentClass } from '../resolution/content-classes';
+import { contentClass, contentClassesNamed, mayBeInContentClass } from '../resolution/content-classes';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
@@ -228,12 +228,20 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
     // Ruling 199: a file that is indexed now (edited, new, renamed in, or newly
-    // indexed) and is in a content class may have joined it; one that left it
-    // was a member, whose readers read its source.
-    if (current.exists && mayBeInContentClass(file)) {
-      // Without the reader, every registry class the path can be in (a family's keys need the text).
-      for (const id of contentClassesOf ? contentClassesOf(file) : contentClassesNamed(file).map(({ id }) => id)) {
-        add('content-class', id);
+    // indexed) and is in a content class may have joined it; one that left a
+    // class that reads text was a member, whose readers read its source. A
+    // class the path alone decides (no `matches`) changes exactly when a path
+    // enters or leaves the indexed set: its readers read no member's source, so
+    // a path that leaves touches it as one that enters does, and an edit in
+    // place touches it not at all.
+    if (mayBeInContentClass(file)) {
+      if (current.exists) {
+        // Without the reader, every registry class the path can be in (a family's keys need the text).
+        for (const id of contentClassesOf ? contentClassesOf(file) : contentClassesNamed(file).map(({ id }) => id)) {
+          if (!old.exists || contentClass(id).matches) add('content-class', id);
+        }
+      } else if (old.exists) {
+        for (const named of contentClassesNamed(file)) if (!named.matches) add('content-class', named.id);
       }
     }
     if (!inputPaths.includes(file)) {
