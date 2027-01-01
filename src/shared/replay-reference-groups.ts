@@ -6,7 +6,6 @@ import { selectReferenceGroupChecks } from './reference-source-receipts';
 import type { EdgeOrdinalRange } from './replay-edge-groups';
 import type { GroupContact } from './reference-group-dependencies';
 
-export { seekOverlayReferenceProducers } from './overlay-reference-dependencies';
 
 export interface ReplayReferenceGroup {
   phase: ReferencePhase;

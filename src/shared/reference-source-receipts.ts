@@ -1,5 +1,5 @@
 import { QueryBuilder } from '../db/queries';
-import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { ReferenceResolver } from '../resolution';
 import { createYielder } from '../resolution/cooperative-yield';
 import { ReplayInputChecks } from './witnesses';
@@ -41,13 +41,6 @@ export async function sealReferenceSourceReceipts(
     db.exec('ROLLBACK');
     throw error;
   }
-}
-
-export function registerSourceReceiptCheck(db: SqliteDatabase, inputs: ReadonlyMap<string, string>): void {
-  registerReplayFunction(db, 'replay_source_receipt_matches', (probe: string, path: string, inputDigest: string) => {
-    if (inputs.get(path) !== inputDigest) return 0;
-    return Number(probe === JSON.stringify(['readFile', [path]]) || probe === JSON.stringify(['getFileLines', [path]]));
-  });
 }
 
 /** Leave any uncertified probe on the existing exact verification path. */
