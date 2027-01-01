@@ -71,20 +71,19 @@ async function patchAttempts(spec: MemoCase, options: MemoCaseOptions) {
 describe.runIf(process.platform === 'linux')('group C memoized resolver reads', () => {
   // import-resolver.ts cppIncludeSearches is keyed by include path, not by the
   // includer. Every search probe of a header that does not exist is an
-  // external `kind` witness, so adding include/util.h fails an inherited
-  // witness and the sync is forced to exact replay before any keyed attempt.
-  // Repair plan D2: a forced exact replay runs the exact oracle and makes no
-  // keyed attempt, so the change sync's own route names the refusal.
-  test('refusal: C++ include search from an established overlay is forced to exact replay', async () => {
+  // external `kind` witness, so adding include/util.h changes an inherited
+  // resolver input. b3's resolver-inputs port (D5) posts that operation as an
+  // `input-operation` key and re-resolves its readers keyed. Ruling 190 item 3
+  // (repair plan 2.4 item 3): the second includer reads the memo that a.cpp
+  // filled, so without `established` the keyed sync must equal a fresh index.
+  test('C++ include search: a header added to an earlier search directory of an established overlay stays keyed', async () => {
     const { run } = await patchAttempts(cppTwoIncluders, { established: true, disabledPasses: CPP_PASSES_OFF });
-    expect(run.routes).toEqual([{ route: 'fallback', reason: 'changed-inherited-resolver-input' }]);
+    expect(run.routes).toEqual([{ route: 'keyed', reason: undefined }]);
     expect(run.synced).toEqual(run.target);
   }, 180_000);
 
-  test('refusal: C++ include search from the base is forced to exact replay', async () => {
-    const { run } = await patchAttempts(cppTwoIncluders, { disabledPasses: CPP_PASSES_OFF });
-    expect(run.routes).toEqual([{ route: 'fallback', reason: 'changed-inherited-resolver-input' }]);
-    expect(run.synced).toEqual(run.target);
+  test('C++ include search: a header added to an earlier search directory reaches the second includer', async () => {
+    expectKeyedTargetParity(await runMemoCase(cppTwoIncluders, { disabledPasses: CPP_PASSES_OFF }));
   }, 180_000);
 
   test('refusal control: an edit to an indexed header is not forced to exact replay', async () => {

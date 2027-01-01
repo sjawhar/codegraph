@@ -226,6 +226,7 @@ test('reports changed detection operations separately from ordinary readers', ()
     .kind('schema.sql', { profile: 'detection' })).toBe('absent');
   expect(classifyInheritedInputChanges(root, inherited)).toEqual({
     changedDetectionOperations: [inputOperationKey(inherited[0]!.op)], changedOperations: [], unchanged: [],
+    currentOperations: [expect.objectContaining({ op: inherited[0]!.op })],
   });
 });
 
