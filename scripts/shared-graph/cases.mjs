@@ -13,7 +13,10 @@
 //   environment. Ruling 136 (a) needs each shared time under 1.5 times its paired
 //   stock time (UNKNOWN without a stock CLI); the medians and their ratio are
 //   reported beside it, and the ruling 136 (e) estimate is the shared median
-//   against 20 s;
+//   against 20 s. Each run then shows the clause can FAIL (the slice 3
+//   harness's red control): a shared sync delayed to 1.5 times a fresh stock
+//   sync plus 1 s, judged by the same judgeTiming in place of trial 1, must be
+//   FAIL, or the clause is UNKNOWN;
 // - work: one traced companion `sync` with CODEGRAPH_TRACE_REPLAY_WORK=1 and the
 //   case-work.cjs preload. Positive incremental work on the keyed route passes;
 //   a fallback (its reason named) or a whole-population pass fails; no replay
@@ -46,7 +49,7 @@ import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, read
   writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { isCheckFailure } from './check-failure.mjs';
@@ -54,6 +57,7 @@ import { applyMergeEdit, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { fileDifferences, sourcePath } from './fixtures.mjs';
 import { checkOrigins, compareRows, compareStreams } from './rows.mjs';
 import { syncMemory } from './sync-memory.mjs';
+import { runWithDelay } from './timed-control.mjs';
 
 const require = createRequire(import.meta.url);
 export const CASE_WORK_PRELOAD = fileURLToPath(new URL('./case-work.cjs', import.meta.url));
@@ -598,6 +602,36 @@ function runCase(ctx, entry, index) {
     }
     Object.assign(record, judgeTiming(samples, stockCli));
     save();
+    if (stockCli && ['PASS', 'FAIL'].includes(record.ratio.state)) {
+      // M2 (a): the slice 3 harness's timing red control (case.mjs 231-241).
+      stage('timing-control');
+      reset(...seeded);
+      apply();
+      const stockRun = timedSync(stockCli, stock, `case ${index} timing control stock`);
+      const delay = RATIO_LIMIT * stockRun.seconds + 1;
+      const delayed = env => {
+        const options = { ...shared, env: { ...shared.env, ...env } };
+        assert(!Object.keys(options.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
+          'timed runs export no trace, snapshot or preload');
+        // The shell execs the CLI, so the wrapper's child is the CLI process.
+        const result = runWithDelay((program, args, target) => memory.run(program, args, target,
+          { permitFailure: true, where: `case ${index} timing control shared` }), cli, ['sync'], options, delay);
+        return { ...result, pid: result.childPid ?? result.pid };
+      };
+      const sharedRun = ledger ? ledger.sync('timing-control', true, delayed) : delayed({});
+      const control = samples.map((pair, i) => i > 0 ? pair : { ...pair,
+        arms: { shared: { ...pair.arms.shared, seconds: sharedRun.seconds }, stock: { ...pair.arms.stock, seconds: stockRun.seconds } } });
+      const judged = judgeTiming(control, stockCli).ratio;
+      record.timingControl = { delay, stockSeconds: stockRun.seconds, sharedSeconds: sharedRun.seconds,
+        exits: { stock: stockRun.status, shared: sharedRun.status }, judged: { state: judged.state, pair: judged.pairs?.[0] ?? null },
+        rejected: stockRun.status === 0 && sharedRun.status === 0 && sharedRun.seconds >= delay && judged.state === 'FAIL'
+          && judged.pairs[0].value >= RATIO_LIMIT };
+      if (!record.timingControl.rejected) {
+        record.ratio = { ...record.ratio, state: 'UNKNOWN', reason: `the 1.5x clause did not reject a shared sync delayed to ${delay.toFixed(3)} s `
+          + `against stock ${stockRun.seconds.toFixed(3)} s; ${record.ratio.reason}` };
+      }
+      save();
+    }
     if (ledger) {
       const verdict = ledger.verdict();
       let controls = [];
@@ -674,21 +708,38 @@ function runCase(ctx, entry, index) {
       checkOrigins(actual, schema, `${label} shared`);
       return rows;
     };
-    // The row comparator must reject one changed node before its pass counts.
-    const comparatorControl = path => {
-      const expected = new DatabaseSync(path, { readOnly: true });
-      const mutant = new DatabaseSync(path);
+    // M2 (b): the comparison each boundary makes must reject one changed node of
+    // the shared side before its pass counts: the same compare() with the same
+    // schema and published options.
+    const plant = "UPDATE nodes SET signature = 'cases comparator control' WHERE rowid = (SELECT min(rowid) FROM nodes)";
+    const rejects = (expected, actual, schema, label) => {
+      assert.throws(() => compare(expected, actual, schema, `${label} comparator control`),
+        error => isCheckFailure(error, 'ROW_MISMATCH'), `UNKNOWN: the ${label} comparison accepted a changed node`);
+      return { schema, published: true, rejected: true };
+    };
+    const phaseControl = (expected, actualPath, label) => {
+      const mutant = new DatabaseSync(actualPath);
       try {
         mutant.exec('BEGIN');
-        assert.equal(mutant.prepare("UPDATE nodes SET signature = 'cases comparator control' WHERE rowid = (SELECT min(rowid) FROM nodes)")
-          .run().changes, 1, 'UNKNOWN: the comparator control found no node to change');
-        assert.throws(() => compareRows(expected, mutant, 'main', 'comparator control', { only: ['nodes'] }),
-          error => isCheckFailure(error, 'ROW_MISMATCH') && error.detail?.table === 'nodes', 'UNKNOWN: the row comparator accepted a changed node');
+        assert.equal(mutant.prepare(plant).run().changes, 1, `UNKNOWN: the ${label} comparator control found no node to change`);
+        return rejects(expected, mutant, 'main', label);
       } finally {
         mutant.exec('ROLLBACK');
         mutant.close();
-        expected.close();
       }
+    };
+    // The published overlay is copied into the private case folder, one node
+    // changed in the copy, and the copy attached to its base as the real check does.
+    const reopenedControl = (expected, overlay) => {
+      const copy = join(dir, 'reopened-control', basename(overlay));
+      mkdirSync(dirname(copy));
+      for (const suffix of ['', '-wal']) if (existsSync(`${overlay}${suffix}`)) cpSync(`${overlay}${suffix}`, `${copy}${suffix}`);
+      const mutant = new DatabaseSync(copy);
+      try { assert.equal(mutant.prepare(plant).run().changes, 1, 'UNKNOWN: the reopened comparator control found no overlay node to change'); }
+      finally { mutant.close(); }
+      const attached = DatabaseConnection.openShared(copy, baseDb);
+      try { return rejects(expected, attached.getDb(), 'temp', 'reopened'); }
+      finally { attached.close(); }
     };
     for (const [i, phase] of PHASES.entries()) {
       verdict(phase, () => {
@@ -697,22 +748,26 @@ function runCase(ctx, entry, index) {
         const expectedPath = join(freshPhases, file);
         const actualPath = join(sharedPhases, file);
         assert(existsSync(expectedPath) && existsSync(actualPath), `UNKNOWN: phase snapshot ${file} is missing`);
-        comparatorControl(expectedPath);
         const expected = new DatabaseSync(expectedPath, { readOnly: true });
-        const actual = new DatabaseSync(actualPath, { readOnly: true });
-        try { return { rows: compare(expected, actual, 'main', phase) }; }
-        finally { actual.close(); expected.close(); }
+        try {
+          const control = phaseControl(expected, actualPath, phase);
+          const actual = new DatabaseSync(actualPath, { readOnly: true });
+          try { return { rows: compare(expected, actual, 'main', phase), control }; }
+          finally { actual.close(); }
+        } finally { expected.close(); }
       });
     }
     const freshDb = join(indexDir(fresh), 'codegraph.db');
     verdict('reopened', () => {
       ready();
       const overlay = sharedOverlay();
-      comparatorControl(freshDb);
       const expected = new DatabaseSync(freshDb, { readOnly: true });
-      const attached = DatabaseConnection.openShared(overlay, baseDb);
-      try { return { rows: compare(expected, attached.getDb(), 'temp', 'reopened') }; }
-      finally { attached.close(); expected.close(); }
+      try {
+        const control = reopenedControl(expected, overlay);
+        const attached = DatabaseConnection.openShared(overlay, baseDb);
+        try { return { rows: compare(expected, attached.getDb(), 'temp', 'reopened'), control }; }
+        finally { attached.close(); }
+      } finally { expected.close(); }
     });
     verdict('cli', () => {
       ready();

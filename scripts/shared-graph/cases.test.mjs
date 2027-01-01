@@ -199,6 +199,16 @@ test('a clean merge is parity at every boundary with positive incremental work, 
   assert(['PASS', 'FAIL'].includes(record.ratio.state) && record.ratio.value > 0 && record.ratio.limit === 1.5, describe(run));
   assert.deepEqual(record.ratio.pairs.map(({ trial }) => trial), [1, 2, 3, 4, 5], describe(run));
   assert(['MET', 'MISSED'].includes(record.estimate.state) && record.estimate.limitSeconds === 20, describe(run));
+  // M2 (a): a shared sync delayed past 1.5 times a fresh stock sync was judged
+  // FAIL by the same 1.5x judgment, so this run shows the clause can fail.
+  const control = record.timingControl;
+  assert(control?.rejected === true && control.sharedSeconds >= control.delay && control.delay > 1.5 * control.stockSeconds
+    && control.judged.state === 'FAIL', describe(run));
+  // M2 (b): each boundary's control went through the check's own comparison.
+  for (const name of boundaries.slice(0, 5)) {
+    assert.deepEqual(record.boundaries[name].control, { schema: name === 'reopened' ? 'temp' : 'main', published: true, rejected: true },
+      `${name}: ${describe(run)}`);
+  }
   assert.equal(record.estimate.sharedMedianSeconds, record.timing.sharedMedianSeconds);
   // Ruling 191a item 2: this harness carries no record scorer and the release
   // writes no record, so each timed run's record is missing: FAIL, never PASS.
