@@ -60,7 +60,7 @@ type TaskLike = {
 /** The running test: from the context vitest passes a plain body, else (a `test.each` body) the runner's current test. */
 function runningTest(args: readonly unknown[]): TaskLike {
   const first = args[0] as { task?: TaskLike } | null | undefined;
-  const context = (typeof first === 'function' || typeof first === 'object') && first?.task?.context === first ? first.task : undefined;
+  const context = first && (typeof first === 'function' || typeof first === 'object') && first.task?.context === first ? first.task : undefined;
   const task = context ?? (TestRunner.getCurrentTest() as unknown as TaskLike | undefined);
   if (!task || task.type !== 'test') throw new Error('expected-red: no current test');
   if (!context && task.concurrent) throw new Error(`expected-red: a concurrent test.each case cannot name its test: ${task.name}`);
