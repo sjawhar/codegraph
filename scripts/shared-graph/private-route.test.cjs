@@ -2675,10 +2675,10 @@ let podWorldCache;
 function podWorld() {
   if (podWorldCache) return podWorldCache;
   const bin = plainDir('pod-bin');
-  // Real tools the pod script uses (its harness step asks for git, flock and du; it reads date before keygen); the cloud
-  // tools are the fakes above.
+  // Real tools the pod script uses (its harness step asks for git, flock and du, and python3 reads a pins file; it reads
+  // date before keygen); the cloud tools are the fakes above.
   for (const tool of ['mkdir', 'openssl', 'base64', 'sha256sum', 'tar', 'gzip', 'find', 'od', 'stat', 'mv', 'cp', 'rm', 'sleep', 'cat', 'tee',
-    'git', 'flock', 'du', 'date']) {
+    'git', 'flock', 'du', 'python3', 'date']) {
     const found = spawnSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', tool], { encoding: 'utf8' }).stdout.trim();
     assert.match(found, /^\//, `${tool} is not on PATH`);
     fs.symlinkSync(found, path.join(bin, tool));

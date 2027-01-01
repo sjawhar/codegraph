@@ -11,6 +11,8 @@ const pins = {
 };
 const privatePinsTarget = 'agent-infra';
 const privatePinsFile = 'agent-infra.pins.json';
+// The key of its entry in that file (the harness's fixtures.mjs privatePins reads the file keyed by repository).
+const privatePinsRepository = 'github.com/theorem-labs/agent-infra';
 // One Job per acceptance check (ruling 166; ruling 184 item 5). Each deadline is
 // above the longest run of that check measured at bae8a709, or above an estimate
 // where none was measured: c-r1 15,647 s; c-r6 8,966 s; seal about 5,600 s;
@@ -186,7 +188,7 @@ python3 -V`;
       ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), ...(pinsInput ? [privatePinsFile] : []), 'canary.txt'];
     build.args = [envelopeScript({
       target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer: tracerInput,
-      pinsFile: pinsInput ? privatePinsFile : null, caseList,
+      pinsFile: pinsInput ? privatePinsFile : null, pinsRepository: pinsInput ? privatePinsRepository : null, caseList,
     })];
   } else {
     build.args = [`set -euo pipefail
@@ -225,7 +227,7 @@ exit "$status"
 // RESULT_OBJECT and Harness exit. No plaintext object is written to any bucket.
 // Agent Infrastructure (pinsFile): the fixture pair comes only from the decrypted pins file (decision O1, ruling 212).
 // Its cases Job (caseList) takes no pair: the harness reads each case from the decrypted case list.
-function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile, caseList }) {
+function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile, pinsRepository, caseList }) {
   const quoted = names => names.map(name => `'${name}'`).join(' ');
   return `set -euo pipefail
 # The pod's clock at script start, before keygen and the input wait (the c-r3 init deadline counts from it).
@@ -384,22 +386,34 @@ ${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}${caseList 
   ./tracer/bin/strace -V
   python3 -V
 ` : ''}}
-${pinsFile ? `# The fixture pair: exactly one "from" and one "to" in the pins file, each 40 lowercase hex. They stay in shell
-# variables and reach only the harness arguments; the harness checks them against the same file.
+${pinsFile ? `# The fixture pair: the pins file is JSON with a top-level entry for ${pinsRepository}, and the file holds exactly one
+# "from" and one "to". python3 reads it as the harness's loader does and prints that entry's pair or nothing, so a
+# refusal carries no value; each of the two must be 40 lowercase hex. The pair stays in shell variables and reaches
+# only the harness arguments; the harness checks it against the same file.
 route_pins() {
-  local pins re_from='"from":"([0-9a-f]{40})"' re_to='"to":"([0-9a-f]{40})"'
-  pins=$(< "$CODEGRAPH_PRIVATE_PINS")
-  pins=\${pins//[[:space:]]/}
-  [[ $pins =~ $re_from ]]
+  local pair re_pair='^([0-9a-f]{40}) ([0-9a-f]{40})$'
+  pair=$(python3 -I - "$CODEGRAPH_PRIVATE_PINS" '${pinsRepository}' <<'ROUTE_PINS'
+import json, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+    entry = json.loads(text)[sys.argv[2]]
+    pair = [entry["from"], entry["to"]]
+    bare = "".join(text.split())
+    ok = bare.count('"from":') == 1 and bare.count('"to":') == 1
+except Exception:
+    ok = False
+if not ok:
+    sys.exit(1)
+print(pair[0], pair[1])
+ROUTE_PINS
+  )
+  [[ $pair =~ $re_pair ]]
   route_from=\${BASH_REMATCH[1]}
-  [[ \${pins/"\${BASH_REMATCH[0]}"/} != *'"from":'* ]]
-  [[ $pins =~ $re_to ]]
-  route_to=\${BASH_REMATCH[1]}
-  [[ \${pins/"\${BASH_REMATCH[0]}"/} != *'"to":'* ]]
+  route_to=\${BASH_REMATCH[2]}
 }
 ` : ''}route_harness() {
   local status=0${pinsFile ? ' route_from route_to' : ''}
-  for tool in git tar flock du sha256sum; do command -v "$tool"; done
+  for tool in git tar flock du sha256sum${pinsFile ? ' python3' : ''}; do command -v "$tool"; done
 ${pinsFile ? `  export CODEGRAPH_PRIVATE_PINS='/scratch/private/inputs/${pinsFile}'
   route_pins
 ` : ''}${command}

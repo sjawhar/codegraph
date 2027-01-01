@@ -1247,13 +1247,19 @@ describe('private route, end to end', { concurrency: 4 }, () => {
   }
 
   // abd4a77e's refusal test, adapted to the envelope (61123928): cluster-job.cjs does not read the pins, so the
-  // refusals are the pod's. Without its pins file the pod stops at input-manifest; with a from of 39 hex it stops at
-  // the harness step, before the harness runs. No refusal repeats a pin value: not the pod's streams, not route.log.
+  // refusals are the pod's. Without its pins file the pod stops at input-manifest; with a from of 39 hex, or with a
+  // pins file that has no top-level entry for github.com/theorem-labs/agent-infra (the key the harness's loader reads),
+  // it stops at the harness step, before the harness runs. No refusal repeats a pin value: not the pod's streams, not
+  // route.log.
   test('without its private pins an Agent Infrastructure Job is UNKNOWN and Legion is unchanged', async t => {
     const short = generatedPins.from.slice(0, 39);
+    const pinsAs = pins => dir => writeFileSync(join(dir, 'agent-infra.pins.json'), JSON.stringify(pins));
     for (const [name, step, tamper] of [
       ['without its pins file', 'input-manifest', { names: names => names.filter(name => name !== 'agent-infra.pins.json') }],
       ['with a from of 39 hex', 'harness', { content: pinsWith({ ...generatedPins, from: short }) }],
+      ['with its pins keyed by another repository', 'harness', { content: pinsAs({ 'github.com/example/agent-infra': generatedPins }) }],
+      ['with its repository named only inside another entry', 'harness', { content: pinsAs({ 'github.com/example/agent-infra':
+        { ...generatedPins, manifest: { ...generatedPins.manifest, 'github.com/theorem-labs/agent-infra': {} } } }) }],
     ]) {
       const pod = await runPod(t, { mode: 'graph', tamper });
       assert.equal(pod.stderr, '', name);
