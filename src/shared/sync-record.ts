@@ -54,6 +54,12 @@ export interface SyncRecordState {
   visited: number | null;
   /** The reference population those producers were drawn from. */
   population: number | null;
+  /**
+   * The input paths the keyed patch or the unchanged shortcut found changed
+   * since the prior publication, as noted with the route; null when an exit
+   * decides the route or no route was noted. Not written to the record file.
+   */
+  changedPaths: number | null;
 }
 
 function emptyCounters(): SyncWorkCounters {
@@ -74,7 +80,7 @@ let depth = 0;
 let sharedSyncs = 0;
 /** The route an exit decided; an exit outranks a route note made before or after it. */
 let exitRoute: { route: SyncRoute; reason: string } | undefined;
-let notedRoute: SyncRoute | undefined;
+let notedRoute: { route: 'keyed' | 'unchanged'; changedPaths: number } | undefined;
 let resolving = 0;
 
 /**
@@ -95,7 +101,7 @@ export function inSharedSync(): boolean {
 function openSyncRecord(): boolean {
   depth++;
   if (open) return false;
-  open = { route: null, reason: null, counters: emptyCounters(), visited: null, population: null };
+  open = { route: null, reason: null, counters: emptyCounters(), visited: null, population: null, changedPaths: null };
   exitRoute = undefined;
   notedRoute = undefined;
   resolving = 0;
@@ -117,13 +123,14 @@ function closeSyncRecord(): SyncRecordState | undefined {
 /** The open record's current state, or undefined when no sync record is open. */
 export function syncRecordState(): SyncRecordState | undefined {
   if (!open) return undefined;
-  const route = exitRoute?.route ?? notedRoute ?? null;
+  const route = exitRoute?.route ?? notedRoute?.route ?? null;
   return {
     route,
     reason: exitRoute?.reason ?? null,
     counters: { ...open.counters, wholeScansDuringResolve: { ...open.counters.wholeScansDuringResolve } },
     visited: open.visited,
     population: open.population,
+    changedPaths: exitRoute || !notedRoute ? null : notedRoute.changedPaths,
   };
 }
 
@@ -141,10 +148,47 @@ export function noteSyncExit(exit: SyncExit): void {
   exitRoute = { route: exitToRoute(exit), reason: exit.reason };
 }
 
-/** Note where the keyed patch or the unchanged shortcut publishes. The first note stands. */
-export function noteSyncRoute(route: 'keyed' | 'unchanged'): void {
+/**
+ * Note where the keyed patch or the unchanged shortcut publishes, with the
+ * count of input paths it found changed since the prior publication. The
+ * first note stands, with its count.
+ */
+export function noteSyncRoute(route: 'keyed' | 'unchanged', changedPaths = 0): void {
   if (!open || notedRoute) return;
-  notedRoute = route;
+  notedRoute = { route, changedPaths };
+}
+
+/** A reason the gate accepts as a code (timed-run-gate.mjs CODE); anything else may hold a path or file content. */
+const REASON_CODE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * What `codegraph sync` prints after a shared sync, from the state its sync
+ * record is written from (`startSyncRecord`'s finish): one text for each
+ * route the record can hold. The text holds the generation and a reason code,
+ * never a path or file content: a reason that is not a code is left out.
+ */
+export function sharedSyncMessage(
+  generation: string,
+  state: Pick<SyncRecordState, 'route' | 'reason' | 'changedPaths'> | undefined,
+): string {
+  const route = state?.route ?? null;
+  const code = typeof state?.reason === 'string' && REASON_CODE.test(state.reason) ? state.reason : null;
+  if (route === 'unchanged') return `Up to date on shared base ${generation}`;
+  if (route === 'keyed') {
+    const count = state?.changedPaths;
+    const published = typeof count === 'number' ? `${count} changed path${count === 1 ? '' : 's'}` : "the checkout's changes";
+    return `Published ${published} on shared base ${generation} (keyed route)`;
+  }
+  if (route === 'edit-shape-fallback') {
+    return `Rebuilt the checkout's changes from shared base ${generation}: the keyed route could not prove the edit (edit-shape-fallback${code ? `: ${code}` : ''})`;
+  }
+  if (route?.startsWith('rebuild:')) {
+    return `Rebuilt the checkout's changes from shared base ${generation}${code ? ` (${code})` : ''}`;
+  }
+  if (route?.startsWith('refused:')) {
+    return `Synced on shared base ${generation}, but the sync record names a refusal${code ? ` (${code})` : ''}`;
+  }
+  return `Synced on shared base ${generation} (the sync record holds no route)`;
 }
 
 /** Count work at its entry point. */
@@ -230,9 +274,11 @@ export function addSyncWork(work: SyncWorkCounters | undefined): void {
  * process dies. The returned finish writes the record once, `complete` last,
  * and fsyncs it; call it on success and on failure. Nothing here may change
  * the sync's output or exit code: a file that cannot be created or written is
- * skipped.
+ * skipped. The finish returns the state the record is written from (with or
+ * without a file), or undefined on a repeated call or for a nested sync that
+ * did not open the counts.
  */
-export function startSyncRecord(): () => void {
+export function startSyncRecord(): () => SyncRecordState | undefined {
   const owner = openSyncRecord();
   sharedSyncs++;
   const target = owner ? process.env.CODEGRAPH_SYNC_RECORD : undefined;
@@ -243,13 +289,13 @@ export function startSyncRecord(): () => void {
   }
   let finished = false;
   return () => {
-    if (finished) return;
+    if (finished) return undefined;
     finished = true;
     sharedSyncs--;
     const state = closeSyncRecord();
-    if (fd === undefined) return;
+    if (fd === undefined) return state;
     try {
-      if (!state) return;
+      if (!state) return state;
       const record = {
         version: SYNC_RECORD_VERSION,
         invocation,
@@ -270,5 +316,6 @@ export function startSyncRecord(): () => void {
     } finally {
       try { closeSync(fd); } catch { /* already closed */ }
     }
+    return state;
   };
 }

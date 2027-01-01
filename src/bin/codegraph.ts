@@ -1223,9 +1223,11 @@ program
     try {
       const shared = sharedCheckout(projectPath);
       if (shared) {
-        const { syncShared } = await import('../shared/init');
-        const generation = await syncShared(shared);
-        if (!options.quiet) success(`Up to date on shared base ${generation}`);
+        const { syncSharedWithRecord } = await import('../shared/init');
+        const { sharedSyncMessage } = await import('../shared/sync-record');
+        // Say what the sync did, from the state its sync record is written from.
+        const { generation, record } = await syncSharedWithRecord(shared);
+        if (!options.quiet) success(sharedSyncMessage(generation, record));
         return;
       }
       if (!isInitialized(projectPath)) {

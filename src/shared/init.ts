@@ -18,7 +18,7 @@ import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { noteSyncReach, noteSyncRoute, startSyncRecord } from './sync-record';
+import { noteSyncReach, noteSyncRoute, startSyncRecord, type SyncRecordState } from './sync-record';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
   SharedIndexError, type BaseManifest } from './store';
@@ -339,7 +339,7 @@ async function publishOverlay(
           reportVerificationWindow('publication', 'wal', 'start', 'commit');
         }, { immediate: true })();
         reportVerificationWindow('publication', 'wal', 'end', 'commit');
-        noteSyncRoute('keyed');
+        noteSyncRoute('keyed', (receipt && receipt.discovery?.paths.length) || 0);
       } finally { db.close(); }
       return;
     }
@@ -409,7 +409,7 @@ async function publishOverlay(
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
     reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
-    if (publication) noteSyncRoute('keyed');
+    if (publication) noteSyncRoute('keyed', (receipt && receipt.discovery?.paths.length) || 0);
     return;
   } catch (error) {
     publication?.discardSnapshots();
@@ -452,6 +452,17 @@ function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean):
 }
 
 export async function syncShared(checkout: SharedCheckout): Promise<string> {
+  return (await syncSharedWithRecord(checkout)).generation;
+}
+
+/**
+ * A shared sync, with the state its sync record is written from (undefined
+ * for a sync nested in another, which does not own the record). The CLI
+ * prints what the sync did from that state (`sharedSyncMessage`).
+ */
+export async function syncSharedWithRecord(
+  checkout: SharedCheckout,
+): Promise<{ generation: string; record: SyncRecordState | undefined }> {
   // Ruling 191a: one record per invocation, written on success and on failure.
   const finishRecord = startSyncRecord();
   try {
@@ -466,7 +477,9 @@ export async function syncShared(checkout: SharedCheckout): Promise<string> {
       connection.close();
     }
     const unlock = holdCheckoutLock(overlay);
-    try { return await syncLocked(checkout, overlay); } finally { unlock(); }
+    let generation: string;
+    try { generation = await syncLocked(checkout, overlay); } finally { unlock(); }
+    return { generation, record: finishRecord() };
   } finally { finishRecord(); }
 }
 
