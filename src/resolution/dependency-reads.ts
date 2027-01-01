@@ -16,8 +16,11 @@ type ViewAnswered = 'input' | 'observeDependency' | 'captureDependencyMemo' | 'r
  */
 export type ObservedContextMethod = Exclude<keyof ResolutionContext, ViewAnswered>;
 
+/** The capture members the observer posts through; the resolver's capture and `SynthesisReads` both have them. */
+export type ResolutionReadCapture = Pick<ResolutionDependencyCapture, 'read' | 'captureMemo' | 'replayMemo' | 'readHierarchy'>;
+
 /** Observe capability answers after the capability's cache, not just its SQL. */
-export function observeResolutionContext(context: ResolutionContext, capture: ResolutionDependencyCapture): ResolutionContext {
+export function observeResolutionContext(context: ResolutionContext, capture: ResolutionReadCapture): ResolutionContext {
   const reads = new Map<ObservedContextMethod, (...args: never[]) => unknown>();
   const observeDependency = capture.read.bind(capture);
   const captureMemo = capture.captureMemo.bind(capture);
