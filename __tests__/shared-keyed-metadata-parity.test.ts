@@ -25,6 +25,13 @@
  * predecessor's row across an edit that ends the flow. The flow-key case
  * compares `parameter_flows` and every `parameter_flow_record_<language>` in
  * both directions: a key a fresh index does not write must be absent.
+ *
+ * `module_config_snapshot` (L9Meta2): a fresh index records every config its
+ * resolution read. The codegraph-tree tester at P1c 18c17264 (Job UID
+ * 1e205df4) read five fewer entries at both keyed steps (a nested go.mod, the
+ * root package.json, three folders' tsconfig.json): the keyed stage stamped
+ * only what its own producers read. The fixture's svc/go.mod and
+ * web/tsconfig.json are read only by resolving their folders.
  */
 import * as fs from 'node:fs';
 import { afterAll, beforeEach, afterEach, describe, expect, test, vi } from 'vitest';
@@ -39,6 +46,9 @@ import {
 const log = (step: string, data: Record<string, unknown>) => console.log(`R9_KEYED_METADATA ${JSON.stringify({ step, ...data })}`);
 
 const MANIFESTS = 'js_workspace_manifests';
+const SVC_MODULE = 'example.invalid/svc';
+/** The module-config snapshot entries a fresh index records only from the resolution of svc/ and web/ (L9Meta2). */
+const NESTED_CONFIGS = ['svc/go.mod', 'web/tsconfig.json'];
 /** Folders under tree/, each with one TypeScript file: with the rest of the tree, more than the walk's minimum of 64. */
 const FOLDERS = 70;
 const FILES: Record<string, string> = {
@@ -55,6 +65,13 @@ const FILES: Record<string, string> = {
   'lib/tables.rb': 'class TableDefinition\n  def references(name)\n    Reference.new.add_to(self)\n  end\n\n  def column(name)\n    name\n  end\nend\n',
   // A guess the Ruby parameter flow moves `table.column` off (parameter-flow.test.ts), so a fresh index writes `parameter_flows`.
   'lib/guess.rb': 'class Table\n  def column(name)\n    name\n  end\nend\n',
+  // Configs only the resolution of their own folder reads: a nested Go module and a folder's tsconfig aliases.
+  'svc/go.mod': goMod(SVC_MODULE),
+  'svc/main.go': `package main\n\nimport "${SVC_MODULE}/pkg/x"\n\nfunc main() {\n\tx.X()\n}\n`,
+  'svc/pkg/x/x.go': 'package x\n\n// X answers two.\nfunc X() int {\n\treturn 2\n}\n',
+  'web/tsconfig.json': `${JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@web/*': ['src/*'] } } }, null, 2)}\n`,
+  'web/src/util.ts': 'export function util(): number {\n  return 3;\n}\n',
+  'web/app.ts': "import { util } from '@web/util';\n\nexport function app(): number {\n  return util();\n}\n",
   'go.mod': goMod(),
   'main.go': `package main\n\nimport "${GO_MODULE}/pkg/util"\n\nfunc main() {\n\tutil.Helper()\n}\n`,
   'pkg/util/util.go': 'package util\n\n// Helper answers one.\nfunc Helper() int {\n\treturn 1\n}\n',
@@ -167,6 +184,9 @@ describe.runIf(process.platform === 'linux')('a keyed sync publishes the project
       expect(routes.at(-1), `UNKNOWN: ${cell} did not take the keyed route`).toBe('keyed');
       const keys = Object.keys(want).sort();
       expect(keys.length, 'UNKNOWN: the fresh index wrote no project_metadata').toBeGreaterThan(0);
+      // Control: a keyed sync that resolves neither folder reads neither config, so a snapshot of its own reads lacks them.
+      expect(Object.keys(JSON.parse(want.module_config_snapshot ?? '{}')), 'UNKNOWN: the fresh snapshot lacks the nested configs')
+        .toEqual(expect.arrayContaining(NESTED_CONFIGS));
       const differing = keys.filter(key => !(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key])));
       log('keys', { cell, keys, differing: Object.fromEntries(differing.map(key => [key, { published: got[key] ?? null, fresh: want[key] }])) });
       expect(differing, `${cell}: keys that read otherwise than a fresh index`).toEqual([]);
