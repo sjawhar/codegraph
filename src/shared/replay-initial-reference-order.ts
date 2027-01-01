@@ -61,7 +61,10 @@ export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
 ): InitialReferenceOrder | undefined {
   const base = readBaseDependencySchedule(db);
-  if (!base || base.version !== 1 || !hasBaseReferenceBundleIndex(db)) return undefined;
+  // The caller seeds only from a sealed version 1 schedule on a base with the bundle index.
+  if (!base || base.version !== 1 || !hasBaseReferenceBundleIndex(db)) {
+    throw new Error('The initial reference order needs a version 1 base schedule and the raw reference bundle index');
+  }
   if (hasRubyFile(db)) return undefined;
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
       WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) return undefined;
