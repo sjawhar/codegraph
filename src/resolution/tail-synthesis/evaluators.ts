@@ -12,7 +12,7 @@ import { FILE_EVALUATORS } from './file';
 import { OWNER_EVALUATORS } from './owner';
 import { SVELTEKIT_EVALUATORS } from './sveltekit';
 
-export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = {
+const TAIL_ENTRIES: Record<string, SynthPassEvaluator> = {
   ...OWNER_EVALUATORS,
   ...FILE_EVALUATORS,
   ...SVELTEKIT_EVALUATORS,
@@ -20,3 +20,9 @@ export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = {
   ...CHANNEL_EVALUATORS,
   ...CPP_TEMPLATE_EVALUATORS,
 };
+
+// After the entries, so that a family's import and entry lines merge without a conflict.
+// The registry's entries count their whole-population reads in a scoped run (./whole-scans.ts).
+import { countingWholeScansOf } from './whole-scans';
+
+export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = countingWholeScansOf(TAIL_ENTRIES);
