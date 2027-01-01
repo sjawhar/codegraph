@@ -471,6 +471,13 @@ faults the check must report:
 CODEGRAPH_TEST_CLI="$bundle/bin/codegraph" node --test scripts/shared-graph/sync-controls.test.mjs
 ```
 
+A class A refusal case compares each shared read with a fresh index of the
+changed tree. A read that answers while the checkout needs a rebase, or that
+differs from the fresh read, is `STALE_READ`. A sync that tracks the change
+with every read equal to the fresh one is recorded as `tracked`, not as a
+failure. `input-controls.test.mjs` checks these outcomes with a scripted CLI
+(`node --test scripts/shared-graph/input-controls.test.mjs`).
+
 ### Read audit: `audit-reads.mjs`
 
 ```sh
