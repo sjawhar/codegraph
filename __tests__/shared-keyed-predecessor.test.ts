@@ -550,6 +550,82 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
     `${arm}: the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
 }, 300_000);
 
+/** Change the published base in place, as damage or an older builder would; the base is published read-only. */
+function changeBase(checkout: SharedCheckout, generation: string, change: (db: SqliteDatabase) => void): void {
+  const filename = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const mode = fs.statSync(filename).mode & 0o777;
+  fs.chmodSync(filename, mode | 0o200);
+  try {
+    const db = createDatabase(filename).db;
+    try {
+      change(db);
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(filename, mode); }
+}
+
+interface BaseRefusal {
+  /** How the base is damaged or made older. */
+  damage: (db: SqliteDatabase) => void;
+  /** The exit the base check raises. */
+  exit: { class: 'IncompatibleOrDamaged' | 'edit-shape'; reason: string };
+  /** The exact replay publishes the tree's own graph (false when the damage plants a fact the tree does not hold). */
+  parity: boolean;
+}
+
+// Review finding 3 of batch 2 (repair plan D2, ruling 136 §5): a check of the base is not the prior overlay's. Every
+// rebuild starts from that same base, so a keyed rebuild from the base meets the same check again: one more keyed
+// attempt, not exact replay once. The keyed route from the prior overlay meets the base check once; the sync then
+// takes exact replay from the base, once, and records the one exit. Each arm damages the base only, after the
+// established overlay was published on it.
+const BASE_REFUSALS: Record<string, BaseRefusal> = {
+  // The base's dependency receipt: its seal row is gone (dependencyReceipt(db, 'base') reads 'damaged').
+  'dependency seal gone': {
+    damage: db => expect(db.prepare('DELETE FROM resolution_dependency_seal WHERE version = 1').run().changes).toBe(1),
+    exit: { class: 'IncompatibleOrDamaged', reason: 'damaged-dependency-receipt' }, parity: true,
+  },
+  // The raw reference bundle index, which every shared base build creates with its raw facts.
+  'bundle index gone': {
+    damage: db => db.exec('DROP INDEX raw_unresolved_refs_file'),
+    exit: { class: 'IncompatibleOrDamaged', reason: 'missing-base-reference-bundle-index' }, parity: true,
+  },
+  // A base whose post-extract hooks appended a reference: the staged feed cannot yet expose those occurrences. The
+  // planted row is a copy of one base reference, written under the base's seal (its guards are put back and the seal
+  // row stays), so the published graph is not compared with a fresh index.
+  'post-extract reference': {
+    damage: db => {
+      expect(db.prepare('SELECT count(*) AS n FROM resolution_post_extract_refs').get(), 'the fixture base has no post-extract reference')
+        .toEqual({ n: 0 });
+      withoutGuards(db, 'resolution_post_extract_refs', () => expect(db.prepare(
+        'INSERT INTO resolution_post_extract_refs SELECT * FROM unresolved_refs ORDER BY id LIMIT 1').run().changes).toBe(1));
+      expect(db.prepare('SELECT 1 FROM resolution_dependency_seal WHERE version = 1').get(), 'the base seal row stays').toBeDefined();
+    },
+    exit: { class: 'edit-shape', reason: 'unproved-post-extract-reference-delta' }, parity: false,
+  },
+};
+
+test.runIf(process.platform === 'linux').each(Object.keys(BASE_REFUSALS))('D2 base refusal: %s', async arm => {
+  const { damage, exit, parity } = BASE_REFUSALS[arm]!;
+  const { checkout, generation, directory } = await fixture(4, listener);
+  changeBase(checkout, generation, damage);
+  write(checkout.root, providerPath, addAction(2));
+  const refused = await censusSync(checkout, directory);
+  const last = refused.step.runs.at(-1)?.result;
+  const evidence = JSON.stringify({ arm, calls: refused.step.calls, lines: refused.lines, record: refused.record,
+    route: last ? dependencyExecution(last) ?? null : null,
+    outcome: refused.step.outcome.kind === 'refused' ? String(refused.step.outcome.error) : refused.step.outcome.value });
+  console.log(`R9_B2_BASE_REFUSAL ${evidence}`);
+  ready(refused.step);
+  expect(refused.step.calls, `${arm}: the sync dropped the prior overlay for a base check and rebuilt from the base, ` +
+    `which meets the same check again: ${evidence}`).toEqual([{ from: 'prior', forced: false, rebuildReason: undefined }]);
+  expect(refused.lines, `${arm}: the census: ${evidence}`).toEqual([exit]);
+  expect(refused.record.counters.exactReplays, `${arm}: exact replays: ${evidence}`).toBe(1);
+  expect(refused.record, `${arm}: the record: ${evidence}`).toMatchObject({
+    route: exit.class === 'edit-shape' ? 'edit-shape-fallback' : `rebuild:${exit.reason}`, reason: exit.reason });
+  expect(last && dependencyExecution(last), evidence).toMatchObject({ route: 'fallback', reason: exit.reason });
+  if (parity) await expectFreshParity(checkout, generation, directory, `${arm}: exact replay`);
+}, 300_000);
+
 // Repair plan D2 and review MEDIUM-2 (ruling 136 §5): an edit-shape exit that the edit causes, after the predecessor
 // proof accepted the prior overlay, takes exact replay once and is recorded once. The sync does not drop the prior
 // overlay for it: a keyed rebuild from the base would retry the whole delta and meet the same exit again. The exit is
