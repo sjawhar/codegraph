@@ -154,6 +154,10 @@ export function measureAgeWitness(ctx, oldBase, newestBase, freshDatabasePath, f
 // exits nonzero is recorded and the census goes on to the next edit. No fresh index is built, so no
 // parity verdict is made. Only counts, codegraph reason codes and dist sites are written.
 const censusProbe = fileURLToPath(new URL('./census-selection-probe.cjs', import.meta.url));
+const censusErrorProbe = fileURLToPath(new URL('./census-error-probe.cjs', import.meta.url));
+const tail = (buffer, n = 2000) => buffer ? buffer.toString().slice(-n) : null;
+const phaseLines = file => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean)
+  .map(line => { try { const { phase, wallMs } = JSON.parse(line); return { phase, wallMs }; } catch { return { unreadable: line.slice(0, 200) }; } }) : null;
 const firstLine = error => String(error?.message ?? error).split('\n')[0].slice(0, 600);
 const jsonLines = dir => existsSync(dir) ? readdirSync(dir).sort().flatMap(name => readFileSync(join(dir, name), 'utf8')
   .split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return { unreadable: line.slice(0, 200) }; } })) : [];
@@ -175,7 +179,9 @@ function measureEditCensus(ctx, selectedEdits, kind, base, shared, stock, reset,
   const { checkout, scratch, run, cli, stockCli, compareSnapshot, readShared } = ctx;
   const start = base.manifest.commit;
   const spec = process.env.CG_CENSUS_SHARD ?? '0/1';
-  const picked = censusShard(selectedEdits, spec);
+  // L9F2: CG_CENSUS_EDITS=<number>,<number> keeps only those edits of the shard.
+  const only = process.env.CG_CENSUS_EDITS ? new Set(process.env.CG_CENSUS_EDITS.split(',').map(Number)) : null;
+  const picked = censusShard(selectedEdits, spec).filter(({ edit }) => !only || only.has(edit.number));
   assert(picked.length, `UNKNOWN: census shard ${spec} of ${kind} holds no edit`);
   const out = join(scratch, `census-${kind}-${spec.replace('/', 'of')}.jsonl`);
   writeFileSync(out, '', { flag: 'wx' });
@@ -193,11 +199,17 @@ function measureEditCensus(ctx, selectedEdits, kind, base, shared, stock, reset,
       const recordFile = join(tmp, 'sync-record.json');
       const exitsDir = join(tmp, 'exits');
       const probeDir = join(tmp, 'selection');
+      const errorsDir = join(tmp, 'errors');
+      const phasesFile = join(tmp, 'phases.jsonl');
       mkdirSync(exitsDir);
       mkdirSync(probeDir);
+      mkdirSync(errorsDir);
+      writeFileSync(phasesFile, '', { flag: 'wx' });
       const sharedTarget = { ...shared, env: { ...shared.env, CODEGRAPH_SYNC_RECORD: recordFile,
         CODEGRAPH_SYNC_RECORD_ID: `${kind}-${edit.number}`, CODEGRAPH_EDIT_SHAPE_CENSUS: exitsDir, CG_CENSUS_PROBE_DIR: probeDir,
-        NODE_OPTIONS: [shared.env.NODE_OPTIONS, `--require ${JSON.stringify(censusProbe)}`].filter(Boolean).join(' ') } };
+        CG_CENSUS_ERROR_DIR: errorsDir, CODEGRAPH_TRACE_SHARED_PHASES: phasesFile,
+        NODE_OPTIONS: [shared.env.NODE_OPTIONS, `--require ${JSON.stringify(censusProbe)}`,
+          `--require ${JSON.stringify(censusErrorProbe)}`].filter(Boolean).join(' ') } };
       ctx.syncMemory.drain();
       ctx.syncMemory.mark(`${kind} PR ${edit.number} census`);
       for (const name of index % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
@@ -207,6 +219,7 @@ function measureEditCensus(ctx, selectedEdits, kind, base, shared, stock, reset,
             ? run(cli, ['sync'], sharedTarget, { permitFailure: true })
             : run(stockCli, ['sync'], stock, { permitFailure: true });
           Object.assign(row, { [`${name}Seconds`]: result.seconds, [`${name}Exit`]: result.status, [`${name}Signal`]: result.signal ?? null });
+          if (name === 'shared') row.sharedStderrTail = tail(result.stderr);
         } catch (error) {
           Object.assign(row, { [`${name}Seconds`]: null, [`${name}ElapsedSeconds`]: (performance.now() - started) / 1000,
             [`${name}Error`]: firstLine(error) });
@@ -226,6 +239,8 @@ function measureEditCensus(ctx, selectedEdits, kind, base, shared, stock, reset,
         ({ class: exitClass, reason, condition, site, sink, syncing }));
       row.selection = jsonLines(probeDir).filter(line => line.kind !== 'wrapped');
       row.selectionWrapped = jsonLines(probeDir).some(line => line.kind === 'wrapped');
+      row.errors = jsonLines(errorsDir);
+      row.phases = phaseLines(phasesFile);
       const checks = {};
       try {
         const stockDb = new DatabaseSync(join(indexDir(stock), 'codegraph.db'), { readOnly: true });
@@ -247,6 +262,27 @@ function measureEditCensus(ctx, selectedEdits, kind, base, shared, stock, reset,
         }
       } catch (error) { checks.shared = `UNKNOWN: ${firstLine(error)}`; }
       row.indexedEdits = checks;
+      // L9F2: after a failed shared sync, sync the same checkout once more (no further edit) and read its status,
+      // to see whether the state the failure left behind recovers, fails the same way, or takes another route.
+      if (process.env.CG_CENSUS_RESYNC === '1' && row.sharedExit !== 0) {
+        const again = { recordFile: join(tmp, 'sync-record-2.json'), errorsDir: join(tmp, 'errors-2'), phasesFile: join(tmp, 'phases-2.jsonl') };
+        mkdirSync(again.errorsDir);
+        writeFileSync(again.phasesFile, '', { flag: 'wx' });
+        const resync = {};
+        try {
+          const result = run(cli, ['sync'], { ...sharedTarget, env: { ...sharedTarget.env, CODEGRAPH_SYNC_RECORD: again.recordFile,
+            CODEGRAPH_SYNC_RECORD_ID: `${kind}-${edit.number}-resync`, CG_CENSUS_ERROR_DIR: again.errorsDir,
+            CODEGRAPH_TRACE_SHARED_PHASES: again.phasesFile } }, { permitFailure: true });
+          Object.assign(resync, { seconds: result.seconds, exit: result.status, signal: result.signal ?? null, stderrTail: tail(result.stderr) });
+        } catch (error) { resync.error = firstLine(error); }
+        ctx.syncMemory.drain();
+        try { resync.syncRecord = JSON.parse(readFileSync(again.recordFile, 'utf8')); } catch (error) { resync.syncRecord = `UNKNOWN: ${firstLine(error)}`; }
+        resync.errors = jsonLines(again.errorsDir);
+        resync.phases = phaseLines(again.phasesFile);
+        try { const status = readShared(shared); resync.status = { generation: status.generation, differences: status.differences }; }
+        catch (error) { resync.status = `UNKNOWN: ${firstLine(error)}`; }
+        row.resync = resync;
+      }
     } catch (error) {
       row.error = firstLine(error);
     } finally {

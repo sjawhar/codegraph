@@ -371,6 +371,9 @@ test('census records each edit of its shard, goes on after a dying shared sync, 
   assert.equal(first.route, first.syncRecord.route);
   assert.notEqual(first.route, null, 'the sync record names a route');
   assert.equal(first.selectionWrapped, true, 'the selection probe wrapped selectChangedReaders');
+  assert.deepEqual(first.errors, [{ kind: 'wrapped' }], 'the error probe wrapped syncShared and the sync did not throw');
+  assert(first.phases?.some(({ phase }) => phase === 'publication'), JSON.stringify(first.phases));
+  assert.equal(typeof first.sharedStderrTail, 'string');
   if (first.route === 'keyed') {
     assert(first.selection.length > 0 && first.selection.every(({ kind, producers, work }) => kind === 'selection'
       && Number.isSafeInteger(producers) && Number.isSafeInteger(work?.postingRows)), JSON.stringify(first.selection));
