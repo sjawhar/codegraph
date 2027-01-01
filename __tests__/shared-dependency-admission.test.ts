@@ -15,6 +15,7 @@ import { ReplayDependencyOutcomes } from '../src/shared/replay-dependency-outcom
 import { seekChangedReferenceDependencies } from '../src/shared/replay-dependency-selection';
 import { installDependencyStage } from '../src/shared/replay-dependency-stage';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from '../src/shared/replay-extraction';
+import { initializeReplayEdgeOrder } from '../src/shared/replay-logical-order';
 import { captureBaseFacts, sealBaseFacts } from '../src/shared/replay-facts';
 import { patchWork } from '../src/shared/replay-patch-storage';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
@@ -220,6 +221,8 @@ test.each([
       attachImmutableBase(db, basePath);
       initializeMasks(db);
       seedReplayExtraction(db, 'main');
+      // A sealed prior overlay holds its edge order receipt tables; a carried edge writes its winner there.
+      initializeReplayEdgeOrder(db);
       const capture = new ResolutionDependencyCapture(db);
       new ReplayDependencyOutcomes(db, () => undefined, () => false);
       sealInitialOverlayDependencySchedule(db, paths);
