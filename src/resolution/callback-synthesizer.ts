@@ -3089,36 +3089,63 @@ const FABRIC_NATIVE_SUFFIXES = ['', 'View', 'ViewManager', 'ComponentView', 'Man
  * `<file>::<module>.<method>` by the framework extractor.
  */
 async function expoCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const byKey = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKind('method')) {
+  let scanned255 = 0;
+  for (const key of expoCrossPlatformDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    if (!m.id.startsWith('expo-module:')) continue;
-    const key = m.qualifiedName.split('::').pop(); // `<module>.<method>`
-    if (!key) continue;
-    const arr = byKey.get(key);
-    if (arr) arr.push(m);
-    else byKey.set(key, [m]);
+    for (const edge of expoCrossPlatformMethodEdges(key, queries)) edges.push(edge);
   }
-  for (const group of byKey.values()) {
-    if (group.length < 2) continue;
-    for (const a of group) {
-      for (const b of group) {
-        if (a.id === b.id || a.language === b.language) continue; // cross-platform only
-        const key = `${a.id}>${b.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: a.id,
-          target: b.id,
-          kind: 'calls',
-          line: a.startLine,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'expo-cross-platform', via: a.name },
-        });
-      }
+  return edges;
+}
+
+/** The `<module>.<method>` an Expo method node stands for (its qualified name is `<file>::<module>.<method>`). */
+function expoModuleMethodKey(m: Node): string | undefined {
+  return m.qualifiedName.split('::').pop() || undefined;
+}
+
+/**
+ * The `<module>.<method>` keys of the Expo method nodes, in the pass's order (each
+ * where its first node comes): expoXPlatEdges's domain. The partitioner (INFRA-6812
+ * R9, D6, PR c4) keeps one partition per key.
+ */
+export function expoCrossPlatformDomain(queries: QueryBuilder): string[] {
+  const keys = new Set<string>();
+  // The framework extractor makes these nodes from `.swift` and `.kt` files only
+  // (frameworks/expo-modules.ts), as swift or kotlin.
+  for (const m of queries.iterateNodesByKindIn('method', ['swift', 'kotlin'])) {
+    if (!m.id.startsWith('expo-module:')) continue;
+    const key = expoModuleMethodKey(m);
+    if (key) keys.add(key);
+  }
+  return [...keys];
+}
+
+/**
+ * expoXPlatEdges for one `<module>.<method>`: each platform's impl ↔ each other
+ * platform's impl. The group's members are the Expo method nodes named `<method>`
+ * (the extractor names each node for its method), in the domain's node order.
+ */
+export function expoCrossPlatformMethodEdges(key: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const method = key.slice(key.lastIndexOf('.') + 1);
+  const group = queries.getNodesByName(method)
+    .filter((m) => m.kind === 'method' && m.id.startsWith('expo-module:') && expoModuleMethodKey(m) === key);
+  if (group.length < 2) return edges;
+  const seen = new Set<string>();
+  for (const a of group) {
+    for (const b of group) {
+      if (a.id === b.id || a.language === b.language) continue; // cross-platform only
+      const pair = `${a.id}>${b.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        source: a.id,
+        target: b.id,
+        kind: 'calls',
+        line: a.startLine,
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'expo-cross-platform', via: a.name },
+      });
     }
   }
   return edges;
