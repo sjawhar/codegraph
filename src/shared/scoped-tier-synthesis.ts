@@ -273,7 +273,7 @@ export function tierSettler(): SynthPassSettler {
 
 async function settleTier(input: SynthesisSettlerInput): Promise<SynthesisSettlement> {
   const index = new TierInputs(input.prior);
-  const files = new Set([...input.met.get(TIER_FILE_BOUNDARY) ?? [], ...input.candidates]);
+  const files = new Set([...input.met.get(TIER_FILE_BOUNDARY) ?? []]); // CONTROL: the candidates are dropped
   const tierActive = hasJsFamily(input.languages.next);
   const collect = tierFileCollector(input.context);
   let globalRead = false;
