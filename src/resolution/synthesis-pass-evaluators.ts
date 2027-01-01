@@ -28,7 +28,7 @@ import {
 } from '../shared/synthesis-proposals';
 import type { Edge, Node } from '../types';
 import { C_FN_PTR_PASS } from './c-fnptr-synthesizer';
-import { itemPartitionedSynthPassEvaluators, reactJsxChildEdges, SYNTH_PASSES, type SynthPassDef } from './callback-synthesizer';
+import { itemPartitionedSynthPassEvaluators, reactJsxChildEdges, rnAndStorePartitionedEvaluators, SYNTH_PASSES, type SynthPassDef } from './callback-synthesizer';
 import { CONST_ALIAS_PASS, constAliasEdges, constAliasReady } from './const-alias-synthesizer';
 import type { MaybeYield } from './cooperative-yield';
 import { EMITTER_PASS, eventEmitterEdges, type EventEmitterPartition } from './event-emitter-synthesizer';
@@ -457,6 +457,7 @@ export function partitionedSynthPassEvaluators(): Readonly<Record<string, SynthP
     [FIELD_CHANNEL_PASS]: fieldChannelSynthPassEvaluator(),
     ...routeLinkEvaluators(),
     ...itemPartitionedSynthPassEvaluators(),
+    ...rnAndStorePartitionedEvaluators(),
   });
 }
 

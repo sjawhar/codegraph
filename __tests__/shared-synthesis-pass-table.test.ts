@@ -81,7 +81,7 @@ type RowKind = keyof typeof ROWS;
 //   (synthesis-partitions.ts). The unrelated Python edit meets celeryEdges'
 //   '#domain' read only and names no candidate, so it evaluates nothing.
 /** c3 passes with no partitioner at this head: every sync refuses them by name. */
-const UNPROVED = ['rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges'];
+const UNPROVED: string[] = [];
 
 const EXPECTED_RED: ExpectedRedTable = {
   ...c3Entries(),
