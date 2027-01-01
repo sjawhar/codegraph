@@ -604,11 +604,13 @@ node scripts/shared-graph/audit-reads.mjs --root "$checkout" --snapshot "$cell/s
   [--exclude .codegraph-build-<generation>]... [--subject-without-trace]
 ```
 
-Each filesystem read, stat or listing under the root, on any thread, needs
-snapshot evidence, a matching manifest witness, or an explicit allowance
+Each filesystem read, stat, listing or watch under the root, on any thread,
+needs snapshot evidence, a matching manifest witness, or an explicit allowance
 (`{path, op?, reason}`). An fs operation that the audit does not know as a
 read or a write counts as a read; `copyFile`, `cp` and `link` read their
-source. Git reads the tree where the preload cannot see it, so each Git
+source. A watcher (`watch`, `watchFile`, `promises.watch`) reports names and
+changes under the path it watches, so it is a read; the product traces no
+watch, so only an allowance covers one. `unwatchFile` only ends a watch. Git reads the tree where the preload cannot see it, so each Git
 child process that starts under the root needs an allowance
 `{git: [arguments], reason}` for its exact arguments after `git` and
 `-C <dir>`. Tracked content reads must match the bytes in the snapshot.

@@ -1036,6 +1036,30 @@ test('copyFile, cp and openAsBlob of a path under the root are content reads', (
   assert.deepEqual(listed(error).sort(), ['copyFileSync secret.txt', 'cpSync dir', 'openAsBlob blob.txt']);
 });
 
+// A watcher reports names and changes under the path it watches, so a watch
+// under the root observes the tree: it is in the read population, and no
+// trace operation witnesses it. unwatchFile only ends a watch.
+test('a watcher under the root is a read that needs an allow entry', () => {
+  const dir = cell();
+  const { root, snapshot } = auditRoot(dir);
+  const { records } = preloadInventory(dir, `
+    const fs = require('node:fs');
+    const [root] = process.argv.slice(1);
+    fs.readFileSync(root + '/tracked.txt');
+    fs.watch(root).close();
+    fs.watchFile(root + '/tracked.txt', () => {});
+    fs.unwatchFile(root + '/tracked.txt');
+    fs.promises.watch(root);
+  `, [root]);
+  const audit = (allow) => auditReads({ root, snapshot, inventory: records, trace: [], manifest: [], subjectWithoutTrace: true, allow });
+  assert.deepEqual(listed(unrecordedOf(() => audit([]))).sort(), ['promises.watch .', 'watch .', 'watchFile tracked.txt']);
+  const report = audit([{ path: '.', op: 'watch', reason: 'planted: watch the root' },
+    { path: 'tracked.txt', op: 'watchFile', reason: 'planted: poll a tracked file' }]);
+  assert.equal(report.result, 'pass', JSON.stringify(report));
+  assert.equal(report.categories.allowed, 3);
+  assert.equal(report.categories.tracked, 1);
+});
+
 test('each fs function the preload records is exactly one of a read or a write for the audit', async () => {
   const { READ_OPS, WRITE_OPS, baseOp } = await import('./audit-reads.mjs');
   assert(READ_OPS instanceof Map && WRITE_OPS instanceof Set && typeof baseOp === 'function',

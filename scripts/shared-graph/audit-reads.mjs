@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Read audit: every fs read, stat or listing under the checkout root, in the
-// main thread and in workers, and every Git child process that starts there,
-// must map to one witness category:
+// Read audit: every fs read, stat, listing or watch under the checkout root,
+// in the main thread and in workers, and every Git child process that starts
+// there, must map to one witness category:
 //   tracked  a tracked file (or the kind of a directory above one) whose read
 //            bytes match the checkout snapshot;
 //   traced   a top-level input-trace operation with a manifest witness of the
@@ -36,30 +36,36 @@ import { CheckFailure, isCheckFailure } from './check-failure.mjs';
 // fs operations that observe the tree, by name without `promises.`,
 // `FileHandle.`, `Sync` or `.native`. `copyFile`, `cp` and `link` read their
 // source (the recorded path): the bytes can then be read at a path outside
-// the root.
+// the root. A watcher (`watch`, `watchFile`) reports names and changes under
+// the path it watches, so it observes the tree too.
 export const READ_OPS = new Map([
   ['readFile', 'content'], ['open', 'content'], ['read', 'content'], ['readv', 'content'], ['createReadStream', 'content'],
   ['openAsBlob', 'content'], ['copyFile', 'content'], ['cp', 'content'], ['link', 'content'],
   ['stat', 'kind'], ['lstat', 'kind'], ['fstat', 'kind'], ['exists', 'kind'], ['access', 'kind'], ['statfs', 'kind'],
   ['realpath', 'location'], ['readlink', 'location'],
   ['readdir', 'list'], ['opendir', 'list'], ['glob', 'list'],
+  ['watch', 'watch'], ['watchFile', 'watch'],
 ]);
-// fs operations that observe nothing of the tree: writes, descriptor
-// bookkeeping and watchers. An operation in neither set is an unrecorded
-// read, so an fs function added to Node cannot pass as a write.
+// fs operations that observe nothing of the tree: writes and descriptor or
+// watcher bookkeeping (`unwatchFile` only ends a watch). An operation in
+// neither set is an unrecorded read, so an fs function added to Node cannot
+// pass as a write.
 export const WRITE_OPS = new Set([
   'appendFile', 'chmod', 'chown', 'close', 'createWriteStream', 'fchmod', 'fchown', 'fdatasync', 'fsync', 'ftruncate',
   'futimes', 'lchmod', 'lchown', 'lutimes', 'mkdir', 'mkdtemp', 'mkdtempDisposable', 'rename', 'rm', 'rmdir', 'symlink',
-  'truncate', 'unlink', 'utimes', 'write', 'writeFile', 'writev', 'watch', 'watchFile', 'unwatchFile',
+  'truncate', 'unlink', 'utimes', 'write', 'writeFile', 'writev', 'unwatchFile',
 ]);
 // Input-trace operations that witness each kind of fs read. The product
 // traces only readText, kind, list and derived (InputOperation in
 // src/resolution/input-reader.ts). A realpath is covered as a detection
-// operation's containment probe, or by the snapshot's locations.
+// operation's containment probe, or by the snapshot's locations. The product
+// traces no watch, and the snapshot holds no later change, so only an allow
+// entry covers a watcher.
 const TRACE_OPS = {
   content: new Set(['readText']),
   kind: new Set(['kind']),
   list: new Set(['list']),
+  watch: new Set(),
 };
 
 export const baseOp = (op) => op === 'FileHandle.stat' ? 'fstat'
