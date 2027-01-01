@@ -171,6 +171,13 @@ export interface ParentBaseInput {
   readonly targetFrameworks: readonly string[];
   /** As ChangeSet.targetPythonRoots: a resolver over T (ReferenceResolver.pythonRootSetKey). */
   readonly targetPythonRoots?: () => string;
+  /**
+   * The content classes each changed file of T is in now, read from T's checkout
+   * (content-class-stage.ts contentClassReader), as the keyed sync reads them for
+   * schemaSelectionSource. Without it the derivation would touch every class the
+   * path can be in (ChangeSet.contentClassesOf), which the keyed sync does not.
+   */
+  readonly contentClassesOf: (file: string) => readonly string[];
 }
 
 /** The resolving frameworks that `schema` recorded (CodeGraph.stampIndexedFrameworks), or null when it recorded none. */
@@ -932,6 +939,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: ANSWER_FACT_FIELDS,
       frameworks: { before: recordedResolverFrameworks(db, 'base'), after: [...input.targetFrameworks] },
       targetPythonRoots: input.targetPythonRoots,
+      contentClassesOf: input.contentClassesOf,
     },
   };
 }

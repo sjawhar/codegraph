@@ -28,6 +28,7 @@ import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
+import { contentClassReader } from '../src/shared/content-class-stage';
 import * as selection from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
@@ -230,12 +231,6 @@ const cases: Record<string, SelectionCase> = {
  * named PR lands; an early green or another error fails the test.
  */
 const EXPECTED_RED: ExpectedRedTable = {
-  // Ruling 190: dart-libraries.ts posts no memoized pubspec read for its second reader.
-  // The reason matches only the named-reader check: a disagreement between the sources still fails.
-  'same readers: dart two readers': {
-    pr: 'c1',
-    reason: /named readers missing from producers: \[[^\]]*lib\/c\.dart:\d+:imports:package:app1\/a\.dart/,
-  },
   // The C++ include row after b3 (D5): P's only posting of the changed `kind src/util.h` operation has
   // producer 0, which the keyed patch counts as an unowned reader (replay-dependency-selection.ts,
   // the same rule at b2 and in the saved patch). The base build posts it: the C function-pointer
@@ -248,25 +243,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   'same readers: cpp include header in an earlier search directory': {
     pr: 'c3',
     reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
-  },
-  // c2 deletes the ('scope', 'deferred') posting (R9 D4; its coverage moves to
-  // __tests__/shared-deferred-reach.test.ts). Until then no selection code touches it.
-  'posted scope|deferred alone': {
-    pr: 'c2',
-    reason: /named readers missing from producers: \[[^\]]*c\.ts:\d+:function_ref:this\.handle/,
-  },
-  // A Java call inherited through a changed base, written bare or on `this`: javaSupertypesOf's
-  // JAVA_SUPERS memo returns a hit without replaying its reads, so the reader posts no address the
-  // edit touches in P and the keyed sync keeps A.m where a fresh index answers A2.m. The memo-replay
-  // family is c1's (shared-memo-deps-a1.test.ts, 'JAVA_SUPERS (javaSupertypesOf)', also pr c1).
-  // The reason is the parity check of each test.
-  'hierarchy inherited call written bare and on this, Java subclass of a changed base': {
-    pr: 'c1',
-    reason: /^arm S: the published graph against a fresh index of T: expected /,
-  },
-  'hierarchy inherited call written bare and on this, Java subclass of a changed base, visibility plan withheld': {
-    pr: 'c1',
-    reason: /^the published graph against a fresh index of T; readers only the visibility plan found: .*: expected /s,
   },
 };
 
@@ -567,9 +543,11 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
           return producers.length > 0 && producers.every(producer => Number.isSafeInteger(producer) && producer > 0);
         });
       const roots = targetRoots;
+      // T3 reads the content classes of T's changed files from T's checkout, as the keyed sync does.
       const source = selection.parentBaseSelectionSource(db, {
         changedPaths, inputPaths: written, targetFrameworks, changedInputOperations,
         targetPythonRoots: roots === undefined ? undefined : () => roots,
+        contentClassesOf: contentClassReader(targetRoot, () => true),
       });
       const selectors = new Map<number, string[]>();
       return {
@@ -681,6 +659,43 @@ describe.runIf(process.platform === 'linux')('both selection sources select the 
       expectSameSelection(run, cases[name]);
 
       expectNamedReaders(run);
+    }, 180_000);
+  }
+});
+
+// ---- Content-class contacts: each source touches only the classes a changed file is in now ----
+
+/**
+ * Ruling 199 (c2's D4; the D4 merge ports it to deriveChangedReaders): an indexed changed file
+ * touches ('content-class', id) for each class it is in now, read from its bytes. Arm S reads them
+ * through the keyed sync's contentClassReader. Arm U must read T's bytes as well: with no reader the
+ * derivation touches every class the path can be in (contentClassesNamed), for a `.ts` file
+ * react-native-bridge and both angular route classes, on every edit. Each row names the
+ * content-class keys its edit reaches; each arm, arm U in both forms, must touch exactly those, so
+ * a source that touches a class the file is not in fails, and so does one that touches none.
+ */
+const contentClassRows: Record<string, SelectionCase & { classes: readonly string[] }> = {
+  // provider.ts holds no class's marker before or after the edit.
+  'a .ts edit in no class': { ...cases['body edit']!, classes: [] },
+  // The edit writes `loadChildren` into provider.ts: it joins angular-route-mounts, and no other class.
+  'a .ts edit that joins one class': {
+    ...cases['body edit']!,
+    change: { 'provider.ts': 'export function target() {\n  return 2; // loadChildren\n}\n' },
+    classes: ['content-class|angular-route-mounts'],
+  },
+};
+
+describe.runIf(process.platform === 'linux')('each source touches only the content classes a changed file is in now', () => {
+  for (const [name, row] of Object.entries(contentClassRows)) {
+    test(`content classes: ${name}`, async () => {
+      const run = await runCase(row);
+      expect(run.schema.length, `arm S selections with bundles (sync routes ${JSON.stringify(run.routes)})`).toBe(1);
+      const arms = [['S', run.schema[0]!], ['U', run.parentBase], ['U pre-seal', run.preSeal]] as const;
+      for (const [arm, { result }] of arms) {
+        if (result.route !== 'keyed') throw new Error(`arm ${arm} refused: ${String(result.refusal)}`);
+        expect(keyText(result.touchedKeys).filter(key => key.startsWith('content-class|')), `arm ${arm}: touched content-class keys`)
+          .toEqual(row.classes);
+      }
     }, 180_000);
   }
 });
@@ -1142,9 +1157,12 @@ const throughRows: Record<string, KindRow> = {
     readers: [{ file: 'use.ts', kind: 'imports', name: 'utils' }],
   },
   // The only declaration of the name moves out of a __mocks__ directory: production code, which
-  // reads the graph without manual mocks (mocklessContextFor), now sees it.
-  'manual-mocks': {
-    kind: 'manual-mocks',
+  // reads the graph without manual mocks (mocklessContextFor), now sees it. c2's D4 deletes the
+  // ('manual-mocks', '') posting (manualMockNames: no answer depends on the mock set): a name
+  // enters or leaves the mock list only when a mock node of that name changes, which touches the
+  // name keys the reader's lookup posted, so the reader is selected through `name` alone.
+  'name, a declaration leaves __mocks__': {
+    kind: 'name',
     before: {
       'lib/__mocks__/helper.js': 'function helper() { return 1; }\n',
       'app/use.js': 'export function go() { return helper(); }\n',
@@ -1659,11 +1677,13 @@ describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () =>
     }, 180_000);
 });
 
-// ---- Posting kinds outside the section 6 table: framework-set, project-package-inventory, scope|deferred ----
+// ---- Posting kinds outside the section 6 table: framework-set, project-package-inventory ----
 
 /**
- * Repair plan section 10, seventeenth change log: the resolver posts three kinds the kind table
- * does not list. Each row changes what one of them answers for a named reader. Both arms may select
+ * Repair plan section 10, seventeenth change log: the resolver posts kinds the kind table does not
+ * list. Each row changes what one of them answers for a named reader. (The third, ('scope',
+ * 'deferred'), is gone: c2's D4 deletes it, and the deferred pass's reader of its row, `this.handle`
+ * in inheritedMember, posts `deferred-member-file|p.ts`, the walkedRows row `deferred-member-file`.) Both arms may select
  * the named readers only through `through` (a kind, or one `kind|key` address), and the published
  * graph must equal a fresh index of T. Each control selects them through no posting: they are not
  * re-resolved, the sync stays keyed, and the fresh index rejects it.
@@ -1736,8 +1756,6 @@ const postedRows: Record<string, PostedRow> = {
     change: { 'lib/index.ts': 'export function x() { return 1; }\n' },
     readers: [{ file: 'use.ts', kind: 'calls', name: 'x' }],
   },
-  // `this.handle` is no member of C, so the first pass defers it (deferReference); P gains handle.
-  'scope|deferred': { through: 'scope|deferred', ...inheritedMember, withholdVisibilityReaders: true },
 };
 
 /** Each named reader posted an address that is `through` in P; a failure names what each posted. */

@@ -26,109 +26,9 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
 // file, the pull request that turns it green, and the failure it shows until then.
-// Each red is a memo defect at b2's head on the keyed route (reasons from Jobs
-// b2l5-rd-d3-red-1, -probe-2 and -probe-3): c1 routes the memo (its file is c1's by plan
-// 1.1). Two catch-all-kept entries also show a reader posting ('scope','project'), which
-// only c2 removes (plan 1.1, src/resolution/index.ts catch-all sites), so they name c2; c1's
-// routing changes their reason and updates the pattern.
-const EXPECTED_RED: ExpectedRedTable = {
-  'PY_LINES: a factory line change reaches the later caller in another file': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
-  },
-  'PY_LINES: a factory line change reaches the later caller in another file (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
-  },
-  'JS_FUNCTION_WRITTEN_TWICE: a trailing comment that writes make again reaches the later caller': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 1 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+$/,
-  },
-  'JS_FUNCTION_WRITTEN_TWICE: a trailing comment that writes make again reaches the later caller (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+$/,
-  },
-  'OVERLOAD_SETS: a changed overload arity reaches the later caller': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'OVERLOAD_SETS: a changed overload arity reaches the later caller (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'VB_CODE_LINES: a retargeted alias reaches a later member call beside an Inherits edge': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(c\.vb Go 6:8 calls "y\.Ping"\) posts no key naming a changed file \(a\.vb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'VB_CODE_LINES: a retargeted alias reaches a later member call beside an Inherits edge (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(c\.vb Go 6:8 calls "y\.Ping"\) posts no key naming a changed file \(a\.vb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'header edit, line count kept: a changed rename reaches a later member type': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b\.c B 4:11 references "sds"\) posts no key naming a changed file \(compat\.h\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'header edit, line count kept: a changed rename reaches a later member type (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b\.c B 4:11 references "sds"\) posts no key naming a changed file \(compat\.h\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'header edit, line count kept: a header summary change reaches a later includer': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'header edit, line count kept: a header summary change reaches a later includer (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'ESM_EXPORT_LISTS: an object literal that stops listing a class reaches the later instantiation': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:27 instantiates "Helper"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'ESM_EXPORT_LISTS: an object literal that stops listing a class reaches the later instantiation (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:27 instantiates "Helper"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'TS_GLOBAL_SCOPES: a comment that makes a script a module reaches the later instantiation': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:34 instantiates "Response"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'TS_GLOBAL_SCOPES: a comment that makes a script a module reaches the later instantiation (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.js second 1:34 instantiates "Response"\) posts no key naming a changed file \(lib\.js\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'CPP_STEM_HEADERS: a same-stem include rename reaches the later caller': {
-    pr: 'c2',
-    reason: /^second reader \(catch-all kept\): 4 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(a_first\.c first 2:19 calls "helper"\) posts \('scope','project'\)\n- postings: producer \d+ \(b_second\.c second 2:20 calls "helper"\) posts no key naming a changed file \(lib\/impl\.c\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
-  },
-  'CPP_STEM_HEADERS: a same-stem include rename reaches the later caller (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.c second 2:20 calls "helper"\) posts no key naming a changed file \(lib\/impl\.c\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
-  },
-  'LUA_MEMBERS: a re-exported member retargeted reaches the later caller': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'LUA_MEMBERS: a re-exported member retargeted reaches the later caller (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 2 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'ACCESSOR_CLASSES: an accessor that hands back another class reaches the later caller': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.rb second 3:4 calls "client\.stop"\) posts no key naming a changed file \(base\.rb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'ACCESSOR_CLASSES: an accessor that hands back another class reaches the later caller (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 3 problem\(s\)\n- parity: the published graph differs from a fresh index of the target \(\+ published only, - fresh only\): [^\n]+\n- postings: producer \d+ \(b_second\.rb second 3:4 calls "client\.stop"\) posts no key naming a changed file \(base\.rb\)\n- memo: no later reader hit a routed memo[^\n]*$/,
-  },
-  'expo bindingMemo: a changed native module type reaches the second call': {
-    pr: 'c2',
-    reason: /^second reader \(catch-all kept\): 3 problem\(s\)\n- postings: producer \d+ \(src\/CameraView\.ts first 4:9 calls "CameraManager\.isAvailableAsync"\) posts \('scope','project'\)\n- postings: producer \d+ \(src\/CameraView\.ts second 7:9 calls "CameraManager\.isAvailableAsync"\) posts \('scope','project'\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
-  },
-  'expo bindingMemo: a changed native module type reaches the second call (catch-all removed)': {
-    pr: 'c1',
-    reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
-  },
-};
+// `expectedRedTest` checks the reason on every run; the PR that turns a test green
+// deletes its entry.
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -217,15 +117,18 @@ const cases: Record<string, D3Case> = {
   // "VB.NET import aliases: a retargeted alias reaches a later member call" with b.vb's
   // `Inherits Base`, the shape that fell back with unselected-incident-edge (Job
   // memo-c-vbswift1): `x.Own` builds Base's ancestry from a.vb's code lines and aliases,
-  // and `y.Ping` on Base2 reads them from both memos.
+  // and `y.Ping` on Base2 reads them from both memos. `x.Own` is in b_first.vb: the
+  // fixture takes only a hit on an entry another file filled (no sameFileFill), and with
+  // both readers in c.vb every hit of the later one was filled in its own file (c1's
+  // diag2 Job 05356490-e8cb-48ae-9afb-e7e74a981a13; control case in c1d3-ctl1).
   'VB_CODE_LINES: a retargeted alias reaches a later member call beside an Inherits edge': {
     memo: 'c VB_CODE_LINES',
     before: {
       'a.vb': 'Imports C = Lib1.Common\nPublic Class Base\n    Inherits C\n    Public Sub Own()\n    End Sub\nEnd Class\n' +
         'Public Class Base2\n    Inherits C\nEnd Class\n',
       'b.vb': 'Public Class Derived\n    Inherits Base\nEnd Class\n',
-      'c.vb': 'Public Class C1\n    Public Sub Go()\n        Dim x As Base\n        x.Own()\n' +
-        '        Dim y As Base2\n        y.Ping()\n    End Sub\nEnd Class\n',
+      'b_first.vb': 'Public Class C0\n    Public Sub First()\n        Dim x As Base\n        x.Own()\n    End Sub\nEnd Class\n',
+      'c.vb': 'Public Class C1\n    Public Sub Go()\n        Dim y As Base2\n        y.Ping()\n    End Sub\nEnd Class\n',
       't.vb': 'Namespace Lib1\n    Public Class Common\n        Public Sub Ping()\n        End Sub\n    End Class\nEnd Namespace\n',
       'u.vb': 'Namespace Lib2\n    Public Class Common\n        Public Sub Ping()\n        End Sub\n    End Class\nEnd Namespace\n',
     },
@@ -359,11 +262,15 @@ const cases: Record<string, D3Case> = {
   },
   // expo-modules.ts:224 bindingMemo (rows-d): the census case of commit 4dd7d358, dropped after
   // Job memo-d-control-1 fell back with unselected-incident-edge. The memo is keyed by the
-  // reader's file and local name, so both readers are in CameraView.ts.
+  // reader's file and local name, so both readers are in CameraView.ts. The manual mock puts
+  // both TS calls on one resolution view (mocklessContextFor), as in the TS and JS cases
+  // above: without it the base build witnesses each TS call with its own view, and the second
+  // call never hits the first call's entry (c1's Jobs c1d3-ctl0 and c1d3-ctl1).
   'expo bindingMemo: a changed native module type reaches the second call': {
     memo: 'd expo-modules bindingMemo',
     sameFileFill: true,
     before: {
+      '__mocks__/mocked.ts': 'export function mockedOnly() {}\n',
       'package.json': '{"dependencies":{"expo-modules-core":"^1.0.0"}}\n',
       'src/CameraNative.ts': 'export declare class CameraNativeModule {\n  readonly isAvailableAsync: () => Promise<boolean>;\n}\n',
       'src/OtherNative.ts': 'export declare class OtherNativeModule {\n  readonly isAvailableAsync: () => Promise<boolean>;\n}\n',

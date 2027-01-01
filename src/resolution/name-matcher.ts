@@ -3238,42 +3238,45 @@ const LUA_MEMBERS = new WeakMap<ResolutionContext, Map<string, Node | null | und
  * to its end, in a loop: each module leads to one place, so a chain has one
  * answer wherever it's entered, which every module the walk passes gets, and a
  * chain that comes back to itself has none.
+ *
+ * The walk fills the memo under the first member it asks (ruling 190), so a
+ * later reader that hits it posts each walked module's reads; the reader's own
+ * `require` is read outside the memo, since the answer does not depend on it.
  */
 function luaModuleMember(name: string, path: string[], decl: Node, context: ResolutionContext): Node | null | undefined {
   let memo = LUA_MEMBERS.get(context);
   if (!memo) LUA_MEMBERS.set(context, (memo = new Map()));
+  const file = luaModuleFile(name, decl, context);
+  if (!file) return null;
+  if (path.length === 0) return undefined;
+  const first = `${file}\0${path.join('.')}`;
   const walked = new Set<string>();
-  let found: Node | null | undefined = null;
-  let at: { name: string; path: string[]; decl: Node } | null = { name, path, decl };
-  while (at) {
-    const file = luaModuleFile(at.name, at.decl, context);
-    if (!file) {
-      found = null;
-      break;
+  const found = readDependencyMemo(context, memo, first, (): Node | null | undefined => {
+    let at = { file, path };
+    for (;;) {
+      const key = `${at.file}\0${at.path.join('.')}`;
+      if (memo.has(key)) {
+        context.replayDependencyMemo?.(memo, key);
+        return memo.get(key);
+      }
+      if (walked.has(key)) return null;
+      walked.add(key);
+      const step = luaMemberIn(at.file, at.path, context);
+      if (!('member' in step)) return step.done;
+      const next = luaModuleFile(step.member.name, step.member.decl, context);
+      if (!next) return null;
+      if (step.member.path.length === 0) return undefined;
+      at = { file: next, path: step.member.path };
     }
-    if (at.path.length === 0) {
-      found = undefined;
-      break;
-    }
-    const key = `${file}\0${at.path.join('.')}`;
-    if (memo.has(key)) {
-      found = memo.get(key);
-      break;
-    }
-    if (walked.has(key)) {
-      found = null;
-      break;
-    }
-    walked.add(key);
-    const step = luaMemberIn(file, at.path, context);
-    if ('member' in step) {
-      at = step.member;
-    } else {
-      found = step.done;
-      at = null;
-    }
+  });
+  // Every other member the walk passed gets the answer, and the reads behind it.
+  const replay = (): Node | null | undefined => {
+    context.replayDependencyMemo?.(memo, first);
+    return found;
+  };
+  for (const key of walked) {
+    if (key !== first) memo.set(key, context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, replay) : found);
   }
-  for (const key of walked) memo.set(key, found);
   return found;
 }
 
@@ -4069,9 +4072,11 @@ export function isGoLocallyBound(ref: UnresolvedRef, context: ResolutionContext)
   return goLocalDecl(ref.referenceName, ref, context) !== undefined;
 }
 
-/** Read through each witness context before sharing facts from its frozen lines. */
+/** Read through each witness context before sharing facts from its lines.
+ * Only a resolver-owned snapshot is shared by identity: any other frozen array
+ * can return changed values through an indexed getter. */
 function goSourceFacts(lines: readonly string[] | undefined): GoSourceFacts | undefined {
-  if (!lines || !Object.isFrozen(lines)) return undefined;
+  if (!lines || !isResolutionFileLineSnapshot(lines)) return undefined;
   let facts = GO_SCOPE_BY_LINES.get(lines);
   if (!facts) GO_SCOPE_BY_LINES.set(lines, (facts = {}));
   return facts;
@@ -25184,11 +25189,11 @@ type InferScanState = { hi: number; ansIdx: number; ansType: string | null; ansR
 const INFER_SCAN_STATES = new WeakMap<ResolutionContext, Map<string, InferScanState>>();
 
 /** Awaited inference caches are scoped to the resolver's stable-source window.
- * Negative file eligibility avoids scanning ordinary receiver misses; call-site
- * keys distinguish shadowed bindings and sibling blocks. Both caches are bounded
+ * A file with no `await` is negative without a parse; call-site keys
+ * distinguish shadowed bindings and sibling blocks. Both caches are bounded
  * and are invalidated with file/import caches on sync. */
 type AwaitedType = { name: string | null; filePath: string };
-type AwaitedSource = { source: string; names: Set<string>; parsed?: AwaitedFile };
+type AwaitedSource = { source: string; parsed?: AwaitedFile };
 type AwaitedFile = {
   code: string; offsets: number[]; names: Set<string>;
   scopes: { start: number; end: number; parent: number }[];
@@ -26599,9 +26604,12 @@ function awaitedNames(code: string): Set<string> {
   return new Set(Array.from(code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g), m => m[1]!));
 }
 
+/** A pre-filter only. The stripper blanks comments and strings with spaces and
+ * copies every other character in place, so an awaited declaration in the
+ * parsed text has its `await` in the raw text too. The parsed names alone
+ * decide a receiver. */
 function readAwaitedSource(source: string): AwaitedSource | null {
-  const names = awaitedNames(source);
-  return names.size ? { source, names } : null;
+  return source.includes('await') ? { source } : null;
 }
 
 function readAwaitedFile(source: string): AwaitedFile {
@@ -26652,14 +26660,14 @@ function inferEsmAwaitedCallType(
     if (files.size >= 256) files.delete(files.keys().next().value!);
     files.set(ref.filePath, file);
   }
-  if (!file?.names.has(receiverName)) return null;
+  if (!file) return null;
   if ('source' in file) {
-    // Each context checks the raw names until it first needs the sanitized
-    // index. Sharing the index must not advance another context's gate.
+    // The first receiver of a file parses it; the answer for every receiver
+    // comes from the parsed names, whatever was looked up before it.
     file = file.parsed ??= readAwaitedFile(file.source);
     files.set(ref.filePath, file);
-    if (!file.names.has(receiverName)) return null;
   }
+  if (!file.names.has(receiverName)) return null;
   let memo = AWAITED_TYPE_MEMO.get(context);
   if (!memo) { memo = new Map(); AWAITED_TYPE_MEMO.set(context, memo); }
   const key = `${ref.filePath}|${ref.line}|${ref.column}|${receiverName}`;
@@ -33627,12 +33635,25 @@ function pyMemo<V>(store: WeakMap<ResolutionContext, Map<string, V>>, context: R
   return m;
 }
 
-/** `filePath`'s lines with comments and docstrings blanked, memoized. */
+/**
+ * `filePath`'s lines with comments and docstrings blanked, memoized. A hit
+ * posts the fill's source read for its reader (ruling 190): the fills of
+ * PY_FACTORY_MEMO, PY_STATEMENTS_MEMO and PY_BASES_MEMO read the lines of
+ * another reader's file, and without the replay an outer fill made after
+ * another reader cached them holds no source|file.
+ */
 function pythonLines(context: ResolutionContext, filePath: string): string[] | null {
   const memo = pyMemo(PY_LINES, context);
-  if (memo.has(filePath)) return memo.get(filePath)!;
-  const source = context.readFile(filePath);
-  const lines = source === null ? null : stripCommentsForRegex(source, 'python').split('\n');
+  // A null answer (readFile found nothing) is kept too, so the test is `has`.
+  if (memo.has(filePath)) {
+    context.replayDependencyMemo?.(memo, filePath);
+    return memo.get(filePath)!;
+  }
+  const read = (): string[] | null => {
+    const source = context.readFile(filePath);
+    return source === null ? null : stripCommentsForRegex(source, 'python').split('\n');
+  };
+  const lines = context.captureDependencyMemo ? context.captureDependencyMemo(memo, filePath, read) : read();
   if (memo.size >= PY_LINES_CAP) memo.delete(memo.keys().next().value!);
   memo.set(filePath, lines);
   return lines;
