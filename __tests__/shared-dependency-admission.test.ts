@@ -15,9 +15,13 @@ import { seekChangedReferenceDependencies } from '../src/shared/replay-dependenc
 import { installDependencyStage } from '../src/shared/replay-dependency-stage';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from '../src/shared/replay-extraction';
 import { captureBaseFacts, sealBaseFacts } from '../src/shared/replay-facts';
+import { REPLAY_EDGE_ORDER_WINNERS } from '../src/shared/replay-logical-order';
 import { patchWork } from '../src/shared/replay-patch-storage';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 import { ResolutionProducers } from '../src/shared/resolution-producers';
+import { synthesisOwnerPhase } from '../src/shared/replay-synthesis-edge-order';
+import { sealSynthesisProposals } from '../src/shared/synthesis-proposals';
+import { synthPassEvaluators } from '../src/resolution/synthesis-pass-evaluators';
 import type { Edge } from '../src/types';
 
 const preferred: Edge = { source: 'caller', target: 'target', kind: 'calls', line: 1, column: 0,
@@ -34,7 +38,10 @@ function expectedEdge(binding: string) {
     metadata: JSON.stringify({ binding }) }];
 }
 
-function buildFixture(filename: string, { keepWinner = true, secondFile = 'reader.ts', unproduced = undefined as object | undefined } = {}) {
+type FixtureOptions = { keepWinner?: boolean; secondFile?: string; unproduced?: Edge };
+
+/** The base's rows before its producers and facts are sealed; `sealFixture` seals and closes it. */
+function openFixture(filename: string, { keepWinner = true, secondFile = 'reader.ts', unproduced }: FixtureOptions = {}) {
   const base = DatabaseConnection.initialize(filename);
   try {
     const db = base.getDb();
@@ -64,9 +71,19 @@ function buildFixture(filename: string, { keepWinner = true, secondFile = 'reade
     producers.recordReferences('dependent', 0, keepWinner ? [1, 2] : [2], keepWinner ? [] : [1], new Set());
     // An edge no reference produced: a synthesis pass's or a post-extract framework's (its metadata says which).
     if (unproduced) db.prepare(`INSERT INTO edges (source, target, kind, line, col, provenance, metadata)
-      VALUES ('caller', 'target', 'references', 1, 0, 'heuristic', ?)`).run(JSON.stringify(unproduced));
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(unproduced.source, unproduced.target, unproduced.kind, unproduced.line ?? null,
+      unproduced.column ?? null, unproduced.provenance ?? null, JSON.stringify(unproduced.metadata));
     db.exec(keepWinner ? 'DELETE FROM unresolved_refs'
       : "DELETE FROM unresolved_refs WHERE id = 2; UPDATE unresolved_refs SET status = 'failed' WHERE id = 1;");
+    return { base, db, producers };
+  } catch (error) {
+    base.close();
+    throw error;
+  }
+}
+
+function sealFixture({ base, db, producers }: ReturnType<typeof openFixture>) {
+  try {
     producers.seal();
     sealBaseFacts(db);
     expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' });
@@ -74,6 +91,10 @@ function buildFixture(filename: string, { keepWinner = true, secondFile = 'reade
   } finally {
     base.close();
   }
+}
+
+function buildFixture(filename: string, options: FixtureOptions = {}) {
+  return sealFixture(openFixture(filename, options));
 }
 
 test('replaces a bundle and publishes the retained duplicate winner with its original payload', () => {
@@ -170,46 +191,54 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
 });
 
 // B2Review LOW-5: the D3 carry keeps a base edge into a touched node whose answer is unchanged, and re-publishes it with
-// its reference winner. An edge with no winner leaves the keyed route. A synthesis pass's edge (metadata.synthesizedBy)
-// leaves under its own reason, which c3 closes (C3Lead4, 2027-01-01: the pass's settlement keeps or replaces it, repair
-// plan section 3 step 3); a post-extract framework edge keeps the post-extract reason, which b3 closes (D5).
-test.each([
-  ['a synthesized edge', { synthesizedBy: 'callback', registeredAt: 'owner.ts:1' }, 'unselected-synthesis-incident-edge'],
-  ['a post-extract edge', { framework: 'express' }, 'unselected-post-extract-incident-edge'],
-])('the carry of %s into a touched node leaves under its own reason', (_label, unproduced, reason) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-carry-unproduced-'));
+// its reference winner. A post-extract framework edge has no winner and leaves the keyed route under the post-extract
+// reason, which b3 closes (D5). A synthesis pass's edge (metadata.synthesizedBy) belongs to its pass's settlement
+// (repair plan section 3 step 3, PR c3): kept unless a selected partition of the pass re-ran and replaced it, so the
+// carry re-publishes it at the position the base's sealed proposals give it.
+const unproducedEdge = (metadata: Record<string, unknown>): Edge => ({ source: 'caller', target: 'target', kind: 'references',
+  line: 1, column: 0, provenance: 'heuristic', metadata });
+
+async function carryUnproduced(root: string, unproduced: Edge, sealProposal: boolean) {
   const basePath = path.join(root, 'base.db');
   const priorPath = path.join(root, 'prior.db');
   const extractedPath = path.join(root, 'extracted.db');
-  const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
   const file = 'target.ts';
   const paths = [...sourcePaths].sort();
+  const fixture = openFixture(basePath, { unproduced });
+  if (sealProposal) {
+    // The base build seals the pass's proposal for the edge it inserted (synthesis-proposals.ts).
+    const evaluator = synthPassEvaluators()[0]!;
+    await sealSynthesisProposals(fixture.db, { goMethodContains: [], goImplements: [],
+      passes: [{ pass: evaluator.pass, version: evaluator.version, gate: [], reads: [], proposals: [{ edge: unproduced }] }],
+    }, async () => undefined);
+  }
+  const baseGraph = sealFixture(fixture);
+  const prior = DatabaseConnection.initialize(priorPath);
   try {
-    buildFixture(basePath, { unproduced });
-    const prior = DatabaseConnection.initialize(priorPath);
-    try {
-      const db = prior.getDb();
-      attachImmutableBase(db, basePath);
-      initializeMasks(db);
-      seedReplayExtraction(db, 'main');
-      const capture = new ResolutionDependencyCapture(db);
-      new ReplayDependencyOutcomes(db, () => undefined, () => false);
-      sealInitialOverlayDependencySchedule(db, paths);
-      capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
-    } finally { prior.close(); }
+    const db = prior.getDb();
+    attachImmutableBase(db, basePath);
+    initializeMasks(db);
+    seedReplayExtraction(db, 'main');
+    const capture = new ResolutionDependencyCapture(db);
+    new ReplayDependencyOutcomes(db, () => undefined, () => false);
+    sealInitialOverlayDependencySchedule(db, paths);
+    capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
+  } finally { prior.close(); }
 
-    // The edit re-extracts target.ts with the same node: its answer facts do not change.
-    const extracted = DatabaseConnection.initialize(extractedPath);
-    try {
-      const db = extracted.getDb();
-      attachImmutableBase(db, basePath);
-      const extract = replayExtractionSelection(db, new Set([file]), new Map([[file, 'edited']]), () => 'typescript');
-      db.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(file);
-      db.exec('PRAGMA foreign_keys = OFF');
-      expect(db.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(file).changes).toBe(1);
-      extract.onFileStored!(file, 'typescript');
-    } finally { extracted.close(); }
+  // The edit re-extracts target.ts with the same node: its answer facts do not change.
+  const extracted = DatabaseConnection.initialize(extractedPath);
+  try {
+    const db = extracted.getDb();
+    attachImmutableBase(db, basePath);
+    const extract = replayExtractionSelection(db, new Set([file]), new Map([[file, 'edited']]), () => 'typescript');
+    db.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(file);
+    db.exec('PRAGMA foreign_keys = OFF');
+    expect(db.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(file).changes).toBe(1);
+    extract.onFileStored!(file, 'typescript');
+  } finally { extracted.close(); }
 
+  const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
+  try {
     const db = stage.getDb();
     attachImmutableBase(db, basePath);
     attachPriorOverlay(db, priorPath);
@@ -222,12 +251,51 @@ test.each([
     new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
     const writes = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
     const settled = prepareBundleSettlement(db, replacement, selection, new Map(paths.map((p, i) => [p, i])), 5000, writes);
-    const publish = () => dependencyPublication(db, [file], patchWork(0, 'in-place'), {
+    const apply = dependencyPublication(db, [file], patchWork(0, 'in-place'), {
       bundles: settled.bundles, orderPatch: settled.orderPatch, derivedPartitions: [], settledEdges: settled.settledEdges,
     });
-    expect(publish).toThrow(new RegExp(`^${reason}$`));
+    db.exec('DETACH DATABASE prior_overlay');
+    const { db: writer } = createDatabase(priorPath);
+    try {
+      writer.exec('PRAGMA foreign_keys = OFF');
+      attachImmutableBase(writer, basePath);
+      writer.transaction(() => apply(writer))();
+    } finally { writer.close(); }
+  } finally { stage.close(); }
+  const { db: reopened } = createDatabase(priorPath, { readOnly: true });
+  try {
+    attachBase(reopened, basePath);
+    const sorted = (rows: unknown[]) => rows.map(row => JSON.stringify(row)).sort();
+    return {
+      baseGraph: sorted(baseGraph), graph: sorted(graph(reopened)),
+      winners: reopened.prepare(`SELECT w.phase, w.raw_id AS rawId, w.owner FROM main.${REPLAY_EDGE_ORDER_WINNERS} w
+        JOIN main.edges e ON e.id = w.edge_id WHERE e.metadata = ?`).all(JSON.stringify(unproduced.metadata)),
+    };
+  } finally { reopened.close(); }
+}
+
+test('the carry keeps a synthesized edge into a touched node at its sealed proposal position', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-carry-synthesized-'));
+  try {
+    const { baseGraph, graph: published, winners } = await carryUnproduced(root,
+      unproducedEdge({ synthesizedBy: 'callback', registeredAt: 'owner.ts:1' }), true);
+    // Nothing the edit touched changed an answer: the published graph is the base graph, the synthesized edge included.
+    expect(published).toEqual(baseGraph);
+    expect(winners).toHaveLength(1);
+    expect(winners[0]).toMatchObject({ phase: 'synthesis', rawId: null });
+    expect(synthesisOwnerPhase(String((winners[0] as { owner: unknown }).owner))).toBe('registry');
   } finally {
-    stage.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The control: an edge no reference and no synthesis pass produced still leaves the keyed route.
+test('the carry of a post-extract edge into a touched node leaves under its own reason', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-carry-post-extract-'));
+  try {
+    await expect(carryUnproduced(root, unproducedEdge({ framework: 'express' }), false))
+      .rejects.toThrow(/^unselected-post-extract-incident-edge$/);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
