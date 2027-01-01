@@ -565,8 +565,10 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
 // overlay for it: a keyed rebuild from the base would retry the whole delta and meet the same exit again. The exit is
 // raised at its real site (`missing-touched-dependency-reads`: the keyed selection returns no touched reads), and the
 // test first checks that the injection fired. The checkout has no synthesis output, so the exact replay seeds the
-// keyed receipts: the next edit is keyed and an unchanged sync keeps the overlay. (An exact replay with synthesis
-// output cannot seed them yet; L4Seal's seal work records that cause and the next edit rebuilds from the base.)
+// keyed receipts (buildReplayOverlay runs the initial reference order only when the replay synthesized nothing): the
+// next edit is keyed and an unchanged sync keeps the overlay. An exact replay with synthesis output seals no dependency
+// coverage and records no cause (no writer sets `overlay_unordered_reason` since the Ruby lift), so the edit after it
+// rebuilds from the base with `missing-prior-dependency-coverage`.
 test.runIf(process.platform === 'linux')('D2: an edit-shape exit takes exact replay once', async () => {
   const reason = 'missing-touched-dependency-reads';
   const { checkout, generation, directory } = await fixture(4);
