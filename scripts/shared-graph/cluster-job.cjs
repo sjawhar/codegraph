@@ -144,9 +144,13 @@ python3 -V`;
     ];
     const archives = ['codegraph-linux-x64.tar.gz', 'harness.tgz', `${target}.git.tgz`,
       ...(stock ? ['stock-1.6.7.tgz'] : []), ...(legacy ? ['stock-1.6.4.tgz'] : [])];
+    // D7: the private account has no Build I/O read, so the c-r3 Job's pinned tracer travels as one more
+    // encrypted input file; the pod checks it against the pinned sha256 before it extracts anything.
+    const tracerInput = mode === 'c-r3' ? tracer : null;
     const files = [...archives, ...(scenario ? [`${target}.scenario.json`] : []),
-      ...(privateSample ? ['agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json'] : []), 'canary.txt'];
-    build.args = [envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command })];
+      ...(privateSample ? ['agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json'] : []),
+      ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), 'canary.txt'];
+    build.args = [envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer: tracerInput })];
   } else {
     build.args = [`set -euo pipefail
 mkdir -p /scratch/work /scratch/tmp /scratch/results
@@ -178,7 +182,7 @@ exit "$status"
 // The pod side of the private route (contract, Pod side). Every private step runs inside a block whose stdout
 // and stderr go only to /scratch/private/route.log; the pod prints only INPUT_CERT, PRIVATE_STEP_FAILED <step>,
 // RESULT_OBJECT and Harness exit. No plaintext object is written to any bucket.
-function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command }) {
+function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer }) {
   const quoted = names => names.map(name => `'${name}'`).join(' ');
   return `set -euo pipefail
 umask 077
@@ -321,7 +325,7 @@ route_manifest() {
   done
   (( \${#listed[@]} == \${#expected[@]} - 1 ))
   [[ $(route_sha256 /scratch/private/inputs/codegraph-linux-x64.tar.gz) == "$route_archive_sha256" ]]
-}
+${tracer ? `  [[ $(route_sha256 /scratch/private/inputs/strace-debian-amd64.tar.gz) == '${tracer.sha256}' ]]\n` : ''}}
 # canary.txt stays in /scratch/private/inputs: the pod never reads it.
 route_extract() {
   local name archive
@@ -329,10 +333,15 @@ route_extract() {
     if [[ $name != canary.txt ]]; then mv "/scratch/private/inputs/$name" "/scratch/work/$name"; fi
   done
   for archive in "\${route_archives[@]}"; do tar -xzf "$archive"; done
-${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}}
+${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}${tracer ? `  # c-r3 mapping tracer: the pinned archive, checked in route_manifest
+  mkdir tracer
+  tar --no-same-owner -xzf strace-debian-amd64.tar.gz -C tracer
+  ./tracer/bin/strace -V
+  python3 -V
+` : ''}}
 route_harness() {
   local status=0
-  for tool in git tar flock du sha256sum findmnt; do command -v "$tool"; done
+  for tool in git tar flock du sha256sum; do command -v "$tool"; done
 ${command}
   printf '%s' "$status" > "$route_state/harness-exit"
   (( status == 0 ))
@@ -342,7 +351,7 @@ route_package() {
   local generation=null cipher=null plain=null failed=null status=1
   cp /scratch/private/route.log "$out/route.log"
   if [ -f /scratch/results/run.log ]; then cp /scratch/results/run.log "$out/run.log"; fi
-  find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' \\) -print0 \\
+  find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.strace' \\) -print0 \\
     | tar -czf "$out/observations.tgz" --null -T -
 ${phaseSnapshots ? `  find /scratch/results -type f -path '*-phases/*.db' -print0 | tar -cf - --null -T - | gzip -1 > "$out/phase-snapshots.tgz"\n` : ''}  for name in route.log run.log observations.tgz phase-snapshots.tgz; do
     if [ ! -f "$out/$name" ]; then continue; fi

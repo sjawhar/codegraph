@@ -597,6 +597,7 @@ const sinks = {
 let podBin;
 let fixtures;
 let archiveSha;
+let tracerFixtureSha;
 
 // The input files the base Job downloaded for each mode (contract, Pod side 4), plus the canary.
 function inputNames(target, mode) {
@@ -607,6 +608,8 @@ function inputNames(target, mode) {
   if (target === 'agent-infra' && mode === 'performance') {
     names.push('agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json');
   }
+  // D7: the private c-r3 Job gets the pinned strace archive as one more encrypted input file.
+  if (target === 'agent-infra' && mode === 'c-r3') names.push('strace-debian-amd64.tar.gz');
   return [...names, 'canary.txt'];
 }
 
@@ -731,7 +734,7 @@ respond(200, {
 const fakeHarness = `#!/bin/sh
 [ "$1" = scripts/test-shared-graph.mjs ] && [ -f harness-marker ] || exit 90
 shift
-scratch= repo= part=performance scenario= edits= old=
+scratch= repo= part=performance scenario= edits= old= strace=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --scratch) scratch=$2; shift ;;
@@ -741,6 +744,7 @@ while [ "$#" -gt 0 ]; do
     --edit-sample) edits=$2; shift ;;
     --old-edit-sample) old=$2; shift ;;
     --cli|--stock-cli|--legacy-cli) [ -f "$2" ] || exit 91; shift ;;
+    --strace) [ -x "$2" ] || exit 94; strace=$2; shift ;;
   esac
   shift
 done
@@ -750,6 +754,7 @@ for file in "$scenario" "$edits" "$old"; do [ -z "$file" ] || [ -f "$file" ] || 
 mkdir -p "$scratch/a-phases"
 printf '{"part":"%s"}\\n' "$part" > "$scratch/observation-$part.json"
 printf 'phase database\\n' > "$scratch/a-phases/$part.db"
+[ -z "$strace" ] || "$strace" -V > "$scratch/$part.strace"
 printf '%s\\n' "$FAKE_CANARY" "$FAKE_PRIVATE_PATH"
 printf '%s\\n' "$FAKE_CANARY" "$FAKE_PRIVATE_PATH" >&2
 [ "$part" != seal ] || exit "\${FAKE_SEAL_EXIT:-0}"
@@ -767,8 +772,9 @@ before(() => {
   podBin = mkdtempSync(join(tmpdir(), 'codegraph-pod-bin-'));
   // Real tools the pod script and the fake harness use; cloud tools are fakes.
   // tee is in the image too: a tee put back must fail on where the output goes, not on a missing command.
+  // findmnt is not in the image any more (the harness head dropped it); python3 is, for the c-r3 write meter.
   for (const tool of ['mkdir', 'openssl', 'base64', 'sha256sum', 'tar', 'gzip', 'find', 'od', 'stat', 'mv', 'cp',
-    'rm', 'sleep', 'cat', 'tee', 'git', 'flock', 'du', 'findmnt']) {
+    'rm', 'sleep', 'cat', 'tee', 'git', 'flock', 'du', 'python3']) {
     const path = run('/bin/sh', ['-c', 'command -v "$1"', 'sh', tool], { env: { PATH: process.env.PATH } }).trim();
     assert.match(path, /^\//, `${tool} is not on PATH`);
     symlinkSync(path, join(podBin, tool));
@@ -788,10 +794,12 @@ before(() => {
     'codegraph.git/HEAD': 'ref: refs/heads/main\n',
     'stock-1.6.7/bin/codegraph': 'stock\n',
     'stock-1.6.4/bin/codegraph': 'legacy\n',
+    // A stand-in for the pinned Debian strace archive (its layout: bin/strace).
+    'tracer/bin/strace': '#!/bin/sh\n[ "$1" = -V ] && echo "strace -- version 6.13" || exit 95\n',
   };
   for (const [name, content] of Object.entries(files)) {
     mkdirSync(join(tree, name, '..'), { recursive: true });
-    writeFileSync(join(tree, name), content, { mode: name.endsWith('/node') ? 0o755 : 0o644 });
+    writeFileSync(join(tree, name), content, { mode: name.endsWith('/node') || name.endsWith('/strace') ? 0o755 : 0o644 });
   }
   const archives = {
     'codegraph-linux-x64.tar.gz': ['codegraph-linux-x64'],
@@ -804,6 +812,8 @@ before(() => {
   for (const [archive, members] of Object.entries(archives)) {
     run('tar', ['-czf', join(fixtures, archive), '-C', tree, ...members]);
   }
+  run('tar', ['-czf', join(fixtures, 'strace-debian-amd64.tar.gz'), '-C', join(tree, 'tracer'), 'bin']);
+  tracerFixtureSha = sha256(readFileSync(join(fixtures, 'strace-debian-amd64.tar.gz')));
   for (const name of ['agent-infra.scenario.json', 'codegraph.scenario.json']) {
     writeFileSync(join(fixtures, name), '{"pullRequests":[]}\n');
   }
@@ -857,7 +867,9 @@ function stageInputs(line, pod, tamper) {
   };
 }
 
-async function runPod(t, { target = 'agent-infra', mode, args, sha = archiveSha, tamper = {}, stage = true, env = {} }) {
+// tracer 'fixture': the emitted script's pinned tracer sha256 becomes the stand-in archive's digest, so the
+// stand-in passes the pod's pinned-digest check; 'pinned' keeps the real pin, which the stand-in fails.
+async function runPod(t, { target = 'agent-infra', mode, args, sha = archiveSha, tamper = {}, stage = true, env = {}, tracer = 'fixture' }) {
   const profile = target === 'agent-infra' ? 'private' : 'rehearsal';
   const job = emitted(target, mode, args ?? (profile === 'private' ? route : rehearsal), repository, sha);
   const build = job.spec.template.spec.containers[0];
@@ -876,8 +888,9 @@ async function runPod(t, { target = 'agent-infra', mode, args, sha = archiveSha,
       ? { 'metadata.name': pod.name, 'metadata.uid': pod.uid }[entry.valueFrom.fieldRef.fieldPath]
       : entry.value;
   }
-  const script = build.args[0];
-  assert(script.includes('/scratch/private/route.log'));
+  const pinned = build.args[0];
+  assert(pinned.includes('/scratch/private/route.log'));
+  const script = tracer === 'fixture' ? pinned.replaceAll(tracerSha256, tracerFixtureSha) : pinned;
   const child = spawn(build.command[0], [...build.command.slice(1), script.replaceAll('/scratch', join(work, 'scratch'))], {
     cwd: work,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -999,8 +1012,35 @@ describe('private route, end to end', { concurrency: 4 }, () => {
       // The harness output reached run.log inside the ciphertext, and nowhere else.
       assert(results.read('run.log').includes(canary) && results.read('run.log').includes(privatePath));
       assert(existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')));
+      if (mode === 'c-r3') {
+        // D7: the pinned tracer came in the encrypted inputs, was installed under tracer/, and its trace is packaged.
+        assert(existsSync(join(pod.work, 'scratch', 'work', 'tracer', 'bin', 'strace')));
+        assert.match(run('tar', ['-tzf', join(pod.work, 'collected', 'observations.tgz')]), /\.strace$/m);
+      }
     });
   }
+
+  test('agent-infra c-r3 refuses a tracer archive whose sha256 is not the pinned one: PRIVATE_STEP_FAILED input-manifest, no harness', async t => {
+    const pod = await runPod(t, { mode: 'c-r3', tracer: 'pinned' });
+    assert.equal(pod.stderr, '');
+    assertNoLeak(pod.stdout);
+    assert.equal(pod.status, 1);
+    const results = collect(pod);
+    assert.deepEqual(pod.lines.slice(1), [
+      'PRIVATE_STEP_FAILED input-manifest',
+      `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+      'Harness exit: 1',
+    ]);
+    assert(!existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')), 'the harness ran with an unpinned tracer');
+    assert(!existsSync(join(pod.work, 'scratch', 'work', 'tracer')), 'an unpinned tracer was extracted');
+  });
+
+  test('the private c-r3 script names no Build I/O object: the tracer comes only through the encrypted inputs', () => {
+    const script = manifest('agent-infra', 'c-r3', route).containers[0].args[0];
+    assert(!script.includes('theorem-build-io'), 'the private account has no Build I/O read');
+    assert(script.includes(`'${tracerSha256}'`), 'the pod checks the pinned tracer digest');
+    assert.match(script, /--strace \/scratch\/work\/tracer\/bin\/strace/);
+  });
 
   test('private harness output reaches only the encrypted run.log (no tee), and a failing harness sets the exit', async t => {
     const pod = await runPod(t, { mode: 'graph', env: { FAKE_HARNESS_EXIT: '73' } });
