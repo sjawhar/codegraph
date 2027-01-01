@@ -16,6 +16,15 @@
  * stamps anything (MANIFEST_STAMP_MIN_FOLDERS, workspace-packages.ts), so a
  * fresh index writes a stamp, not "". Each cell is one or two syncs; the
  * last is the keyed route the sync chooses, asserted keyed.
+ *
+ * `parameter_flows` (L9Meta2): a fresh index writes it when its Ruby
+ * parameter-flow pass moves or drops a call, and writes no row otherwise. The
+ * fixture's `lib/guess.rb` holds the guess the flow moves `table.column` off
+ * (parameter-flow.test.ts), so a fresh index of it writes '1'. A keyed sync
+ * from the clean overlay published no row, and a keyed sync cannot carry the
+ * predecessor's row across an edit that ends the flow. The flow-key case
+ * compares `parameter_flows` and every `parameter_flow_record_<language>` in
+ * both directions: a key a fresh index does not write must be absent.
  */
 import * as fs from 'node:fs';
 import { afterAll, beforeEach, afterEach, describe, expect, test, vi } from 'vitest';
@@ -44,6 +53,8 @@ const FILES: Record<string, string> = {
   'tools/helper.py': 'def helper():\n    return 1\n',
   'lib/reference.rb': 'class Reference\n  def add_to(table)\n    table.column(:a)\n  end\nend\n',
   'lib/tables.rb': 'class TableDefinition\n  def references(name)\n    Reference.new.add_to(self)\n  end\n\n  def column(name)\n    name\n  end\nend\n',
+  // A guess the Ruby parameter flow moves `table.column` off (parameter-flow.test.ts), so a fresh index writes `parameter_flows`.
+  'lib/guess.rb': 'class Table\n  def column(name)\n    name\n  end\nend\n',
   'go.mod': goMod(),
   'main.go': `package main\n\nimport "${GO_MODULE}/pkg/util"\n\nfunc main() {\n\tutil.Helper()\n}\n`,
   'pkg/util/util.go': 'package util\n\n// Helper answers one.\nfunc Helper() int {\n\treturn 1\n}\n',
@@ -60,10 +71,17 @@ for (let i = 0; i < FOLDERS; i++) {
  * predecessor would be stale. A TypeScript edit extracts a file (a control
  * that the keyed route already stamps the key then).
  */
+const RUBY = Object.keys(FILES).filter(file => file.endsWith('.rb'));
 const EDITS: Record<string, (root: string) => void> = {
   'edit-md': root => writeFiles(root, { 'README.md': '# Fixture\n\nA public synthetic tree, edited.\n' }),
   'delete-staged': root => { git(root, ['rm', '-q', 'tree/d05/mod.ts']); },
   'edit-ts': root => writeFiles(root, { 'tree/d06/mod.ts': 'export function fn06(): number {\n  return 606;\n}\n' }),
+  // A Ruby edit the flow survives: a fresh index still writes '1'.
+  'edit-rb': root => writeFiles(root, { 'lib/reference.rb': 'class Reference\n  def add_to(table)\n    table.column(:b)\n  end\nend\n' }),
+  // Removes the guess: the flow confirms the call it finds, so a fresh index writes no `parameter_flows`.
+  'delete-guess': root => { git(root, ['rm', '-q', 'lib/guess.rb']); },
+  // Removes every Ruby file: a fresh index writes no `parameter_flows` and no Ruby flow record.
+  'delete-ruby': root => { git(root, ['rm', '-q', ...RUBY]); },
 };
 
 /** Each cell's syncs, in order; the last is keyed. An exact first sync leaves the predecessor the tester's fallback steps leave. */
@@ -73,7 +91,16 @@ const CELLS: Record<string, Array<[keyof typeof EDITS, Route]>> = {
   'keyed edit-ts': [['edit-ts', 'keyed']],
   'exact edit-ts, keyed edit-md': [['edit-ts', 'exact'], ['edit-md', 'keyed']],
   'exact edit-ts, keyed delete-staged': [['edit-ts', 'exact'], ['delete-staged', 'keyed']],
+  'keyed edit-rb': [['edit-rb', 'keyed']],
+  'keyed delete-guess': [['delete-guess', 'keyed']],
+  'exact edit-ts, keyed delete-guess': [['edit-ts', 'exact'], ['delete-guess', 'keyed']],
+  'exact delete-ruby, keyed edit-md': [['delete-ruby', 'exact'], ['edit-md', 'keyed']],
 };
+
+const FLOW_MARK_KEY = 'parameter_flows';
+/** `parameter_flows` and each `parameter_flow_record_<language>`, in key order. */
+const flowKeys = (metadata: Record<string, string>) => Object.fromEntries(Object.entries(metadata)
+  .filter(([key]) => key === FLOW_MARK_KEY || key.startsWith('parameter_flow_record_')).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 interface Published { routes: Array<string | null>; want: Record<string, string>; got: Record<string, string>; base: Record<string, string> }
 
@@ -143,6 +170,21 @@ describe.runIf(process.platform === 'linux')('a keyed sync publishes the project
       const differing = keys.filter(key => !(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key])));
       log('keys', { cell, keys, differing: Object.fromEntries(differing.map(key => [key, { published: got[key] ?? null, fresh: want[key] }])) });
       expect(differing, `${cell}: keys that read otherwise than a fresh index`).toEqual([]);
+    }, 600_000);
+
+    test(`${cell}: ${FLOW_MARK_KEY} and each parameter-flow record are published exactly when a fresh index writes them`, async () => {
+      const { routes, want, got, base } = await published(cell);
+      log('flow-keys', { cell, routes, published: flowKeys(got), fresh: flowKeys(want), clean: flowKeys(base) });
+      expect(routes.at(-1), `UNKNOWN: ${cell} did not take the keyed route`).toBe('keyed');
+      // Controls: the clean overlay carries the base's mark, and a fresh index writes it exactly when the tree keeps the flow.
+      expect(base[FLOW_MARK_KEY], 'UNKNOWN: the clean overlay holds no parameter_flows').toBe('1');
+      const flowEnded = CELLS[cell].some(([edit]) => edit === 'delete-guess' || edit === 'delete-ruby');
+      expect(want[FLOW_MARK_KEY] ?? null, `UNKNOWN: ${cell}: the fresh index's parameter_flows`).toBe(flowEnded ? null : '1');
+      if (cell.includes('delete-ruby')) {
+        expect(want.parameter_flow_record_ruby ?? null, 'UNKNOWN: the fresh index of a tree without Ruby wrote a Ruby record').toBeNull();
+        expect(base.parameter_flow_record_ruby, 'UNKNOWN: the clean overlay holds no Ruby record').toBeTypeOf('string');
+      }
+      expect(flowKeys(got), `${cell}: published parameter-flow keys`).toEqual(flowKeys(want));
     }, 600_000);
   }
 });
