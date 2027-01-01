@@ -25,7 +25,8 @@ export class ReplayDependencyOutcomes {
 
   /**
    * `recordsDeferred`: exact replay that seeds a keyed predecessor records each deferred producer
-   * (its outcome, edge attempts and target postings) as keyed replay's settlement writes them.
+   * (its outcome and edge attempts) as keyed replay's settlement writes them. Its target postings
+   * come from the capture, as in the base build: the deferred passes post each node they resolve to.
    */
   constructor(private readonly db: SqliteDatabase, private readonly producer: (ref: UnresolvedRef) => number | undefined,
     private readonly compareBase: () => boolean, retainOutcomes = true, private readonly recordsDeferred?: () => boolean) {
@@ -156,7 +157,6 @@ export class ReplayDependencyOutcomes {
           continue;
         }
         this.writeEdge?.run(phase, 0, attempt, producer, ...edgePayload(edge));
-        this.postTarget.run(edge.target, producer);
       }
       const settle = (ref: UnresolvedRef, outcome: 'resolved' | 'failed') => {
         const producer = this.producer(ref);
