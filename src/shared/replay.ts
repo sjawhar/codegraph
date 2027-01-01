@@ -336,7 +336,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       dependencyCapture.flush();
       // Full synthesis can write a payload equal to a retired ordinary edge.
       // Its output still needs a producer receipt before it can seed keyed replay.
-      // A Ruby flow pass that failed kept no partitions, so the overlay cannot record its flow receipts.
+      // A Ruby flow pass that did not run kept no partitions (one that fails throws), so the overlay records no flow receipts.
       const flow = resolver.sharedFlowCapture;
       if (initialSynthesisEmpty && referenceBatchPopulation !== undefined && (!flow || flow.partitions)) {
         initialOrder = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation, flow?.partitions);
