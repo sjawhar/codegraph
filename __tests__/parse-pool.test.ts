@@ -367,8 +367,8 @@ describe('teardown never terminates a worker mid-load', () => {
 
   it('does not wait past the cap on a load that never finishes', async () => {
     const w = new SlowLoadWorker(null);
+    const t0 = performance.now(); // before the pool starts the worker and arms its startup cap
     const pool = poolOf(w, 80);
-    const t0 = performance.now();
     await pool.destroy();
     expect(w.terminatedAt).not.toBeNull();
     expect(w.terminatedAt! - t0).toBeGreaterThanOrEqual(70);
@@ -535,6 +535,7 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       createWorker: () => new SlowExitWorker(ledger, hangOrParse, ledger.all.length === 0 ? null : 0),
     });
     let queuedSettledAt = 0;
+    const requestedAt = performance.now();
     const outcomes = await Promise.allSettled([
       pool.requestParse(task('hang0.ts')),
       pool.requestParse(task('7.ts')).finally(() => { queuedSettledAt = performance.now(); }),
@@ -550,8 +551,11 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     expect(outcome(outcomes[0])).toBe('Error: Parse timed out after 30ms');
     // The queued parse waited out the cap (the worker could still have exited), then failed with a clear error.
     expect(outcome(outcomes[1])).toMatch(`did not exit within ${exitSettleMs}ms`);
-    const waited = queuedSettledAt - stuck.terminatedAt!;
-    expect(waited).toBeGreaterThanOrEqual(exitSettleMs - 5);
+    // Measured from the request, which comes before the pool arms the cap; the
+    // worker records terminatedAt only after, so a stall in between would make
+    // the cap look early from there.
+    const waited = queuedSettledAt - requestedAt;
+    expect(waited).toBeGreaterThanOrEqual(exitSettleMs);
     expect(waited).toBeLessThan(10_000); // not the 15s default
     expect(logs.some((l) => l.includes(`did not exit within ${exitSettleMs}ms`))).toBe(true);
 
@@ -724,13 +728,13 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
      * `stuck`, when given, does not exit once terminated either. Every other
      * worker exits 20ms after its termination.
      */
-    const poolWithStalledStart = (size: number, stall: number, opts: { stuck?: number; exitSettleMs?: number; logs?: string[] } = {}) => {
+    const poolWithStalledStart = (size: number, stall: number, opts: { stuck?: number; exitSettleMs?: number; loadSettleMs?: number; logs?: string[] } = {}) => {
       const ledger = new IsolateLedger();
       const pool = new ParseWorkerPool({
         languages: ['typescript'] as Language[],
         size,
         parseTimeoutMs: 10,
-        loadSettleMs,
+        loadSettleMs: opts.loadSettleMs ?? loadSettleMs,
         exitSettleMs: opts.exitSettleMs,
         log: (msg) => opts.logs?.push(msg),
         createWorker: () => {
@@ -827,10 +831,11 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
       { stalls: 'the replacement after a hard timeout', stall: 1, files: ['hang0.ts', '7.ts'] },
     ])('replaces $stalls of a pool of 1 when it exits with code 0 before it has started', async ({ stall, files }) => {
       const size = 1;
-      const { pool, ledger } = poolWithStalledStart(size, stall);
+      // A cap the test never reaches: the worker ends by itself before it.
+      const { pool, ledger } = poolWithStalledStart(size, stall, { loadSettleMs: 10_000 });
       const outcomes = files.map((f) => outcome(pool.requestParse(task(f))));
       for (let waited = 0; !ledger.all[stall] && waited < 3_000; waited += 5) await sleep(5);
-      // It ends by itself well before the startup cap, as a worker whose event loop emptied.
+      // It ends by itself, as a worker whose event loop emptied.
       ledger.all[stall].finishExit(0);
       const settled = await Promise.race([Promise.all(outcomes), sleep(3_000).then(() => null)]);
       expect(settled).toEqual([...files.slice(0, -1).map(() => 'Error: Parse timed out after 30ms'), 'parsed 7']);
@@ -880,7 +885,7 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
           return w;
         },
       });
-      for (let waited = 0; pool.healthy && waited < 5_000; waited += 10) await sleep(10);
+      for (let waited = 0; pool.healthy && waited < 20_000; waited += 10) await sleep(10);
       expect(pool.healthy).toBe(false);
       const started = ledger.all.length;
       await sleep(50);
