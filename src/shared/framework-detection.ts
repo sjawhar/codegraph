@@ -33,7 +33,11 @@ export interface DetectionPart {
   sources: string[];
   /** Directories detection listed (`.` is the root): a path added or removed under one detects again. */
   dirs: string[];
-  /** Node kinds detection read from the graph: a changed row of one detects again. */
+  /**
+   * Node kinds detection read from the graph: a changed row of one detects again.
+   * An entry `<language>:<kind>` (from getNodeNamesOfKinds) is a read of that
+   * language's rows of the kind only, and only such a row detects again.
+   */
   kinds: string[];
   /**
    * Content classes (resolution/content-classes.ts) whose members detection
@@ -84,6 +88,18 @@ export class DetectionReads {
     else this.opaque = true;
   }
 
+  /** A read of one language's nodes of each of `kinds`. */
+  languageKinds(language: unknown, kinds: unknown): void {
+    if (typeof language !== 'string' || !Array.isArray(kinds)) {
+      this.opaque = true;
+      return;
+    }
+    for (const kind of kinds) {
+      if (typeof kind === 'string') this.kinds.add(`${language}:${kind}`);
+      else this.opaque = true;
+    }
+  }
+
   contentClass(id: unknown): void {
     if (typeof id === 'string') this.classes.add(id);
     else this.opaque = true;
@@ -112,7 +128,7 @@ const PATH_READS: Partial<Record<keyof ResolutionContext, true>> = {
 /** Graph reads that a detection context without a graph answers with nothing, whatever the project holds. */
 const CONSTANT_GRAPH_READS: Partial<Record<keyof ResolutionContext, true>> = {
   getNodesInFile: true, getNodesByName: true, getNodesByQualifiedName: true, getNodesByKind: true,
-  getNodesByLowerName: true, getImportMappings: true,
+  getNodesByLowerName: true, getImportMappings: true, getNodeNamesOfKinds: true,
 };
 
 function recordInput(input: InputReader, reads: DetectionReads): InputReader {
@@ -152,6 +168,7 @@ export function recordDetection(context: ResolutionContext, reads: DetectionRead
           else if (method === 'getAllFiles') reads.files = true;
           else if (method === 'listDirectories') reads.directory(args[0]);
           else if (method === 'getNodesByKind' || method === 'iterateNodesByKind') reads.kind(args[0]);
+          else if (method === 'getNodeNamesOfKinds') reads.languageKinds(args[0], args[1]);
           // The candidates of filesInContentClassAmong come from the detector's own recorded reads
           // (the file list): the class key covers a file that joins, its source a member that leaves.
           else if (method === 'filesInContentClass' || method === 'filesInContentClassAmong') reads.contentClass(args[0]);
@@ -242,4 +259,27 @@ export function detectionStale(part: DetectionPart | null, changes: DetectionCha
   if (part.classes.length && changes.touched.some(file =>
     changes.classesOf(file).some(id => sortedHas(part.classes, id)))) return 'classes';
   return undefined;
+}
+
+/** The node kind a `kinds` entry reads: `<language>:<kind>` or a plain `<kind>`. */
+export function detectionEntryKind(entry: string): string {
+  return entry.slice(entry.indexOf(':') + 1);
+}
+
+/**
+ * A condition on a `nodes` row (unqualified `kind` and `language`), with its
+ * arguments in order, that a row of one of the `kinds` entries meets: a plain
+ * entry is every row of the kind, a `<language>:<kind>` entry only that
+ * language's rows of it. The kinds trigger tests it on the touched rows.
+ */
+export function detectionKindsCondition(kinds: readonly string[]): { sql: string; args: string[] } {
+  const plain = kinds.filter(entry => !entry.includes(':'));
+  const scoped = kinds.filter(entry => entry.includes(':'));
+  const terms = plain.length ? [`kind IN (${plain.map(() => '?').join(', ')})`] : [];
+  const args = [...plain];
+  for (const entry of scoped) {
+    terms.push('(kind = ? AND language = ?)');
+    args.push(detectionEntryKind(entry), entry.slice(0, entry.indexOf(':')));
+  }
+  return { sql: terms.length ? `(${terms.join(' OR ')})` : '0', args };
 }

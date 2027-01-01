@@ -65,7 +65,11 @@ export const cicsResolver: FrameworkResolver = {
 
   detect(context: ResolutionContext): boolean {
     // Any indexed COBOL program qualifies — the resolver only ever acts on
-    // cics-transid: references, which only the COBOL extractor emits.
+    // cics-transid: references, which only the COBOL extractor emits. Asked
+    // of COBOL's rows alone, so the detection record keys the read as
+    // `cobol:module`: a Ruby, Scala or Terraform module does not detect again.
+    const names = context.getNodeNamesOfKinds?.('cobol', ['module']);
+    if (names) return names.length > 0;
     return context.getNodesByKind('module').some((n) => n.language === 'cobol');
   },
 
