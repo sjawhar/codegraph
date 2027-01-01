@@ -38,8 +38,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   // b2's seed seals an inherited framework suffix only; b3 seals a changed one (B3Lead2, 2027-01-01).
   '4.3 exact rebuild seals keyed receipts: a changed React route table': { pr: 'b3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
-  '4.3 exact rebuild shows the post-extract partitions of a base of its tree: a deleted route file (FastAPI)': { pr: 'b2-seal-pending',
-    reason: /^the exact rebuild shows post-extract partitions that a base of its tree does not have/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

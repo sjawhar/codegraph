@@ -32,7 +32,7 @@ import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-re
 import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
 import { captureInitialSynthesis } from './replay-initial-synthesis';
-import { matchBaseFrameworkSuffix, stageBaseFrameworkSuffix } from './replay-initial-post-extract';
+import { matchBaseFrameworkSuffix, stageBaseFrameworkSuffix, withRetiredBasePartitions } from './replay-initial-post-extract';
 import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { countSyncWork } from './sync-record';
 import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-exit';
@@ -363,7 +363,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         else initialOrder = prepared;
       }
     }
-    if (initialOrder) publishDerivedPartitions(db, postExtractPartitions ?? []);
+    if (initialOrder) publishDerivedPartitions(db, withRetiredBasePartitions(db, postExtractPartitions ?? []));
     // The seed orders no checkout with a Ruby file until b3: the overlay records why it has no keyed receipts.
     const unordered = dependencyCapture !== undefined && hasRubyFile(db);
     sealReplay(logicalDb, work);

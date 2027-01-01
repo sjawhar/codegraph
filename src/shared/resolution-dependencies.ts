@@ -140,6 +140,23 @@ export function* seekDerivedReadsByPartition(
   }
 }
 
+/** Each partition of one boundary in the named schema, once, in key order, with its pass. */
+export function* seekDerivedPartitions(
+  db: SqliteDatabase, schema: DependencySchema, boundary: string,
+): IterableIterator<{ pass: string; partition: string }> {
+  const prefix = encodeDerivedFields(boundary);
+  let previous: string | undefined;
+  for (const { key } of derivedPostingRows(db, schema, DERIVED_PARTITION_POSTING_KIND, prefix)) {
+    const [pass, next] = decodeDerivedField(key, prefix.length);
+    const [partition, end] = decodeDerivedField(key, next);
+    // A partition's postings share the key up to its partition field, so they are adjacent.
+    const member = key.slice(0, end);
+    if (member === previous) continue;
+    previous = member;
+    yield { pass, partition };
+  }
+}
+
 function mutateDerivedPostings(db: SqliteDatabase, mutate: () => void): void {
   // The adapter flattens nested transactions. A savepoint keeps both posting
   // directions atomic even when a publication catches an error.
