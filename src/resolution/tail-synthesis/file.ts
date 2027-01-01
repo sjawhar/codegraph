@@ -19,6 +19,7 @@ import {
   vueTemplateFileEdges,
 } from '../callback-synthesizer';
 import type { SynthesisChange } from '../synthesis-pass-evaluators';
+import { httpRoutes, testRequestDomain, testRequestFileEdges, type HttpRoute } from '../tier-synthesizer';
 import { partitionedEvaluator, partitionedTableEvaluator, type PartitionedEvaluator } from './partitioned';
 
 /**
@@ -72,5 +73,18 @@ export const FILE_EVALUATORS: Record<string, PartitionedEvaluator> = {
     domain: (view) => vueTemplateDomain(view.ctx),
     item: (key, nuxtComponents, view) => vueTemplateFileEdges(key, nuxtComponents, view.ctx),
     candidates: (change) => changedDomainFiles('vueEdges', change, vueTemplateDomain),
+  }),
+  /**
+   * One partition per test file (Java, Kotlin and PHP tests). The HTTP route
+   * list (httpRoutes, from every route node) is the pass's table, read in
+   * `#domain`; a file records by key the route each request matched (`node`)
+   * and each request's method and path when it has no hole (`name`).
+   */
+  testRequestEdges: partitionedTableEvaluator<HttpRoute[]>({
+    pass: 'testRequestEdges',
+    table: (view) => httpRoutes(view.ctx),
+    domain: (view) => testRequestDomain(view.ctx),
+    item: (key, routes, view) => testRequestFileEdges(key, routes, view.ctx),
+    candidates: (change) => changedDomainFiles('testRequestEdges', change, testRequestDomain),
   }),
 };
