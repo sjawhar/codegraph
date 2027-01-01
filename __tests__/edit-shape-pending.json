@@ -84,6 +84,18 @@
     "closedBy": "b2"
   },
   {
+    "reason": "changed-post-extract-scope",
+    "testFile": "__tests__/shared-config-edit-metadata.test.ts",
+    "testName": "a go.mod-only edit: published project_metadata equals a fresh index framework-module clean keyed: every project_metadata reader answer equals a fresh index",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "changed-post-extract-scope",
+    "testFile": "__tests__/shared-config-edit-metadata.test.ts",
+    "testName": "a go.mod-only edit: published project_metadata equals a fresh index framework-module overlay keyed: every project_metadata reader answer equals a fresh index",
+    "closedBy": "b3"
+  },
+  {
     "reason": "unproved-synthesis-passes: sidekiqEdges",
     "testFile": "__tests__/shared-dependency-execution.test.ts",
     "testName": "does not publish a stage that could not retarget a parameter flow",
