@@ -3,12 +3,18 @@
  * records for a synthesis pass, and where it must refuse instead of recording
  * nothing.
  */
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import ts from 'typescript';
 import { describe, expect, test } from 'vitest';
+import { ReferenceResolver } from '../src/resolution';
 import { SynthesisReads } from '../src/resolution/synthesis-reads';
 import { tierFileCollector } from '../src/resolution/tier-synthesizer';
 import type { ImportMapping, ResolutionContext } from '../src/resolution/types';
 import type { DerivedRead } from '../src/shared/resolution-dependencies';
-import type { Node } from '../src/types';
+import type { QueryBuilder } from '../src/db/queries';
+import { NODE_KINDS, type Node } from '../src/types';
 
 function fnNode(file: string, name: string, startLine: number, endLine: number): Node {
   return {
@@ -169,5 +175,229 @@ describe('the synthesis view', () => {
   test('control: a capture that is off hands the context back unchanged', () => {
     const context = raw();
     expect(new SynthesisReads('capture-test', 'capturePass', false).context(context)).toBe(context);
+  });
+
+  // Exhaustiveness: the members come from the resolver's own context at run time.
+  // A stand-in with those members answers an empty list, so each call reaches the
+  // observer without a graph.
+  function resolverContext(): ResolutionContext {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-capture-'));
+    try {
+      return new ReferenceResolver(root, {} as unknown as QueryBuilder).getResolutionContext();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  function standIn(context: ResolutionContext, planted?: string): Record<string, unknown> {
+    const stand: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(context)) stand[name] = typeof value === 'function' ? () => [] : value;
+    if (planted) stand[planted] = () => [];
+    return stand;
+  }
+
+  /** Members the view hands over as the stand-in's own function, and members a call finds no observer case for. */
+  function coverage(stand: Record<string, unknown>) {
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const view = reads.context(stand as unknown as ResolutionContext) as unknown as Record<string, unknown>;
+    const members = Object.keys(stand).filter(name => typeof stand[name] === 'function');
+    const unobserved = members.filter(name => view[name] === stand[name]);
+    const unkeyed: string[] = [];
+    reads.inPartition('P', () => {
+      for (const name of members) {
+        const member = view[name];
+        if (typeof member !== 'function') {
+          unkeyed.push(`${name} (not on the view)`);
+          continue;
+        }
+        try {
+          member('a.ts', ['function']);
+        } catch (error) {
+          // A member with a case may refuse the stand-in's answer; only a member with none fails here.
+          if (/posts no dependency key/.test(String(error))) unkeyed.push(name);
+        }
+      }
+    });
+    return { members, unobserved, unkeyed };
+  }
+
+  test("every method of the resolver's context is observed through the view, and each has a key", () => {
+    const stand = standIn(resolverContext());
+    const { members, unobserved, unkeyed } = coverage(stand);
+    // Not vacuous: the enumeration holds members the hand-bound view bound and members it passed through.
+    for (const name of ['getNodesByName', 'readFile', 'filesInContentClass', 'getFilesInDirectory', 'getNodesByQualifiedName']) {
+      if (!members.includes(name)) throw new Error(`UNKNOWN: the resolver's context has no ${name} among its ${members.length} methods`);
+    }
+    expect(unobserved).toEqual([]);
+    expect(unkeyed).toEqual([]);
+  });
+
+  test('control: a context method no observer case names throws in capture mode', () => {
+    expect(coverage(standIn(resolverContext(), 'plantedContextRead')).unkeyed).toEqual(['plantedContextRead']);
+  });
+});
+
+// Design 3.1: the captured QueryBuilder (resolution/synthesis-queries.ts). Loaded in
+// each test, so this file still runs where the module is absent.
+const queriesModule = () => import('../src/resolution/synthesis-queries');
+type QueryStub = Record<string, (...args: unknown[]) => unknown>;
+
+describe('the captured QueryBuilder', () => {
+  function stubQueries(calls: string[]): QueryStub {
+    const answer = (member: string, value: unknown) => (...args: unknown[]) => {
+      calls.push(`${member}(${JSON.stringify(args)})`);
+      return value;
+    };
+    return {
+      iterateNodesByKind: answer('iterateNodesByKind', [][Symbol.iterator]()),
+      iterateNodesByKindIn: answer('iterateNodesByKindIn', [][Symbol.iterator]()),
+      iterateNodesByLanguageWithDecorator: answer('iterateNodesByLanguageWithDecorator', [][Symbol.iterator]()),
+      getOutgoingEdges: answer('getOutgoingEdges', [{ source: 'n1', target: 'n2', kind: 'calls' }]),
+      getIncomingEdges: answer('getIncomingEdges', []),
+      getNodeById: answer('getNodeById', null),
+      getNodesByQualifiedNameExact: answer('getNodesByQualifiedNameExact', []),
+      getCppIncludeEdges: answer('getCppIncludeEdges', [{ source: 'a.c', target: 'a.h' }]),
+      generatedPredicateFor: answer('generatedPredicateFor', () => false),
+      insertEdges: answer('insertEdges', undefined),
+      searchNodes: answer('searchNodes', []),
+    };
+  }
+
+  test('a read inside a partition records the key a selection touches', async () => {
+    const { captureQueries } = await queriesModule();
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const queries = captureQueries(stubQueries([]) as unknown as QueryBuilder, reads);
+    reads.inPartition('P', () => {
+      queries.iterateNodesByKind('class');
+      queries.iterateNodesByKindIn('struct', ['go']);
+      queries.getOutgoingEdges('n1', ['calls', 'extends']);
+      queries.getIncomingEdges('n2', ['calls']);
+      queries.getNodeById('n3');
+      queries.getNodesByQualifiedNameExact('pkg.Type');
+    });
+    expect(readSet(reads.reads('P'))).toEqual([
+      JSON.stringify(['incoming', JSON.stringify(['n2', 'calls']), true]),
+      JSON.stringify(['language-kind', JSON.stringify(['go', 'struct']), false]),
+      JSON.stringify(['node', 'n3', true]),
+      JSON.stringify(['node-kind', 'class', false]),
+      JSON.stringify(['outgoing', JSON.stringify(['n1', 'calls']), false]),
+      JSON.stringify(['outgoing', JSON.stringify(['n1', 'extends']), true]),
+      JSON.stringify(['qualified', 'pkg.Type', true]),
+    ]);
+  });
+
+  test('a read with no key of its own records keys the selection touches (decision D)', async () => {
+    const { captureQueries } = await queriesModule();
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const queries = captureQueries(stubQueries([]) as unknown as QueryBuilder, reads);
+    reads.inPartition('decorators', () => queries.iterateNodesByLanguageWithDecorator('kotlin', 'actual'));
+    reads.inPartition('includes', () => queries.getCppIncludeEdges());
+    const decorators = readSet(reads.reads('decorators'));
+    expect(decorators).toHaveLength(NODE_KINDS.length);
+    for (const kind of NODE_KINDS) expect(decorators).toContain(JSON.stringify(['language-kind', JSON.stringify(['kotlin', kind]), false]));
+    const includes = readSet(reads.reads('includes'));
+    for (const file of ['a.c', 'a.h']) expect(includes).toContain(JSON.stringify(['source', file, false]));
+    for (const language of ['c', 'cpp']) {
+      expect(includes).toContain(JSON.stringify(['language-kind', JSON.stringify([language, 'file']), false]));
+    }
+  });
+
+  test('a write and a read with no key throw while reads are recorded, and pass through while none are', async () => {
+    const { captureQueries, UncapturedQueryError } = await queriesModule();
+    const calls: string[] = [];
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const queries = captureQueries(stubQueries(calls) as unknown as QueryBuilder, reads);
+    expect(() => reads.inPartition('P', () => queries.insertEdges([]))).toThrow(UncapturedQueryError);
+    expect(() => reads.inPartition('P', () => queries.searchNodes('x'))).toThrow(/QueryBuilder\.searchNodes has no synthesis read key/);
+    expect(calls).toEqual([]);
+    queries.insertEdges([]);
+    queries.searchNodes('x');
+    expect(calls).toEqual(['insertEdges([[]])', 'searchNodes(["x"])']);
+    expect(reads.reads('P')).toEqual([]);
+  });
+
+  test('a member taken outside a partition is recorded when called inside one', async () => {
+    const { captureQueries } = await queriesModule();
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const queries = captureQueries(stubQueries([]) as unknown as QueryBuilder, reads);
+    const byKind = queries.iterateNodesByKind;
+    reads.inPartition('P', () => byKind('route'));
+    expect(readSet(reads.reads('P'))).toEqual([JSON.stringify(['node-kind', 'route', false])]);
+  });
+
+  test('a one-shot iterator argument reaches the query and the keys whole', async () => {
+    const { captureQueries } = await queriesModule();
+    const calls: string[] = [];
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const queries = captureQueries(stubQueries(calls) as unknown as QueryBuilder, reads);
+    function* files() { yield 'a.ts'; yield 'b.ts'; }
+    reads.inPartition('P', () => queries.generatedPredicateFor(files()));
+    expect(calls).toEqual(['generatedPredicateFor([["a.ts","b.ts"]])']);
+    expect(readSet(reads.reads('P'))).toEqual([JSON.stringify(['source', 'a.ts', false]), JSON.stringify(['source', 'b.ts', false])]);
+  });
+
+  test('control: a planted member with no capture entry throws in capture mode and passes through with none', async () => {
+    const { captureQueries, UncapturedQueryError } = await queriesModule();
+    const calls: string[] = [];
+    const planted = { ...stubQueries(calls), plantedRead: (...args: unknown[]) => calls.push(`plantedRead(${JSON.stringify(args)})`) };
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const queries = captureQueries(planted as unknown as QueryBuilder, reads) as unknown as { plantedRead(key: string): unknown };
+    expect(() => reads.inPartition('P', () => queries.plantedRead('x'))).toThrow(UncapturedQueryError);
+    expect(calls).toEqual([]);
+    expect(reads.reads('P')).toEqual([]);
+    queries.plantedRead('x');
+    expect(calls).toEqual(['plantedRead(["x"])']);
+  });
+
+  /** QueryBuilder's public members as declared: its prototype holds its private methods too. */
+  function declaredPublicMembers(): Set<string> {
+    const file = path.join(__dirname, '..', 'src', 'db', 'queries.ts');
+    const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const declaration = source.statements.find(
+      (statement): statement is ts.ClassDeclaration => ts.isClassDeclaration(statement) && statement.name?.text === 'QueryBuilder');
+    if (!declaration) throw new Error('UNKNOWN: src/db/queries.ts declares no class QueryBuilder');
+    const hidden = ts.ModifierFlags.Private | ts.ModifierFlags.Protected | ts.ModifierFlags.Static;
+    const names = new Set<string>();
+    for (const member of declaration.members) {
+      if (ts.isConstructorDeclaration(member) || !member.name || !ts.isIdentifier(member.name)) continue;
+      if (ts.getCombinedModifierFlags(member as ts.Declaration) & hidden) continue;
+      names.add(member.name.text);
+    }
+    return names;
+  }
+
+  test('every QueryBuilder member has a capture entry, and each member with no read key throws in capture mode', async () => {
+    const { QUERY_CAPTURE, captureQueries, UncapturedQueryError } = await queriesModule();
+    const { QueryBuilder } = await import('../src/db/queries');
+    const onPrototype = Object.getOwnPropertyNames(QueryBuilder.prototype).filter(name => name !== 'constructor');
+    const declared = declaredPublicMembers();
+    if (onPrototype.length === 0 || declared.size === 0 || !declared.has('getOutgoingEdges')) {
+      throw new Error(`UNKNOWN: ${onPrototype.length} prototype members, ${declared.size} declared public members`);
+    }
+    expect([...declared].filter(name => !onPrototype.includes(name))).toEqual([]);
+    const entries = QUERY_CAPTURE as Readonly<Record<string, unknown>>;
+    expect([...declared].filter(name => !(name in entries))).toEqual([]);
+    expect(Object.keys(entries).filter(name => !declared.has(name))).toEqual([]);
+    // Private members included: none reaches the graph unrecorded while reads are recorded.
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const queries = captureQueries(Object.create(QueryBuilder.prototype) as QueryBuilder, reads) as unknown as Record<string, () => unknown>;
+    const unrefused = onPrototype.filter(name => typeof entries[name] !== 'function').filter(name => {
+      try {
+        reads.inPartition('P', () => queries[name]!());
+        return true;
+      } catch (error) {
+        return !(error instanceof UncapturedQueryError);
+      }
+    });
+    expect(unrefused).toEqual([]);
+  });
+
+  test('control: a capture that is off passes every call through', async () => {
+    const { captureQueries } = await queriesModule();
+    const calls: string[] = [];
+    const reads = new SynthesisReads('capture-test', 'capturePass', false);
+    const queries = captureQueries(stubQueries(calls) as unknown as QueryBuilder, reads);
+    reads.inPartition('P', () => queries.insertEdges([]));
+    expect(calls).toEqual(['insertEdges([[]])']);
   });
 });
