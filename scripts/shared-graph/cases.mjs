@@ -296,19 +296,29 @@ export function judgeWork(records, exit) {
   return verdict('FAIL', 'no positive incremental work on the keyed route');
 }
 
+// A timed sync as runCase records it, measured: it exited 0 and took a finite positive time.
+const measuredSync = (seconds, exit) => exit === 0 && typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0;
+
 // Judges the timed pairs (samples of the timing stage). The (e) estimate compares
 // the shared median with 20 s; the (a) clause needs each pair's shared time under
 // 1.5 times that pair's stock time, and reports the ratio of the medians beside it.
-// A missing pair, or one that did not finish and index the merge on every arm,
-// leaves all three UNKNOWN; without a stock arm the clause is UNKNOWN.
+// A pair is a measurement only as runCase writes a finished one: trial n at place
+// n, `checked` true (it finished and indexed the merge), and each arm's sync exited
+// 0 in a finite positive time. A pair missing, repeated or out of place, or any
+// other pair, leaves all three UNKNOWN; without a stock arm the clause is UNKNOWN.
+// route-canary.cjs judges a record's pairs again with this same rule.
 export function judgeTiming(samples, stock) {
   const unknown = reason => ({
     timing: { state: 'UNKNOWN', samples, reason },
     ratio: { state: 'UNKNOWN', limit: RATIO_LIMIT, reason },
     estimate: { state: 'UNKNOWN', limitSeconds: ESTIMATE_SECONDS, reason },
   });
-  if (samples.length !== trialsPerEdit || !samples.every(({ checked }) => checked)) {
-    return unknown(`not every one of ${trialsPerEdit} timed pairs finished and indexed the merge`);
+  const arms = stock ? ['shared', 'stock'] : ['shared'];
+  if (!Array.isArray(samples) || samples.length !== trialsPerEdit
+    || !samples.every((pair, i) => pair?.trial === i + 1 && pair.checked === true
+      && arms.every(name => measuredSync(pair.arms?.[name]?.seconds, pair.arms?.[name]?.exit)))) {
+    return unknown(`not every one of ${trialsPerEdit} timed pairs finished and indexed the merge, `
+      + `trials 1 to ${trialsPerEdit} in order, each sync exited 0 in a positive time`);
   }
   const median = name => samples.map(({ arms }) => arms[name].seconds).sort((a, b) => a - b)[Math.floor(trialsPerEdit / 2)];
   const sharedMedianSeconds = median('shared');
@@ -328,20 +338,24 @@ export function judgeTiming(samples, stock) {
 
 // The 1.5x clause's red control (M2 (a), the slice 3 harness's case.mjs 231-241):
 // a shared sync delayed to 1.5 times a fresh stock sync plus 1 s, judged by
-// judgeTiming in place of trial 1. It rejected the delayed sync only when both
-// syncs exited 0, the shared one took at least the delay and the clause FAILs
-// that pair. `stockRun` and `sharedRun` are each `{ seconds, status }`. The
-// record keeps what it returns; route-canary.cjs judges the record again with it.
+// judgeTiming in place of trial 1. Both syncs must be measured (each exited 0 in
+// a finite positive time) before anything is judged on them: the delay is set
+// only from a measured stock time, else it is null. It rejected the delayed sync
+// only when both were measured, the shared one took at least the delay and the
+// clause FAILs that pair. `stockRun` and `sharedRun` are each `{ seconds, status }`.
+// The record keeps what it returns; route-canary.cjs judges the record again with it.
 const timingControlDelay = stockSeconds => RATIO_LIMIT * stockSeconds + 1;
 export function judgeTimingControl(samples, stockRun, sharedRun) {
-  const delay = timingControlDelay(stockRun.seconds);
-  const control = samples.map((pair, i) => i > 0 ? pair : { ...pair,
-    arms: { shared: { ...pair.arms.shared, seconds: sharedRun.seconds }, stock: { ...pair.arms.stock, seconds: stockRun.seconds } } });
+  const stockMeasured = measuredSync(stockRun?.seconds, stockRun?.status);
+  const measured = stockMeasured && measuredSync(sharedRun?.seconds, sharedRun?.status);
+  const delay = stockMeasured ? timingControlDelay(stockRun.seconds) : null;
+  const control = Array.isArray(samples) ? samples.map((pair, i) => i > 0 ? pair : { ...pair,
+    arms: { shared: { ...pair?.arms?.shared, seconds: sharedRun?.seconds }, stock: { ...pair?.arms?.stock, seconds: stockRun?.seconds } } })
+    : samples;
   const judged = judgeTiming(control, true).ratio;
-  return { delay, stockSeconds: stockRun.seconds, sharedSeconds: sharedRun.seconds,
-    exits: { stock: stockRun.status, shared: sharedRun.status }, judged: { state: judged.state, pair: judged.pairs?.[0] ?? null },
-    rejected: stockRun.status === 0 && sharedRun.status === 0 && sharedRun.seconds >= delay && judged.state === 'FAIL'
-      && judged.pairs[0].value >= RATIO_LIMIT };
+  return { delay, stockSeconds: stockRun?.seconds, sharedSeconds: sharedRun?.seconds,
+    exits: { stock: stockRun?.status, shared: sharedRun?.status }, judged: { state: judged.state, pair: judged.pairs?.[0] ?? null },
+    rejected: measured && sharedRun.seconds >= delay && judged.state === 'FAIL' && judged.pairs[0].value >= RATIO_LIMIT };
 }
 
 // Ruling 191a asks for a record of each timed shared sync. The engine names that
@@ -385,12 +399,14 @@ export function judgeSyncRecords({ gate, engineNamesRecord, verdict, controls = 
 // included, on stdout; an error goes to stderr with exit 1 (src/bin/codegraph.ts
 // success, info, warn, error). One command's nonzero exit is its answer:
 // `cycles` "exits 1 when there are any" circular imports, and with --json its
-// stdout is then { count, cycles } with count > 0. The case reads the symbol it
-// queries from the fresh index, so `query <symbol> --json` answers only when its
-// list of matches (each { node, ...match }) names that symbol: `[]` is no answer
-// there. Other empty answers stand (no callers, no cycles). Returns null for an
-// answer, else why the result is not one.
-export function cliUnanswered(args, result) {
+// stdout is then { count, cycles } with count > 0. The case reads the node it
+// queries from the fresh index, `symbol` ({ id, name, kind, file, line }), so
+// `query <symbol> --json` answers only when its list of matches (each
+// { node, ...match }) holds that node, its id, name, kind, file and first line:
+// `[]`, or a node of that name with another id, file or line, is no answer there,
+// and without `symbol` a JSON query has none. Other empty answers stand (no
+// callers, no cycles). Returns null for an answer, else why the result is not one.
+export function cliUnanswered(args, result, symbol = null) {
   const exit = `exit ${result.status ?? result.signal}`;
   if (args[0] === 'cycles' && args.includes('--json')) {
     let answer;
@@ -413,8 +429,10 @@ export function cliUnanswered(args, result) {
     } catch {
       return `${exit} without its JSON`;
     }
-    if (!Array.isArray(matches) || !matches.some(match => match?.node?.name === args[1])) {
-      return `${exit} without the symbol it looked up`;
+    const selected = node => symbol !== null && node?.name === args[1] && node.id === symbol.id && node.kind === symbol.kind
+      && node.filePath === symbol.file && node.startLine === symbol.line;
+    if (!Array.isArray(matches) || !matches.some(match => selected(match?.node))) {
+      return `${exit} without the node it looked up`;
     }
   }
   return null;
@@ -828,8 +846,9 @@ function runCase(ctx, entry, index) {
       const expected = new DatabaseSync(freshDb, { readOnly: true });
       let symbol;
       try {
-        const named = expected.prepare(`SELECT name, file_path AS file FROM nodes WHERE kind IN ('function', 'method')
-          AND name GLOB '[A-Za-z]*' AND file_path = ? ORDER BY start_line, id LIMIT 1`);
+        // The node's identity, so that the JSON query must return this node and not a namesake (cliUnanswered).
+        const named = expected.prepare(`SELECT id, name, kind, file_path AS file, start_line AS line FROM nodes
+          WHERE kind IN ('function', 'method') AND name GLOB '[A-Za-z]*' AND file_path = ? ORDER BY start_line, id LIMIT 1`);
         symbol = edit.pullRequestPaths.map(path => named.get(path)).find(Boolean);
       } finally { expected.close(); }
       assert(symbol, 'UNKNOWN: no function or method in the changed files to read through the CLI');
@@ -864,7 +883,7 @@ function runCase(ctx, entry, index) {
               error => isCheckFailure(error, 'BYTE_MISMATCH'), 'UNKNOWN: the CLI byte comparator accepted a change');
           }
         }
-        const missing = cliUnanswered(args, a);
+        const missing = cliUnanswered(args, a, symbol);
         if (missing) {
           unanswered.push(`command ${i} (${args[0]}) ${missing}`);
           continue;

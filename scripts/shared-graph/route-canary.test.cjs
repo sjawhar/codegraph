@@ -1111,7 +1111,7 @@ test('a cases summary takes its status from each state the harness wrote', async
   const record = run.packed['case-1.json'];
   // A failed case as the harness's own judges write it: each shared time twice its paired stock.
   const slow = judgeTiming(Array.from({ length: trialsPerEdit }, (_, index) => ({ trial: index + 1, checked: true,
-    arms: { shared: { seconds: 6 }, stock: { seconds: 3 } } })), '/work/stock-1.6.7/bin/codegraph');
+    arms: { shared: { seconds: 6, exit: 0 }, stock: { seconds: 3, exit: 0 } } })), '/work/stock-1.6.7/bin/codegraph');
   const failed = combineCase([slow.ratio.state]);
   assert.equal(failed, 'FAIL');
   // The receipt's exit is 0 in each: the states alone must decide.
@@ -1127,8 +1127,13 @@ test('a cases summary takes its status from each state the harness wrote', async
   assert.deepEqual(problems, []);
 });
 
-// The parts cases.mjs runCase folds into a case's state, named by the harness's own lists (BOUNDARIES, CLAUSES).
-const caseParts = () => [...caseBoundaries.map(name => ['boundary', name]), ...caseClauses.map(name => ['clause', name])];
+// The parts a case's state folds, as the contract names them, written here and not read from cases.mjs: the
+// boundaries the case compares (spec c-r2's raw, post-extract, resolve-and-link, final and reopened graphs, and the
+// CLI), and the clauses beside them (the keyed work, the 1.5x ratio, the ruling 191a record). A declaration that
+// drops one of them must not take the part out of these tests.
+const contractBoundaries = ['raw', 'post-extract', 'resolve-and-link', 'final', 'reopened', 'cli'];
+const contractClauses = ['work', 'ratio', 'syncRecord'];
+const caseParts = () => [...contractBoundaries.map(name => ['boundary', name]), ...contractClauses.map(name => ['clause', name])];
 const partOf = (record, [where, name]) => (where === 'boundary' ? record.boundaries?.[name] : record[name]);
 function withPart(record, [where, name], value) {
   const changed = { ...record, boundaries: { ...record.boundaries } };
@@ -1137,6 +1142,12 @@ function withPart(record, [where, name], value) {
   else holder[name] = value;
   return changed;
 }
+
+test('cases.mjs declares each boundary and clause the contract folds into a case', () => {
+  const missing = [...contractBoundaries.filter(name => !caseBoundaries.includes(name)).map(name => `boundary ${name}`),
+    ...contractClauses.filter(name => !caseClauses.includes(name)).map(name => `clause ${name}`)];
+  assert.deepEqual(missing, []);
+});
 
 test('a cases summary folds every boundary and clause the harness folds: a missing or unpassed one is never PASS',
   async (t) => {
@@ -1274,6 +1285,97 @@ test('a cases ratio stands only on the timed pairs and red control measurements 
   assert.equal(slow.ratio.state, 'FAIL', 'UNKNOWN: the harness does not fail pairs twice their stock');
   await check('a ratio PASS over timed pairs the harness fails', { ...record, timing: slow.timing }, harnessState(slow.ratio.state),
     ['case-state-disagrees']);
+  assert.deepEqual(problems, []);
+});
+
+// What runCase writes for a finished timed pair: trial n at place n, `checked` true, and on each arm the sync's exit
+// 0 and a finite positive time; for the 1.5x red control, the stock and delayed shared syncs' exits 0 and finite
+// positive times. A record with anything else measured no ratio, whatever medians and verdicts it states: UNKNOWN.
+test('a cases ratio is UNKNOWN over a timed pair or red control sync that failed, ran twice or took no positive time',
+  async (t) => {
+    const [mode, job] = await casesMode();
+    const run = harnessRun(t, job);
+    const record = run.packed['case-1.json'];
+    const clean = await summaryOf(t, mode, run);
+    assert.equal(clean.status, 'PASS', clean.reasons);
+    const unproved = combineCase(caseParts().map(part => (part[1] === 'ratio' ? 'UNKNOWN' : partOf(record, part).state)));
+    assert.notEqual(unproved, 'PASS', 'UNKNOWN: the harness passes a case whose ratio is UNKNOWN');
+    const { timing, timingControl } = record;
+    assert.equal(timing.samples.length, 5, 'UNKNOWN: the fixture does not time five pairs');
+    // Each changed record restates the medians of its changed pairs, the middle of five times sorted, computed here,
+    // so that only the pairs' own evidence is wrong.
+    const withPairs = change => {
+      const samples = change(timing.samples.map(pair => ({ ...pair, arms: { shared: { ...pair.arms.shared }, stock: { ...pair.arms.stock } } })));
+      const middle = arm => samples.map(pair => pair?.arms?.[arm]?.seconds).sort((a, b) => a - b)[2];
+      return { ...record, timing: { ...timing, samples, sharedMedianSeconds: middle('shared'), stockMedianSeconds: middle('stock') } };
+    };
+    const at = (index, change) => withPairs(samples => { change(samples[index]); return samples; });
+    const withControl = change => ({ ...record, timingControl: { ...timingControl, ...change } });
+    const variants = [
+      ['a timed shared sync that exited 137', at(2, pair => { pair.arms.shared.exit = 137; })],
+      ['a timed stock sync that exited 1', at(2, pair => { pair.arms.stock.exit = 1; })],
+      ['a timed pair without its exits', at(2, pair => { delete pair.arms.shared.exit; delete pair.arms.stock.exit; })],
+      ['a timed shared sync killed by a signal', at(1, pair => { pair.arms.shared.exit = null; pair.arms.shared.signal = 'SIGKILL'; })],
+      ['a timed pair with negative times', at(0, pair => { pair.arms.shared.seconds = -2; pair.arms.stock.seconds = -3; })],
+      ['a timed stock sync that took no time', at(0, pair => { pair.arms.stock.seconds = 0; })],
+      ['a timed shared time given as text', at(0, pair => { pair.arms.shared.seconds = String(pair.arms.shared.seconds); })],
+      ['a timed shared sync without a time', at(0, pair => { pair.arms.shared.seconds = null; })],
+      ['a timed pair checked as text', at(3, pair => { pair.checked = 'true'; })],
+      ['trial 4 timed twice, trial 5 never', at(4, pair => { pair.trial = 4; })],
+      ['trials 1 and 2 out of place', withPairs(samples => { [samples[0].trial, samples[1].trial] = [2, 1]; return samples; })],
+      ['trials numbered from 0', withPairs(samples => { samples.forEach((pair, i) => { pair.trial = i; }); return samples; })],
+      ['a red control whose stock sync took no time', withControl({ stockSeconds: 0, sharedSeconds: 2, delay: 1 })],
+      ['a red control with its times given as text', withControl({ stockSeconds: String(timingControl.stockSeconds),
+        sharedSeconds: String(timingControl.sharedSeconds) })],
+      ['a red control whose delayed shared sync was killed', withControl({ exits: { ...timingControl.exits, shared: null } })],
+    ];
+    const problems = [];
+    for (const [what, changed] of variants) {
+      const summary = await summaryOf(t, mode, withPacked(run, 'case-1.json', changed));
+      if (summary.status !== unproved || !summary.reasons.includes('case-timing-unproved')) {
+        problems.push(`${what}: ${summary.status} [${summary.reasons}], want ${unproved} [case-timing-unproved]`);
+      }
+    }
+    assert.deepEqual(problems, []);
+  });
+
+// cases.mjs runCases copies each case's ratio and estimate onto the case's line in cases.json, and the summary
+// publishes the line's copies. So each copy must be its record's: a copy that differs, or none, is never PASS, and a
+// status on it counts beside the record's.
+test('a case line carries its record\'s ratio and estimate: a different or missing copy is never PASS', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const list = run.packed['cases.json'];
+  const [line] = list.cases;
+  const clean = await summaryOf(t, mode, run);
+  assert.equal(clean.status, 'PASS', clean.reasons);
+  assert.equal(clean.cases['cases.cases[0].ratio.state'], 'PASS');
+  assert(line.ratio.pairs.length === 5 && line.estimate.state === 'MET', 'UNKNOWN: the fixture line has no ratio pairs or met estimate');
+  const withLine = change => withPacked(run, 'cases.json', { ...list, cases: [change({ ...line })] });
+  const variants = [
+    ['a line ratio UNKNOWN over a passed record', withLine(copy => ({ ...copy, ratio: { ...copy.ratio, state: 'UNKNOWN' } })), 'UNKNOWN'],
+    ['a line ratio FAIL over a passed record', withLine(copy => ({ ...copy, ratio: { ...copy.ratio, state: 'FAIL' } })), 'FAIL'],
+    ['a line ratio of a FAIL state only', withLine(copy => ({ ...copy, ratio: { state: 'FAIL' } })), 'FAIL'],
+    ['a line without its ratio', withLine(({ ratio, ...copy }) => copy), 'UNKNOWN'],
+    ['a line ratio null', withLine(copy => ({ ...copy, ratio: null })), 'UNKNOWN'],
+    ['a line ratio without its state', withLine(({ ratio: { state, ...ratio }, ...copy }) => ({ ...copy, ratio })), 'UNKNOWN'],
+    ['a line ratio value that is not its record\'s', withLine(copy => ({ ...copy, ratio: { ...copy.ratio, value: copy.ratio.value / 2 } })), 'UNKNOWN'],
+    ['a line ratio pair that is not its record\'s', withLine(copy => ({ ...copy, ratio: { ...copy.ratio,
+      pairs: copy.ratio.pairs.map((pair, i) => (i === 0 ? { ...pair, value: 0.5 } : pair)) } })), 'UNKNOWN'],
+    ['a line estimate MISSED over a met record', withLine(copy => ({ ...copy, estimate: { ...copy.estimate, state: 'MISSED' } })), 'UNKNOWN'],
+    ['a line without its estimate', withLine(({ estimate, ...copy }) => copy), 'UNKNOWN'],
+  ];
+  const problems = [];
+  for (const [what, changed, status] of variants) {
+    const summary = await summaryOf(t, mode, changed);
+    if (summary.status !== status || !summary.reasons.includes('case-state-disagrees')) {
+      problems.push(`${what}: ${summary.status} [${summary.reasons}], want ${status} [case-state-disagrees]`);
+    }
+  }
+  // Control: the same copies with their keys in another order are the record's.
+  const reordered = obj => Object.fromEntries(Object.entries(obj).reverse());
+  const same = await summaryOf(t, mode, withLine(copy => ({ ...copy, ratio: reordered(copy.ratio), estimate: reordered(copy.estimate) })));
+  if (same.status !== 'PASS') problems.push(`the record's copies reordered: ${same.status} [${same.reasons}], want PASS`);
   assert.deepEqual(problems, []);
 });
 

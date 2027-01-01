@@ -594,6 +594,8 @@ const CR9_LINE = fields({ stockMedian: num, sharedMedian: num });
 const CASE_PART = withSeconds({ state: word });
 const CASE_RATIO = withSeconds({ state: word, value: num, pairs: { items: fields({ value: num }) } });
 const CASE_LINE = { state: word, ratio: CASE_RATIO, estimate: CASE_PART };
+// The parts a case line copies from its record (runCases), which the summary publishes from the line.
+const LINE_COPIES = Object.keys(CASE_LINE).filter(key => key !== 'state');
 const CASES_SUMMARY = fields({ state: word, syncRecord: CASE_PART, sealAges: CASE_PART, cases: { items: withSeconds(CASE_LINE) } });
 const CASE_RECORD = withSeconds({
   ...CASE_LINE, work: CASE_PART, timing: CASE_PART, syncRecord: CASE_PART, timingControl: withSeconds({ judged: CASE_PART }),
@@ -667,6 +669,17 @@ function readJson(body) {
 const combineCases = states => (states.includes('FAIL') ? 'FAIL'
   : states.length > 0 && states.every(state => state === 'PASS') ? 'PASS' : 'UNKNOWN');
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+// The same JSON value: equal primitives, or arrays and objects whose items and keys are the same, in any key order.
+const sameJson = (a, b) => {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i]));
+  }
+  if (isRecord(a) || isRecord(b)) {
+    if (!isRecord(a) || !isRecord(b) || Object.keys(a).length !== Object.keys(b).length) return false;
+    return Object.keys(a).every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+  }
+  return a === b;
+};
 
 // A case's state as cases.mjs runCase folds it: FAIL when its shared sync
 // aborted, else combine over each boundary (BOUNDARIES) and clause (CLAUSES) it
@@ -727,8 +740,13 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
 // name is not read. A state that is not a status counts as UNKNOWN. A record's
 // state is the fold of its parts (foldCase), each case line's is its record's,
 // and the overall state is combine over the lines: a stated state that differs
-// adds a reason, and both count. Without the boundaries, clauses and words
-// cases.mjs declares, nothing here is evidence.
+// adds a reason, and both count. The summary publishes a line's copies of its
+// record's parts (LINE_COPIES: the ratio and the estimate), so each must be the
+// record's, whose ratio the fold judges: a copy that differs or is missing adds
+// the same reason, and a status it states counts too. Where the fold's ratio is
+// not the record's, the fold already adds that reason and counts its own.
+// Without the boundaries, clauses and words cases.mjs declares, nothing here is
+// evidence.
 function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, populations }) {
   const { boundaries: declared, clauses, words } = vocabulary.cases;
   if (!declared.length || !clauses.length || !words.size) reasons.add('case-vocabulary-unreadable');
@@ -752,8 +770,14 @@ function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, p
     }
     pick(name, record, CASE_RECORD, `case-${index}`, name);
     const folded = foldCase(record, vocabulary.cases, reasons);
-    if (record?.state !== folded || lines[Number(index) - 1]?.state !== folded) reasons.add('case-state-disagrees');
+    const line = lines[Number(index) - 1];
+    if (record?.state !== folded || line?.state !== folded) reasons.add('case-state-disagrees');
     statuses.push(status(record?.state), folded);
+    for (const key of LINE_COPIES) {
+      if (sameJson(line?.[key], isRecord(record) ? record[key] : undefined)) continue;
+      reasons.add('case-state-disagrees');
+      statuses.push(status(line?.[key]?.state));
+    }
   }
   for (let index = 1; index <= count; index++) if (!files.has(`case-${index}.json`)) reasons.add('case-record-missing');
 }

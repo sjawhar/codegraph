@@ -346,6 +346,41 @@ test('control 6: a JSON query for the case\'s fresh symbol that answers without 
   }
   assert(record.reasons.some(reason => reason.startsWith('cli: UNKNOWN')), describe(run));
 });
+// The reviewer's probe (review 3 finding D): both arms answer the JSON query with a node of the case's symbol name
+// from another file. That is not the node the case read from the fresh index, so the command is no answer.
+test('control 7: a JSON query that answers with a namesake from another file leaves the cli boundary UNKNOWN, even alike on both arms', t => {
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root);
+  const cli = wrapper(root, 'namesake-query', clis.cli, `if [ "$1" = query ] && [ "$3" = --json ]; then
+  "$NODE" -e 'const name = process.argv[1]; console.log(JSON.stringify([{ node: { id: "synthetic-namesake", kind: "function", name, filePath: "src/not-the-changed-file.ts", startLine: 1 }, score: 1 }]));' "$2"
+  exit 0
+fi`);
+  const run = runCases(root, { ...clis, cli, stockCli: null }, caseList(root, [{ label: 'namesake-query', base: fx.base, merge: fx.merge }]), fx.repo);
+  const { record } = run;
+  assert(record, describe(run));
+  const boundary = record.boundaries.cli;
+  assert.equal(boundary.state, 'UNKNOWN', describe(run));
+  assert.notEqual(boundary.code, 'BYTE_MISMATCH', describe(run));
+  assert.match(boundary.reason, /\(query\)/, describe(run));
+  for (const name of boundaries.filter(name => name !== 'cli')) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
+  // Control: the case selected a function of src/core.ts, and both arms answered its JSON query with exit 0 and a
+  // node of that name from another file.
+  const streams = join(run.retained, 'case-1', 'cli');
+  const saved = (i, side, stream) => readFileSync(join(streams, `${i}-${side}.${stream}`), 'utf8');
+  const commands = readdirSync(streams).map(file => /^([0-9]+)-fresh\.argv$/.exec(file)?.[1]).filter(Boolean).map(Number)
+    .map(i => [i, JSON.parse(saved(i, 'fresh', 'argv'))]);
+  const [query, args] = commands.find(([, argv]) => argv[0] === 'query' && argv.includes('--json')) ?? [];
+  assert.notEqual(query, undefined, `the cli streams lack a JSON query\n${describe(run)}`);
+  const scoped = commands.find(([, argv]) => argv[0] === 'node' && argv[1] === args[1])?.[1];
+  assert.deepEqual(scoped?.slice(2), ['--file', 'src/core.ts'], describe(run));
+  for (const side of ['fresh', 'shared']) {
+    assert.deepEqual(JSON.parse(saved(query, side, 'stdout')).map(({ node }) => [node.name, node.filePath]),
+      [[args[1], 'src/not-the-changed-file.ts']]);
+    assert.equal(saved(query, side, 'status'), '0');
+  }
+  assert(record.reasons.some(reason => reason.startsWith('cli: UNKNOWN')), describe(run));
+});
 
 test('control 2: an empty case list is UNKNOWN, never PASS', t => {
   const clis = releaseClis();
@@ -647,8 +682,9 @@ test('a bundle synthesis that leaves a pass unscoped or returns a key the check 
     'UNKNOWN', 'a synthesis record without its result keys cannot be read closed-world');
 });
 
+// Timed pairs as runCase writes finished ones: each arm's sync exited 0.
 const pairs = (shared, stock) => shared.map((seconds, i) => ({ trial: i + 1, checked: true,
-  arms: { shared: { seconds }, ...(stock ? { stock: { seconds: stock[i] } } : {}) } }));
+  arms: { shared: { seconds, exit: 0 }, ...(stock ? { stock: { seconds: stock[i], exit: 0 } } : {}) } }));
 
 test('each shared time must be under 1.5 times its paired stock, and a shared median above 20 s misses the estimate', async () => {
   const { judgeTiming } = await cases();
@@ -743,6 +779,8 @@ test('a JSON query counts only when its answer names the symbol it looked up', a
   const match = name => ({ node: { id: `function:src/core.ts:${name}:3`, kind: 'function', name, filePath: 'src/core.ts', startLine: 3 },
     score: 12.5 });
   const query = ['query', 'anchor', '--json'];
+  // The node the case selected from the fresh index (cases.mjs runCase, the cli boundary).
+  const selected = { id: 'function:src/core.ts:anchor:3', name: 'anchor', kind: 'function', file: 'src/core.ts', line: 3 };
   const answered = [
     ['a JSON query that names the symbol', query, result(0, JSON.stringify([match('anchor')], null, 2))],
     ['a JSON query that names the symbol among others', query, result(0, JSON.stringify([match('anchorage'), match('anchor')]))],
@@ -757,8 +795,112 @@ test('a JSON query counts only when its answer names the symbol it looked up', a
     ['a JSON query that is not JSON', query, result(0, 'anchor\n')],
   ];
   const problems = [
-    ...answered.filter(([, args, value]) => cliUnanswered(args, value) !== null).map(([what]) => `${what}: not an answer`),
-    ...unanswered.filter(([, args, value]) => typeof cliUnanswered(args, value) !== 'string').map(([what]) => `${what}: an answer`),
+    ...answered.filter(([, args, value]) => cliUnanswered(args, value, selected) !== null).map(([what]) => `${what}: not an answer`),
+    ...unanswered.filter(([, args, value]) => typeof cliUnanswered(args, value, selected) !== 'string').map(([what]) => `${what}: an answer`),
   ];
+  assert.deepEqual(problems, []);
+});
+
+// What runCase writes for a finished timed pair: trial n at place n, `checked` true, and each arm's sync exited 0
+// in a finite positive time (pair.arms[name] = { seconds, exit, ... }). judgeTiming takes nothing else as a
+// measurement: with any other pair, the timing, the ratio and the estimate are all UNKNOWN.
+test('a timed pair counts only as trial n at place n, checked, with each arm exited 0 in a finite positive time', async () => {
+  const { judgeTiming } = await cases();
+  const timed = ({ stock = true } = {}) => [12, 13, 14, 11, 14.5].map((seconds, i) => ({ trial: i + 1, checked: true,
+    arms: { shared: { seconds, exit: 0, signal: null }, ...(stock ? { stock: { seconds: 10, exit: 0, signal: null } } : {}) } }));
+  const at = (index, change, options) => { const samples = timed(options); change(samples[index], samples); return samples; };
+  // Controls: the same pairs as runCase writes them are measured, with and without a stock arm.
+  assert.equal(judgeTiming(timed(), true).ratio.state, 'PASS');
+  assert.equal(judgeTiming(timed({ stock: false }), null).timing.state, 'MEASURED');
+  const variants = [
+    ['a shared sync that exited 137', at(2, pair => { pair.arms.shared.exit = 137; }), true],
+    ['a stock sync that exited 1', at(2, pair => { pair.arms.stock.exit = 1; }), true],
+    ['a pair without its exits', at(2, pair => { delete pair.arms.shared.exit; delete pair.arms.stock.exit; }), true],
+    ['a shared sync killed by a signal', at(1, pair => { pair.arms.shared.exit = null; pair.arms.shared.signal = 'SIGKILL'; }), true],
+    ['negative times', at(0, pair => { pair.arms.shared.seconds = -2; pair.arms.stock.seconds = -3; }), true],
+    ['a stock sync that took no time', at(0, pair => { pair.arms.stock.seconds = 0; }), true],
+    ['a shared time given as text', at(0, pair => { pair.arms.shared.seconds = '12'; }), true],
+    ['a shared sync without a time', at(0, pair => { pair.arms.shared.seconds = null; }), true],
+    ['an infinite shared time', at(0, pair => { pair.arms.shared.seconds = Infinity; }), true],
+    ['a pair checked as text', at(3, pair => { pair.checked = 'true'; }), true],
+    ['a pair without its arms', at(3, pair => { delete pair.arms; }), true],
+    ['trial 4 timed twice, trial 5 never', at(4, pair => { pair.trial = 4; }), true],
+    ['trials 1 and 2 out of place', at(0, (pair, samples) => { [samples[0].trial, samples[1].trial] = [2, 1]; }), true],
+    ['trials numbered from 0', at(0, (pair, samples) => samples.forEach((each, i) => { each.trial = i; })), true],
+    ['no list of pairs', undefined, true],
+    ['a shared sync that exited 137 with no stock arm', at(2, pair => { pair.arms.shared.exit = 137; }, { stock: false }), null],
+    ['a shared sync without a time with no stock arm', at(2, pair => { pair.arms.shared.seconds = null; }, { stock: false }), null],
+  ];
+  const problems = [];
+  for (const [what, samples, stock] of variants) {
+    let verdict;
+    try {
+      verdict = judgeTiming(samples, stock);
+    } catch (error) {
+      problems.push(`${what}: threw ${error.message}`);
+      continue;
+    }
+    const states = [verdict.timing.state, verdict.ratio.state, verdict.estimate.state];
+    if (!states.every(state => state === 'UNKNOWN')) problems.push(`${what}: ${states.join(' ')}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+// The red control measured what it judges only when its stock and delayed shared syncs each exited 0 in a finite
+// positive time: it sets no delay from a stock time it did not measure, and rejects nothing it did not measure.
+test('the 1.5x red control rejects nothing it did not measure: each of its syncs exited 0 in a finite positive time', async () => {
+  const { judgeTimingControl } = await cases();
+  const samples = pairs([12, 13, 14, 11, 14.5], [10, 10, 10, 10, 10]);
+  // Control: a stock sync of 8 s sets a delay of 13 s, and a shared sync of 13 s is rejected.
+  assert.equal(judgeTimingControl(samples, { seconds: 8, status: 0 }, { seconds: 13, status: 0 }).rejected, true);
+  const variants = [
+    ['a stock sync that took no time', { seconds: 0, status: 0 }, { seconds: 2, status: 0 }],
+    ['a stock sync with a negative time', { seconds: -2, status: 0 }, { seconds: 2, status: 0 }],
+    ['times given as text', { seconds: '8', status: 0 }, { seconds: '13', status: 0 }],
+    ['a shared time given as text', { seconds: 8, status: 0 }, { seconds: '13', status: 0 }],
+    ['an infinite shared time', { seconds: 8, status: 0 }, { seconds: Infinity, status: 0 }],
+    ['a stock sync without its exit', { seconds: 8 }, { seconds: 13, status: 0 }],
+    ['a shared sync killed by a signal', { seconds: 8, status: 0 }, { seconds: 13, status: null }],
+  ];
+  const problems = [];
+  for (const [what, stockRun, sharedRun] of variants) {
+    const control = judgeTimingControl(samples, stockRun, sharedRun);
+    if (control.rejected !== false) problems.push(`${what}: rejected ${control.rejected}`);
+    if (what.startsWith('a stock sync') && control.delay !== null) problems.push(`${what}: a delay of ${control.delay}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+// The case reads the node it queries from the fresh index (its id, name, kind, file and first line), so the JSON
+// query's answer must hold that node. A node of the same name in another file, or at another line, or with another
+// id, kind or name, is another symbol: no answer. Without the node the case selected, a JSON query has no answer.
+test('a JSON query counts only when its answer holds the node the case selected, not a namesake', async () => {
+  const { cliUnanswered } = await cases();
+  const result = stdout => ({ status: 0, signal: null, stdout: Buffer.from(stdout), stderr: Buffer.from('') });
+  const selected = { id: 'function:0123456789abcdef', name: 'anchor', kind: 'function', file: 'src/core.ts', line: 3 };
+  const node = change => ({ node: { id: selected.id, kind: 'function', name: 'anchor', qualifiedName: 'anchor', filePath: 'src/core.ts',
+    language: 'typescript', startLine: 3, endLine: 3, ...change }, score: 12.5 });
+  const namesake = { id: 'function:fedcba9876543210', filePath: 'src/not-the-changed-file.ts', startLine: 1 };
+  const query = ['query', 'anchor', '--json'];
+  const answered = [
+    ['the selected node', [node({})]],
+    ['the selected node after a namesake', [node(namesake), node({})]],
+  ];
+  const unanswered = [
+    ['a namesake in another file', [node(namesake)]],
+    ['a namesake in the same file at another line', [node({ id: 'function:00000000000000ff', startLine: 9 })]],
+    ['the selected file, name and line under another id', [node({ id: 'synthetic-namesake' })]],
+    ['the selected id under another file', [node({ filePath: 'src/not-the-changed-file.ts' })]],
+    ['the selected id under another line', [node({ startLine: 4 })]],
+    ['the selected id under another kind', [node({ kind: 'method' })]],
+    ['the selected id under another name', [node({ name: 'anchorage' })]],
+  ];
+  const problems = [
+    ...answered.filter(([, matches]) => cliUnanswered(query, result(JSON.stringify(matches)), selected) !== null)
+      .map(([what]) => `${what}: not an answer`),
+    ...unanswered.filter(([, matches]) => typeof cliUnanswered(query, result(JSON.stringify(matches)), selected) !== 'string')
+      .map(([what]) => `${what}: an answer`),
+  ];
+  if (typeof cliUnanswered(query, result(JSON.stringify([node({})]))) !== 'string') problems.push('no selected node: an answer');
   assert.deepEqual(problems, []);
 });
