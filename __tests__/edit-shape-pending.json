@@ -24,12 +24,6 @@
     "closedBy": "c4"
   },
   {
-    "reason": "unsupported-derived-reference-mutation",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "does not publish a stage that could not retarget a parameter flow",
-    "closedBy": "b3"
-  },
-  {
     "reason": "unsupported-ruby-reference-order",
     "testFile": "__tests__/shared-dependency-execution.test.ts",
     "testName": "does not publish a stage that could not retarget a parameter flow",
