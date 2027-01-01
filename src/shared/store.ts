@@ -904,7 +904,10 @@ export function initialGeneration(checkout: SharedCheckout, pointer = newest(che
   }
   const ranked = storedGenerations(checkout.repoDir)
     .filter(generation => usableBase(checkout, generation))
-    .map(generation => ({ generation, publishedAt: indexPublishedAt(checkout.repoDir, generation) }))
+    .flatMap(generation => {
+      const publishedAt = indexPublishedAt(checkout.repoDir, generation);
+      return publishedAt === null ? [] : [{ generation, publishedAt }];
+    })
     .sort(compareIndexOrder);
   return ranked[0]?.generation ?? null;
 }
@@ -955,9 +958,11 @@ const PUBLISHED_AT = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
  * The `publishedAt` of a base's index entry, in nanoseconds since the epoch.
  * `codegraph-bases prepare` keeps the entry in `selection.json` beside each base
  * it installs, and it moves `newest` only to a generation that is newer by this
- * time (spec line 587).
+ * time (spec line 587). It is null when the entry is not valid: the base then has
+ * no place in index order, so it is not usable (spec line 943). An unsafe path
+ * still throws.
  */
-function indexPublishedAt(repoDir: string, generation: string): bigint {
+function indexPublishedAt(repoDir: string, generation: string): bigint | null {
   const filename = path.join(generationDirectory(repoDir, generation), 'selection.json');
   let text: string;
   try {
@@ -971,9 +976,7 @@ function indexPublishedAt(repoDir: string, generation: string): bigint {
   try { entry = JSON.parse(text); } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
   const match = typeof entry?.publishedAt === 'string' ? PUBLISHED_AT.exec(entry.publishedAt) : null;
   const seconds = match ? Date.parse(`${match[1]}Z`) : NaN;
-  if (entry?.generation !== generation || !match || !Number.isSafeInteger(seconds)) {
-    throw new SharedIndexError('incompatible', `Invalid index entry for base ${generation}`);
-  }
+  if (entry?.generation !== generation || !match || !Number.isSafeInteger(seconds)) return null;
   return BigInt(seconds) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0'));
 }
 

@@ -2115,7 +2115,10 @@ process.exit(0);
     expect(fs.readFileSync(newest, 'utf8')).toBe(`${noDatabase}\n`);
   }, 120_000);
 
-  test.each(['withdrawn in the store', 'withdrawn in its directory', 'of another engine', 'one whose manifest does not parse'])(
+  test.each([
+    'withdrawn in the store', 'withdrawn in its directory', 'of another engine', 'one whose manifest does not parse',
+    'one whose index entry is not JSON', 'one whose index entry has no publishedAt',
+  ])(
     'reports base-missing when newest has no database and the only other generation is %s', arm => {
       const f = fixture();
       let foreign: { generation: string; dir: string } | undefined;
@@ -2139,6 +2142,8 @@ process.exit(0);
         fs.writeFileSync(path.join(repoDir, 'withdrawn', other), '');
       } else if (arm === 'one whose manifest does not parse') {
         corruptManifest(repoDir, other);
+      } else if (arm.startsWith('one whose index entry ')) {
+        invalidIndexEntry(repoDir, other, arm.slice('one whose index entry '.length));
       } else {
         fs.writeFileSync(path.join(repoDir, 'bases', other, 'withdrawn'), '');
       }
@@ -2217,6 +2222,25 @@ process.exit(0);
     }
   }
 
+  /** An index entry that gives the base no place in index order: text that is not JSON, or an entry with no time. */
+  function invalidIndexEntry(repoDir: string, generation: string, kind: string): void {
+    const filename = path.join(repoDir, 'bases', generation, 'selection.json');
+    // Valid, and later than any other entry these tests write, before it is made invalid.
+    indexEntry(repoDir, generation, '2026-12-31T12:00:00Z');
+    if (kind === 'is not JSON') {
+      fs.writeFileSync(filename, fs.readFileSync(filename, 'utf8').slice(0, 20));
+      expect(() => JSON.parse(fs.readFileSync(filename, 'utf8'))).toThrow(SyntaxError);
+    } else if (kind === 'has no publishedAt') {
+      const entry = JSON.parse(fs.readFileSync(filename, 'utf8'));
+      delete entry.publishedAt;
+      jsonFile(filename, entry);
+      expect(JSON.parse(fs.readFileSync(filename, 'utf8'))).toMatchObject({ generation });
+      expect(JSON.parse(fs.readFileSync(filename, 'utf8'))).not.toHaveProperty('publishedAt');
+    } else {
+      throw new Error(`unknown index entry kind: ${kind}`);
+    }
+  }
+
   test.each(['is not JSON', 'is JSON null'])('passes over a newer generation whose manifest %s to an older complete one', kind => {
     const f = fixture();
     const { repoDir, generations: [complete, corrupt, noDatabase], newest, overlay } = prepared(f, 3);
@@ -2280,7 +2304,26 @@ process.exit(0);
     expect(fs.readFileSync(newest)).toEqual(pointer);
   }, 120_000);
 
-  test.each(['its manifest', 'its directory'])(
+  test.each(['is not JSON', 'has no publishedAt'])(
+    'passes over a generation whose index entry %s to a complete one whose entry is valid', kind => {
+      const f = fixture();
+      const { repoDir, generations: [complete, invalid, noDatabase], newest, overlay } = prepared(f, 3);
+      removeDatabase(f, repoDir, noDatabase!);
+      indexEntry(repoDir, complete!, '2026-12-31T10:00:00Z');
+      invalidIndexEntry(repoDir, invalid!, kind);
+      expect(fs.existsSync(path.join(repoDir, 'bases', invalid!, 'codegraph.db'))).toBe(true);
+      const pointer = fs.readFileSync(newest);
+      const before = f.run(['status', '--json']);
+      const init = f.run(['init', '--yes']);
+      expect(init.status, init.stdout + init.stderr).toBe(0);
+      expect(fs.existsSync(overlay)).toBe(true);
+      expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: complete });
+      expect(before.status, before.stdout + before.stderr).toBe(0);
+      expect(JSON.parse(before.stdout)).toMatchObject({ state: 'not-initialized', generation: complete });
+      expect(fs.readFileSync(newest)).toEqual(pointer);
+    }, 120_000);
+
+  test.each(['its manifest', 'its directory', 'its index entry'])(
     'refuses when newest has no database and %s in the next generation is a link out of the store', arm => {
       const f = fixture();
       const { repoDir, generations: [complete, linked, noDatabase], newest, overlay } = prepared(f, 3);
@@ -2289,12 +2332,13 @@ process.exit(0);
       indexEntry(repoDir, linked!, '2026-12-31T11:00:00Z');
       const outside = path.join(f.root, 'outside');
       fs.mkdirSync(outside);
-      const entry = path.join(repoDir, 'bases', linked!, ...(arm === 'its manifest' ? ['manifest.json'] : []));
+      const file = arm === 'its manifest' ? ['manifest.json'] : arm === 'its index entry' ? ['selection.json'] : [];
+      const entry = path.join(repoDir, 'bases', linked!, ...file);
       const target = path.join(outside, path.basename(entry));
       fs.renameSync(entry, target);
       fs.symlinkSync(target, entry);
       expect(fs.lstatSync(entry).isSymbolicLink()).toBe(true);
-      expect(fs.statSync(entry).isFile()).toBe(arm === 'its manifest');
+      expect(fs.statSync(entry).isFile()).toBe(arm !== 'its directory');
       const pointer = fs.readFileSync(newest);
       const init = f.run(['init', '--yes']);
       expect(init.status, init.stdout + init.stderr).toBe(1);
