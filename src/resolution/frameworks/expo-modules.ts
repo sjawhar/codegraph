@@ -228,6 +228,10 @@ const bindingMemo = new WeakMap<ResolutionContext, { source: readonly Node[]; me
  * here, or the import of a module whose default export (or a named export)
  * is one — expo-camera's `import CameraManager from './ExpoCameraManager'`,
  * whose whole body is `export default requireNativeModule<CameraNativeModule>('ExpoCamera')`.
+ *
+ * The answer is filled under the memo and its key (ruling 190), so a later
+ * call in the file that hits it posts what the fill read, the imported
+ * module's source included.
  */
 function nativeBinding(name: string, file: string, context: ResolutionContext): NativeBinding | null {
   const source = context.getNodesByKind('route');
@@ -235,29 +239,34 @@ function nativeBinding(name: string, file: string, context: ResolutionContext): 
   if (!entry || entry.source !== source) bindingMemo.set(context, (entry = { source, memo: new Map() }));
   const memo = entry.memo;
   const key = `${file}\0${name}`;
-  if (memo.has(key)) return memo.get(key)!;
-  let found: NativeBinding | null = null;
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key)!;
+  }
+  const found = context.captureDependencyMemo
+    ? context.captureDependencyMemo(memo, key, () => readNativeBinding(name, file, context))
+    : readNativeBinding(name, file, context);
+  memo.set(key, found);
+  return found;
+}
+
+function readNativeBinding(name: string, file: string, context: ResolutionContext): NativeBinding | null {
   const own = context.readFile(file);
   if (own && own.includes('NativeModule')) {
     const local = new RegExp(String.raw`\b(?:const|let|var)\s+${escapeRegExp(name)}\s*(?::[^=]+)?=\s*` + REQUIRE_NATIVE.source).exec(stripCommentsForRegex(own, 'typescript'));
-    if (local) found = { type: local[1] ?? null, module: local[2]!, file };
+    if (local) return { type: local[1] ?? null, module: local[2]!, file };
   }
-  if (!found) {
-    const language = /\.tsx$/.test(file) ? 'tsx' : /\.[cm]?ts$/.test(file) ? 'typescript' : /\.jsx$/.test(file) ? 'jsx' : 'javascript';
-    const binding = context.getImportMappings(file, language).find((m) => m.localName === name);
-    const target = binding && binding.source.startsWith('.') ? resolveImportPath(binding.source, file, language, context) : null;
-    const content = target ? context.readFile(target) : null;
-    if (target && content && content.includes('NativeModule')) {
-      const safe = stripCommentsForRegex(content, 'typescript');
-      const pattern = binding!.isDefault
-        ? new RegExp(String.raw`\bexport\s+default\s+` + REQUIRE_NATIVE.source)
-        : new RegExp(String.raw`\bexport\s+(?:const|let)\s+${escapeRegExp(binding!.exportedName)}\s*(?::[^=]+)?=\s*` + REQUIRE_NATIVE.source);
-      const m = pattern.exec(safe);
-      if (m) found = { type: m[1] ?? null, module: m[2]!, file: target };
-    }
-  }
-  memo.set(key, found);
-  return found;
+  const language = /\.tsx$/.test(file) ? 'tsx' : /\.[cm]?ts$/.test(file) ? 'typescript' : /\.jsx$/.test(file) ? 'jsx' : 'javascript';
+  const binding = context.getImportMappings(file, language).find((m) => m.localName === name);
+  const target = binding && binding.source.startsWith('.') ? resolveImportPath(binding.source, file, language, context) : null;
+  const content = target ? context.readFile(target) : null;
+  if (!target || !content || !content.includes('NativeModule')) return null;
+  const safe = stripCommentsForRegex(content, 'typescript');
+  const pattern = binding!.isDefault
+    ? new RegExp(String.raw`\bexport\s+default\s+` + REQUIRE_NATIVE.source)
+    : new RegExp(String.raw`\bexport\s+(?:const|let)\s+${escapeRegExp(binding!.exportedName)}\s*(?::[^=]+)?=\s*` + REQUIRE_NATIVE.source);
+  const m = pattern.exec(safe);
+  return m ? { type: m[1] ?? null, module: m[2]!, file: target } : null;
 }
 
 /**
