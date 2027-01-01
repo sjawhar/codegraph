@@ -17,8 +17,9 @@
  *   replay with route `keyed` (a null route fails), the product did not force
  *   exact replay, no donor bytes were copied, and the replay did positive
  *   producer or graph work. A restore to the base needs no replay. An edit to an
- *   unindexed manifest parses nothing, resolves nothing, runs no EventEmitter
- *   evaluation and visits no raw references. A shape that damages its
+ *   unindexed manifest replays on the keyed route (B6), parses nothing,
+ *   resolves only the references of the manifest's readers, runs no
+ *   EventEmitter evaluation and visits no other raw references. A shape that damages its
  *   predecessor (`damage`) damages the first predecessor overlay that holds the
  *   damaged record; that step must report the shape's rebuild route and reason,
  *   and the steps after it are keyed as above.
@@ -155,6 +156,8 @@ interface GraphDigest {
 interface Sample {
   runs: ReplayRun[];
   attempts: number;
+  /** The file of each ordinary resolution attempt. */
+  attemptPaths: string[];
   derived: number;
   generation?: string;
   syncError?: string;
@@ -262,7 +265,10 @@ beforeAll(() => {
   });
   const originalResolve = ReferenceResolver.prototype.resolveOne;
   vi.spyOn(ReferenceResolver.prototype, 'resolveOne').mockImplementation(function (this: ReferenceResolver, ...args) {
-    if (observation) observation.attempts++;
+    if (observation) {
+      observation.attempts++;
+      observation.attemptPaths.push(args[0].filePath);
+    }
     return originalResolve.apply(this, args);
   });
   const originalEmitter = eventEmitter.eventEmitterEdges;
@@ -386,7 +392,7 @@ async function observeSync(fixture: Fixture, label: string, snapshots: boolean):
   const parse = path.join(fixture.directory, `${label}.parse`);
   const phaseDirectory = snapshots ? path.join(fixture.directory, `shared-${label}`) : undefined;
   if (phaseDirectory) fs.mkdirSync(phaseDirectory, { recursive: true });
-  const sample: Sample = { runs: [], attempts: 0, derived: 0, parse: [], phaseDirectory };
+  const sample: Sample = { runs: [], attempts: 0, attemptPaths: [], derived: 0, parse: [], phaseDirectory };
   const settings: Environment = { ...fixture.environment, CODEGRAPH_TRACE_REPLAY_WORK: '1', CODEGRAPH_TRACE_PARSE: parse,
     CODEGRAPH_SHARED_PHASE_SNAPSHOTS: phaseDirectory };
   const overlay = await withEnv(fixture.environment, () => overlayPath(fixture.checkout));
@@ -645,12 +651,26 @@ function incremental(sample: Sample, fixture: Fixture, shape: MatrixShape, clear
     return problems;
   }
   if (shape.noGraphInput) {
+    // B6 (repair plan 2.3, plan item 4 round 4 manifest): a replay of the manifest edit is keyed.
+    for (const run of sample.runs) {
+      if (run.dependency?.route !== 'keyed') {
+        problems.push(`route: the unindexed manifest edit took ${run.dependency?.route ?? 'null'} (${run.dependency?.reason ?? 'no reason'})`);
+      }
+    }
+    // Only the references of the manifest's readers may resolve again.
+    const readers = new Set(shape.manifestReaders ?? []);
+    const outside = sample.attemptPaths.filter(file => !readers.has(file));
+    const readerAttempts = sample.attemptPaths.length - outside.length;
     if (sample.parse.length) problems.push(`work: the unindexed manifest edit parsed ${sample.parse.length} source file(s)`);
-    if (sample.attempts) problems.push(`work: the unindexed manifest edit attempted ${sample.attempts} ordinary resolution(s)`);
+    if (outside.length) {
+      problems.push(`work: the unindexed manifest edit attempted ${outside.length} ordinary resolution(s) outside its readers ${JSON.stringify([...new Set(outside)])}`);
+    }
     if (sample.derived) problems.push(`work: the unindexed manifest edit ran the EventEmitter evaluator ${sample.derived} time(s)`);
     for (const run of sample.runs) {
       if (run.forcedByProduct) problems.push('route: the unindexed manifest edit forced exact replay');
-      if (run.rawReferencesVisited) problems.push(`work: the unindexed manifest edit visited ${run.rawReferencesVisited} raw reference(s)`);
+      if ((run.rawReferencesVisited ?? 0) > readerAttempts) {
+        problems.push(`work: the unindexed manifest edit visited ${run.rawReferencesVisited} raw reference(s), more than its readers' ${readerAttempts} resolution(s)`);
+      }
     }
     return problems;
   }
@@ -814,7 +834,8 @@ class MatrixRun {
             const status = openSharedIndex(fixture.checkout);
             try {
               if (!status.connection) throw new Error('UNKNOWN: second open failed');
-              const indexed = currentDifferences.filter(file => !shape.noGraphInput || !this.support.includes(file)).length;
+              const unindexed = new Set([...(shape.noGraphInput ? this.support : []), ...(shape.unindexed ?? [])]);
+              const indexed = currentDifferences.filter(file => !unindexed.has(file)).length;
               expect(status.status.differences, 'base-relative difference count').toBe(indexed);
             } finally { status.connection?.close(); }
           });

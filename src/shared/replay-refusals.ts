@@ -121,6 +121,11 @@ const INTACT_REASONS = {
   'unproved-initial-reference-order': 'verified-corruption',
   /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
   'missing-predecessor-bundle-order': 'receipt-format',
+  /**
+   * The base has no input-operation ownership record, which a base build writes when it posts its
+   * unowned resolver inputs; an older base cannot prove which readers own a changed input (D5).
+   */
+  'missing-base-input-operation-ownership': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {

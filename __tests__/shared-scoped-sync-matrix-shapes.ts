@@ -3,7 +3,10 @@
  * from the 02:47Z driver's `fixture-shapes.mjs` without change to sources,
  * edits or witnesses, and two shapes from the R9 review's findings B1 and B2
  * (`called-function-body-edit`, `post-fallback-return`; repair plan 1.1,
- * reviewer V2 condition 4). `shared-scoped-sync-matrix.test.ts` runs each
+ * reviewer V2 condition 4). For B6 (repair plan 2.3, plan item 4 round 4
+ * manifest) `unindexed-manifest-edit` edits a manifest the resolver reads,
+ * and `manifest-with-indexed-edit` adds an indexed edit to the same manifest
+ * edit. `shared-scoped-sync-matrix.test.ts` runs each
  * shape from a clean base and from an existing overlay, through a first edit,
  * a second edit, and both reverts.
  *
@@ -26,6 +29,13 @@ export interface MatrixShape {
   unchanged?: string[];
   /** The edit changes only files the graph does not index. */
   noGraphInput?: boolean;
+  /**
+   * With `noGraphInput`: the indexed files whose references read the edited
+   * manifest. The sync may resolve their references again, and no others.
+   */
+  manifestReaders?: string[];
+  /** Edited files the graph does not index: the base-relative difference count leaves them out. */
+  unindexed?: string[];
   raw: (db: WitnessDb) => unknown;
   rawExpected: unknown[];
   graph: (db: WitnessDb) => unknown;
@@ -132,6 +142,18 @@ export const hit = { calls: [{ file: providerPath, name: 'new_action' }], failur
 function importTargets(db: WitnessDb, file: string) {
   return db.prepare(`SELECT DISTINCT t.file_path AS path FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target
     WHERE s.file_path=? AND e.kind='imports' AND t.kind='file' ORDER BY t.file_path`).all(file).map(r => r.path);
+}
+/** B6's fixture: alias_entry.ts imports and calls `pick` through "@/pick", which resolves to src/ with no tsconfig.json. */
+const aliasFixture: Record<string, string> = {
+  'alias_entry.ts': 'import { pick } from "@/pick";\nexport function entry() { return pick(); }\n',
+  'alt/pick.ts': 'export function pick() { return 1; }\n',
+  'src/pick.ts': 'export function pick() { return 2; }\n',
+  'third/pick.ts': 'export function pick() { return 3; }\n',
+};
+const aliasConfig = (target: string) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': [`${target}/*`] } } }) + '\n';
+function aliasTargets(db: WitnessDb) {
+  return db.prepare(`SELECT DISTINCT t.file_path AS path FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target
+    WHERE s.file_path='alias_entry.ts' AND e.kind IN ('imports', 'calls') ORDER BY t.file_path`).all().map(r => r.path);
 }
 const imported = (name: string) => `import ${name}\n\ndef choose_import():\n    return ${name}.pick()\n`;
 const importProviders = Object.fromEntries(['choose_first', 'choose_second', 'choose_third'].map(name => [`${name}.py`, def('pick')]));
@@ -321,10 +343,22 @@ export const shapes: MatrixShape[] = [
     winner,
   },
   {
-    id: 'unindexed-manifest-edit', initial: { 'package.json': '{"name":"fixture-package","description":"zero"}\n' },
-    edits: ['one', 'two'].map(description => ({ 'package.json': JSON.stringify({ name: 'fixture-package', description }) + '\n' })),
-    noGraphInput: true,
-    ...keyed(db => files(db, 'package.json'), [[], [], []], db => functions(db, 'package.json'), [[], [], []]),
+    // Repair plan 2.3, plan item 4 round 4 manifest (B6): a manifest the resolver reads. The first
+    // edit creates tsconfig.json (untracked, not ignored), so the base's witness of its absence
+    // changes; the second edit changes its paths. Only alias_entry.ts reads it.
+    id: 'unindexed-manifest-edit', initial: aliasFixture,
+    edits: ['alt', 'third'].map(target => ({ 'tsconfig.json': aliasConfig(target) })),
+    noGraphInput: true, manifestReaders: ['alias_entry.ts'], unindexed: ['tsconfig.json'],
+    ...keyed(db => files(db, 'tsconfig.json'), [[], [], []], aliasTargets, [['src/pick.ts'], ['alt/pick.ts'], ['third/pick.ts']]),
+  },
+  {
+    // The same manifest edit together with an edit of an indexed source file (B6's review control).
+    id: 'manifest-with-indexed-edit', initial: { ...aliasFixture, 'manifest_quiet.py': def('quiet_zero') },
+    edits: [['alt', 'quiet_one'], ['third', 'quiet_two']].map(([target, name]) =>
+      ({ 'tsconfig.json': aliasConfig(target!), 'manifest_quiet.py': def(name!) })),
+    unindexed: ['tsconfig.json'],
+    ...keyed(db => functions(db, 'manifest_quiet.py'), [['quiet_zero'], ['quiet_one'], ['quiet_two']],
+      aliasTargets, [['src/pick.ts'], ['alt/pick.ts'], ['third/pick.ts']]),
   },
   calledFunctionBodyEdit,
   postFallbackReturn,
