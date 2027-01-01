@@ -49,6 +49,7 @@ import { resolveImportPath } from '../import-resolver';
 import { stripCommentsForRegex } from '../strip-comments';
 import { escapeRegExp } from '../../utils';
 import { matchBracket, readFields, skipString, topLevelObjects } from './object-literal';
+import { staticString } from './angular-component-text';
 import { dependsOn } from './package-deps';
 import { compareSourcePaths, reconcileRouteNames, type PostExtractPartitions } from './post-extract-partitions';
 import {
@@ -59,7 +60,6 @@ import {
   toHref,
   nthArgumentText,
   parseHrefExpression,
-  readStringAt,
   routesForFile,
   type HrefLiteral,
   type RootedRouteTable,
@@ -118,55 +118,8 @@ const ROUTE_KEYS = ['component', 'loadComponent', 'children', 'loadChildren', 'r
 /** A path value the pass can name later: `internalRoutes.account.path`. */
 const CONSTANT_PATH = /^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)+$/;
 
-/** A `$localize` tagged template's default text: `` $localize`:kebab-case@@routes.about:about` `` is `about`. */
-export function localizeDefault(text: string): string | null {
-  const m = /^\$localize\s*`((?:[^`\\$]|\\.)*)`$/.exec(text.trim());
-  if (!m) return null;
-  const body = m[1]!;
-  // `:meaning|description@@id:text` — the metadata block is the leading `:…:`.
-  const meta = /^:[^:]*:/.exec(body);
-  return meta ? body.slice(meta[0].length) : body;
-}
-
-/**
- * A string written statically: a literal, a `$localize` default, or `+`
- * between those — `'/' + $localize`:…:about``, as Ghostfolio builds its
- * links. Null when any part is computed.
- */
-export function staticString(text: string): string | null {
-  const parts: string[] = [];
-  let rest = text.trim();
-  while (rest.length > 0) {
-    let part: string | null = null;
-    let used = 0;
-    const q = rest[0];
-    if (q === '"' || q === "'") {
-      part = readStringAt(rest, 0);
-      used = part === null ? 0 : skipString(rest, 0) + 1;
-    } else if (rest.startsWith('$localize')) {
-      const tick = rest.indexOf('`');
-      const end = tick < 0 ? -1 : skipString(rest, tick);
-      if (end > 0) {
-        part = localizeDefault(rest.slice(0, end + 1));
-        used = end + 1;
-      }
-    } else if (q === '`') {
-      const end = skipString(rest, 0);
-      const body = end > 0 ? rest.slice(1, end) : '';
-      if (end > 0 && !body.includes('${')) {
-        part = body;
-        used = end + 1;
-      }
-    }
-    if (part === null || used === 0) return null;
-    parts.push(part);
-    rest = rest.slice(used).trim();
-    if (rest.length === 0) break;
-    if (rest[0] !== '+') return null;
-    rest = rest.slice(1).trim();
-  }
-  return parts.length > 0 ? parts.join('') : null;
-}
+// The static-string readers live beside the component parser, which content-classes.ts loads.
+export { localizeDefault, staticString } from './angular-component-text';
 
 /** A route's own path segment(s): a string, a `$localize` default, or a constant kept as `{expr}`; null when it cannot be named. */
 function pathSegments(text: string): string[] | null {

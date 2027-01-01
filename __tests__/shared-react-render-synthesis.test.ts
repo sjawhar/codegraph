@@ -9,7 +9,7 @@ import { REACT_RENDER_BOUNDARY, REACT_RENDER_PASS, reactRenderEdges } from '../s
 import {
   ResolutionDependencyCapture, seekDerivedReadsByLookup, seekDerivedReadsByPartition, writeDerivedReads,
 } from '../src/shared/resolution-dependencies';
-import { planScopedReactRenderSynthesis } from '../src/shared/scoped-react-render-synthesis';
+import { reactRenderSettler } from '../src/shared/scoped-react-render-synthesis';
 import type { Node } from '../src/types';
 
 let root: string;
@@ -50,18 +50,31 @@ async function seal() {
   return reactRenderEdges(queries, context(), onYield, 1, partition => writeDerivedReads(db.getDb(), partition.reads));
 }
 
-function input(changedFiles: string[]) {
-  return {
-    queries, context: context(), onYield, maxPerChannel: 1,
-    activePasses: new Set([REACT_RENDER_PASS]),
-    changedNodes: [], changedFiles, changedLookups: [],
-    priorReads: {
-      byLookup: (boundary: string, pass: string, kind: string, key: string) =>
-        seekDerivedReadsByLookup(db.getDb(), 'main', boundary, pass, kind, key),
-      byPartition: (boundary: string, pass: string, partition: string) =>
-        seekDerivedReadsByPartition(db.getDb(), 'main', boundary, pass, partition),
-    },
-  };
+const prior = {
+  byLookup: (boundary: string, pass: string, kind: string, key: string) =>
+    seekDerivedReadsByLookup(db.getDb(), 'main', boundary, pass, kind, key),
+  byPartition: (boundary: string, pass: string, partition: string) =>
+    seekDerivedReadsByPartition(db.getDb(), 'main', boundary, pass, partition),
+};
+
+/**
+ * The settler adapter as the driver calls it: the met partitions are the stored
+ * reads the touched addresses meet (the shared lookup, every kind), and the
+ * candidates are the settler's own.
+ */
+async function settle(touched: { kind: string; key: string }[], omit?: (kind: string, key: string) => boolean) {
+  const settler = reactRenderSettler(1);
+  const change = { changedFiles: touched.filter(({ kind }) => kind === 'source').map(({ key }) => key), changedNodes: [], touched };
+  const met = new Set<string>();
+  for (const { kind, key } of touched) {
+    if (omit?.(kind, key)) continue;
+    for (const read of prior.byLookup(REACT_RENDER_BOUNDARY, REACT_RENDER_PASS, kind, key)) if (read.partition) met.add(read.partition);
+  }
+  const ctx = context();
+  return settler.settle({
+    queries, context: ctx, prior, seekProposals: () => [], change, languages: { previous: new Set(), next: new Set() },
+    met: new Map(met.size ? [[REACT_RENDER_BOUNDARY, met]] : []), candidates: new Set(settler.candidates(change, queries, ctx)), onYield,
+  });
 }
 
 it('gives the later class its next sibling when the earlier class takes a shared pair', async () => {
@@ -78,7 +91,7 @@ it('gives the later class its next sibling when the earlier class takes a shared
   expect((await seal()).map(({ source, target }) => [source, target])).toEqual([['a', 'render'], ['b', 'render']]);
 
   fs.writeFileSync(path.join(root, 'first.java'), 'void update() {}\n');
-  const result = await planScopedReactRenderSynthesis(input(['first.java']));
+  const result = await settle([{ kind: 'source', key: 'first.java' }]);
   expect(result.proposalReplacements.map(({ partition, proposals }) => [partition,
     proposals.map(({ edge }) => [edge.source, edge.target]),
   ])).toEqual([['z-early', [['b', 'render']]], ['a-late', [['c', 'render']]]]);
@@ -97,17 +110,10 @@ it('retains a missing sibling source for a render class with no proposals', asyn
     'source', 'missing.java')]).toMatchObject([{ partition: 'owner', empty: true }]);
   setState('missing.java');
 
-  const replay = input(['missing.java']);
-  const omitted = await planScopedReactRenderSynthesis({
-    ...replay,
-    priorReads: {
-      ...replay.priorReads,
-      byLookup: (boundary, pass, kind, key) => kind === 'source' && key === 'missing.java'
-        ? [] : replay.priorReads.byLookup(boundary, pass, kind, key),
-    },
-  });
+  const touched = [{ kind: 'source', key: 'missing.java' }];
+  const omitted = await settle(touched, (kind, key) => kind === 'source' && key === 'missing.java');
   expect(omitted.registryUpdates).toEqual([]);
-  const result = await planScopedReactRenderSynthesis(replay);
+  const result = await settle(touched);
   expect(result.registryUpdates).toMatchObject([{
     source: 'update', target: 'render', proposals: [{ edge: {
       line: 1, provenance: 'heuristic',
@@ -126,9 +132,6 @@ it('discovers the first render in a previously absent class partition when its c
   expect(await seal()).toEqual([]);
 
   contains('owner', 'render');
-  const result = await planScopedReactRenderSynthesis({
-    ...input([]),
-    changedLookups: [{ kind: 'outgoing', key: JSON.stringify(['owner', 'contains']) }],
-  });
+  const result = await settle([{ kind: 'outgoing', key: JSON.stringify(['owner', 'contains']) }]);
   expect(result.registryUpdates).toMatchObject([{ source: 'update', target: 'render' }]);
 });

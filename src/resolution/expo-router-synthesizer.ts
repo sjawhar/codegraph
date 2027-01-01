@@ -56,36 +56,75 @@ interface NavSite {
   line: number;
   method: string;
   callee: string;
+  /** The call's offset in the file (comments blanked, so offsets are the file's own). */
+  offset: number;
 }
 
-export async function expoRouterReturnEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  const table = routeTable(ctx);
-  if (table.exact.size === 0) return [];
+/** The `SYNTH_PASSES` name of {@link expoRouterReturnEdges}. */
+export const EXPO_ROUTER_RETURN_PASS = 'expoRouterReturnEdges';
 
-  // 1. Every navigation call whose argument is a call.
-  const sites: NavSite[] = [];
+/** A navigation call a file may hold: the cheap test before the file is read closely. */
+const MAY_NAVIGATE = /\.(?:push|replace|navigate|dismissTo)\(/;
+
+/**
+ * The files expoRouterReturnEdges reads, in path order: each JS or TS file whose
+ * text may hold a navigation call. No other file and no route decides whether a
+ * file is in the list, so a file joins or leaves it only by its own edit.
+ */
+export async function expoRouterReturnFiles(ctx: ResolutionContext, onYield: MaybeYield): Promise<string[]> {
+  const files: string[] = [];
   let scanned = 0;
   for (const file of ctx.getAllFiles()) {
     if (!JS_FILE.test(file)) continue;
     if ((++scanned & 63) === 0) await onYield();
     const source = ctx.readFile(file);
-    if (!source || !/\.(?:push|replace|navigate|dismissTo)\(/.test(source)) continue;
-    const stripped = stripCommentsForRegex(source, 'typescript');
-    NAV_FED_BY_CALL.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = NAV_FED_BY_CALL.exec(stripped)) !== null) {
-      const line = lineAt(stripped, m.index);
-      sites.push({ file, line, method: m[1]!, callee: m[2]! });
-    }
+    if (source && MAY_NAVIGATE.test(source)) files.push(file);
   }
-  if (sites.length === 0) return [];
+  return files;
+}
+
+/** Those of `files` that are in {@link expoRouterReturnFiles} now. */
+export function expoRouterReturnFilesAmong(ctx: ResolutionContext, files: Iterable<string>): string[] {
+  return [...files].filter((file) => {
+    if (!JS_FILE.test(file) || ctx.isIndexedFile?.(file) === false) return false;
+    const source = ctx.readFile(file);
+    return !!source && MAY_NAVIGATE.test(source);
+  });
+}
+
+/** One edge of a file's navigation calls, with the offset of the call that made it. */
+export interface ExpoRouterReturnEdge {
+  edge: Edge;
+  offset: number;
+}
+
+/**
+ * The helper-to-screen edges of one file's navigation calls, each once, from
+ * the file's first call that makes it. Two files whose calls consume one helper
+ * make the same edge: the full pass keeps the one from the first file in path
+ * order, and the offset lets a reader rank the two the same way.
+ */
+export function expoRouterReturnFileEdges(ctx: ResolutionContext, file: string): ExpoRouterReturnEdge[] {
+  if (!JS_FILE.test(file) || ctx.isIndexedFile?.(file) === false) return [];
+  const source = ctx.readFile(file);
+  if (!source || !MAY_NAVIGATE.test(source)) return [];
+  const table = routeTable(ctx);
+  if (table.exact.size === 0) return [];
+
+  // 1. Every navigation call in the file whose argument is a call.
+  const sites: NavSite[] = [];
+  const stripped = stripCommentsForRegex(source, 'typescript');
+  NAV_FED_BY_CALL.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = NAV_FED_BY_CALL.exec(stripped)) !== null) {
+    sites.push({ file, line: lineAt(stripped, m.index), method: m[1]!, callee: m[2]!, offset: m.index });
+  }
 
   // 2. Each callee → the project function it names → the screens in its body.
-  const edges: Edge[] = [];
+  const edges: ExpoRouterReturnEdge[] = [];
   const seen = new Set<string>();
   const screensByHelper = new Map<string, Array<{ node: Node; href: string; line: number; column: number }> | null>();
   for (const site of sites) {
-    await onYield();
     const helper = resolveHelper(site, ctx);
     if (!helper) continue;
     let screens = screensByHelper.get(helper.id);
@@ -99,23 +138,42 @@ export async function expoRouterReturnEdges(ctx: ResolutionContext, onYield: May
       if (seen.has(key)) continue;
       seen.add(key);
       edges.push({
-        source: helper.id,
-        target: s.node.id,
-        kind: 'navigates',
-        line: s.line,
-        // The literal's own column, not the line's start: the two arms of
-        // `return (await seen()) ? '/home/' : '/welcome/'` share a line, and
-        // only the column lets the guard reader say WHICH arm each edge is —
-        // without it both drew as `always`.
-        column: s.column,
-        provenance: 'heuristic',
-        metadata: {
-          synthesizedBy: 'expo-router-return',
-          href: s.href,
-          navMethod: site.method,
-          registeredAt: `${site.file}:${site.line}`,
+        offset: site.offset,
+        edge: {
+          source: helper.id,
+          target: s.node.id,
+          kind: 'navigates',
+          line: s.line,
+          // The literal's own column, not the line's start: the two arms of
+          // `return (await seen()) ? '/home/' : '/welcome/'` share a line, and
+          // only the column lets the guard reader say WHICH arm each edge is —
+          // without it both drew as `always`.
+          column: s.column,
+          provenance: 'heuristic',
+          metadata: {
+            synthesizedBy: 'expo-router-return',
+            href: s.href,
+            navMethod: site.method,
+            registeredAt: `${site.file}:${site.line}`,
+          },
         },
       });
+    }
+  }
+  return edges;
+}
+
+export async function expoRouterReturnEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  if (routeTable(ctx).exact.size === 0) return [];
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  for (const file of await expoRouterReturnFiles(ctx, onYield)) {
+    await onYield();
+    for (const { edge } of expoRouterReturnFileEdges(ctx, file)) {
+      const key = `${edge.source}>${edge.target}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push(edge);
     }
   }
   return edges;

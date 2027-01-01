@@ -4,6 +4,9 @@ import {
   evaluateTierGroup, tierCanPair, tierFileCollector, tierGroup, tierHttpAnchors, TIER_FILE_BOUNDARY, TIER_PASS,
   type TierFact, type TierFileFacts,
 } from '../resolution/tier-synthesizer';
+import type {
+  SynthesisChange, SynthesisSettlement, SynthesisSettlerInput, SynthPassSettler,
+} from '../resolution/synthesis-pass-evaluators';
 import type { ResolutionContext } from '../resolution/types';
 import type { Edge, Node } from '../types';
 import type { DerivedRead } from './resolution-dependencies';
@@ -23,27 +26,6 @@ export interface TierSynthesisSeal {
   derivedPartitions: readonly DerivedPartitionUpdate[];
   attempts: readonly SynthesisProposal[];
   edges: Edge[];
-}
-
-export interface TierSynthesisInput {
-  context: ResolutionContext;
-  prior: { scopedTier?: boolean; seek: ScopedSynthesisInput['seekProposals'] };
-  priorReads: Prior;
-  changedFiles: Iterable<string>;
-  changedNodes: Iterable<Node>;
-  changedLookups: ScopedSynthesisInput['changedLookups'];
-  activePasses: ReadonlySet<string>;
-  tierActive: boolean;
-  onYield: MaybeYield;
-}
-
-export interface ScopedTierSynthesis {
-  derivedPartitions: DerivedPartitionUpdate[];
-  proposalReplacements: SynthesisProposalReplacement[];
-  registryUpdates: NonNullable<ScopedSynthesisInput['registryUpdates']>;
-  settledPasses: string[];
-  globalPasses: string[];
-  work: { files: number; groups: number; postingRows: number };
 }
 
 const key = (kind: string, ...parts: unknown[]): Key => [kind, JSON.stringify(parts)];
@@ -120,7 +102,6 @@ class TierInputs {
   readonly updates: DerivedPartitionUpdate[] = [];
   readonly changed: TierFact[] = [];
   readonly groups = new Set<string>();
-  readonly work = { files: 0, groups: 0, postingRows: 0 };
   private readonly replaced = new Set<string>();
   private readonly pending = new Map<string, Map<string, TierFact>>();
   private readonly retained = new Map<string, TierFact>();
@@ -128,18 +109,8 @@ class TierInputs {
 
   constructor(private readonly prior?: Prior) {}
 
-  *partition(boundary: string, partition: string): IterableIterator<DerivedRead> {
-    for (const read of this.prior?.byPartition(boundary, TIER_PASS, partition) ?? []) {
-      this.work.postingRows++;
-      yield read;
-    }
-  }
-
-  *readers(kind: string, lookupKey: string): IterableIterator<string> {
-    for (const read of this.prior?.byLookup(TIER_FILE_BOUNDARY, TIER_PASS, kind, lookupKey) ?? []) {
-      this.work.postingRows++;
-      yield read.partition;
-    }
+  partition(boundary: string, partition: string): Iterable<DerivedRead> {
+    return this.prior?.byPartition(boundary, TIER_PASS, partition) ?? [];
   }
 
   private oldFact(id: string): TierFact {
@@ -156,7 +127,6 @@ class TierInputs {
   }
 
   replaceFile(file: string, current: TierFileFacts): void {
-    this.work.files++;
     const old = new Set<string>();
     const previousReads = [...this.partition(TIER_FILE_BOUNDARY, file)];
     for (const row of previousReads) if (row.lookupKind === FILE_MEMBER) old.add(row.lookupKey);
@@ -202,7 +172,6 @@ class TierInputs {
       if (!facts) {
         facts = [...(this.pending.get(address)?.values() ?? [])];
         for (const row of this.prior?.byLookup(FACTS, TIER_PASS, kind, lookupKey) ?? []) {
-          this.work.postingRows++;
           if (!this.replaced.has(row.partition)) facts.push(this.oldFact(row.partition));
         }
         this.live.set(address, facts);
@@ -227,7 +196,6 @@ class TierInputs {
     const replacements: SynthesisProposalReplacement[] = [];
     for (const partition of this.groups) {
       await onYield();
-      this.work.groups++;
       const sources = this.seek([['source-group', partition]]);
       const first = sources[0];
       const targets = first ? this.seek(peerKeys(first)) : [];
@@ -271,28 +239,54 @@ export async function captureTierSynthesis(ctx: ResolutionContext, onYield: Mayb
   return { derivedPartitions: inputs.updates, attempts: ordered, edges };
 }
 
-export async function planScopedTierSynthesis(input: TierSynthesisInput): Promise<ScopedTierSynthesis> {
-  const index = new TierInputs(input.priorReads);
-  const result: ScopedTierSynthesis = { derivedPartitions: index.updates, proposalReplacements: [], registryUpdates: [],
-    settledPasses: [], globalPasses: [], work: index.work };
-  if (!input.prior.scopedTier) return result;
-  const files = new Set(input.changedFiles);
-  for (const { kind, key } of input.changedLookups) {
-    if (kind === 'graph-file') files.add(key);
-    for (const reader of index.readers(kind, key)) files.add(reader);
-  }
-  for (const node of input.changedNodes) if (node.kind === 'route') files.add(node.filePath);
+/** The tier gate in one view: call sites are collected only from the JS family's files. */
+function hasJsFamily(languages: ReadonlySet<string>): boolean {
+  return ['typescript', 'javascript', 'tsx', 'jsx'].some(language => languages.has(language));
+}
+
+/**
+ * The files a change can give a first tier fact that no stored read meets: a
+ * changed file, a file whose graph the edit touches, and the file of a changed
+ * route node. A file with no facts and no stored reads writes no update.
+ */
+function tierCandidates(change: SynthesisChange): Set<string> {
+  const files = new Set(change.changedFiles);
+  for (const { kind, key } of change.touched) if (kind === 'graph-file') files.add(key);
+  for (const node of change.changedNodes) if (node.kind === 'route') files.add(node.filePath);
+  return files;
+}
+
+/**
+ * The tierEdges settler adapter (C3Lead4's decision): re-collect the met file
+ * partitions (TIER_FILE_BOUNDARY) and the candidates, then re-evaluate every
+ * group a changed fact is in or can pair with, from the facts other partitions
+ * stored (FACTS) and the new ones. The base capture stays the pass's own
+ * (`captureTierSynthesis`). A file that reads the project's source order is a
+ * whole-project read (`globalRead`).
+ */
+export function tierSettler(): SynthPassSettler {
+  return {
+    candidates: change => tierCandidates(change),
+    settle: settleTier,
+  };
+}
+
+async function settleTier(input: SynthesisSettlerInput): Promise<SynthesisSettlement> {
+  const index = new TierInputs(input.prior);
+  const files = new Set([...input.met.get(TIER_FILE_BOUNDARY) ?? [], ...input.candidates]);
+  const tierActive = hasJsFamily(input.languages.next);
   const collect = tierFileCollector(input.context);
+  let globalRead = false;
   for (const file of files) {
     await input.onYield();
-    const current = collect(file, input.context.getNodesInFile(file), input.tierActive);
-    if (current.reads.some(row => row.lookupKind === 'source-order') && !result.globalPasses.length) result.globalPasses.push(TIER_PASS);
+    const current = collect(file, input.context.getNodesInFile(file), tierActive);
+    if (current.reads.some(row => row.lookupKind === 'source-order')) globalRead = true;
     index.replaceFile(file, current);
   }
   index.selectChangedGroups();
-  result.proposalReplacements = await index.settle(input.onYield);
+  const proposalReplacements = await index.settle(input.onYield);
   const touched = new Map<string, SynthesisProposal[]>();
-  for (const { partition, proposals } of result.proposalReplacements) {
+  for (const { partition, proposals } of proposalReplacements) {
     for (const row of index.partition(GROUPS, partition)) {
       if (row.lookupKind === PAIR && !touched.has(row.lookupKey)) touched.set(row.lookupKey, []);
     }
@@ -307,7 +301,7 @@ export async function planScopedTierSynthesis(input: TierSynthesisInput): Promis
   for (const [pair, proposals] of touched) {
     await input.onYield();
     const [source, target] = JSON.parse(pair) as [string, string];
-    const prior = input.prior.seek(source, target);
+    const prior = input.seekProposals(source, target);
     if (!prior) throw new Error('Tier synthesis proposal receipt is unreadable at a changed pair');
     for (const proposal of prior) if (proposal.pass === TIER_PASS) {
       if (!proposal.order) throw new Error('An effective tier proposal has no channel order');
@@ -315,6 +309,5 @@ export async function planScopedTierSynthesis(input: TierSynthesisInput): Promis
     }
     registryUpdates.push({ source, target, pass: TIER_PASS, proposals });
   }
-  if (input.activePasses.has(TIER_PASS)) result.settledPasses.push(TIER_PASS);
-  return { ...result, registryUpdates };
+  return { derivedPartitions: index.updates, proposalReplacements, registryUpdates, ...(globalRead ? { globalRead } : {}) };
 }

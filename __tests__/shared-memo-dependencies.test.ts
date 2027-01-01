@@ -6,11 +6,9 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
-// Route: the keyed sync refuses the flutterEdges synthesis pass (plan 2.4, c3).
-const FLUTTER_ROUTE = /^sync replay routes \[\{"route":"fallback","reason":"unproved-synthesis-passes: flutterEdges"\}\]: expected \{ route: 'fallback', …\(\d+\) \} to deeply equal \{ route: 'keyed', reason: undefined \}/;
-const EXPECTED_RED: ExpectedRedTable = {
-  'a pubspec rename reaches a later reader through the keyed patch': { pr: 'c3', reason: FLUTTER_ROUTE },
-};
+// No test of this file is expected to fail: with synthesis activity by lookup (c3)
+// the pubspec rename meets no read of flutterEdges, and the sync stays keyed.
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 

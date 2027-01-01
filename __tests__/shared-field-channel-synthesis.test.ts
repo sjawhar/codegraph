@@ -4,13 +4,16 @@ import * as path from 'node:path';
 import { expect, it } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { synthPassEvaluators, type SynthesisProposalEmit } from '../src/resolution/synthesis-pass-evaluators';
+import { captureQueries } from '../src/resolution/synthesis-queries';
+import { SynthesisReads } from '../src/resolution/synthesis-reads';
 import {
   FIELD_CHANNEL_BOUNDARY, FIELD_CHANNEL_PASS, fieldChannelEdges, fieldChannelFile,
 } from '../src/resolution/field-channel-synthesizer';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { priorDerivedReads } from '../src/shared/replay-derived-dependencies';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
-import { planScopedFieldChannelSynthesis } from '../src/shared/scoped-field-channel-synthesis';
+import { synthesisSelection } from '../src/shared/scoped-synthesis';
 
 const store = `export class Store {
   handlers = new Set<Function>();
@@ -31,7 +34,7 @@ function fieldCalls(graph: CodeGraph) {
     WHERE json_extract(metadata, '$.synthesizedBy') = 'callback' ORDER BY id`).all();
 }
 
-it('selects an unchanged field channel with no old proposals when its incoming call appears', async () => {
+it('the fieldEdges partitioner re-runs an unchanged field channel whose incoming call appears', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-field-channel-'));
   const before = path.join(root, 'before');
   const after = path.join(root, 'after');
@@ -87,43 +90,46 @@ it('selects an unchanged field channel with no old proposals when its incoming c
     ]));
     expect([...priorReads.byLookup(FIELD_CHANNEL_BOUNDARY, FIELD_CHANNEL_PASS, 'incoming', key)])
       .toMatchObject([{ partition: 'store.ts', empty: true }]);
-    const input = {
-      queries, context, priorReads, activePasses: new Set([FIELD_CHANNEL_PASS]), onYield: () => undefined,
-      changedFiles: ['wire.ts'],
-      changedLookups: [{ kind: 'source', key: 'wire.ts' }, { kind: 'incoming', key }],
+    // The shared lookup meets store.ts through its stored incoming-call read; the
+    // partitioner's candidates add no file: wire.ts holds no registrar or dispatcher.
+    const evaluator = synthPassEvaluators().find(candidate => candidate.pass === FIELD_CHANNEL_PASS)!;
+    const partitioner = evaluator.partitioner!;
+    const viewOf = () => {
+      const reads = new SynthesisReads(evaluator.boundary, evaluator.pass);
+      return { reads, ctx: reads.context(context), queries: captureQueries(queries, reads) };
     };
-    const omitted = await planScopedFieldChannelSynthesis({
-      ...input,
-      priorReads: {
-        ...priorReads,
-        byLookup(boundary, pass, kind, lookupKey) {
-          if (kind === 'incoming' && lookupKey === key) return [];
-          return priorReads.byLookup(boundary, pass, kind, lookupKey);
-        },
-      },
-    });
-    expect(omitted.registryUpdates).toEqual([]);
-    const selected = await planScopedFieldChannelSynthesis(input);
-    expect(selected.settledPasses).toEqual([FIELD_CHANNEL_PASS]);
+    const change = {
+      changedFiles: ['wire.ts'], changedNodes: [],
+      touched: [{ kind: 'source', key: 'wire.ts' }, { kind: 'incoming', key }],
+    };
+    expect([...partitioner.candidates(change, viewOf())]).toEqual([]);
+    const view = viewOf();
+    const emits: SynthesisProposalEmit[] = [];
+    await partitioner.evaluate(synthesisSelection(priorReads, evaluator, ['store.ts'], change), view, emit => { emits.push(emit); },
+      () => undefined);
     const caller = queries.getNodesByName('wire').find(node => node.qualifiedName === 'Wire::wire')!;
-    expect(selected.derivedPartitions.find(update => update.partition === 'store.ts')?.reads).toEqual(expect.arrayContaining([
+    expect(view.reads.reads('store.ts')).toEqual(expect.arrayContaining([
       expect.objectContaining({ lookupKind: 'source', lookupKey: 'wire.ts', empty: false }),
       expect.objectContaining({ lookupKind: 'caller-line', lookupKey: '["wire.ts",4]', empty: false }),
       expect.objectContaining({ lookupKind: 'outgoing', lookupKey: JSON.stringify([caller.id, 'references']), empty: false }),
       expect.objectContaining({ lookupKind: 'function-reference', lookupKey: JSON.stringify([caller.id, 4, 'this.handle']), empty: false }),
     ]));
-    expect(selected.registryUpdates.flatMap(update => update.proposals.map(({ edge }) => ({
+    expect(emits.map(({ edge }) => ({
       source: edge.source, target: edge.target, line: edge.line, metadata: JSON.stringify(edge.metadata),
-    })))).toEqual(expected);
+    }))).toEqual(expected);
+    expect(emits.every(emit => emit.ordered && emit.order?.partition === 'store.ts')).toBe(true);
 
-    const unrelated = await planScopedFieldChannelSynthesis({
-      ...input,
-      changedFiles: ['background.go', 'settings.yaml'],
-      changedLookups: [{ kind: 'source', key: 'background.go' }, { kind: 'graph-file', key: 'settings.yaml' }],
-    });
-    expect(unrelated.settledPasses).toEqual([FIELD_CHANNEL_PASS]);
-    expect(unrelated.proposalReplacements).toEqual([]);
-    expect(unrelated.registryUpdates).toEqual([]);
+    // An unrelated edit: the Go dispatch function has a dispatcher name, so its file is a
+    // candidate, but it dispatches no field: the evaluation emits and reads nothing.
+    const unrelated = { changedFiles: ['background.go', 'settings.yaml'], changedNodes: [],
+      touched: [{ kind: 'source', key: 'background.go' }, { kind: 'graph-file', key: 'settings.yaml' }] };
+    const named = [...partitioner.candidates(unrelated, viewOf())];
+    expect(named).toEqual(['background.go']);
+    const quiet = viewOf();
+    const none: SynthesisProposalEmit[] = [];
+    await partitioner.evaluate(synthesisSelection(priorReads, evaluator, named, unrelated), quiet, emit => { none.push(emit); }, () => undefined);
+    expect(none).toEqual([]);
+    expect(quiet.reads.reads('background.go')).toEqual([]);
   } finally {
     base?.close();
     fresh?.close();

@@ -36,6 +36,13 @@ export const FRAMEWORK_DETECTION_PRODUCER = -1;
  * -2 and -3 are taken on other INFRA-6812 lines (go.mod layout, synthesis inputs).
  */
 export const PYTHON_ROOT_SET_PRODUCER = -4;
+/**
+ * The producer of a synthesis pass's input reads (c3, D6), such as cFnPtr's include probes, read
+ * while no reference occurrence records reads. The keyed route proves them as it proves
+ * FRAMEWORK_DETECTION_PRODUCER's: the pass's captured reads and synthesis activity decide
+ * whether the pass re-runs.
+ */
+export const SYNTHESIS_INPUT_PRODUCER = -3;
 export const DERIVED_LOOKUP_POSTING_KIND = 'derived-lookup';
 export const DERIVED_PARTITION_POSTING_KIND = 'derived-partition';
 export const HIERARCHY_VISIBILITY_KIND = 'hierarchy-visibility';
@@ -158,6 +165,23 @@ export function* listDerivedPartitions(
     const [partition] = decodeDerivedField(key, prefix.length);
     if (partition !== previous) yield (previous = partition);
   }
+}
+
+/**
+ * Whether the named schema holds any lookup of (boundary, pass, lookupKind): one
+ * prefix seek, LIMIT 1, on a statement prepared once per call of this function.
+ * Synthesis activity asks it before seeking a pass's touched addresses of a kind.
+ */
+export function derivedLookupKindSeek(db: SqliteDatabase, schema: DependencySchema) {
+  if (schema !== 'main' && schema !== 'base' && schema !== 'prior_overlay') {
+    throw new Error('Invalid derived dependency posting schema');
+  }
+  const first = db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_POSTINGS}
+    WHERE kind COLLATE BINARY = ? AND key COLLATE BINARY >= ? AND key COLLATE BINARY < ? AND producer = 0 LIMIT 1`);
+  return (boundary: string, pass: string, lookupKind: string): boolean => {
+    const prefix = encodeDerivedFields(boundary, pass, lookupKind);
+    return first.get(DERIVED_LOOKUP_POSTING_KIND, prefix, `${prefix.slice(0, -1)};`) !== undefined;
+  };
 }
 
 /** Read one partition's lookup memberships from the named schema. */
@@ -336,6 +360,8 @@ export class ResolutionDependencyCapture {
   /** Set inside frameworkDetectionReads or pythonRootSetReads: the producer their input reads are posted under. */
   private provenProducer: number | undefined;
   private readonly provenOperations = new Map<number, Set<string>>();
+  private synthesisInputDepth = 0;
+  private readonly synthesisInputOperations = new Set<string>();
   private pending: Array<NonNullable<ResolutionDependencyCapture['active']>> = [];
 
   constructor(private readonly db: SqliteDatabase, private readonly compareBase?: () => boolean) {
@@ -372,7 +398,7 @@ export class ResolutionDependencyCapture {
       if (!keys) this.provenOperations.set(this.provenProducer, (keys = new Set()));
       keys.add(key);
     } else if (!this.active || !Number.isSafeInteger(this.active.producer) || this.active.producer <= 0) {
-      this.unownedInputOperations.add(key);
+      (this.synthesisInputDepth ? this.synthesisInputOperations : this.unownedInputOperations).add(key);
       // A detached fill also keeps the operation for the producers that hit its entry.
       if (this.active?.detached && !unowned && !this.unownedInputDepth) this.read(INPUT_OPERATION_POSTING_KIND, key);
     } else {
@@ -425,6 +451,16 @@ export class ResolutionDependencyCapture {
       return read();
     } finally {
       this.provenProducer = outer;
+    }
+  }
+
+  /** Post a synthesis step's input reads that no occurrence owns under SYNTHESIS_INPUT_PRODUCER. */
+  async synthesisInputReads<T>(read: () => Promise<T>): Promise<T> {
+    this.synthesisInputDepth++;
+    try {
+      return await read();
+    } finally {
+      this.synthesisInputDepth--;
     }
   }
 
@@ -507,7 +543,8 @@ export class ResolutionDependencyCapture {
   }
 
   flush(): void {
-    if (this.pending.length === 0 && this.unownedInputOperations.size === 0 && this.provenOperations.size === 0) return;
+    if (this.pending.length === 0 && this.unownedInputOperations.size === 0 && this.provenOperations.size === 0 &&
+      this.synthesisInputOperations.size === 0) return;
     const base = this.compareBase?.() && this.db.prepare(`SELECT kind, key, empty
       FROM base.${DEPENDENCY_POSTINGS} INDEXED BY resolution_dependency_by_producer WHERE producer = ?
       AND NOT (kind = '${HIERARCHY_VISIBILITY_KIND}' AND substr(key, -2) = char(31) || 'd')`);
@@ -517,6 +554,7 @@ export class ResolutionDependencyCapture {
       for (const [producer, keys] of this.provenOperations) {
         for (const key of keys) writes.push([INPUT_OPERATION_POSTING_KIND, key, producer, 0, true]);
       }
+      for (const key of this.synthesisInputOperations) writes.push([INPUT_OPERATION_POSTING_KIND, key, SYNTHESIS_INPUT_PRODUCER, 0, true]);
       for (const { producer, deferred, dependencies } of this.pending) {
         // A memo may have recorded the same read in a different phase. Bind
         // the role to the occurrence doing the read or replaying the memo.
@@ -541,6 +579,7 @@ export class ResolutionDependencyCapture {
     this.pending = [];
     this.unownedInputOperations.clear();
     this.provenOperations.clear();
+    this.synthesisInputOperations.clear();
   }
 
   /**

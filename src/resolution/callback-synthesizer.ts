@@ -26,24 +26,22 @@ import type { Edge, Language, Node, NodeKind } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
-import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
-import { compareSynthesisProposalOrders, synthesisProposalKey, type OrderedSynthesisPass,
-  type SynthesisProposal } from '../shared/synthesis-proposals';
+import { synthesisProposalKey } from '../shared/synthesis-proposals';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { stripCommentsForRegex } from './strip-comments';
 import { escapeRegExp, maxOf } from '../utils';
 import { C_FN_PTR_PASS, cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
-import { goframeRouteEdges } from './goframe-synthesizer';
+import { goframeEvaluator, goframeRouteEdges } from './goframe-synthesizer';
 import { GO_FUNC_FIELD_PASS, goFuncFieldEdges } from './go-func-field-synthesizer';
 import { FIELD_CHANNEL_PASS, fieldChannelEdges, isFieldChannelName, MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
-import { goCrossFileMethodContainsEdges } from './go-method-contains-synthesizer';
+import { goCrossFileMethodContainsEdges, goOwnershipKey, type OwnershipPartition } from './go-method-contains-synthesizer';
 import type { GoImplementsPartition } from './go-implements-synthesis';
 import type { DerivedRead } from '../shared/resolution-dependencies';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
 import { nextLinkEdges, nextProxyEdges } from './next-router-synthesizer';
-import { CONST_ALIAS_PASS, constAliasEdges, constAliasReady, hasConstAliasShape } from './const-alias-synthesizer';
+import { CONST_ALIAS_PASS, constAliasEdges, hasConstAliasShape } from './const-alias-synthesizer';
 import { nextRouteForFile } from './frameworks/nextjs';
 import { NEXT_PROXY_FILE } from './frameworks/next-proxy';
 import { REACT_ROUTER_LINK_PASS, reactRouterLinkEdges } from './react-router-synthesizer';
@@ -55,14 +53,10 @@ import { angularTemplateEdges } from './angular-template-synthesizer';
 import { svelteKitLinkEdges, svelteKitPageComponentEdges } from './sveltekit-synthesizer';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges, TIER_PASS } from './tier-synthesizer';
-import { captureCFnPtrSynthesis } from '../shared/scoped-c-fnptr-synthesis';
-import { captureTierSynthesis, type TierSynthesisSeal } from '../shared/scoped-tier-synthesis';
 import {
   createSynthesisAdmissionCapture, GIN_DISPATCH_RE, LARAVEL_EVENT_DISPATCH, LARAVEL_PHP_EXT,
   SIDEKIQ_DISPATCH_GATE, SIDEKIQ_RB_EXT,
 } from '../shared/scoped-synthesis-admission';
-import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
-import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import {
   createJsxSynthesisReads, JSX_SYNTHESIS_BOUNDARY, JSX_SYNTHESIS_CANDIDATE, JSX_SYNTHESIS_PAIR,
   JSX_SYNTHESIS_PASS, JSX_SYNTHESIS_RECEIPT, type JsxSynthesisScope,
@@ -71,7 +65,15 @@ import { SYNTHESIS_MEMBER, SYNTHESIS_MEMBERSHIP, type SynthesisInputFile } from 
 import type { SynthesisReads } from './synthesis-reads';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
 import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
-import { compareSynthesisPaths, EMITTER_PASS, eventEmitterEdges, type EventEmitterPartition } from './event-emitter-synthesizer';
+import { compareSynthesisPaths, EMITTER_PASS, eventEmitterEdges } from './event-emitter-synthesizer';
+import {
+  recordSynthPassGate, runSynthPassEvaluator, synthPassEvaluators,
+  type CapturedView, type SynthesisEmit, type SynthPassCapture, type SynthPassEnvironment, type SynthPassEvaluator, type SynthPassRun,
+} from './synthesis-pass-evaluators';
+import { DOMAIN_PARTITION, SYNTH_PASS_BOUNDARY } from './synthesis-pass-constants';
+import {
+  emitInOrder, keyedEmitter, pairTie, PARTITIONED_PASS_VERSION, storedKeys, uncapturedEdges, yieldEvery, type KeyedProposal,
+} from './synthesis-partitions';
 import { resolveImportPath } from './import-resolver';
 import { cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
@@ -199,15 +201,142 @@ function releaseLineCaches(): void {
   releaseLineAtTexts();
 }
 
+/** The node kinds a closure collection is dispatched or filled in. */
+const CC_KINDS: readonly NodeKind[] = ['method', 'function'];
+
+export const CLOSURE_COLL_PASS = 'closureCollEdges';
+
+function isClosureCollNode(node: Pick<Node, 'kind' | 'language'>): boolean {
+  return (node.kind === 'method' || node.kind === 'function') && CC_LANGUAGES.has(node.language);
+}
+
+/** One method's closure-collection sites by field: its first dispatch (line, and offset in its own lines) and its first append line. */
+interface ClosureSites {
+  readonly dispatches: ReadonlyMap<string, { readonly line: number; readonly offset: number }>;
+  readonly appends: ReadonlyMap<string, number>;
+}
+
 /**
- * Stream method + function nodes lazily. The synthesizers only scan-and-filter
- * down to a tiny matched subset, so materializing every function/method (which
- * is gigabytes on a symbol-dense project) just to iterate it once is what OOM'd
- * #610. Iterating keeps memory O(1) in the node count.
+ * A Swift/Kotlin method or function's dispatch sites (the element-invoke gate:
+ * a `.forEach` that does NOT invoke its element is ignored) and append sites
+ * (both forms), read from its own lines of `content`; null when it has none.
  */
-function* methodAndFunctionNodes(queries: QueryBuilder): IterableIterator<Node> {
-  yield* queries.iterateNodesByKind('method');
-  yield* queries.iterateNodesByKind('function');
+function closureSites(m: Node, content: string | null): ClosureSites | null {
+  const src = content && sliceLines(content, m.startLine, m.endLine);
+  if (!src) return null;
+  const hasForEach = src.includes('.forEach');
+  const hasAppend = src.includes('.append(') || src.includes('.add(') || src.includes('.push(') || src.includes('.insert(');
+  if (!hasForEach && !hasAppend) return null;
+  const lineAt = makeLineAt(src, m.startLine ?? 1);
+  const dispatches = new Map<string, { line: number; offset: number }>();
+  const appends = new Map<string, number>();
+  if (hasForEach) {
+    CC_DISPATCH_RE.lastIndex = 0;
+    let d: RegExpExecArray | null;
+    while ((d = CC_DISPATCH_RE.exec(src))) {
+      if (!dispatches.has(d[1]!)) dispatches.set(d[1]!, { line: lineAt(d.index), offset: d.index });
+    }
+  }
+  const addReg = (field: string | undefined, index: number) => {
+    if (!field || /^\d+$/.test(field)) return; // `$0.append` mis-captures the `0`; the write-RE owns that field
+    if (!appends.has(field)) appends.set(field, lineAt(index));
+  };
+  if (hasAppend) {
+    CC_APPEND_WRITE_RE.lastIndex = 0;
+    let w: RegExpExecArray | null;
+    while ((w = CC_APPEND_WRITE_RE.exec(src))) addReg(w[2] || w[1], w.index); // nested `$0.streams` else the `.write` receiver
+    CC_APPEND_DIRECT_RE.lastIndex = 0;
+    let a: RegExpExecArray | null;
+    while ((a = CC_APPEND_DIRECT_RE.exec(src))) addReg(a[1], a.index);
+  }
+  return dispatches.size || appends.size ? { dispatches, appends } : null;
+}
+
+/**
+ * The files that hold each field's sites among `nodes`, and whether a dispatcher
+ * of the field is among them (only `field`'s, when named). Called with no
+ * partition active: it finds partitions and their members, and records nothing.
+ */
+async function closureFieldFiles(
+  ctx: ResolutionContext, nodes: Iterable<Node>, onYield: MaybeYield, field?: string,
+): Promise<Map<string, { files: Set<string>; dispatched: boolean }>> {
+  const byField = new Map<string, { files: Set<string>; dispatched: boolean }>();
+  const entry = (name: string) => {
+    let found = byField.get(name);
+    if (!found) byField.set(name, found = { files: new Set(), dispatched: false });
+    return found;
+  };
+  // Slices every Swift/Kotlin method/function's source (no cheap name-gate), so
+  // on a repo with a huge file this is the heaviest synthesis scan: yield so it
+  // can't wedge the #850 watchdog on its own (#1091, #1235).
+  const pause = yieldEvery(onYield, 127);
+  for (const m of nodes) {
+    const paused = pause();
+    if (paused) await paused;
+    if (!isClosureCollNode(m)) continue;
+    const sites = closureSites(m, ctx.readFile(m.filePath));
+    if (!sites) continue;
+    for (const name of sites.dispatches.keys()) {
+      if (field !== undefined && name !== field) continue;
+      const found = entry(name);
+      found.files.add(m.filePath);
+      found.dispatched = true;
+    }
+    for (const name of sites.appends.keys()) if (field === undefined || name === field) entry(name).files.add(m.filePath);
+  }
+  return byField;
+}
+
+/** The Swift/Kotlin methods and functions of `files`. */
+function* closureNodesOf(ctx: ResolutionContext, files: Iterable<string>): IterableIterator<Node> {
+  for (const file of files) for (const m of ctx.getNodesInFile(file)) if (isClosureCollNode(m)) yield m;
+}
+
+/**
+ * One field's proposals (the pass's partition): each dispatcher of the field onto
+ * each registrar of it, from the Swift/Kotlin methods of `files`, the files that
+ * hold the field's sites. Reads each file's text and nodes, so the partition
+ * records exactly its members. Each proposal's order key is (dispatcher's file,
+ * dispatch offset in the dispatcher, pair), so a pair two fields propose keeps
+ * the field whose dispatch comes first in the dispatcher: the key is stable while
+ * the dispatcher's file is unchanged, and every field the dispatcher's file holds
+ * reads that file.
+ */
+function closureFieldProposals(ctx: ResolutionContext, field: string, files: Iterable<string>): KeyedProposal[] {
+  const disps: Array<{ node: Node; line: number; offset: number }> = [];
+  const regs: Array<{ node: Node; line: number }> = [];
+  for (const file of [...files].sort(compareSynthesisPaths)) {
+    const content = ctx.readFile(file);
+    for (const m of ctx.getNodesInFile(file)) {
+      if (!isClosureCollNode(m)) continue;
+      const sites = closureSites(m, content);
+      const dispatch = sites?.dispatches.get(field);
+      if (dispatch) disps.push({ node: m, ...dispatch });
+      const append = sites?.appends.get(field);
+      if (append !== undefined) regs.push({ node: m, line: append });
+    }
+  }
+  if (disps.length === 0 || regs.length === 0) return [];
+  if (disps.length > CC_FANOUT_CAP || regs.length > CC_FANOUT_CAP) return []; // generic field — can't pair confidently
+  const proposals: KeyedProposal[] = [];
+  for (const disp of disps) for (const reg of regs) {
+    if (disp.node.id === reg.node.id) continue;
+    const edge: Edge = {
+      source: disp.node.id, target: reg.node.id, kind: 'calls', line: disp.line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'closure-collection', field, registeredAt: `${reg.node.filePath}:${reg.line}` },
+    };
+    proposals.push({ partition: field, edge, file: disp.node.filePath, offset: disp.offset, tie: pairTie(edge) });
+  }
+  return proposals;
+}
+
+async function closureFieldPartition(
+  view: CapturedView, field: string, files: Iterable<string>, out: KeyedProposal[], onYield: MaybeYield,
+): Promise<void> {
+  out.push(...view.reads.inPartition(field, () => closureFieldProposals(view.ctx, field, files)));
+  const paused = onYield();
+  if (paused) await paused;
 }
 
 /**
@@ -223,81 +352,67 @@ function* methodAndFunctionNodes(queries: QueryBuilder): IterableIterator<Node> 
  * base-class `Request.didCompleteTask` iterating `validators` appended by the
  * subclass `DataRequest.validate`), bounded by a fan-out cap so a generic field
  * name shared across unrelated classes can't fan out into noise.
+ *
+ * Partitioned by field (INFRA-6812 R9, D6): a field with a dispatcher is a
+ * partition, whose reads are the text and nodes of the files that hold its
+ * sites. The domain (every Swift/Kotlin method and function) is read in
+ * `DOMAIN_PARTITION` as its `language-kind` keys only. A scoped sync re-runs a
+ * field from its stored files plus the changed files; `candidates` are the fields
+ * a changed file dispatches or appends; a field that gains its first dispatcher
+ * finds its members with one scan of the domain.
  */
-async function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  const dispatchers = new Map<string, Array<{ node: Node; line: number }>>(); // field → dispatcher methods + forEach line
-  const registrars = new Map<string, Array<{ node: Node; line: number }>>();   // field → registrar methods + append line
-
-  const addReg = (field: string | undefined, node: Node, absLine: number) => {
-    if (!field || /^\d+$/.test(field)) return; // `$0.append` mis-captures the `0`; the write-RE owns that field
-    const arr = registrars.get(field) ?? [];
-    if (!arr.some((r) => r.node.id === node.id)) arr.push({ node, line: absLine });
-    registrars.set(field, arr);
+export function closureCollEvaluator(): SynthPassEvaluator {
+  const domain = (queries: QueryBuilder) => queries.iterateNodesByKindIn(CC_KINDS, [...CC_LANGUAGES]);
+  return {
+    pass: CLOSURE_COLL_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const nodes = view.reads.inPartition(DOMAIN_PARTITION, () => domain(view.queries));
+      const out: KeyedProposal[] = [];
+      for (const [field, { files, dispatched }] of await closureFieldFiles(view.ctx, nodes, onYield)) {
+        if (dispatched) await closureFieldPartition(view, field, files, out, onYield);
+      }
+      emitInOrder(emit, out);
+    },
+    partitioner: {
+      candidates(change, view) {
+        const fields = new Set<string>();
+        for (const file of change.changedFiles) {
+          let content: string | null | undefined;
+          for (const m of closureNodesOf(view.ctx, [file])) {
+            content ??= view.ctx.readFile(file);
+            const sites = closureSites(m, content);
+            for (const field of sites?.dispatches.keys() ?? []) fields.add(field);
+            for (const field of sites?.appends.keys() ?? []) fields.add(field);
+          }
+        }
+        return fields;
+      },
+      async evaluate(selection, view, emit, onYield) {
+        const changed = await closureFieldFiles(view.ctx, closureNodesOf(view.ctx, selection.change.changedFiles), onYield);
+        const out: KeyedProposal[] = [];
+        for (const field of [...selection.partitions].sort()) {
+          const now = changed.get(field);
+          const stored = storedKeys(selection.priorReads(field), 'source');
+          // A field with stored reads had a dispatcher when it last ran, so its
+          // stored files are all its members then; one with none had no
+          // dispatcher, so only a changed file can give it one, and then its
+          // members are found in the domain.
+          const members = stored.length
+            ? (await closureFieldFiles(view.ctx, closureNodesOf(view.ctx, stored), onYield, field)).get(field)
+            : now?.dispatched ? (await closureFieldFiles(view.ctx, domain(view.queries), onYield, field)).get(field) : undefined;
+          const files = new Set([...members?.files ?? [], ...now?.files ?? []]);
+          // With no dispatcher left the field proposes nothing and reads nothing.
+          if (!members?.dispatched && !now?.dispatched) continue;
+          await closureFieldPartition(view, field, files, out, onYield);
+        }
+        emitInOrder(emit, out);
+      },
+    },
   };
+}
 
-  // Slices EVERY Swift/Kotlin method/function's source (no cheap name-gate), so
-  // on a repo with a huge file this is the heaviest synthesis pass — yield
-  // mid-scan (and mid-match-loop below: a single generated function dense with
-  // matches must not starve the watchdog either) so it can't wedge the #850
-  // watchdog on its own (#1091, #1235).
-  let scanned = 0;
-  let matchTick = 0;
-  for (const m of methodAndFunctionNodes(queries)) {
-    if ((++scanned & 127) === 0) await onYield();
-    if (!CC_LANGUAGES.has(m.language)) continue;
-    const content = ctx.readFile(m.filePath);
-    const src = content && sliceLines(content, m.startLine, m.endLine);
-    if (!src) continue;
-    const hasForEach = src.includes('.forEach');
-    const hasAppend = src.includes('.append(') || src.includes('.add(') || src.includes('.push(') || src.includes('.insert(');
-    if (!hasForEach && !hasAppend) continue;
-    const lineAt = makeLineAt(src, m.startLine ?? 1);
-
-    if (hasForEach) {
-      CC_DISPATCH_RE.lastIndex = 0;
-      let d: RegExpExecArray | null;
-      while ((d = CC_DISPATCH_RE.exec(src))) {
-        if ((++matchTick & 255) === 0) await onYield();
-        const arr = dispatchers.get(d[1]!) ?? [];
-        if (!arr.some((n) => n.node.id === m.id)) arr.push({ node: m, line: lineAt(d.index) });
-        dispatchers.set(d[1]!, arr);
-      }
-    }
-    if (hasAppend) {
-      CC_APPEND_WRITE_RE.lastIndex = 0;
-      let w: RegExpExecArray | null;
-      while ((w = CC_APPEND_WRITE_RE.exec(src))) {
-        if ((++matchTick & 255) === 0) await onYield();
-        addReg(w[2] || w[1], m, lineAt(w.index)); // nested `$0.streams` else the `.write` receiver
-      }
-      CC_APPEND_DIRECT_RE.lastIndex = 0;
-      let a: RegExpExecArray | null;
-      while ((a = CC_APPEND_DIRECT_RE.exec(src))) {
-        if ((++matchTick & 255) === 0) await onYield();
-        addReg(a[1], m, lineAt(a.index));
-      }
-    }
-  }
-
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const [field, disps] of dispatchers) {
-    const regs = registrars.get(field);
-    if (!regs || regs.length === 0) continue;
-    if (disps.length > CC_FANOUT_CAP || regs.length > CC_FANOUT_CAP) continue; // generic field — can't pair confidently
-    for (const disp of disps) for (const reg of regs) {
-      if (disp.node.id === reg.node.id) continue;
-      const key = `${disp.node.id}>${reg.node.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.node.id, target: reg.node.id, kind: 'calls', line: disp.line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'closure-collection', field, registeredAt: `${reg.node.filePath}:${reg.line}` },
-      });
-    }
-  }
-  return edges;
+async function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(closureCollEvaluator(), queries, ctx, onYield);
 }
 
 /**
@@ -310,33 +425,49 @@ async function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionCont
  * Flutter State classes. Over-approximation accepted (reachability-correct).
  */
 async function flutterBuildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const cls of queries.iterateNodesByKind('class')) {
+  let scanned255 = 0;
+  for (const id of flutterBuildDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    const children = queries.getOutgoingEdges(cls.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n && n.kind === 'method');
-    const build = children.find((n) => n.name === 'build');
-    if (!build || !build.filePath.endsWith('.dart')) continue;
-    let added = 0;
-    for (const m of children) {
-      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-      if (m.id === build.id) continue;
-      const content = ctx.readFile(m.filePath);
-      const src = content && sliceLines(content, m.startLine, m.endLine);
-      if (!src || !FLUTTER_SETSTATE_RE.test(src)) continue;
-      const key = `${m.id}>${build.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: m.id, target: build.id, kind: 'calls', line: m.startLine,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'flutter-build', via: 'setState', registeredAt: `${build.filePath}:${build.startLine}` },
-      });
-      added++;
-    }
+    for (const edge of flutterBuildClassEdges(id, queries, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The classes flutterEdges looks at, by id, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per class.
+ */
+export function flutterBuildDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const cls of queries.iterateNodesByKindIn('class', ['dart'])) ids.push(cls.id);
+  return ids;
+}
+
+/** flutterEdges for one class: each sibling method whose body calls `setState(` → the class's `build`. */
+export function flutterBuildClassEdges(classId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const cls = queries.getNodeById(classId);
+  if (!cls) return edges;
+  const children = queries.getOutgoingEdges(cls.id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n && n.kind === 'method');
+  const build = children.find((n) => n.name === 'build');
+  if (!build || !build.filePath.endsWith('.dart')) return edges;
+  const seen = new Set<string>();
+  for (const m of children) {
+    if (edges.length >= MAX_CALLBACKS_PER_CHANNEL) break;
+    if (m.id === build.id) continue;
+    const content = ctx.readFile(m.filePath);
+    const src = content && sliceLines(content, m.startLine, m.endLine);
+    if (!src || !FLUTTER_SETSTATE_RE.test(src)) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    edges.push({
+      source: m.id, target: build.id, kind: 'calls', line: m.startLine,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'flutter-build', via: 'setState', registeredAt: `${build.filePath}:${build.startLine}` },
+    });
   }
   return edges;
 }
@@ -372,47 +503,150 @@ const ARKUI_ARRAY_MUTATORS = 'push|pop|shift|unshift|splice|sort|reverse|fill';
  * all-sibling-methods design would erase).
  */
 async function arkuiStateBuildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const struct of queries.iterateNodesByKindIn('struct', ['arkts'])) {
+  let scanned255 = 0;
+  for (const id of arkuiStateBuildDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    const children = queries.getOutgoingEdges(struct.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n);
-    const build = children.find((n) => n.kind === 'method' && n.name === 'build');
-    if (!build) continue;
-    const reactiveProps = children.filter(
-      (n) => n.kind === 'property' && (n.decorators ?? []).some((d) => ARKUI_REACTIVE_DECORATORS.has(d))
-    );
-    if (reactiveProps.length === 0) continue;
-    const propAlternation = reactiveProps
-      .map((p) => p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('|');
-    // `this.count = …` / `+=` / `++` / `--` / `this.todos.push(…)`. The
-    // `=(?!=)` keeps `this.done == x` comparisons out.
-    const mutationRe = new RegExp(
-      `this\\.(?:${propAlternation})\\s*(?:=(?!=)|\\+\\+|--|[+\\-*/%&|^]=|\\.(?:${ARKUI_ARRAY_MUTATORS})\\s*\\()`
-    );
-    let added = 0;
-    for (const m of children) {
-      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-      if (m.kind !== 'method' || m.id === build.id) continue;
-      const content = ctx.readFile(m.filePath);
-      const src = content && sliceLines(content, m.startLine, m.endLine);
-      if (!src || !mutationRe.test(stripCommentsForRegex(src, 'typescript'))) continue;
-      const key = `${m.id}>${build.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: m.id, target: build.id, kind: 'calls', line: m.startLine,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'arkui-state', via: 'state assignment', registeredAt: `${build.filePath}:${build.startLine}` },
-      });
-      added++;
-    }
+    for (const edge of arkuiStateBuildStructEdges(id, queries, ctx)) edges.push(edge);
   }
   return edges;
+}
+
+/**
+ * The ArkTS structs arkuiStateEdges looks at, by id, in the pass's order: its
+ * domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per struct.
+ */
+export function arkuiStateBuildDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const struct of queries.iterateNodesByKindIn('struct', ['arkts'])) ids.push(struct.id);
+  return ids;
+}
+
+/** arkuiStateEdges for one struct: each sibling method that assigns a reactive property → the struct's `build`. */
+export function arkuiStateBuildStructEdges(structId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const struct = queries.getNodeById(structId);
+  if (!struct) return edges;
+  const children = queries.getOutgoingEdges(struct.id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n);
+  const build = children.find((n) => n.kind === 'method' && n.name === 'build');
+  if (!build) return edges;
+  const reactiveProps = children.filter(
+    (n) => n.kind === 'property' && (n.decorators ?? []).some((d) => ARKUI_REACTIVE_DECORATORS.has(d))
+  );
+  if (reactiveProps.length === 0) return edges;
+  const propAlternation = reactiveProps
+    .map((p) => p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  // `this.count = …` / `+=` / `++` / `--` / `this.todos.push(…)`. The
+  // `=(?!=)` keeps `this.done == x` comparisons out.
+  const mutationRe = new RegExp(
+    `this\\.(?:${propAlternation})\\s*(?:=(?!=)|\\+\\+|--|[+\\-*/%&|^]=|\\.(?:${ARKUI_ARRAY_MUTATORS})\\s*\\()`
+  );
+  const seen = new Set<string>();
+  for (const m of children) {
+    if (edges.length >= MAX_CALLBACKS_PER_CHANNEL) break;
+    if (m.kind !== 'method' || m.id === build.id) continue;
+    const content = ctx.readFile(m.filePath);
+    const src = content && sliceLines(content, m.startLine, m.endLine);
+    if (!src || !mutationRe.test(stripCommentsForRegex(src, 'typescript'))) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    edges.push({
+      source: m.id, target: build.id, kind: 'calls', line: m.startLine,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'arkui-state', via: 'state assignment', registeredAt: `${build.filePath}:${build.startLine}` },
+    });
+  }
+  return edges;
+}
+
+/**
+ * A channel pass's site (INFRA-6812 R9, D6, PR c4): one place in one file that
+ * joins a channel (an event type, a request type, a callback, a bucket). `key`
+ * names the channel; a channel pass keeps one partition per key.
+ */
+export interface ChannelSite {
+  key: string;
+  file: string;
+  offset: number;
+}
+
+/** One edge of a channel, with the file and offset of the site the pass's own order sorts it by. */
+export interface ChannelEdge {
+  edge: Edge;
+  file: string;
+  offset: number;
+}
+
+/** A channel's sites in one of its files, in the file's order. */
+export type ChannelSitesOf<S extends ChannelSite> = (file: string, key: string) => readonly S[];
+
+/**
+ * A channel pass over its whole domain: each file scanned once, its sites
+ * grouped by channel, then each channel's edges from that channel's files
+ * (in domain order), merged by {@link mergeChannelEdges}.
+ */
+async function channelPassEdges<S extends ChannelSite>(
+  files: readonly string[],
+  scan: (file: string) => readonly S[],
+  channel: (key: string, keyFiles: readonly string[], sitesOf: ChannelSitesOf<S>) => readonly ChannelEdge[],
+  onYield: MaybeYield,
+): Promise<Edge[]> {
+  const byFile = new Map<string, Map<string, S[]>>();
+  const keyFiles = new Map<string, string[]>();
+  let scanned = 0;
+  for (const file of files) {
+    if ((++scanned & 15) === 0) await onYield();
+    for (const site of scan(file)) {
+      let byKey = byFile.get(file);
+      if (!byKey) byFile.set(file, (byKey = new Map()));
+      const sites = byKey.get(site.key);
+      if (sites) sites.push(site);
+      else {
+        byKey.set(site.key, [site]);
+        const known = keyFiles.get(site.key);
+        if (known) known.push(file);
+        else keyFiles.set(site.key, [file]);
+      }
+    }
+  }
+  const sitesOf: ChannelSitesOf<S> = (file, key) => byFile.get(file)?.get(key) ?? [];
+  const channels: (readonly ChannelEdge[])[] = [];
+  for (const [key, inFiles] of keyFiles) {
+    if ((++scanned & 15) === 0) await onYield();
+    channels.push(channel(key, inFiles, sitesOf));
+  }
+  return mergeChannelEdges(files, channels);
+}
+
+/**
+ * Channel edges in the pass's own order: by the ordering site's file (in
+ * `files` order), then its offset; the sort is stable, so one site's edges keep
+ * their channel's order. The first edge of each (source, target) pair is kept,
+ * as the pass's run-wide `seen` set kept it.
+ */
+function mergeChannelEdges(files: readonly string[], channels: readonly (readonly ChannelEdge[])[]): Edge[] {
+  const rank = new Map<string, number>();
+  files.forEach((file, i) => rank.set(file, i));
+  const ordered: ChannelEdge[] = [];
+  for (const channel of channels) for (const e of channel) ordered.push(e);
+  ordered.sort((a, b) => rank.get(a.file)! - rank.get(b.file)! || a.offset - b.offset);
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  for (const { edge } of ordered) {
+    const pair = `${edge.source}>${edge.target}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    edges.push(edge);
+  }
+  return edges;
+}
+
+/** A channel's sites in `file`, from a fresh scan of that file. */
+function channelSitesOf<S extends ChannelSite>(scan: (file: string) => readonly S[]): ChannelSitesOf<S> {
+  return (file, key) => scan(file).filter((site) => site.key === key);
 }
 
 /** Emit/subscribe call sites of HarmonyOS's `@ohos.events.emitter` bus. */
@@ -441,93 +675,126 @@ const ARKUI_EMITTER_FANOUT_CAP = 8;
  * so targeting that method keeps the chain connected.
  */
 async function arkuiEmitterEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  interface Site { nodeId: string; file: string; line: number }
-  // bucket key -> emit sites / handler sites
-  const emits = new Map<string, Site[]>();
-  const handlers = new Map<string, Site[]>();
+  const moduleDirs = arkuiEmitterModuleDirs(ctx);
+  return channelPassEdges(
+    arkuiEmitterDomain(ctx),
+    (file) => arkuiEmitterSites(file, ctx, moduleDirs),
+    (key, files, sitesOf) => arkuiEmitterBucketEdges(key, files, ctx, moduleDirs, sitesOf),
+    onYield,
+  );
+}
 
-  const moduleDirs = (() => {
-    const ws = ctx.getWorkspacePackages?.();
-    return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
-  })();
-  const moduleScopeOf = (file: string): string => {
+/** An emit, on or once site of the emitter bus, keyed by its bucket (`num:<file>:<id>` or `name:<scope>:<name>`). */
+export interface ArkuiEmitterSite extends ChannelSite {
+  verb: string;
+  nodeId: string;
+  line: number;
+}
+
+/** The `.ets` files arkuiEmitter reads, in path order: its domain. */
+export function arkuiEmitterDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.ets'));
+}
+
+/** The workspace module directories, longest first: the scope of a named bucket. A domain read. */
+export function arkuiEmitterModuleDirs(ctx: ResolutionContext): string[] {
+  const ws = ctx.getWorkspacePackages?.();
+  return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
+}
+
+/** arkuiEmitter's sites in one `.ets` file, each with its bucket key. */
+export function arkuiEmitterSites(file: string, ctx: ResolutionContext, moduleDirs: readonly string[]): ArkuiEmitterSite[] {
+  const sites: ArkuiEmitterSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !content.includes('emitter.')) return sites;
+  const moduleScope = (): string => {
     for (const dir of moduleDirs) {
       if (file === dir || file.startsWith(dir + '/')) return dir;
     }
     return '';
   };
+  const safe = stripCommentsForRegex(content, 'typescript');
+  const nodes = ctx.getNodesInFile(file)
+    .filter((n) => n.kind === 'method' || n.kind === 'function');
 
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.ets')) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('emitter.')) continue;
-    const safe = stripCommentsForRegex(content, 'typescript');
-    const nodes = ctx.getNodesInFile(file)
-      .filter((n) => n.kind === 'method' || n.kind === 'function');
+  ARKUI_EMITTER_CALL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ARKUI_EMITTER_CALL_RE.exec(safe))) {
+    const verb = m[1]!;
+    const arg = m[2]!.trim();
+    const line = lineOf(safe, m.index);
+    const encl = nodes
+      .filter((n) => n.startLine <= line && n.endLine >= line)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    if (!encl) continue;
 
-    ARKUI_EMITTER_CALL_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = ARKUI_EMITTER_CALL_RE.exec(safe))) {
-      const verb = m[1]!;
-      const arg = m[2]!.trim();
-      const line = lineOf(safe, m.index);
-      const encl = nodes
-        .filter((n) => n.startLine <= line && n.endLine >= line)
-        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-      if (!encl) continue;
-
-      // Recover the event key from the first argument.
-      let key: string | null = null;
-      const idLit = arg.startsWith('{') ? arg.match(/\beventId\s*:\s*([\w$.]+)/)?.[1] : undefined;
-      const token = idLit ?? arg;
-      if (token !== undefined) {
-        if (/^\d+$/.test(token)) {
-          key = `num:${file}:${token}`; // numeric: same-file only
-        } else if (token.includes('.')) {
-          key = `name:${moduleScopeOf(file)}:${token}`;
-        } else {
-          // Local variable — chase its same-file declaration one level:
-          // `let x = new EventsId(K)` / `const x = K`.
-          const declRe = new RegExp(
-            `\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*(?::[^=\\n]+)?=\\s*(?:new\\s+[\\w$.]+\\(\\s*([^)\\n]+?)\\s*\\)|([\\w$.]+))`
-          );
-          const decl = safe.match(declRe);
-          const inner = (decl?.[1] ?? decl?.[2])?.trim();
-          if (inner && /^\d+$/.test(inner)) key = `num:${file}:${inner}`;
-          else if (inner && /^[\w$.]+$/.test(inner)) key = `name:${moduleScopeOf(file)}:${inner}`;
-        }
-      }
-      if (!key) continue;
-
-      const site: Site = { nodeId: encl.id, file, line };
-      if (verb === 'emit') {
-        (emits.get(key) ?? emits.set(key, []).get(key)!).push(site);
+    // Recover the event key from the first argument.
+    let key: string | null = null;
+    const idLit = arg.startsWith('{') ? arg.match(/\beventId\s*:\s*([\w$.]+)/)?.[1] : undefined;
+    const token = idLit ?? arg;
+    if (token !== undefined) {
+      if (/^\d+$/.test(token)) {
+        key = `num:${file}:${token}`; // numeric: same-file only
+      } else if (token.includes('.')) {
+        key = `name:${moduleScope()}:${token}`;
       } else {
-        (handlers.get(key) ?? handlers.set(key, []).get(key)!).push(site);
+        // Local variable — chase its same-file declaration one level:
+        // `let x = new EventsId(K)` / `const x = K`.
+        const declRe = new RegExp(
+          `\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*(?::[^=\\n]+)?=\\s*(?:new\\s+[\\w$.]+\\(\\s*([^)\\n]+?)\\s*\\)|([\\w$.]+))`
+        );
+        const decl = safe.match(declRe);
+        const inner = (decl?.[1] ?? decl?.[2])?.trim();
+        if (inner && /^\d+$/.test(inner)) key = `num:${file}:${inner}`;
+        else if (inner && /^[\w$.]+$/.test(inner)) key = `name:${moduleScope()}:${inner}`;
       }
     }
+    if (!key) continue;
+    sites.push({ key, file, offset: m.index, verb, nodeId: encl.id, line });
   }
+  return sites;
+}
 
-  const edges: Edge[] = [];
+/**
+ * arkuiEmitter for one bucket: each emit site's method → each on/once site's
+ * method, from the bucket's sites in `files` (in path order). Each edge is
+ * ordered by its own emit site. Two buckets can give the same pair (one method
+ * emits both, one method subscribes to both); both emit sites are then in the
+ * source method's file, so the earlier of them keeps the pair, and a scoped
+ * re-run of one bucket orders it by the site's offset alone.
+ */
+export function arkuiEmitterBucketEdges(
+  key: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  moduleDirs: readonly string[],
+  sitesOf: ChannelSitesOf<ArkuiEmitterSite> = channelSitesOf((file) => arkuiEmitterSites(file, ctx, moduleDirs)),
+): ChannelEdge[] {
+  const emitSites: ArkuiEmitterSite[] = [];
+  const handlerSites: ArkuiEmitterSite[] = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) (site.verb === 'emit' ? emitSites : handlerSites).push(site);
+  }
+  const edges: ChannelEdge[] = [];
+  const first = emitSites[0];
+  if (!first || handlerSites.length === 0) return edges;
+  if (emitSites.length > ARKUI_EMITTER_FANOUT_CAP || handlerSites.length > ARKUI_EMITTER_FANOUT_CAP) return edges;
+  const eventLabel = key.slice(key.lastIndexOf(':') + 1);
   const seen = new Set<string>();
-  for (const [key, emitSites] of emits) {
-    const handlerSites = handlers.get(key);
-    if (!handlerSites) continue;
-    if (emitSites.length > ARKUI_EMITTER_FANOUT_CAP || handlerSites.length > ARKUI_EMITTER_FANOUT_CAP) continue;
-    const eventLabel = key.slice(key.lastIndexOf(':') + 1);
-    for (const e of emitSites) for (const h of handlerSites) {
-      if (e.nodeId === h.nodeId) continue;
-      const dedupe = `${e.nodeId}>${h.nodeId}`;
-      if (seen.has(dedupe)) continue;
-      seen.add(dedupe);
-      edges.push({
+  for (const e of emitSites) for (const h of handlerSites) {
+    if (e.nodeId === h.nodeId) continue;
+    const dedupe = `${e.nodeId}>${h.nodeId}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    edges.push({
+      edge: {
         source: e.nodeId, target: h.nodeId, kind: 'calls', line: e.line,
         provenance: 'heuristic',
         metadata: { synthesizedBy: 'arkui-emitter', event: eventLabel, registeredAt: `${h.file}:${h.line}` },
-      });
-    }
+      },
+      file: e.file,
+      offset: e.offset,
+    });
   }
   return edges;
 }
@@ -548,63 +815,97 @@ const ARKUI_ROUTER_RE = /\brouter\s*\.\s*(?:pushUrl|replaceUrl)\s*\(\s*\{[^)]{0,
  */
 async function arkuiRouterEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   const edges: Edge[] = [];
-  const seen = new Set<string>();
+  let scannedFiles = 0;
+  for (const file of arkuiRouterDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of arkuiRouterFileEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
 
-  const allFiles = ctx.getAllFiles();
-  const moduleDirs = (() => {
-    const ws = ctx.getWorkspacePackages?.();
-    return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
-  })();
-  const moduleScopeOf = (file: string): string => {
+/**
+ * The `.ets` files arkuiRoutes reads for `router.` calls, in the pass's order:
+ * its domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition
+ * per navigating file.
+ */
+export function arkuiRouterDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.ets'));
+}
+
+/**
+ * The indexed files whose path ends with `suffix` (`/src/main/ets/<url>.ets`),
+ * found by key: the file nodes named by the suffix's basename, in place of a
+ * match over every indexed path. Each file the extractor parsed has a file node
+ * named by its basename.
+ */
+function arkuiRouteTargetFiles(suffix: string, ctx: ResolutionContext): string[] {
+  const basename = suffix.slice(suffix.lastIndexOf('/') + 1);
+  const files = new Set<string>();
+  for (const n of ctx.getNodesByName(basename)) {
+    if (n.kind === 'file' && n.filePath.endsWith(suffix)) files.add(n.filePath);
+  }
+  return [...files];
+}
+
+/**
+ * arkuiRoutes for one navigating file: each literal `router.pushUrl/replaceUrl`
+ * url → the `@Entry` struct of the page it names. Every edge starts at a
+ * function of this file, so no other file can emit the same pair.
+ */
+export function arkuiRouterFileEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !content.includes('router.')) return edges;
+  const seen = new Set<string>();
+  let moduleDirs: string[] | null = null;
+  const moduleScopeOf = (candidate: string): string => {
+    if (moduleDirs === null) {
+      const ws = ctx.getWorkspacePackages?.();
+      moduleDirs = ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
+    }
     for (const dir of moduleDirs) {
-      if (file === dir || file.startsWith(dir + '/')) return dir;
+      if (candidate === dir || candidate.startsWith(dir + '/')) return dir;
     }
     return '';
   };
 
-  let scannedFiles = 0;
-  for (const file of allFiles) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.ets')) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('router.')) continue;
-    const safe = stripCommentsForRegex(content, 'typescript');
-    const nodes = ctx.getNodesInFile(file)
-      .filter((n) => n.kind === 'method' || n.kind === 'function');
+  const safe = stripCommentsForRegex(content, 'typescript');
+  const nodes = ctx.getNodesInFile(file)
+    .filter((n) => n.kind === 'method' || n.kind === 'function');
 
-    ARKUI_ROUTER_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = ARKUI_ROUTER_RE.exec(safe))) {
-      const url = m[1]!;
-      const line = lineOf(safe, m.index);
-      const encl = nodes
-        .filter((n) => n.startLine <= line && n.endLine >= line)
-        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-      if (!encl) continue;
+  ARKUI_ROUTER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ARKUI_ROUTER_RE.exec(safe))) {
+    const url = m[1]!;
+    const line = lineOf(safe, m.index);
+    const encl = nodes
+      .filter((n) => n.startLine <= line && n.endLine >= line)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    if (!encl) continue;
 
-      const suffix = `/src/main/ets/${url}.ets`;
-      let candidates = allFiles.filter((f) => f.endsWith(suffix));
-      if (candidates.length > 1) {
-        const scope = moduleScopeOf(file);
-        const sameModule = candidates.filter((f) => moduleScopeOf(f) === scope);
-        if (sameModule.length > 0) candidates = sameModule;
-      }
-      if (candidates.length !== 1) continue; // ambiguous or unresolved — never guess
-
-      const page = ctx.getNodesInFile(candidates[0]!).find(
-        (n) => n.kind === 'struct' && (n.decorators ?? []).includes('Entry')
-      );
-      if (!page) continue;
-
-      const key = `${encl.id}>${page.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: encl.id, target: page.id, kind: 'calls', line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'arkui-route', event: url, registeredAt: `${candidates[0]}:${page.startLine}` },
-      });
+    const suffix = `/src/main/ets/${url}.ets`;
+    let candidates = arkuiRouteTargetFiles(suffix, ctx);
+    if (candidates.length > 1) {
+      const scope = moduleScopeOf(file);
+      const sameModule = candidates.filter((f) => moduleScopeOf(f) === scope);
+      if (sameModule.length > 0) candidates = sameModule;
     }
+    if (candidates.length !== 1) continue; // ambiguous or unresolved — never guess
+    if (!ctx.fileExists(candidates[0]!)) continue;
+
+    const page = ctx.getNodesInFile(candidates[0]!).find(
+      (n) => n.kind === 'struct' && (n.decorators ?? []).includes('Entry')
+    );
+    if (!page) continue;
+
+    const key = `${encl.id}>${page.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: encl.id, target: page.id, kind: 'calls', line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'arkui-route', event: url, registeredAt: `${candidates[0]}:${page.startLine}` },
+    });
   }
   return edges;
 }
@@ -622,41 +923,60 @@ async function arkuiRouterEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
  * template's name, overrides nothing and is overridden by nothing.
  */
 async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const methodsOf = (classId: string): Node[] =>
+  let scanned255 = 0;
+  for (const id of cppOverrideDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of cppOverrideClassEdges(id, queries, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The C++ classes cppEdges looks at, by id, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per subclass.
+ */
+export function cppOverrideDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const cls of queries.iterateNodesByKindIn('class', ['cpp'])) ids.push(cls.id);
+  return ids;
+}
+
+/** cppEdges for one class: each base method → the class's method of the same name (the override). */
+export function cppOverrideClassEdges(classId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const methodsOf = (id: string): Node[] =>
     queries
-      .getOutgoingEdges(classId, ['contains'])
+      .getOutgoingEdges(id, ['contains'])
       .map((e) => queries.getNodeById(e.target))
       .filter((n): n is Node => !!n && n.kind === 'method');
   const overridable = (m: Node): boolean => cppSpecializationArguments(m, ctx) === null;
-  for (const cls of queries.iterateNodesByKind('class')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const subMethods = methodsOf(cls.id).filter((n) => n.language === 'cpp');
-    if (subMethods.length === 0) continue;
-    for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
-      const base = queries.getNodeById(ext.target);
-      if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
-      const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
-      let added = 0;
-      for (const m of subMethods) {
-        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-        const bm = baseMethods.get(m.name);
-        if (!bm || bm.id === m.id || !overridable(m)) continue;
-        const key = `${bm.id}>${m.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: bm.id,
-          target: m.id,
-          kind: 'calls',
-          line: bm.startLine,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'cpp-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
-        });
-        added++;
-      }
+  const cls = queries.getNodeById(classId);
+  if (!cls) return edges;
+  const subMethods = methodsOf(cls.id).filter((n) => n.language === 'cpp');
+  if (subMethods.length === 0) return edges;
+  const seen = new Set<string>();
+  for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
+    const base = queries.getNodeById(ext.target);
+    if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
+    const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
+    let added = 0;
+    for (const m of subMethods) {
+      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+      const bm = baseMethods.get(m.name);
+      if (!bm || bm.id === m.id || !overridable(m)) continue;
+      const key = `${bm.id}>${m.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: bm.id,
+        target: m.id,
+        kind: 'calls',
+        line: bm.startLine,
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'cpp-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
+      });
+      added++;
     }
   }
   return edges;
@@ -1435,19 +1755,46 @@ function kmpKindsCompatible(a: string, b: string): boolean {
 }
 
 async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
+  let scanned255 = 0;
+  for (const qualifiedName of kotlinExpectActualDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of kotlinExpectActualNameEdges(qualifiedName, queries)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The qualified names of the Kotlin `actual` declarations, in the pass's order
+ * (each name where its first `actual` comes): kotlinExpectActual's domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per name.
+ */
+export function kotlinExpectActualDomain(queries: QueryBuilder): string[] {
+  const names = new Set<string>();
   // SQL-side language+decorator pre-filter, streamed. The old
   // `getAllNodes().filter(...)` hydrated the ENTIRE node table into one array
   // just to find kotlin `actual` declarations — on a 2M-node graph that alone
   // exceeded Node's default heap and killed the index (#1212). The LIKE
   // pre-filter can over-match (substring), so the exact decorator check stays.
   for (const act of queries.iterateNodesByLanguageWithDecorator('kotlin', 'actual')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    if (!act.decorators?.includes('actual')) continue;
+    if (act.decorators?.includes('actual')) names.add(act.qualifiedName);
+  }
+  return [...names];
+}
+
+/**
+ * kotlinExpectActual for one qualified name: each declaration of that name → each
+ * `actual` of it. One exact qualified-name lookup finds both sides, in the
+ * domain's node order, so the actuals come in the pass's order.
+ */
+export function kotlinExpectActualNameEdges(qualifiedName: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const named = queries.getNodesByQualifiedNameExact(qualifiedName);
+  for (const act of named) {
+    if (act.language !== 'kotlin' || !act.decorators?.includes('actual')) continue;
     let added = 0;
-    for (const cand of queries.getNodesByQualifiedNameExact(act.qualifiedName)) {
+    for (const cand of named) {
       if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
       // The declaration side: same FQN + compatible kind, a different file, NOT
       // itself an `actual` (that would be a sibling platform impl, not the decl).
@@ -1470,6 +1817,140 @@ async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYiel
         },
       });
       added++;
+    }
+  }
+  return edges;
+}
+
+export const GO_GRPC_PASS = 'goGrpcEdges';
+const GRPC_STUB_RE = /^Unimplemented.*Server$/;
+// gRPC internal-helper methods that appear on every Unimplemented*Server;
+// not part of the service contract, so exclude when computing the RPC-method
+// signature used to match impls.
+const isGrpcInternalMarker = (n: string) => n.startsWith('mustEmbed') || n === 'testEmbeddedByValue';
+
+/** A Go struct's methods: the method nodes its `contains` edges reach. */
+function goStructMethods(queries: QueryBuilder, id: string): Node[] {
+  return queries
+    .getOutgoingEdges(id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n && n.kind === 'method');
+}
+
+/**
+ * A protoc stub: an `Unimplemented*Server` Go struct in a generated file. The
+ * generated-file gate tells a protoc-emitted scaffold from someone naming a
+ * struct `UnimplementedXxxServer` by hand, whose edges would mislead.
+ */
+function isGrpcStub(node: Node): boolean {
+  return node.kind === 'struct' && node.language === 'go' && GRPC_STUB_RE.test(node.name) && isGeneratedFile(node.filePath);
+}
+
+/**
+ * A candidate implementer: a Go struct outside generated files. Generated-file
+ * candidates are siblings (msgClient, UnsafeMsgServer, …) whose method sets
+ * coincidentally match.
+ */
+function isGrpcCandidate(node: Node): boolean {
+  return node.kind === 'struct' && node.language === 'go' && !isGeneratedFile(node.filePath);
+}
+
+/** The Go structs that contain a method named `name`. */
+function goStructsWithMethod(queries: QueryBuilder, name: string): Node[] {
+  const found = new Map<string, Node>();
+  for (const m of queries.getNodesByName(name)) {
+    if (m.kind !== 'method' || m.language !== 'go') continue;
+    for (const e of queries.getIncomingEdges(m.id, ['contains'])) {
+      const parent = queries.getNodeById(e.source);
+      if (parent?.kind === 'struct' && parent.language === 'go') found.set(parent.id, parent);
+    }
+  }
+  return [...found.values()];
+}
+
+/** A stub's RPC method names, once each; empty when it has none. */
+function grpcStubNames(queries: QueryBuilder, stub: Node): string[] {
+  return [...new Set(goStructMethods(queries, stub.id).map((m) => m.name).filter((n) => !isGrpcInternalMarker(n)))];
+}
+
+/**
+ * Subset: every RPC method must exist on the candidate by name. Signature-level
+ * match would tighten this further, but name-match alone already gives
+ * one-to-one pairing in real codebases because gRPC method-name sets are highly
+ * distinctive (Send + MultiSend + UpdateParams + SetSendEnabled is unique to
+ * bank's MsgServer).
+ */
+function grpcImplements(stubNames: readonly string[], candNames: ReadonlySet<string>): boolean {
+  return stubNames.length > 0 && stubNames.every((n) => candNames.has(n));
+}
+
+/** The implementers of a stub (candidates that hold each of its RPC method names), found through its first name. */
+function grpcImplementers(queries: QueryBuilder, stub: Node): Node[] {
+  const names = grpcStubNames(queries, stub);
+  if (names.length === 0) return [];
+  return goStructsWithMethod(queries, names[0]!).filter((cand) => cand.id !== stub.id && isGrpcCandidate(cand) &&
+    grpcImplements(names, new Set(goStructMethods(queries, cand.id).map((m) => m.name))));
+}
+
+/** The stubs a candidate implements, found through its method names; none when it is not a candidate. */
+function grpcStubsOf(queries: QueryBuilder, candId: string): Node[] {
+  const cand = queries.getNodeById(candId);
+  if (!cand || !isGrpcCandidate(cand)) return [];
+  const candNames = new Set(goStructMethods(queries, candId).map((m) => m.name));
+  const stubs = new Map<string, Node>();
+  for (const name of candNames) {
+    if (isGrpcInternalMarker(name)) continue;
+    for (const s of goStructsWithMethod(queries, name)) {
+      if (!stubs.has(s.id) && isGrpcStub(s) && grpcImplements(grpcStubNames(queries, s), candNames)) stubs.set(s.id, s);
+    }
+  }
+  return [...stubs.values()].sort((a, b) => compareSynthesisPaths(a.filePath, b.filePath) ||
+    a.startLine - b.startLine || compareSynthesisPaths(a.id, b.id));
+}
+
+/**
+ * One implementer's edges (the pass's partition is the implementer's id): each
+ * stub it implements, method onto same-named method. Re-reads the implementer,
+ * each stub and both method sets, so an edit to any of them meets the partition.
+ * Multiple candidates per stub is allowed and capped at MAX_CALLBACKS_PER_CHANNEL
+ * per (stub, implementer) — a service often has both a production impl and one or
+ * more test mocks; linking to all preserves trace utility without false-favoring.
+ */
+function grpcImplementerEdges(queries: QueryBuilder, candId: string, stubIds: readonly string[]): Edge[] {
+  const cand = queries.getNodeById(candId);
+  if (!cand || !isGrpcCandidate(cand)) return [];
+  const candMethods = goStructMethods(queries, candId);
+  const candNames = new Set(candMethods.map((m) => m.name));
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  for (const stubId of stubIds) {
+    const stub = queries.getNodeById(stubId);
+    if (!stub || stub.id === candId || !isGrpcStub(stub)) continue;
+    const stubMethods = goStructMethods(queries, stubId).filter((m) => !isGrpcInternalMarker(m.name));
+    if (!grpcImplements(stubMethods.map((m) => m.name), candNames)) continue;
+    let added = 0;
+    for (const sm of stubMethods) {
+      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+      for (const cm of candMethods) {
+        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+        if (cm.name !== sm.name) continue;
+        const key = `${sm.id}>${cm.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({
+          source: sm.id,
+          target: cm.id,
+          kind: 'calls',
+          line: sm.startLine,
+          provenance: 'heuristic',
+          metadata: {
+            synthesizedBy: 'go-grpc-stub-impl',
+            via: cm.name,
+            registeredAt: `${cm.filePath}:${cm.startLine}`,
+          },
+        });
+        added++;
+      }
     }
   }
   return edges;
@@ -1499,90 +1980,104 @@ async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYiel
  *
  * Provenance: `heuristic`, `synthesizedBy: 'go-grpc-stub-impl'`. The
  * stub's source line is the wiring site shown in the trace trail.
+ *
+ * Partitioned by implementer (INFRA-6812 R9, D6): the domain is the Go structs,
+ * read in `DOMAIN_PARTITION` as one `language-kind` key; which stubs an
+ * implementer implements is found with no partition active, and the
+ * implementer's partition re-reads it and them. An implementer's partition, not a
+ * stub's: a new implementer of many stubs re-runs one partition. Each edge's
+ * target is a method of its implementer, so no two partitions propose one pair.
+ * `candidates` are the implementers a changed struct or method can create or
+ * join: a changed stub's implementers, a changed candidate that implements a stub
+ * now, and the same for the struct that owns a changed method (by its receiver,
+ * in its directory, so a deleted method still names it).
  */
-async function goGrpcStubImplEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-
-  const STUB_RE = /^Unimplemented.*Server$/;
-  // gRPC internal-helper methods that appear on every Unimplemented*Server;
-  // not part of the service contract, so exclude when computing the RPC-method
-  // signature used to match impls.
-  const isInternalMarker = (n: string) => n.startsWith('mustEmbed') || n === 'testEmbeddedByValue';
-
-  // Methods directly contained by each Go struct, name-only. Built once.
-  const methodNamesByStruct = new Map<string, Set<string>>();
-  const methodNodesByStruct = new Map<string, Node[]>();
-  const goStructs: Node[] = [];
-  for (const s of queries.iterateNodesByKindIn('struct', ['go'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    goStructs.push(s);
-    const ms = queries
-      .getOutgoingEdges(s.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n && n.kind === 'method');
-    methodNodesByStruct.set(s.id, ms);
-    methodNamesByStruct.set(s.id, new Set(ms.map((m) => m.name)));
-  }
-
-  for (const stub of goStructs) {
-    if (!STUB_RE.test(stub.name)) continue;
-    // The stub MUST live in a generated file — that's what tells us this is
-    // a protoc-emitted scaffold rather than someone naming a struct
-    // `UnimplementedXxxServer` by hand. Without this gate we'd also bridge
-    // such hand-written structs and create misleading edges.
-    if (!isGeneratedFile(stub.filePath)) continue;
-
-    const stubMethods = (methodNodesByStruct.get(stub.id) ?? []).filter(
-      (m) => !isInternalMarker(m.name),
-    );
-    if (stubMethods.length === 0) continue;
-    const stubMethodNames = stubMethods.map((m) => m.name);
-
-    for (const cand of goStructs) {
-      if (cand.id === stub.id) continue;
-      // Skip generated-file candidates — they're siblings (msgClient,
-      // UnsafeMsgServer, …) whose method sets coincidentally match.
-      if (isGeneratedFile(cand.filePath)) continue;
-
-      const candNames = methodNamesByStruct.get(cand.id);
-      if (!candNames) continue;
-      // Subset: every RPC method must exist on the candidate by name.
-      // Signature-level match would tighten this further, but name-match
-      // alone already gives one-to-one pairing in real codebases because
-      // gRPC method-name sets are highly distinctive (Send + MultiSend +
-      // UpdateParams + SetSendEnabled is unique to bank's MsgServer).
-      if (!stubMethodNames.every((n) => candNames.has(n))) continue;
-
-      const candMethods = methodNodesByStruct.get(cand.id) ?? [];
-      let added = 0;
-      for (const sm of stubMethods) {
-        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-        for (const cm of candMethods) {
-          if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-          if (cm.name !== sm.name) continue;
-          const key = `${sm.id}>${cm.id}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          edges.push({
-            source: sm.id,
-            target: cm.id,
-            kind: 'calls',
-            line: sm.startLine,
-            provenance: 'heuristic',
-            metadata: {
-              synthesizedBy: 'go-grpc-stub-impl',
-              via: cm.name,
-              registeredAt: `${cm.filePath}:${cm.startLine}`,
-            },
-          });
-          added++;
-        }
-      }
+export function goGrpcEvaluator(): SynthPassEvaluator {
+  async function implementerPartitions(
+    view: CapturedView, stubsOf: ReadonlyMap<string, readonly string[]>, emit: SynthesisEmit, onYield: MaybeYield,
+  ): Promise<void> {
+    const out = keyedEmitter(emit);
+    const pause = yieldEvery(onYield);
+    for (const [candId, stubIds] of stubsOf) {
+      const paused = pause();
+      if (paused) await paused;
+      for (const edge of view.reads.inPartition(candId, () => grpcImplementerEdges(view.queries, candId, stubIds))) out(candId, edge);
     }
+    out.flush();
   }
-  return edges;
+  const stubIdsOf = (queries: QueryBuilder, candId: string) => grpcStubsOf(queries, candId).map((s) => s.id);
+  return {
+    pass: GO_GRPC_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const implementers = new Map<string, Node>();
+      const pause = yieldEvery(onYield);
+      for (const s of view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('struct', ['go']))) {
+        const paused = pause();
+        if (paused) await paused;
+        if (!isGrpcStub(s)) continue;
+        for (const cand of grpcImplementers(view.queries, s)) implementers.set(cand.id, cand);
+      }
+      const order = [...implementers.values()].sort((a, b) => compareSynthesisPaths(a.filePath, b.filePath) ||
+        a.startLine - b.startLine || compareSynthesisPaths(a.id, b.id));
+      await implementerPartitions(view, new Map(order.map((cand): [string, string[]] => [cand.id, stubIdsOf(view.queries, cand.id)])), emit, onYield);
+    },
+    partitioner: {
+      candidates(change, view) {
+        const q = view.queries;
+        const structs = new Map<string, Node>();
+        for (const row of change.changedNodes) {
+          if (row.language !== 'go') continue;
+          if (row.kind === 'struct') {
+            const now = q.getNodeById(row.id);
+            if (now) structs.set(now.id, now);
+          } else if (row.kind === 'method') {
+            const owner = goOwnershipKey(row);
+            const sep = row.qualifiedName.lastIndexOf('::');
+            if (owner !== undefined && sep > 0) {
+              for (const s of q.getNodesByName(row.qualifiedName.slice(0, sep))) {
+                if (s.kind === 'struct' && goOwnershipKey(s) === owner) structs.set(s.id, s);
+              }
+            }
+            if (q.getNodeById(row.id)) {
+              for (const e of q.getIncomingEdges(row.id, ['contains'])) {
+                const parent = q.getNodeById(e.source);
+                if (parent?.kind === 'struct' && parent.language === 'go') structs.set(parent.id, parent);
+              }
+            }
+          }
+        }
+        const found = new Set<string>();
+        for (const s of structs.values()) {
+          if (isGrpcStub(s)) for (const cand of grpcImplementers(q, s)) found.add(cand.id);
+          else if (isGrpcCandidate(s) && grpcStubsOf(q, s.id).length > 0) found.add(s.id);
+        }
+        return found;
+      },
+      async evaluate(selection, view, emit, onYield) {
+        // A selected implementer that implements no stub now proposes nothing and reads nothing.
+        const stubsOf = new Map<string, string[]>();
+        for (const candId of [...selection.partitions].sort()) {
+          const stubIds = stubIdsOf(view.queries, candId);
+          if (stubIds.length) stubsOf.set(candId, stubIds);
+        }
+        await implementerPartitions(view, stubsOf, emit, onYield);
+      },
+    },
+  };
+}
+
+async function goGrpcStubImplEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(goGrpcEvaluator(), queries, ctx, onYield);
+}
+
+/**
+ * The evaluators of the passes with no settler before c3 that this module (and
+ * goframe-synthesizer.ts) partition by item (synthesis-partitions.ts), by pass
+ * name: their entries in `partitionedSynthPassEvaluators`.
+ */
+export function itemPartitionedSynthPassEvaluators(): Record<string, SynthPassEvaluator> {
+  return Object.fromEntries([closureCollEvaluator(), pascalEvaluator(), goGrpcEvaluator(), ginEvaluator(), celeryEvaluator(),
+    goframeEvaluator()].map((evaluator): [string, SynthPassEvaluator] => [evaluator.pass, evaluator]));
 }
 
 /** Kinds a JSX tag can name. A tag that resolves only to a type is markup we drop. */
@@ -2417,7 +2912,70 @@ export async function reactJsxChildEdges(
  */
 async function vueTemplateEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
+  const edges: Edge[] = [];
+  const nuxtComponents = await vueNuxtComponents(ctx, onYield);
+  for (const file of vueTemplateDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of vueTemplateFileEdges(file, nuxtComponents, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `.vue` files vueEdges reads, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per file.
+ */
+export function vueTemplateDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.vue'));
+}
+
+/**
+ * Nuxt auto-imports nested components by a DIRECTORY-PREFIXED name —
+ * `components/media/Card.vue` is used as `<MediaCard/>`, not `<Card/>` — but
+ * the component node is named by basename (`Card`), so a direct tag match
+ * misses it (flat components match by basename and don't need this). Map each
+ * nested component's Nuxt name → node (the first in index order) so those
+ * template usages resolve. It is vueEdges' domain table: built from every
+ * component node, once per run; a file reads it by the tags it names.
+ */
+export async function vueNuxtComponents(ctx: ResolutionContext, onYield: MaybeYield): Promise<Map<string, Node>> {
   let scanned255 = 0;
+  const nuxtComponents = new Map<string, Node>();
+  for (const c of (ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'))) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    const nn = nuxtComponentName(c.filePath);
+    if (nn && !nuxtComponents.has(nn)) nuxtComponents.set(nn, c);
+  }
+  return nuxtComponents;
+}
+
+/**
+ * The names a component answering the Nuxt name `tag` is likely to carry: its
+ * file's basename, for each tail of `tag` that starts a word, as written in
+ * PascalCase, kebab-case or camelCase (`MediaCard` → `MediaCard`, `media-card`,
+ * `mediaCard`, `Card`, `card`).
+ */
+function nuxtComponentBasenames(tag: string): Set<string> {
+  const names = new Set<string>();
+  for (let i = 0; i < tag.length; i++) {
+    if (tag[i]! < 'A' || tag[i]! > 'Z') continue;
+    const tail = tag.slice(i);
+    names.add(tail);
+    names.add(tail.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase());
+    names.add(tail.charAt(0).toLowerCase() + tail.slice(1));
+  }
+  return names;
+}
+
+/**
+ * vueEdges for one `.vue` file: the file's template tags → the components they
+ * render, and its event bindings → their handlers. Every edge starts at this
+ * file's component node, so no other file can emit the same pair. A Nuxt
+ * dir-prefixed name is looked up in `nuxtComponents` (vueNuxtComponents); the
+ * file records that lookup by key: each basename a component answering the
+ * tag can carry, and the chosen component's own name in its file.
+ */
+export function vueTemplateFileEdges(file: string, nuxtComponents: ReadonlyMap<string, Node>, ctx: ResolutionContext): Edge[] {
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const COMPONENT_KINDS = new Set(['component', 'function', 'class']);
@@ -2425,104 +2983,95 @@ async function vueTemplateEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
   // A composable's returned member may be a fn (`function close(){}`) or an
   // arrow assigned to a const (`const close = () => {}`).
   const RETURN_KINDS = new Set(['method', 'function', 'variable', 'constant']);
-  // Nuxt auto-imports nested components by a DIRECTORY-PREFIXED name —
-  // `components/media/Card.vue` is used as `<MediaCard/>`, not `<Card/>` — but
-  // the component node is named by basename (`Card`), so a direct tag match
-  // misses it (flat components match by basename and don't need this). Map each
-  // nested component's Nuxt name → node so those template usages resolve.
-  const nuxtComponents = new Map<string, Node>();
-  for (const c of (ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'))) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const nn = nuxtComponentName(c.filePath);
-    if (nn && !nuxtComponents.has(nn)) nuxtComponents.set(nn, c);
+  const content = ctx.readFile(file);
+  const tpl = content && content.match(/<template[^>]*>([\s\S]*)<\/template>/i)?.[1];
+  if (!tpl) return edges;
+  const comp = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
+  if (!comp) return edges;
+  const nuxtComponent = (tag: string): Node | undefined => {
+    for (const name of nuxtComponentBasenames(tag)) ctx.observeDependency?.('name', name);
+    const c = nuxtComponents.get(tag);
+    if (c) ctx.observeDependency?.('file-name', JSON.stringify([c.filePath, c.name]), false);
+    return c;
+  };
+
+  // Composable-destructure map: alias → { composable, key }. Lets us resolve a
+  // template handler that isn't a local function but a destructured composable
+  // return (`@click="closeSidebar"` ← `const { close: closeSidebar } = useSidebarControl()`).
+  const script = content.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] ?? '';
+  const destructured = new Map<string, { composable: string; key: string }>();
+  VUE_DESTRUCTURE_RE.lastIndex = 0;
+  let dm: RegExpExecArray | null;
+  while ((dm = VUE_DESTRUCTURE_RE.exec(script))) {
+    if (!/^use[A-Z]/.test(dm[2]!)) continue; // composables / hooks only
+    for (const part of dm[1]!.split(',')) {
+      const pm = part.trim().match(/^(\w+)\s*(?::\s*(\w+))?$/); // key | key: alias
+      if (pm) destructured.set(pm[2] || pm[1]!, { composable: dm[2]!, key: pm[1]! });
+    }
   }
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.vue')) continue;
-    const content = ctx.readFile(file);
-    const tpl = content && content.match(/<template[^>]*>([\s\S]*)<\/template>/i)?.[1];
-    if (!tpl) continue;
-    const comp = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
-    if (!comp) continue;
 
-    // Composable-destructure map: alias → { composable, key }. Lets us resolve a
-    // template handler that isn't a local function but a destructured composable
-    // return (`@click="closeSidebar"` ← `const { close: closeSidebar } = useSidebarControl()`).
-    const script = content.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] ?? '';
-    const destructured = new Map<string, { composable: string; key: string }>();
-    VUE_DESTRUCTURE_RE.lastIndex = 0;
-    let dm: RegExpExecArray | null;
-    while ((dm = VUE_DESTRUCTURE_RE.exec(script))) {
-      if (!/^use[A-Z]/.test(dm[2]!)) continue; // composables / hooks only
-      for (const part of dm[1]!.split(',')) {
-        const pm = part.trim().match(/^(\w+)\s*(?::\s*(\w+))?$/); // key | key: alias
-        if (pm) destructured.set(pm[2] || pm[1]!, { composable: dm[2]!, key: pm[1]! });
-      }
-    }
+  let added = 0;
+  const addEdge = (target: Node | undefined, meta: Record<string, unknown>) => {
+    if (added >= MAX_JSX_CHILDREN || !target || target.id === comp.id ||
+        crossesCodeBoundary(comp.language, target.language)) return;
+    const k = `${comp.id}>${target.id}>${meta.synthesizedBy}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    edges.push({ source: comp.id, target: target.id, kind: 'calls', line: comp.startLine, provenance: 'heuristic', metadata: meta });
+    added++;
+  };
+  // Prefer a target in THIS SFC (handlers live in the same file's script) —
+  // avoids cross-file mis-match when a name repeats across a monorepo. A name
+  // the SFC imports from a package (`import { NButton } from 'naive-ui'`) is
+  // the package's: no other project symbol, nor a Nuxt auto-imported
+  // component (`fallback`), is what it renders or calls.
+  const resolve = (name: string, kinds: Set<string>, fallback?: Node): Node | undefined => {
+    const matches = ctx.getNodesByName(name).filter((n) => kinds.has(n.kind) && !isManualMockHiddenFrom(n.filePath, file));
+    const local = matches.find((n) => n.filePath === file);
+    if (local || importedFromPackage(ctx, name, file)) return local;
+    return matches[0] ?? fallback;
+  };
 
-    let added = 0;
-    const addEdge = (target: Node | undefined, meta: Record<string, unknown>) => {
-      if (added >= MAX_JSX_CHILDREN || !target || target.id === comp.id ||
-          crossesCodeBoundary(comp.language, target.language)) return;
-      const k = `${comp.id}>${target.id}>${meta.synthesizedBy}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      edges.push({ source: comp.id, target: target.id, kind: 'calls', line: comp.startLine, provenance: 'heuristic', metadata: meta });
-      added++;
-    };
-    // Prefer a target in THIS SFC (handlers live in the same file's script) —
-    // avoids cross-file mis-match when a name repeats across a monorepo. A name
-    // the SFC imports from a package (`import { NButton } from 'naive-ui'`) is
-    // the package's: no other project symbol, nor a Nuxt auto-imported
-    // component (`fallback`), is what it renders or calls.
-    const resolve = (name: string, kinds: Set<string>, fallback?: Node): Node | undefined => {
-      const matches = ctx.getNodesByName(name).filter((n) => kinds.has(n.kind) && !isManualMockHiddenFrom(n.filePath, file));
-      const local = matches.find((n) => n.filePath === file);
-      if (local || importedFromPackage(ctx, name, file)) return local;
-      return matches[0] ?? fallback;
-    };
-
-    let m: RegExpExecArray | null;
-    VUE_KEBAB_RE.lastIndex = 0;
-    while ((m = VUE_KEBAB_RE.exec(tpl))) {
-      const tag = kebabToPascal(m[1]!);
-      addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponents.get(tag)), { synthesizedBy: 'jsx-render', via: m[1] });
-    }
-    // PascalCase component tags. Try a direct name match first (flat components
-    // and explicit registrations), then the Nuxt dir-prefixed auto-import name
-    // (`<MediaCard>` → components/media/Card.vue). Built-ins match neither → no edge.
-    VUE_PASCAL_RE.lastIndex = 0;
-    while ((m = VUE_PASCAL_RE.exec(tpl))) {
-      const tag = m[1]!;
-      addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponents.get(tag)), { synthesizedBy: 'jsx-render', via: tag });
-    }
-    VUE_HANDLER_RE.lastIndex = 0;
-    while ((m = VUE_HANDLER_RE.exec(tpl))) {
-      const event = m[1]!;
-      const expr = m[2]!.trim();
-      if (expr.includes('=>') || expr.startsWith('$')) continue; // inline arrow / $emit
-      // `@click="save"` names a method Vue calls with the event. A handler that
-      // is an expression — `save(item)`, `emit('close')`, `open = true` — is
-      // the template's own code: the Vue extractor records its calls, on their
-      // line (#2340), so resolving its leading name here too doubled those
-      // edges and bound `emit(…)` / `open = …` to any function of that name.
-      const name = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:\(|$)/)?.[1];
-      if (!name) continue;
-      const direct = name === expr ? resolve(name, HANDLER_KINDS) : undefined;
-      if (direct) { addEdge(direct, { synthesizedBy: 'vue-handler', event }); continue; }
-      // Composable-destructure handler → resolve to the composable's returned fn.
-      const d = destructured.get(name);
-      if (!d) continue;
-      const composable = resolve(d.composable, HANDLER_KINDS);
-      // Resolve to the SPECIFIC returned member (e.g. `close`) defined in the
-      // composable's file. No fallback to the composable itself — the component
-      // already has a static `useX()` call edge, so that would just be redundant
-      // and less precise.
-      const keyFn = composable
-        ? ctx.getNodesByName(d.key).find((n) => RETURN_KINDS.has(n.kind) && n.filePath === composable.filePath)
-        : undefined;
-      if (keyFn) addEdge(keyFn, { synthesizedBy: 'vue-handler', event, via: d.composable });
-    }
+  let m: RegExpExecArray | null;
+  VUE_KEBAB_RE.lastIndex = 0;
+  while ((m = VUE_KEBAB_RE.exec(tpl))) {
+    const tag = kebabToPascal(m[1]!);
+    addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponent(tag)), { synthesizedBy: 'jsx-render', via: m[1] });
+  }
+  // PascalCase component tags. Try a direct name match first (flat components
+  // and explicit registrations), then the Nuxt dir-prefixed auto-import name
+  // (`<MediaCard>` → components/media/Card.vue). Built-ins match neither → no edge.
+  VUE_PASCAL_RE.lastIndex = 0;
+  while ((m = VUE_PASCAL_RE.exec(tpl))) {
+    const tag = m[1]!;
+    addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponent(tag)), { synthesizedBy: 'jsx-render', via: tag });
+  }
+  VUE_HANDLER_RE.lastIndex = 0;
+  while ((m = VUE_HANDLER_RE.exec(tpl))) {
+    const event = m[1]!;
+    const expr = m[2]!.trim();
+    if (expr.includes('=>') || expr.startsWith('$')) continue; // inline arrow / $emit
+    // `@click="save"` names a method Vue calls with the event. A handler that
+    // is an expression — `save(item)`, `emit('close')`, `open = true` — is
+    // the template's own code: the Vue extractor records its calls, on their
+    // line (#2340), so resolving its leading name here too doubled those
+    // edges and bound `emit(…)` / `open = …` to any function of that name.
+    const name = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:\(|$)/)?.[1];
+    if (!name) continue;
+    const direct = name === expr ? resolve(name, HANDLER_KINDS) : undefined;
+    if (direct) { addEdge(direct, { synthesizedBy: 'vue-handler', event }); continue; }
+    // Composable-destructure handler → resolve to the composable's returned fn.
+    const d = destructured.get(name);
+    if (!d) continue;
+    const composable = resolve(d.composable, HANDLER_KINDS);
+    // Resolve to the SPECIFIC returned member (e.g. `close`) defined in the
+    // composable's file. No fallback to the composable itself — the component
+    // already has a static `useX()` call edge, so that would just be redundant
+    // and less precise.
+    const keyFn = composable
+      ? ctx.getNodesByName(d.key).find((n) => RETURN_KINDS.has(n.kind) && n.filePath === composable.filePath)
+      : undefined;
+    if (keyFn) addEdge(keyFn, { synthesizedBy: 'vue-handler', event, via: d.composable });
   }
   return edges;
 }
@@ -2898,36 +3447,63 @@ const FABRIC_NATIVE_SUFFIXES = ['', 'View', 'ViewManager', 'ComponentView', 'Man
  * `<file>::<module>.<method>` by the framework extractor.
  */
 async function expoCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const byKey = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKind('method')) {
+  let scanned255 = 0;
+  for (const key of expoCrossPlatformDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    if (!m.id.startsWith('expo-module:')) continue;
-    const key = m.qualifiedName.split('::').pop(); // `<module>.<method>`
-    if (!key) continue;
-    const arr = byKey.get(key);
-    if (arr) arr.push(m);
-    else byKey.set(key, [m]);
+    for (const edge of expoCrossPlatformMethodEdges(key, queries)) edges.push(edge);
   }
-  for (const group of byKey.values()) {
-    if (group.length < 2) continue;
-    for (const a of group) {
-      for (const b of group) {
-        if (a.id === b.id || a.language === b.language) continue; // cross-platform only
-        const key = `${a.id}>${b.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: a.id,
-          target: b.id,
-          kind: 'calls',
-          line: a.startLine,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'expo-cross-platform', via: a.name },
-        });
-      }
+  return edges;
+}
+
+/** The `<module>.<method>` an Expo method node stands for (its qualified name is `<file>::<module>.<method>`). */
+export function expoModuleMethodKey(m: Node): string | undefined {
+  return m.qualifiedName.split('::').pop() || undefined;
+}
+
+/**
+ * The `<module>.<method>` keys of the Expo method nodes, in the pass's order (each
+ * where its first node comes): expoXPlatEdges's domain. The partitioner (INFRA-6812
+ * R9, D6, PR c4) keeps one partition per key.
+ */
+export function expoCrossPlatformDomain(queries: QueryBuilder): string[] {
+  const keys = new Set<string>();
+  // The framework extractor makes these nodes from `.swift` and `.kt` files only
+  // (frameworks/expo-modules.ts), as swift or kotlin.
+  for (const m of queries.iterateNodesByKindIn('method', ['swift', 'kotlin'])) {
+    if (!m.id.startsWith('expo-module:')) continue;
+    const key = expoModuleMethodKey(m);
+    if (key) keys.add(key);
+  }
+  return [...keys];
+}
+
+/**
+ * expoXPlatEdges for one `<module>.<method>`: each platform's impl ↔ each other
+ * platform's impl. The group's members are the Expo method nodes named `<method>`
+ * (the extractor names each node for its method), in the domain's node order.
+ */
+export function expoCrossPlatformMethodEdges(key: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const method = key.slice(key.lastIndexOf('.') + 1);
+  const group = queries.getNodesByName(method)
+    .filter((m) => m.kind === 'method' && m.id.startsWith('expo-module:') && expoModuleMethodKey(m) === key);
+  if (group.length < 2) return edges;
+  const seen = new Set<string>();
+  for (const a of group) {
+    for (const b of group) {
+      if (a.id === b.id || a.language === b.language) continue; // cross-platform only
+      const pair = `${a.id}>${b.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        source: a.id,
+        target: b.id,
+        kind: 'calls',
+        line: a.startLine,
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'expo-cross-platform', via: a.name },
+      });
     }
   }
   return edges;
@@ -3083,53 +3659,78 @@ async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield
  * mapper interfaces are typically uniquely named within a project.
  */
 async function mybatisJavaXmlEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
+  let scanned255 = 0;
+  for (const key of mybatisJavaXmlDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of mybatisJavaXmlStatementEdges(key, queries)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `<ClassName>::<id>` an XML statement is for: its qualified name is
+ * `<namespace>::<id>`, and `ClassName` is the namespace's last dotted segment.
+ */
+export function mybatisStatementKey(xml: Node): string | undefined {
+  const colonIdx = xml.qualifiedName.lastIndexOf('::');
+  if (colonIdx < 0) return undefined;
+  const namespace = xml.qualifiedName.slice(0, colonIdx);
+  const id = xml.qualifiedName.slice(colonIdx + 2);
+  if (!namespace || !id) return undefined;
+  const dotIdx = namespace.lastIndexOf('.');
+  const className = dotIdx >= 0 ? namespace.slice(dotIdx + 1) : namespace;
+  return `${className}::${id}`;
+}
+
+/** The `<ClassName>::<methodName>` of a Java or Kotlin method: the last two segments of its qualified name. */
+function mybatisMethodKey(m: Node): string | undefined {
+  const parts = m.qualifiedName.split('::');
+  const last = parts[parts.length - 1];
+  const cls = parts[parts.length - 2];
+  return last && cls ? `${cls}::${last}` : undefined;
+}
+
+/**
+ * The `<ClassName>::<id>` keys of the MyBatis XML statements (extracted as
+ * xml-language method nodes), in the pass's order (each where its first
+ * statement comes): mybatisEdges's domain. The Java and Kotlin methods are not
+ * part of it; each key looks its methods up by name. The partitioner (INFRA-6812
+ * R9, D6, PR c4) keeps one partition per key.
+ */
+export function mybatisJavaXmlDomain(queries: QueryBuilder): string[] {
+  const keys = new Set<string>();
+  for (const xml of queries.iterateNodesByKindIn('method', ['xml'])) {
+    const key = mybatisStatementKey(xml);
+    if (key) keys.add(key);
+  }
+  return [...keys];
+}
+
+/**
+ * mybatisEdges for one `<ClassName>::<id>`: the one Java or Kotlin method
+ * `<ClassName>::<id>` → each XML statement of the key. Precision over recall:
+ * ambiguous mappers (multiple Java classes with the same simple name) are
+ * dropped. One name lookup of `<id>` finds both sides: the extractors name a
+ * statement and a method for the last segment of its qualified name.
+ */
+export function mybatisJavaXmlStatementEdges(key: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const sep = key.lastIndexOf('::');
+  const className = key.slice(0, sep);
+  const id = key.slice(sep + 2);
+  const named = queries.getNodesByName(id).filter((m) => m.kind === 'method');
+  const candidates = named.filter((m) => (m.language === 'java' || m.language === 'kotlin') && mybatisMethodKey(m) === key);
+  // Drop ambiguous matches (multiple same-name classes); the user can
+  // disambiguate by adding the package-suffix match in a future enhancement.
+  if (candidates.length !== 1) return edges;
+  const java = candidates[0]!;
   const seen = new Set<string>();
-  // Collect the XML side FIRST (mapper `<select id=…>` statements extracted as
-  // xml-language method nodes): if the project has none — every Java+XML repo
-  // that doesn't use MyBatis — return before paying the full java-method
-  // stream below. Same rowid stream order as matching inline, so the edge
-  // output is byte-identical when mappers do exist.
-  const xmlMethods: Node[] = [];
-  for (const m of queries.iterateNodesByKindIn('method', ['xml'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    xmlMethods.push(m);
-  }
-  if (xmlMethods.length === 0) return edges;
-
-  // Index Java methods by `<ClassName>::<methodName>` for O(1) lookup.
-  const javaIndex = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKindIn('method', ['java', 'kotlin'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const parts = m.qualifiedName.split('::');
-    const last = parts[parts.length - 1];
-    const cls = parts[parts.length - 2];
-    if (!last || !cls) continue;
-    const key = `${cls}::${last}`;
-    const arr = javaIndex.get(key);
-    if (arr) arr.push(m); else javaIndex.set(key, [m]);
-  }
-
-  for (const xml of xmlMethods) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    // Qualified name: `<namespace>::<id>`. Extract the simple class name.
-    const colonIdx = xml.qualifiedName.lastIndexOf('::');
-    if (colonIdx < 0) continue;
-    const namespace = xml.qualifiedName.slice(0, colonIdx);
-    const id = xml.qualifiedName.slice(colonIdx + 2);
-    if (!namespace || !id) continue;
-    const dotIdx = namespace.lastIndexOf('.');
-    const className = dotIdx >= 0 ? namespace.slice(dotIdx + 1) : namespace;
-    const candidates = javaIndex.get(`${className}::${id}`);
-    if (!candidates || candidates.length === 0) continue;
-    // Drop ambiguous matches (multiple same-name classes); the user can
-    // disambiguate by adding the package-suffix match in a future enhancement.
-    if (candidates.length > 1) continue;
-    const java = candidates[0]!;
-    const key = `${java.id}>${xml.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+  for (const xml of named) {
+    if (xml.language !== 'xml' || mybatisStatementKey(xml) !== key) continue;
+    const pair = `${java.id}>${xml.id}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
     edges.push({
       source: java.id,
       target: xml.id,
@@ -3204,28 +3805,54 @@ function goHandlerIdent(expr: string): string | null {
   return m ? m[1]! : null;
 }
 
-async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  let scannedFiles = 0;
-  // 1. Find the chain dispatcher(s): a Go method that invokes a `handlers` slice by index.
+export const GIN_PASS = 'ginEdges';
+/** The pass's one partition: every dispatcher is linked to every registered handler, so the chain is one channel. */
+const GIN_CHAIN = 'chain';
+const GIN_ROUTE_CALL_RE = /\.(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any|Handle)\(/;
+
+/** A chain dispatcher: a Go method that invokes a `handlers` slice by index. */
+function isGinDispatcher(ctx: ResolutionContext, n: Node): boolean {
+  if (n.kind !== 'method' || n.language !== 'go') return false;
+  const content = ctx.readFile(n.filePath);
+  const src = content && sliceLines(content, n.startLine, n.endLine);
+  return !!src && GIN_DISPATCH_RE.test(src);
+}
+
+/** A Go file that may register handlers: it holds a `.Use(` or route-method call. */
+function isGinRegistrationFile(file: string, content: string | null): content is string {
+  return file.endsWith('.go') && !!content && (content.includes('.Use(') || GIN_ROUTE_CALL_RE.test(content));
+}
+
+/** The chain dispatchers among the Go methods of `files`. */
+function ginDispatchersIn(ctx: ResolutionContext, files: Iterable<string>): Node[] {
+  const found: Node[] = [];
+  for (const file of files) if (file.endsWith('.go')) for (const n of ctx.getNodesInFile(file)) if (isGinDispatcher(ctx, n)) found.push(n);
+  return found;
+}
+
+/**
+ * The chain's edges (its partition): each dispatcher of `dispatcherIds` onto
+ * each handler registered in `files` (gin registration calls `.Use` / `.GET` /
+ * … / `.Handle`), in path order. Re-reads each dispatcher's node and text, each
+ * file's text and each registered name, so the partition records what its edges
+ * depend on.
+ */
+function ginChainEdges(view: CapturedView, dispatcherIds: readonly string[], files: readonly string[]): Edge[] {
+  const ctx = view.ctx;
   const dispatchers: Node[] = [];
-  for (const n of queries.iterateNodesByKindIn('method', ['go'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const content = ctx.readFile(n.filePath);
-    const src = content && sliceLines(content, n.startLine, n.endLine);
-    if (src && GIN_DISPATCH_RE.test(src)) dispatchers.push(n);
+  for (const id of dispatcherIds) {
+    const n = view.queries.getNodeById(id);
+    if (n && isGinDispatcher(ctx, n)) dispatchers.push(n);
   }
   if (dispatchers.length === 0) return [];                              // not a gin repo — bail
 
-  // 2. Collect handler identifiers registered via gin registration calls
-  //    (.Use / .GET / … / .Handle). String args (paths/methods) and inline
-  //    closures are dropped by goHandlerIdent; the rest are HandlerFuncs.
+  // Collect handler identifiers registered via gin registration calls
+  // (.Use / .GET / … / .Handle). String args (paths/methods) and inline
+  // closures are dropped by goHandlerIdent; the rest are HandlerFuncs.
   const registered = new Map<string, string>();                         // name → registeredAt (file:line)
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.go')) continue;
+  for (const file of files) {
     const content = ctx.readFile(file);
-    if (!content || (!content.includes('.Use(') && !/\.(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any|Handle)\(/.test(content))) continue;
+    if (!isGinRegistrationFile(file, content)) continue;
     const safe = stripCommentsForRegex(content, 'go');
     GIN_REG_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -3242,7 +3869,7 @@ async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionCon
   }
   if (registered.size === 0) return [];
 
-  // 3. Link each dispatcher → each registered handler node (dedup, capped).
+  // Link each dispatcher → each registered handler node (dedup, capped).
   const edges: Edge[] = [];
   const seen = new Set<string>();
   for (const disp of dispatchers) {
@@ -3268,34 +3895,135 @@ async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionCon
 }
 
 /**
+ * Gin middleware chain, as one partition (INFRA-6812 R9, D6): every dispatcher
+ * links to every registered handler, a cross product no keyed lookup indexes, so
+ * the chain is one channel named `GIN_CHAIN`. The domain is the Go methods, read
+ * in `DOMAIN_PARTITION` as one `language-kind` key; which methods dispatch and
+ * which files register is found with no partition active, and the chain reads
+ * them only when a dispatcher exists, so a Go repo without gin stores nothing for
+ * it. A scoped run takes the chain's stored dispatchers and files plus the
+ * changed files' (all Go files when the chain had no dispatcher); `candidates`
+ * names the chain when a changed Go file holds a dispatcher or a registration call.
+ */
+export function ginEvaluator(): SynthPassEvaluator {
+  const byNode = (a: Node, b: Node) => compareSynthesisPaths(a.filePath, b.filePath) || a.startLine - b.startLine ||
+    compareSynthesisPaths(a.id, b.id);
+  const registrationFiles = (ctx: ResolutionContext, files: Iterable<string>) =>
+    [...new Set(files)].filter((file) => isGinRegistrationFile(file, ctx.readFile(file))).sort(compareSynthesisPaths);
+  function chain(view: CapturedView, dispatchers: readonly Node[], files: readonly string[], emit: SynthesisEmit): void {
+    if (dispatchers.length === 0) return;
+    const out = keyedEmitter(emit);
+    const ids = [...new Map(dispatchers.map((n): [string, Node] => [n.id, n])).values()].sort(byNode).map((n) => n.id);
+    for (const edge of view.reads.inPartition(GIN_CHAIN, () => ginChainEdges(view, ids, files))) out(GIN_CHAIN, edge);
+    out.flush();
+  }
+  return {
+    pass: GIN_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const dispatchers: Node[] = [];
+      const pause = yieldEvery(onYield);
+      for (const n of view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('method', ['go']))) {
+        const paused = pause();
+        if (paused) await paused;
+        if (isGinDispatcher(view.ctx, n)) dispatchers.push(n);
+      }
+      if (dispatchers.length === 0) return;
+      chain(view, dispatchers, registrationFiles(view.ctx, view.ctx.getAllFiles()), emit);
+    },
+    partitioner: {
+      candidates(change, view) {
+        const goFiles = change.changedFiles.filter((file) => file.endsWith('.go'));
+        const joins = ginDispatchersIn(view.ctx, goFiles).length > 0 ||
+          goFiles.some((file) => isGinRegistrationFile(file, view.ctx.readFile(file)));
+        return joins ? [GIN_CHAIN] : [];
+      },
+      async evaluate(selection, view, emit) {
+        const stored = selection.priorReads(GIN_CHAIN);
+        const dispatchers = [
+          ...storedKeys(stored, 'node').map((id) => view.queries.getNodeById(id))
+            .filter((n): n is Node => !!n && isGinDispatcher(view.ctx, n)),
+          ...ginDispatchersIn(view.ctx, selection.change.changedFiles),
+        ];
+        // With stored reads the chain had a dispatcher, so its stored texts hold
+        // every registration file then; without, every Go file is searched once.
+        const files = stored.length
+          ? [...storedKeys(stored, 'source'), ...selection.change.changedFiles]
+          : view.ctx.getAllFiles();
+        chain(view, dispatchers, dispatchers.length ? registrationFiles(view.ctx, files) : [], emit);
+      },
+    },
+  };
+}
+
+async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(ginEvaluator(), queries, ctx, onYield);
+}
+
+const PASCAL_FORM_RE = /\.(dfm|fmx)$/i;
+export const PASCAL_PASS = 'pascalEdges';
+
+/** One form's edge (the pass's partition is the form path): its unit's file node onto its own. Reads both files' nodes. */
+function pascalFormEdge(ctx: ResolutionContext, form: string): Edge | null {
+  const pasFile = form.replace(PASCAL_FORM_RE, '.pas');
+  const formNode = ctx.getNodesInFile(form).find((n) => n.kind === 'file');
+  const unitNode = ctx.getNodesInFile(pasFile).find((n) => n.kind === 'file');
+  if (!formNode || !unitNode) return null;
+  return {
+    source: unitNode.id,
+    target: formNode.id,
+    kind: 'references',
+    line: unitNode.startLine,
+    provenance: 'heuristic',
+    metadata: { synthesizedBy: 'pascal-form', registeredAt: pasFile },
+  };
+}
+
+/**
  * Delphi form code-behind: a form unit `UFRMAbout.pas` owns its visual form
  * definition `UFRMAbout.dfm` (VCL) / `.fmx` (FireMonkey) — paired by basename in
  * the same directory, wired by the `{$R *.dfm}` directive rather than a `uses`
  * clause. Link the unit → its form so a `.dfm`/`.fmx` used only as a form
  * definition isn't orphaned, and editing the form surfaces its code-behind unit.
+ *
+ * Partitioned by form path (INFRA-6812 R9, D6): the domain is the Pascal file
+ * nodes (`.dfm`/`.fmx` detect as Pascal), read in `DOMAIN_PARTITION` as one
+ * `language-kind` key; a form's partition reads its own and its unit's file
+ * nodes, so adding or removing the unit meets it. A changed form file is a
+ * candidate.
  */
-async function pascalFormEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  const edges: Edge[] = [];
-  const allFiles = new Set(ctx.getAllFiles());
-  for (const file of allFiles) {
-    if ((++scannedFiles & 255) === 0) await onYield();
-    if (!/\.(dfm|fmx)$/i.test(file)) continue;
-    const pasFile = file.replace(/\.(dfm|fmx)$/i, '.pas');
-    if (!allFiles.has(pasFile)) continue;
-    const formNode = ctx.getNodesInFile(file).find((n) => n.kind === 'file');
-    const unitNode = ctx.getNodesInFile(pasFile).find((n) => n.kind === 'file');
-    if (!formNode || !unitNode) continue;
-    edges.push({
-      source: unitNode.id,
-      target: formNode.id,
-      kind: 'references',
-      line: unitNode.startLine,
-      provenance: 'heuristic',
-      metadata: { synthesizedBy: 'pascal-form', registeredAt: pasFile },
-    });
+export function pascalEvaluator(): SynthPassEvaluator {
+  async function formPartition(view: CapturedView, form: string, emit: (partition: string, edge: Edge) => void): Promise<void> {
+    const edge = view.reads.inPartition(form, () => pascalFormEdge(view.ctx, form));
+    if (edge) emit(form, edge);
   }
-  return edges;
+  return {
+    pass: PASCAL_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const out = keyedEmitter(emit);
+      const pause = yieldEvery(onYield, 255);
+      const files = view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('file', ['pascal']));
+      const forms = new Set<string>();
+      for (const file of files) {
+        const paused = pause();
+        if (paused) await paused;
+        if (PASCAL_FORM_RE.test(file.filePath)) forms.add(file.filePath);
+      }
+      for (const form of [...forms].sort(compareSynthesisPaths)) await formPartition(view, form, out);
+      out.flush();
+    },
+    partitioner: {
+      candidates: (change) => change.changedFiles.filter((file) => PASCAL_FORM_RE.test(file)),
+      async evaluate(selection, view, emit) {
+        const out = keyedEmitter(emit);
+        for (const form of [...selection.partitions].sort(compareSynthesisPaths)) await formPartition(view, form, out);
+        out.flush();
+      },
+    },
+  };
+}
+
+async function pascalFormEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(pascalEvaluator(), queries, ctx, onYield);
 }
 
 /**
@@ -3316,40 +4044,64 @@ async function pascalFormEdges(ctx: ResolutionContext, onYield: MaybeYield): Pro
 async function svelteKitLoadEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const edges: Edge[] = [];
-  const allFiles = new Set(ctx.getAllFiles());
+  for (const file of svelteKitLoadDomain(ctx)) {
+    if ((++scannedFiles & 255) === 0) await onYield();
+    for (const edge of svelteKitLoadPageEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/** A route directory's `+page.svelte` / `+layout.svelte`: the directory and the prefix. */
+export const SVELTEKIT_LOAD_PAGE_RE = /(.*\/)(\+(?:page|layout))\.svelte$/;
+
+/**
+ * The `+page.svelte` / `+layout.svelte` files svelteKitEdges links, in the
+ * pass's order: its domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps
+ * one partition per page file.
+ */
+export function svelteKitLoadDomain(ctx: ResolutionContext): string[] {
+  return [...new Set(ctx.getAllFiles())].filter((file) => SVELTEKIT_LOAD_PAGE_RE.test(file));
+}
+
+/**
+ * svelteKitEdges for one page file: its component → each hook of the sibling
+ * loaders (`+page.server.{ts,js}`, `+page.{ts,js}`, same for `+layout`), read
+ * by path. A loader is indexed when it exists, and a file the index does not
+ * hold has no nodes, so a path check and the loader's nodes give the edges a
+ * check against the whole file list gave.
+ */
+export function svelteKitLoadPageEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
   const HOOKS = new Set(['load', 'actions']);
   const HOOK_KINDS = new Set(['function', 'method', 'constant', 'variable']);
-  for (const file of allFiles) {
-    if ((++scannedFiles & 255) === 0) await onYield();
-    const m = file.match(/(.*\/)(\+(?:page|layout))\.svelte$/);
-    if (!m) continue;
-    const dir = m[1]!;
-    const prefix = m[2]!;
-    const page = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
-    if (!page) continue;
-    for (const ext of ['.server.ts', '.server.js', '.ts', '.js']) {
-      const loaderFile = `${dir}${prefix}${ext}`;
-      if (!allFiles.has(loaderFile)) continue;
-      for (const hook of ctx.getNodesInFile(loaderFile)) {
-        // `load` and `actions` by name, and every function the loader file
-        // declares — a form action is an arrow inside `actions`, and it is a
-        // node of its own (`default`, `logout`), where the redirect that ends
-        // the submission is actually written.
-        const named = HOOK_KINDS.has(hook.kind) && HOOKS.has(hook.name);
-        if (!named && hook.kind !== 'function' && hook.kind !== 'method') continue;
-        edges.push({
-          source: page.id,
-          target: hook.id,
-          kind: 'calls',
-          line: page.startLine,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'sveltekit-load',
-            via: hook.name,
-            registeredAt: `${loaderFile}:${hook.startLine ?? 0}`,
-          },
-        });
-      }
+  const m = file.match(SVELTEKIT_LOAD_PAGE_RE);
+  if (!m) return edges;
+  const dir = m[1]!;
+  const prefix = m[2]!;
+  const page = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
+  if (!page) return edges;
+  for (const ext of ['.server.ts', '.server.js', '.ts', '.js']) {
+    const loaderFile = `${dir}${prefix}${ext}`;
+    if (!ctx.fileExists(loaderFile)) continue;
+    for (const hook of ctx.getNodesInFile(loaderFile)) {
+      // `load` and `actions` by name, and every function the loader file
+      // declares — a form action is an arrow inside `actions`, and it is a
+      // node of its own (`default`, `logout`), where the redirect that ends
+      // the submission is actually written.
+      const named = HOOK_KINDS.has(hook.kind) && HOOKS.has(hook.name);
+      if (!named && hook.kind !== 'function' && hook.kind !== 'method') continue;
+      edges.push({
+        source: page.id,
+        target: hook.id,
+        kind: 'calls',
+        line: page.startLine,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'sveltekit-load',
+          via: hook.name,
+          registeredAt: `${loaderFile}:${hook.startLine ?? 0}`,
+        },
+      });
     }
   }
   return edges;
@@ -3590,8 +4342,23 @@ const CELERY_PY_EXT = /\.py$/;
 const CELERY_FANOUT_CAP = 80;
 const CELERY_DECORATOR_LOOKBACK = 12; // max lines above a `def` to scan for its decorators
 
-async function celeryDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
+export const CELERY_PASS = 'celeryEdges';
+
+/** A Python file that may dispatch a task: it holds a `.delay(` or `.apply_async(` site. */
+function isCeleryDispatchFile(file: string, content: string | null): content is string {
+  return CELERY_PY_EXT.test(file) && !!content && (content.includes('.delay(') || content.includes('.apply_async('));
+}
+
+/**
+ * One dispatch file's edges (the pass's partition is the file): the enclosing
+ * function/method at each `.delay(`/`.apply_async(` site → the task function body.
+ * Reads the file's text and nodes, each dispatched name, and the text of each
+ * same-named function's file (its decorator gate), so the partition records
+ * exactly what its edges depend on; the decorator memo is the partition's own.
+ */
+function celeryFileEdges(ctx: ResolutionContext, file: string): Edge[] {
+  const content = ctx.readFile(file);
+  if (!isCeleryDispatchFile(file, content)) return [];
   // Memoize the decorator check per task-candidate node: it reads the file and scans a few
   // lines above the def. Only called on names that are actually `.delay`/`.apply_async`
   // receivers, so the candidate set stays small.
@@ -3601,9 +4368,9 @@ async function celeryDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield):
     if (v !== undefined) return v;
     v = false;
     if (node.kind === 'function' && CELERY_PY_EXT.test(node.filePath)) {
-      const content = ctx.readFile(node.filePath);
-      if (content) {
-        const lines = content.split('\n');
+      const text = ctx.readFile(node.filePath);
+      if (text) {
+        const lines = text.split('\n');
         // startLine is the `def` line (decorators sit ABOVE it). Walk upward, stopping at the
         // previous declaration so a non-task def can never inherit the prior def's decorator.
         const stop = Math.max(0, node.startLine - 1 - CELERY_DECORATOR_LOOKBACK);
@@ -3618,49 +4385,85 @@ async function celeryDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield):
     return v;
   };
 
-  const resolve = (name: string, dispatchFile: string): Node | null => {
+  const resolve = (name: string): Node | null => {
     const cands = ctx.getNodesByName(name).filter((n) => n.kind === 'function' && isCeleryTask(n));
     if (!cands.length) return null;
     if (cands.length === 1) return cands[0]!;
     // Cross-module name collision: prefer a task defined in the dispatching file, else bail
     // (ambiguous — precision over recall, like vuex's root-key resolution).
-    return cands.find((c) => c.filePath === dispatchFile) ?? null;
+    return cands.find((c) => c.filePath === file) ?? null;
   };
 
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!CELERY_PY_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || (!content.includes('.delay(') && !content.includes('.apply_async('))) continue;
-    const safe = stripCommentsForRegex(content, 'python');
-    const nodesInFile = ctx.getNodesInFile(file);
-    CELERY_DISPATCH_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = CELERY_DISPATCH_RE.exec(safe)) && added < CELERY_FANOUT_CAP) {
-      const name = m[1]!;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue; // module-level dispatch — no source symbol to attribute
-      const target = resolve(name, file);
-      if (!target || target.id === disp.id) continue;
-      const key = `${disp.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'celery-dispatch', via: name, registeredAt: `${file}:${line}` },
-      });
-      added++;
-    }
+  const safe = stripCommentsForRegex(content, 'python');
+  const nodesInFile = ctx.getNodesInFile(file);
+  CELERY_DISPATCH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let added = 0;
+  while ((m = CELERY_DISPATCH_RE.exec(safe)) && added < CELERY_FANOUT_CAP) {
+    const name = m[1]!;
+    const line = lineOf(safe, m.index);
+    const disp = enclosingFn(nodesInFile, line);
+    if (!disp) continue; // module-level dispatch — no source symbol to attribute
+    const target = resolve(name);
+    if (!target || target.id === disp.id) continue;
+    const key = `${disp.id}>${target.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: disp.id,
+      target: target.id,
+      kind: 'calls',
+      line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'celery-dispatch', via: name, registeredAt: `${file}:${line}` },
+    });
+    added++;
   }
   return edges;
+}
+
+/**
+ * Celery task dispatch, partitioned by dispatch file (INFRA-6812 R9, D6). The
+ * domain is the Python file nodes, read in `DOMAIN_PARTITION` as one
+ * `language-kind` key; which of them dispatch is read with no partition active,
+ * and a file's partition reads what `celeryFileEdges` reads. Each edge's source
+ * is a node of its dispatch file, so no two partitions propose one pair. A
+ * changed Python file that now dispatches is a candidate; one that stopped is met
+ * by its stored text read and proposes nothing.
+ */
+export function celeryEvaluator(): SynthPassEvaluator {
+  async function filePartitions(view: CapturedView, files: Iterable<string>, emit: SynthesisEmit, onYield: MaybeYield): Promise<void> {
+    const out = keyedEmitter(emit);
+    const pause = yieldEvery(onYield, 15);
+    for (const file of files) {
+      const paused = pause();
+      if (paused) await paused;
+      if (!isCeleryDispatchFile(file, view.ctx.readFile(file))) continue;
+      for (const edge of view.reads.inPartition(file, () => celeryFileEdges(view.ctx, file))) out(file, edge);
+    }
+    out.flush();
+  }
+  return {
+    pass: CELERY_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const files = new Set<string>();
+      for (const node of view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('file', ['python']))) {
+        if (CELERY_PY_EXT.test(node.filePath)) files.add(node.filePath);
+      }
+      await filePartitions(view, [...files].sort(compareSynthesisPaths), emit, onYield);
+    },
+    partitioner: {
+      candidates: (change, view) => change.changedFiles.filter((file) => isCeleryDispatchFile(file, view.ctx.readFile(file))),
+      evaluate: (selection, view, emit, onYield) =>
+        filePartitions(view, [...selection.partitions].sort(compareSynthesisPaths), emit, onYield),
+    },
+  };
+}
+
+async function celeryDispatchEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(celeryEvaluator(), queries, ctx, onYield);
 }
 
 // ── Spring application events (Java) ──────────────────────────────────────────
@@ -3683,8 +4486,8 @@ const SPRING_PUBLISH_RE = /\.publishEvent\s*\(\s*new\s+([A-Z][A-Za-z0-9_]*)/g;
 const SPRING_LISTENER_ANNO_RE = /@(?:EventListener|TransactionalEventListener)\b/;
 const SPRING_ANNO_TYPE_RE = /@(?:EventListener|TransactionalEventListener)\s*\(\s*([A-Z][A-Za-z0-9_]*)\.class/;
 const SPRING_APP_LISTENER_RE = /\bApplicationListener\s*</;
-const SPRING_JAVA_EXT = /\.java$/;
-const SPRING_FANOUT_CAP = 80;
+export const SPRING_JAVA_EXT = /\.java$/;
+export const SPRING_FANOUT_CAP = 80;
 
 /** The first parameter's type from a Java method `signature` (`"void (XEvent e)"` → `XEvent`).
  *  Skips a leading `final`/`@Anno`, strips generics, and requires a PascalCase class name (event
@@ -3704,22 +4507,33 @@ function springFirstParamType(sig: string | undefined): string | null {
 }
 
 async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // Pass 1 — event-type → listener methods, scanning only event-relevant files.
-  // This is the ONLY full read sweep: publisher files are recorded here so
-  // pass 2 re-reads just those instead of every .java file again (#1212 —
-  // the double full-repo read was one of the tail's longest unyielded spans).
-  const listeners = new Map<string, Node[]>();
-  const publisherFiles: string[] = [];
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!SPRING_JAVA_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content) continue;
-    if (content.includes('.publishEvent(')) publisherFiles.push(file);
-    const hasAnno = content.includes('@EventListener') || content.includes('@TransactionalEventListener');
-    const hasAppListener = SPRING_APP_LISTENER_RE.test(content);
-    if (!hasAnno && !hasAppListener) continue;
+  return channelPassEdges(
+    springEventDomain(ctx),
+    (file) => springEventSites(file, ctx),
+    (type, files, sitesOf) => springEventTypeEdges(type, files, ctx, sitesOf),
+    onYield,
+  );
+}
+
+/** A site of springEdges, keyed by the event type: a listener method of the type, or a `publishEvent(new X(…))`. */
+export type SpringEventSite = ChannelSite & (
+  | { kind: 'listener'; node: Node }
+  | { kind: 'publish'; line: number }
+);
+
+/** The `.java` files springEdges reads, in path order: its domain. */
+export function springEventDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => SPRING_JAVA_EXT.test(file));
+}
+
+/** springEdges's sites in one `.java` file: its listener methods and its publish sites, each with its event type. */
+export function springEventSites(file: string, ctx: ResolutionContext): SpringEventSite[] {
+  const sites: SpringEventSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  const hasAnno = content.includes('@EventListener') || content.includes('@TransactionalEventListener');
+  const hasAppListener = SPRING_APP_LISTENER_RE.test(content);
+  if (hasAnno || hasAppListener) {
     const lines = content.split('\n');
     for (const node of ctx.getNodesInFile(file)) {
       if (node.kind !== 'method') continue;
@@ -3740,47 +4554,70 @@ async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
         if (m) type = m[1]!;
       }
       if (!type) continue;
-      let arr = listeners.get(type);
-      if (!arr) { arr = []; listeners.set(type, arr); }
-      arr.push(node);
+      sites.push({ key: type, file, offset: 0, kind: 'listener', node }); // a listener orders no edge
     }
   }
-  if (!listeners.size) return [];
-
-  // Pass 2 — link each publishEvent(new XEvent(...)) site → every listener of
-  // XEvent. Only the publisher files recorded in pass 1 are (re-)read.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of publisherFiles) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('.publishEvent(')) continue;
+  if (content.includes('.publishEvent(')) {
     const safe = stripCommentsForRegex(content, 'java');
-    const nodesInFile = ctx.getNodesInFile(file);
     SPRING_PUBLISH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = SPRING_PUBLISH_RE.exec(safe)) && added < SPRING_FANOUT_CAP) {
-      const targets = listeners.get(m[1]!);
-      if (!targets || !targets.length) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+    while ((m = SPRING_PUBLISH_RE.exec(safe))) {
+      sites.push({ key: m[1]!, file, offset: m.index, kind: 'publish', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/**
+ * springEdges for one event type, from its sites in `files` (in path order):
+ * the method at each `publishEvent(new X(…))` site → every listener of X. At
+ * most SPRING_FANOUT_CAP edges per publishing file for this type.
+ */
+export function springEventTypeEdges(
+  type: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<SpringEventSite> = channelSitesOf((file) => springEventSites(file, ctx)),
+): ChannelEdge[] {
+  const listeners: Node[] = [];
+  const publishes: Array<SpringEventSite & { kind: 'publish' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, type)) {
+      if (site.kind === 'listener') listeners.push(site.node);
+      else publishes.push(site);
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (listeners.length === 0) return edges;
+  const seen = new Set<string>();
+  let file = '';
+  let added = 0;
+  for (const site of publishes) {
+    if (site.file !== file) {
+      file = site.file;
+      added = 0;
+    }
+    if (added >= SPRING_FANOUT_CAP) continue;
+    const disp = enclosingFn(ctx.getNodesInFile(site.file), site.line);
+    if (!disp) continue;
+    for (const target of listeners) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
-          metadata: { synthesizedBy: 'spring-event', via: m[1]!, registeredAt: `${file}:${line}` },
-        });
-        added++;
-      }
+          metadata: { synthesizedBy: 'spring-event', via: type, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
+      });
+      added++;
     }
   }
   return edges;
@@ -3813,8 +4650,8 @@ async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
 const MEDIATR_HANDLER_BASE_RE = /(?:IRequestHandler|INotificationHandler)\s*<\s*([A-Za-z_]\w*)/;
 const MEDIATR_DISPATCH_RE = /([A-Za-z_][\w.]*)\s*\.\s*(Send|Publish)\s*\(\s*(new\s+[A-Z]\w*|[A-Za-z_]\w*)/g;
 const MEDIATR_RECEIVER_RE = /(?:mediator|sender|publisher)/i;
-const MEDIATR_CS_EXT = /\.cs$/;
-const MEDIATR_FANOUT_CAP = 80;
+export const MEDIATR_CS_EXT = /\.cs$/;
+export const MEDIATR_FANOUT_CAP = 80;
 const MEDIATR_HANDLER_DECL_LOOKAHEAD = 4; // lines from a class startLine to find a wrapped base list
 const MEDIATR_CLASS_HEAD_LINES = 16; // a primary constructor can push the base list down
 const MEDIATR_HANDLE_FIRST_PARAM_RE = /\bHandle\s*\(\s*(?:\[[^\]]*\]\s*)?(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*)/;
@@ -3890,15 +4727,38 @@ function resolveMediatrArgType(arg: string, lines: string[], methodStart: number
 }
 
 async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // Pass 1 — the mediator-ish .Send(x)/.Publish(x) sites and the type each sends. A project with
-  // none is done here, before any handler is looked for.
-  const sites: Array<{ file: string; line: number; verb: string; type: string; from: Node }> = [];
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!MEDIATR_CS_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || (!content.includes('.Send(') && !content.includes('.Publish('))) continue;
+  return channelPassEdges(
+    mediatrDomain(ctx),
+    (file) => mediatrSites(file, ctx),
+    (type, files, sitesOf) => mediatrTypeEdges(type, files, ctx, sitesOf),
+    onYield,
+  );
+}
+
+/**
+ * A site of mediatrEdges, keyed by the request/notification type: a mediator
+ * `.Send(x)`/`.Publish(x)` with the method it is in, or a handler's `Handle`
+ * registered for the type.
+ */
+export type MediatrSite = ChannelSite & (
+  | { kind: 'dispatch'; line: number; verb: string; from: Node }
+  | { kind: 'handler'; node: Node }
+);
+
+/** The `.cs` files mediatrEdges reads, in path order: its domain. */
+export function mediatrDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => MEDIATR_CS_EXT.test(file));
+}
+
+/**
+ * mediatrEdges's sites in one `.cs` file: its mediator dispatches, each with the
+ * type it sends, and one site per handler registration, with the type handled.
+ */
+export function mediatrSites(file: string, ctx: ResolutionContext): MediatrSite[] {
+  const sites: MediatrSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  if (content.includes('.Send(') || content.includes('.Publish(')) {
     const safe = stripCommentsForRegex(content, 'csharp');
     const safeLines = safe.split('\n');
     const nodesInFile = ctx.getNodesInFile(file);
@@ -3910,26 +4770,16 @@ async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
       const from = enclosingFn(nodesInFile, line);
       if (!from) continue;
       const type = resolveMediatrArgType(m[3]!, safeLines, from.startLine, line);
-      if (type) sites.push({ file, line, verb: m[2]!, type, from });
+      if (type) sites.push({ key: type, file, offset: m.index, kind: 'dispatch', line, verb: m[2]!, from });
     }
   }
-  if (!sites.length) return [];
-
-  // Pass 2 — request/notification type → the Handle method of each handler class.
-  const handlers = new Map<string, Node[]>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!MEDIATR_CS_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('Handle(')) continue;
+  if (content.includes('Handle(')) {
     const lines = content.split('\n');
     const nodesInFile = ctx.getNodesInFile(file);
     const handleMethods = nodesInFile.filter((n) => n.kind === 'method' && n.name === 'Handle');
-    if (handleMethods.length === 0) continue;
+    // A handler orders no edge; its type's channel keeps each Handle once, at its first registration.
     const addHandler = (type: string, handle: Node): void => {
-      const known = handlers.get(type);
-      if (!known) handlers.set(type, [handle]);
-      else if (!known.includes(handle)) known.push(handle);
+      sites.push({ key: type, file, offset: 0, kind: 'handler', node: handle });
     };
     for (const cls of nodesInFile) {
       if (cls.kind !== 'class') continue;
@@ -3948,33 +4798,63 @@ async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
       }
     }
   }
-  if (!handlers.size) return [];
+  return sites;
+}
 
-  // Pass 3 — link each site → the handler of the type it sends.
-  const edges: Edge[] = [];
+/**
+ * mediatrEdges for one request/notification type, from its sites in `files` (in
+ * path order): the method at each dispatch of the type → the `Handle` of each
+ * handler of the type the dispatch can reach. At most MEDIATR_FANOUT_CAP edges per
+ * dispatching file for this type.
+ */
+export function mediatrTypeEdges(
+  type: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<MediatrSite> = channelSitesOf((file) => mediatrSites(file, ctx)),
+): ChannelEdge[] {
+  const handlers: Node[] = [];
+  const handlerIds = new Set<string>();
+  const dispatches: Array<MediatrSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, type)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (!handlerIds.has(site.node.id)) {
+        handlerIds.add(site.node.id);
+        handlers.push(site.node);
+      }
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (handlers.length === 0) return edges;
   const seen = new Set<string>();
-  const addedPerFile = new Map<string, number>();
-  for (const { file, line, verb, type, from } of sites) {
-    const targets = handlers.get(type);
-    if (!targets) continue;
-    let added = addedPerFile.get(file) ?? 0;
+  let file = '';
+  let added = 0;
+  for (const site of dispatches) {
+    if (site.file !== file) {
+      file = site.file;
+      added = 0;
+    }
     if (added >= MEDIATR_FANOUT_CAP) continue;
-    for (const target of reachableHandlers(targets, file, verb)) {
-      if (target.id === from.id) continue;
-      const key = `${from.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+    for (const target of reachableHandlers(handlers, site.file, site.verb)) {
+      if (target.id === site.from.id) continue;
+      const pair = `${site.from.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
       edges.push({
-        source: from.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'mediatr-dispatch', via: type, registeredAt: `${file}:${line}` },
+        edge: {
+          source: site.from.id,
+          target: target.id,
+          kind: 'calls',
+          line: site.line,
+          provenance: 'heuristic',
+          metadata: { synthesizedBy: 'mediatr-dispatch', via: type, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
       });
       added++;
     }
-    addedPerFile.set(file, added);
   }
   return edges;
 }
@@ -3998,7 +4878,32 @@ const SIDEKIQ_WORKER_RE = /\binclude\s+Sidekiq::(?:Job|Worker)\b/;
 const SIDEKIQ_FANOUT_CAP = 80;
 
 async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  const edges: Edge[] = [];
   let scannedFiles = 0;
+  for (const file of sidekiqDispatchDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of sidekiqDispatchFileEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The Ruby files sidekiqEdges reads for dispatch sites, in the pass's order: its
+ * domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per file.
+ */
+export function sidekiqDispatchDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => SIDEKIQ_RB_EXT.test(file));
+}
+
+/**
+ * sidekiqEdges for one dispatching file: each `Worker.perform_async/_in/_at(…)`
+ * site's enclosing method → that worker's `perform`. A dispatcher is a node of
+ * this file, so no other file can emit the same pair.
+ */
+export function sidekiqDispatchFileEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !SIDEKIQ_DISPATCH_GATE.test(content)) return edges;
   // class node id → its instance `perform` method (null if the class isn't a Sidekiq worker),
   // memoized. Reads the class body for the mixin; only consulted for actual dispatch receivers.
   const performCache = new Map<string, Node | null>();
@@ -4006,10 +4911,10 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
     let v = performCache.get(cls.id);
     if (v !== undefined) return v;
     v = null;
-    const content = ctx.readFile(cls.filePath);
-    if (content) {
+    const classSource = ctx.readFile(cls.filePath);
+    if (classSource) {
       const end = cls.endLine ?? cls.startLine;
-      const body = content.split('\n').slice(cls.startLine - 1, end).join('\n');
+      const body = classSource.split('\n').slice(cls.startLine - 1, end).join('\n');
       if (SIDEKIQ_WORKER_RE.test(body)) {
         v = ctx.getNodesInFile(cls.filePath).find(
           (n) => n.kind === 'method' && n.name === 'perform' && n.startLine >= cls.startLine && n.startLine <= end
@@ -4034,37 +4939,30 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
     return workers.length === 1 ? performOf(workers[0]!) : null;
   };
 
-  const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!SIDEKIQ_RB_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !SIDEKIQ_DISPATCH_GATE.test(content)) continue;
-    const safe = stripCommentsForRegex(content, 'ruby');
-    const nodesInFile = ctx.getNodesInFile(file);
-    SIDEKIQ_DISPATCH_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = SIDEKIQ_DISPATCH_RE.exec(safe)) && added < SIDEKIQ_FANOUT_CAP) {
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      const target = resolve(m[1]!);
-      if (!target || target.id === disp.id) continue;
-      const key = `${disp.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'sidekiq-dispatch', via: m[1]!, registeredAt: `${file}:${line}` },
-      });
-      added++;
-    }
+  const safe = stripCommentsForRegex(content, 'ruby');
+  const nodesInFile = ctx.getNodesInFile(file);
+  SIDEKIQ_DISPATCH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let added = 0;
+  while ((m = SIDEKIQ_DISPATCH_RE.exec(safe)) && added < SIDEKIQ_FANOUT_CAP) {
+    const line = lineOf(safe, m.index);
+    const disp = enclosingFn(nodesInFile, line);
+    if (!disp) continue;
+    const target = resolve(m[1]!);
+    if (!target || target.id === disp.id) continue;
+    const key = `${disp.id}>${target.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: disp.id,
+      target: target.id,
+      kind: 'calls',
+      line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'sidekiq-dispatch', via: m[1]!, registeredAt: `${file}:${line}` },
+    });
+    added++;
   }
   return edges;
 }
@@ -4091,7 +4989,7 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
 // arbitrary — above the cap the site is skipped entirely and the boundary
 // stays visibly dynamic (explore's boundary announcer covers it) instead of
 // silently truncated.
-const ERLANG_EXT = /\.(?:erl|hrl)$/;
+export const ERLANG_EXT = /\.(?:erl|hrl)$/;
 // `Var:fn(` — variable (capitalized) module, lowercase function, immediate
 // open-paren. The leading char class rejects `?MODULE:fn(` (macro), `a:b(`
 // (static remote call, already linked), and mid-word matches.
@@ -4208,88 +5106,148 @@ function nixLeadingPlainSegments(name: string): string[] {
 }
 
 async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  type Rec = { id: string; filePath: string; startLine: number; endLine: number; segs: string[] };
-
-  // One streaming pass over nix bindings (variables + the odd function-valued
-  // option); memory stays O(bindings-kept), not O(all nodes) (#610).
-  const byFile = new Map<string, Rec[]>();
+  const channels = new Map<string, NixOptionSite[]>();
   let scanned = 0;
+  for (const file of nixOptionPathDomain(queries)) {
+    if ((++scanned & 15) === 0) await onYield();
+    for (const site of nixOptionPathFileSites(file, queries)) {
+      const sites = channels.get(site.channel);
+      if (sites) sites.push(site);
+      else channels.set(site.channel, [site]);
+    }
+  }
+  const edges: Edge[] = [];
+  for (const [channel, sites] of channels) {
+    for (const edge of nixOptionPathChannelEdges(channel, sites)) edges.push(edge);
+  }
+  return edges;
+}
+
+/** A nix binding nixOptionEdges reads: its node and the static segments of its name. */
+export interface NixOptionBinding {
+  id: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  segs: string[];
+}
+
+/**
+ * One site of nixOptionEdges in one file: a declaration of the option path
+ * `declares` (two segments or more), or a config write (`declares` absent).
+ * `channel` is the first two segments of the path (of a write's, after a leading
+ * `config`): every prefix a write can match starts with them, so a channel's sites
+ * decide its writes' edges alone.
+ */
+export interface NixOptionSite {
+  readonly channel: string;
+  readonly declares?: string;
+  readonly binding: NixOptionBinding;
+}
+
+/**
+ * The files of the nix bindings (variables, then the odd function-valued option),
+ * in the pass's order (each file where its first binding comes): nixOptionEdges's
+ * domain. One streaming pass over the bindings; memory stays O(files), not O(all
+ * nodes) (#610). The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per
+ * channel and finds a channel's files among the files its sites came from.
+ */
+export function nixOptionPathDomain(queries: QueryBuilder): string[] {
+  const files = new Set<string>();
   for (const kind of ['variable', 'function'] as NodeKind[]) {
-    for (const node of queries.iterateNodesByKindIn(kind, ['nix'])) {
-      if ((++scanned255 & 63) === 0) await onYield();
-      if ((++scanned & 0x3fff) === 0 && onYield) await onYield();
+    for (const node of queries.iterateNodesByKindIn(kind, ['nix'])) files.add(node.filePath);
+  }
+  return [...files];
+}
+
+/**
+ * The declarations and config writes of one nix file, each with its channel: the
+ * per-file site scan of nixOptionEdges. It reads that file's nodes only.
+ */
+export function nixOptionPathFileSites(file: string, queries: QueryBuilder): NixOptionSite[] {
+  // The file's bindings in the order the pass streams them: its variables by line
+  // (then id), then its functions.
+  const nodes = queries.getNodesByFile(file).filter((node) => node.language === 'nix');
+  const recs: NixOptionBinding[] = [];
+  for (const kind of ['variable', 'function'] as NodeKind[]) {
+    for (const node of nodes) {
+      if (node.kind !== kind) continue;
       const segs = nixLeadingPlainSegments(node.name);
       if (segs.length === 0) continue;
-      const rec: Rec = {
-        id: node.id,
-        filePath: node.filePath,
-        startLine: node.startLine,
-        endLine: node.endLine,
-        segs,
-      };
-      const arr = byFile.get(node.filePath);
-      if (arr) arr.push(rec);
-      else byFile.set(node.filePath, [rec]);
+      recs.push({ id: node.id, filePath: node.filePath, startLine: node.startLine, endLine: node.endLine, segs });
     }
   }
 
-  // Per file: walk bindings outermost-first with a stack of active option
-  // spans, composing nested declaration paths (`options = { services.foo = {
+  // Walk bindings outermost-first with a stack of active option spans,
+  // composing nested declaration paths (`options = { services.foo = {
   // enable = mkOption ...; }; }` registers services.foo AND services.foo.enable).
   // An `options` binding nested inside another option span is a SUBMODULE's
   // own namespace (`attrsOf (submodule { options = ...; })`) — its internals
   // are not globally addressable, so the sentinel blocks registration below it
   // while still excluding the region from write candidates.
   const SUBMODULE = '\u0000submodule';
-  const decls = new Map<string, Rec[]>();
-  const writes: Rec[] = [];
-  const register = (path: string[], rec: Rec) => {
+  const sites: NixOptionSite[] = [];
+  const register = (path: string[], rec: NixOptionBinding) => {
     if (path.length < 2 || path.includes(SUBMODULE)) return;
-    const key = path.join('.');
-    const arr = decls.get(key);
-    if (arr) arr.push(rec);
-    else decls.set(key, [rec]);
+    sites.push({ channel: path.slice(0, 2).join('.'), declares: path.join('.'), binding: rec });
   };
-  for (const recs of byFile.values()) {
-    recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
-    const stack: Array<{ start: number; end: number; prefix: string[] }> = [];
-    for (const rec of recs) {
-      while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
-      // Strict containment at line granularity: a one-line nested binding is
-      // indistinguishable from its container, so it stays unclassified (rare
-      // in module code, where option blocks are multi-line).
-      const enclosing =
-        stack.length > 0 &&
-        rec.startLine >= stack[stack.length - 1]!.start &&
-        rec.endLine <= stack[stack.length - 1]!.end &&
-        !(rec.startLine === stack[stack.length - 1]!.start && rec.endLine === stack[stack.length - 1]!.end)
-          ? stack[stack.length - 1]!
-          : null;
+  recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  const stack: Array<{ start: number; end: number; prefix: string[] }> = [];
+  for (const rec of recs) {
+    while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
+    // Strict containment at line granularity: a one-line nested binding is
+    // indistinguishable from its container, so it stays unclassified (rare
+    // in module code, where option blocks are multi-line).
+    const enclosing =
+      stack.length > 0 &&
+      rec.startLine >= stack[stack.length - 1]!.start &&
+      rec.endLine <= stack[stack.length - 1]!.end &&
+      !(rec.startLine === stack[stack.length - 1]!.start && rec.endLine === stack[stack.length - 1]!.end)
+        ? stack[stack.length - 1]!
+        : null;
 
-      if (rec.segs[0] === 'options') {
-        const ownPath = rec.segs.slice(1); // [] for the bare `options = { ... }` spelling
-        const prefix = enclosing ? [SUBMODULE] : ownPath;
-        register(prefix, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix });
-        continue;
-      }
-      if (enclosing) {
-        const composed = [...enclosing.prefix, ...rec.segs];
-        register(composed, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
-        continue;
-      }
-      if (rec.segs.length >= 2) {
-        writes.push(rec);
-      }
+    if (rec.segs[0] === 'options') {
+      const ownPath = rec.segs.slice(1); // [] for the bare `options = { ... }` spelling
+      const prefix = enclosing ? [SUBMODULE] : ownPath;
+      register(prefix, rec);
+      stack.push({ start: rec.startLine, end: rec.endLine, prefix });
+      continue;
+    }
+    if (enclosing) {
+      const composed = [...enclosing.prefix, ...rec.segs];
+      register(composed, rec);
+      stack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
+      continue;
+    }
+    // `config.services.x = ...` spells the same write with an explicit prefix.
+    const segs = rec.segs[0] === 'config' ? rec.segs.slice(1) : rec.segs;
+    if (rec.segs.length >= 2 && segs.length >= 2) {
+      sites.push({ channel: segs.slice(0, 2).join('.'), binding: rec });
     }
   }
-  if (decls.size === 0 || writes.length === 0) return [];
+  return sites;
+}
 
+/**
+ * nixOptionEdges for one channel: each config write → the option declaration whose
+ * path is its longest declared prefix, from the channel's sites in file order.
+ */
+export function nixOptionPathChannelEdges(channel: string, sites: readonly NixOptionSite[]): Edge[] {
+  const decls = new Map<string, NixOptionBinding[]>();
+  const writes: NixOptionBinding[] = [];
+  for (const site of sites) {
+    if (site.channel !== channel) continue;
+    if (site.declares === undefined) {
+      writes.push(site.binding);
+      continue;
+    }
+    const arr = decls.get(site.declares);
+    if (arr) arr.push(site.binding);
+    else decls.set(site.declares, [site.binding]);
+  }
   const edges: Edge[] = [];
+  if (decls.size === 0 || writes.length === 0) return edges;
   for (const w of writes) {
-    // `config.services.x = ...` spells the same write with an explicit prefix.
     const segs = w.segs[0] === 'config' ? w.segs.slice(1) : w.segs;
     if (segs.length < 2) continue;
     // Longest prefix wins; an ambiguous longest match does NOT fall back to a
@@ -4323,130 +5281,147 @@ async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): P
 }
 
 async function erlangBehaviourDispatchEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  let scanned255 = 0;
-  // Cheap language gate: no Erlang modules → no cost beyond one streamed
-  // kind scan (never a materialized array of every namespace — #1212).
-  const erlangModules: Node[] = [];
-  for (const n of queries.iterateNodesByKindIn('namespace', ['erlang'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    erlangModules.push(n);
-  }
-  if (erlangModules.length === 0) return [];
+  return channelPassEdges(
+    erlangBehaviourDomain(queries, ctx),
+    (file) => erlangBehaviourSites(file, ctx),
+    (key, files, sitesOf) => erlangBehaviourCallbackEdges(key, files, queries, ctx, sitesOf),
+    onYield,
+  );
+}
 
-  // Pass 1 — scan every Erlang file with `-callback` decls: behaviour module →
-  // its (name, arity) callback set, and the global `name/arity` → declaring
-  // behaviours map that drives the ambiguity gate.
-  const moduleByFile = new Map<string, Node>();
-  for (const ns of erlangModules) {
-    if (!moduleByFile.has(ns.filePath)) moduleByFile.set(ns.filePath, ns);
+/**
+ * A site of erlangBehaviourEdges, keyed by the callback's `name/arity`: a
+ * `-callback` declaration in a behaviour module, or a `Var:fn(…)` dispatch.
+ * The key is the callback, not the behaviour, because which behaviour a
+ * dispatch reaches depends on every declaration of that `name/arity`.
+ */
+export type ErlangBehaviourSite = ChannelSite & { fn: string; arity: number } & (
+  | { kind: 'callback'; behaviour: Node }
+  | { kind: 'dispatch'; line: number }
+);
+
+/**
+ * The Erlang files erlangBehaviourEdges reads, in path order: its domain. None
+ * when the index holds no Erlang module (no behaviour, so no edge).
+ */
+export function erlangBehaviourDomain(queries: QueryBuilder, ctx: ResolutionContext): string[] {
+  for (const _ of queries.iterateNodesByKindIn('namespace', ['erlang'])) {
+    return ctx.getAllFiles().filter((file) => ERLANG_EXT.test(file));
   }
-  const declaringBehaviours = new Map<string, Node[]>(); // `fn/arity` → behaviour namespaces
-  const callbackNames = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!ERLANG_EXT.test(file)) continue;
-    const behaviour = moduleByFile.get(file);
-    if (!behaviour) continue; // a .hrl or module-less file can't be a behaviour
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('-callback')) continue;
-    const safe = stripCommentsForRegex(content, 'erlang');
+  return [];
+}
+
+/** erlangBehaviourEdges's sites in one Erlang file: its module's `-callback` declarations and its `Var:fn(…)` calls. */
+export function erlangBehaviourSites(file: string, ctx: ResolutionContext): ErlangBehaviourSite[] {
+  const sites: ErlangBehaviourSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  const hasCallbacks = content.includes('-callback');
+  const hasDispatches = /[A-Z][A-Za-z0-9_@]*:[a-z]/.test(content);
+  if (!hasCallbacks && !hasDispatches) return sites;
+  const safe = stripCommentsForRegex(content, 'erlang');
+  // A .hrl or module-less file can't be a behaviour.
+  const behaviour = hasCallbacks
+    ? ctx.getNodesInFile(file).find((n) => n.kind === 'namespace' && n.language === 'erlang')
+    : undefined;
+  if (behaviour) {
     ERLANG_CALLBACK_DECL_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = ERLANG_CALLBACK_DECL_RE.exec(safe))) {
-      const name = m[2]!.replace(/^'|'$/g, '');
+      const fn = m[2]!.replace(/^'|'$/g, '');
       const arity = erlangArityAt(safe, m.index + m[0].length - 1);
       if (arity < 0) continue;
-      const key = `${name}/${arity}`;
-      const arr = declaringBehaviours.get(key);
-      if (arr) {
-        if (!arr.some((b) => b.id === behaviour.id)) arr.push(behaviour);
-      } else {
-        declaringBehaviours.set(key, [behaviour]);
-      }
-      callbackNames.add(name);
+      sites.push({ key: `${fn}/${arity}`, file, offset: m.index, fn, arity, kind: 'callback', behaviour });
     }
   }
-  if (declaringBehaviours.size === 0) return [];
-
-  // Implementer target lookup, lazy per (behaviour, fn, arity): implementers
-  // come from the `implements` edges extraction resolved, and the target is
-  // the implementer module's own exported `fn` node OF THE SITE'S ARITY —
-  // function qualifiedNames carry arity (`mod::fn/2`, #1610), so the arity the
-  // dispatch site used selects among same-named definitions.
-  const targetCache = new Map<string, Node[]>();
-  const qnArity = (qn: string): number => {
-    const m = /\/(\d{1,3})$/.exec(qn);
-    return m ? Number(m[1]) : -1;
-  };
-  const targetsOf = (behaviour: Node, fn: string, arity: number): Node[] => {
-    const cacheKey = `${behaviour.id}#${fn}/${arity}`;
-    let targets = targetCache.get(cacheKey);
-    if (targets) return targets;
-    targets = [];
-    for (const e of queries.getIncomingEdges(behaviour.id, ['implements'])) {
-      const impl = queries.getNodeById(e.source);
-      if (!impl || impl.language !== 'erlang' || impl.kind !== 'namespace') continue;
-      const fnNode = ctx
-        .getNodesInFile(impl.filePath)
-        .find(
-          (n) =>
-            n.kind === 'function' &&
-            n.name === fn &&
-            qnArity(n.qualifiedName) === arity &&
-            n.isExported !== false,
-        );
-      if (fnNode) targets.push(fnNode);
-    }
-    targetCache.set(cacheKey, targets);
-    return targets;
-  };
-
-  // Pass 2 — dispatch sites. Only files containing a var-module call shape are
-  // scanned in full.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!ERLANG_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !/[A-Z][A-Za-z0-9_@]*:[a-z]/.test(content)) continue;
-    const safe = stripCommentsForRegex(content, 'erlang');
-    const nodesInFile = ctx.getNodesInFile(file);
+  if (hasDispatches) {
     ERLANG_DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = ERLANG_DISPATCH_RE.exec(safe))) {
       const fn = m[3]!;
-      if (!callbackNames.has(fn)) continue;
-      const openIdx = m.index + m[0].length - 1;
-      const arity = erlangArityAt(safe, openIdx);
+      const arity = erlangArityAt(safe, m.index + m[0].length - 1);
       if (arity < 0) continue;
-      const behaviours = declaringBehaviours.get(`${fn}/${arity}`);
-      if (!behaviours || behaviours.length !== 1) continue; // unknown or ambiguous
-      const behaviour = behaviours[0]!;
-      const targets = targetsOf(behaviour, fn, arity);
-      if (targets.length === 0 || targets.length > ERLANG_BEHAVIOUR_FANOUT_CAP) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+      sites.push({ key: `${fn}/${arity}`, file, offset: m.index, fn, arity, kind: 'dispatch', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/**
+ * erlangBehaviourEdges for one callback `name/arity`, from its sites in `files`
+ * (in path order): when exactly one behaviour declares it, each dispatch
+ * site's function → that callback in every implementer of the behaviour that
+ * defines and exports it with that arity. Implementers are keyed lookups (the
+ * behaviour's `implements` edges and the implementer's own nodes).
+ */
+export function erlangBehaviourCallbackEdges(
+  key: string,
+  files: readonly string[],
+  queries: QueryBuilder,
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<ErlangBehaviourSite> = channelSitesOf((file) => erlangBehaviourSites(file, ctx)),
+): ChannelEdge[] {
+  const behaviours: Node[] = [];
+  const dispatches: Array<ErlangBehaviourSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (!behaviours.some((b) => b.id === site.behaviour.id)) behaviours.push(site.behaviour);
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  // Unknown or ambiguous: a name+arity two behaviours declare bails.
+  if (behaviours.length !== 1 || dispatches.length === 0) return edges;
+  const behaviour = behaviours[0]!;
+  const { fn, arity } = dispatches[0]!;
+  // The target is the implementer module's own exported `fn` node OF THE
+  // SITE'S ARITY — function qualifiedNames carry arity (`mod::fn/2`, #1610),
+  // so the arity the dispatch site used selects among same-named definitions.
+  const qnArity = (qn: string): number => {
+    const m = /\/(\d{1,3})$/.exec(qn);
+    return m ? Number(m[1]) : -1;
+  };
+  const targets: Node[] = [];
+  for (const e of queries.getIncomingEdges(behaviour.id, ['implements'])) {
+    const impl = queries.getNodeById(e.source);
+    if (!impl || impl.language !== 'erlang' || impl.kind !== 'namespace') continue;
+    const fnNode = ctx
+      .getNodesInFile(impl.filePath)
+      .find(
+        (n) =>
+          n.kind === 'function' &&
+          n.name === fn &&
+          qnArity(n.qualifiedName) === arity &&
+          n.isExported !== false,
+      );
+    if (fnNode) targets.push(fnNode);
+  }
+  if (targets.length === 0 || targets.length > ERLANG_BEHAVIOUR_FANOUT_CAP) return edges;
+  const seen = new Set<string>();
+  for (const site of dispatches) {
+    const disp = enclosingFn(ctx.getNodesInFile(site.file), site.line);
+    if (!disp) continue;
+    for (const target of targets) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
           metadata: {
             synthesizedBy: 'erlang-behaviour',
             via: `${behaviour.name}:${fn}/${arity}`,
-            registeredAt: `${file}:${line}`,
+            registeredAt: `${site.file}:${site.line}`,
           },
-        });
-      }
+        },
+        file: site.file,
+        offset: site.offset,
+      });
     }
   }
   return edges;
@@ -4466,7 +5441,7 @@ async function erlangBehaviourDispatchEdges(queries: QueryBuilder, ctx: Resoluti
 // Only `event(new X)` is matched — queued JOBS dispatch via `::dispatch()` and their `handle()`
 // takes an injected service, never an event type, so jobs are excluded by construction.
 const LARAVEL_DISPATCH_RE = /\bevent\s*\(\s*new\s+\\?([A-Za-z_][\w\\]*)/g;
-const LARAVEL_FANOUT_CAP = 200;
+export const LARAVEL_FANOUT_CAP = 200;
 // A `$listen` entry: `Event::class => [Listener::class, …]`, key/values as `::class` or strings.
 const LISTEN_ENTRY_RE = /(?:([A-Za-z_\\][\w\\]*)::class|'([^']+)'|"([^"]+)")\s*=>\s*\[([^\]]*)\]/g;
 const LISTEN_CLASS_RE = /(?:([A-Za-z_\\][\w\\]*)::class|'([^']+)'|"([^"]+)")/g;
@@ -4499,98 +5474,162 @@ function phpArrayBody(src: string, openIdx: number): string | null {
 }
 
 async function laravelEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // event short name → its listener `handle` methods (deduped by node id).
-  const listeners = new Map<string, Map<string, Node>>();
-  const add = (event: string, handle: Node) => {
-    let m = listeners.get(event);
-    if (!m) { m = new Map(); listeners.set(event, m); }
-    m.set(handle.id, handle);
-  };
-  const handleOf = (cls: Node): Node | null =>
-    ctx
-      .getNodesInFile(cls.filePath)
-      .find(
-        (n) => n.kind === 'method' && n.name === 'handle'
-          && n.startLine >= cls.startLine && n.startLine <= (cls.endLine ?? cls.startLine)
-      ) ?? null;
+  return channelPassEdges(
+    laravelEventDomain(ctx),
+    (file) => laravelEventSites(file, ctx),
+    (key, files, sitesOf) => laravelEventTypeEdges(key, files, ctx, sitesOf),
+    onYield,
+  );
+}
 
-  // Pass 1 — build the event→handle map from both registration mechanisms.
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!LARAVEL_PHP_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content) continue;
+/**
+ * A site of laravelEdges, keyed by the event's short class name: a listener
+ * `handle` typed with the event (one site per type of a union), a listener
+ * class a `$listen` entry registers for the event, or an `event(new X(…))`
+ * dispatch.
+ */
+export type LaravelEventSite = ChannelSite & (
+  | { kind: 'handle'; handle: Node }
+  | { kind: 'listen'; listener: string }
+  | { kind: 'dispatch'; line: number }
+);
 
-    // (A) typed listener handles — node-driven, so a commented-out method can't leak in.
-    if (content.includes('function handle')) {
-      const lines = content.split('\n');
-      for (const node of ctx.getNodesInFile(file)) {
-        if (node.kind !== 'method' || node.name !== 'handle') continue;
-        const decl = lines.slice(node.startLine - 1, node.startLine + 2).join('\n');
-        for (const ev of laravelHandleEventTypes(decl)) add(ev, node);
-      }
+/** The PHP files laravelEdges reads, in the index's file order: its domain. */
+export function laravelEventDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => LARAVEL_PHP_EXT.test(file));
+}
+
+/**
+ * laravelEdges's sites in one PHP file, in the order the pass reads them: its
+ * typed listener `handle` methods, its `$listen` map's listener classes, then
+ * its `event(new X(…))` dispatches.
+ */
+export function laravelEventSites(file: string, ctx: ResolutionContext): LaravelEventSite[] {
+  const sites: LaravelEventSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+
+  // (A) typed listener handles — node-driven, so a commented-out method can't leak in.
+  if (content.includes('function handle')) {
+    const lines = content.split('\n');
+    const lineStart = [0];
+    for (const line of lines) lineStart.push(lineStart[lineStart.length - 1]! + line.length + 1);
+    for (const node of ctx.getNodesInFile(file)) {
+      if (node.kind !== 'method' || node.name !== 'handle') continue;
+      const decl = lines.slice(node.startLine - 1, node.startLine + 2).join('\n');
+      const offset = lineStart[node.startLine - 1] ?? content.length;
+      for (const key of laravelHandleEventTypes(decl)) sites.push({ key, file, offset, kind: 'handle', handle: node });
     }
+  }
 
-    // (B) the EventServiceProvider `$listen` map — parsed from comment-stripped source so a
-    // fully-commented map (firefly's, on auto-discovery) contributes nothing.
-    if (content.includes('$listen')) {
-      const safe = stripCommentsForRegex(content, 'php');
-      const decl = safe.search(/\$listen\s*=\s*\[/);
-      const body = decl >= 0 ? phpArrayBody(safe, safe.indexOf('[', decl)) : null;
-      if (body) {
-        LISTEN_ENTRY_RE.lastIndex = 0;
-        let em: RegExpExecArray | null;
-        while ((em = LISTEN_ENTRY_RE.exec(body))) {
-          const event = phpSimpleName(em[1] ?? em[2] ?? em[3] ?? '');
-          LISTEN_CLASS_RE.lastIndex = 0;
-          let lm: RegExpExecArray | null;
-          while ((lm = LISTEN_CLASS_RE.exec(em[4]!))) {
-            const ln = phpSimpleName(lm[1] ?? lm[2] ?? lm[3] ?? '');
-            const cls = ctx.getNodesByName(ln).find((n) => n.kind === 'class' && handleOf(n));
-            if (cls) add(event, handleOf(cls)!);
-          }
+  const hasListen = content.includes('$listen');
+  const hasDispatch = content.includes(LARAVEL_EVENT_DISPATCH);
+  if (!hasListen && !hasDispatch) return sites;
+  const safe = stripCommentsForRegex(content, 'php');
+
+  // (B) the EventServiceProvider `$listen` map — parsed from comment-stripped source so a
+  // fully-commented map (firefly's, on auto-discovery) contributes nothing. Each listener
+  // class of an entry is a site of the entry's event.
+  if (hasListen) {
+    const decl = safe.search(/\$listen\s*=\s*\[/);
+    const open = decl >= 0 ? safe.indexOf('[', decl) : -1;
+    const body = decl >= 0 ? phpArrayBody(safe, open) : null;
+    if (body) {
+      LISTEN_ENTRY_RE.lastIndex = 0;
+      let em: RegExpExecArray | null;
+      while ((em = LISTEN_ENTRY_RE.exec(body))) {
+        const key = phpSimpleName(em[1] ?? em[2] ?? em[3] ?? '');
+        const listOffset = open + 1 + em.index + em[0].length - 1 - em[4]!.length;
+        LISTEN_CLASS_RE.lastIndex = 0;
+        let lm: RegExpExecArray | null;
+        while ((lm = LISTEN_CLASS_RE.exec(em[4]!))) {
+          const listener = phpSimpleName(lm[1] ?? lm[2] ?? lm[3] ?? '');
+          sites.push({ key, file, offset: listOffset + lm.index, kind: 'listen', listener });
         }
       }
     }
   }
-  if (!listeners.size) return [];
 
-  // Pass 2 — link each event(new X(...)) site → every listener of X.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!LARAVEL_PHP_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes(LARAVEL_EVENT_DISPATCH)) continue;
-    const safe = stripCommentsForRegex(content, 'php');
-    const nodesInFile = ctx.getNodesInFile(file);
+  if (hasDispatch) {
     LARAVEL_DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = LARAVEL_DISPATCH_RE.exec(safe)) && added < LARAVEL_FANOUT_CAP) {
-      const targets = listeners.get(phpSimpleName(m[1]!));
-      if (!targets) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets.values()) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+    while ((m = LARAVEL_DISPATCH_RE.exec(safe))) {
+      sites.push({ key: phpSimpleName(m[1]!), file, offset: m.index, kind: 'dispatch', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/** A listener class's `handle` method, from the class's own file's nodes. */
+function laravelHandleOf(ctx: ResolutionContext, cls: Node): Node | null {
+  return ctx
+    .getNodesInFile(cls.filePath)
+    .find(
+      (n) => n.kind === 'method' && n.name === 'handle'
+        && n.startLine >= cls.startLine && n.startLine <= (cls.endLine ?? cls.startLine)
+    ) ?? null;
+}
+
+/**
+ * laravelEdges for one event (its short class name), from its sites in `files`
+ * (in domain order): each `event(new X(…))` site's enclosing function → every
+ * listener `handle` of the event, listeners in site order and deduped by id. A
+ * `$listen` entry's listener class is a keyed lookup by name. The fan-out cap
+ * counts per (dispatching file, event).
+ */
+export function laravelEventTypeEdges(
+  key: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<LaravelEventSite> = channelSitesOf((file) => laravelEventSites(file, ctx)),
+): ChannelEdge[] {
+  const listeners = new Map<string, Node>();
+  const dispatches: Array<LaravelEventSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (site.kind === 'handle') listeners.set(site.handle.id, site.handle);
+      else {
+        const cls = ctx.getNodesByName(site.listener).find((n) => n.kind === 'class' && laravelHandleOf(ctx, n));
+        if (cls) {
+          const handle = laravelHandleOf(ctx, cls)!;
+          listeners.set(handle.id, handle);
+        }
+      }
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (listeners.size === 0) return edges;
+  const seen = new Set<string>();
+  const addedIn = new Map<string, number>();
+  const nodesIn = new Map<string, readonly Node[]>();
+  for (const site of dispatches) {
+    let added = addedIn.get(site.file) ?? 0;
+    if (added >= LARAVEL_FANOUT_CAP) continue;
+    let nodesInFile = nodesIn.get(site.file);
+    if (!nodesInFile) nodesIn.set(site.file, (nodesInFile = ctx.getNodesInFile(site.file)));
+    const disp = enclosingFn(nodesInFile, site.line);
+    if (!disp) continue;
+    for (const target of listeners.values()) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
-          metadata: { synthesizedBy: 'laravel-event', via: phpSimpleName(m[1]!), registeredAt: `${file}:${line}` },
-        });
-        added++;
-      }
+          metadata: { synthesizedBy: 'laravel-event', via: key, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
+      });
+      added++;
     }
+    addedIn.set(site.file, added);
   }
   return edges;
 }
@@ -4725,7 +5764,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: JSX_SYNTHESIS_PASS, gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => reactJsxChildEdges(c, y) },
   { name: 'vueEdges', gate: (has) => has('vue'), run: (_q, c, y) => vueTemplateEdges(c, y) },
   { name: 'svelteKitEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLoadEdges(c, y) },
-  { name: 'pascalEdges', gate: ALWAYS, run: (_q, c, y) => pascalFormEdges(c, y) },
+  { name: 'pascalEdges', gate: ALWAYS, run: (q, c, y) => pascalFormEdges(q, c, y) },
   { name: 'flutterEdges', gate: (has) => has('dart'), run: (q, c, y) => flutterBuildEdges(q, c, y) },
   { name: 'arkuiStateEdges', gate: (has) => has('arkts'), run: (q, c, y) => arkuiStateBuildEdges(q, c, y) },
   { name: 'arkuiEmitter', gate: (has) => has('arkts'), run: (_q, c, y) => arkuiEmitterEdges(c, y) },
@@ -4733,7 +5772,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   { name: IFACE_OVERRIDE_PASS, gate: interfaceOverrideGate, run: (q, c, y) => interfaceOverrideEdges(q, c, y) },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },
-  { name: 'goGrpcEdges', gate: (has) => has('go'), run: (q, _c, y) => goGrpcStubImplEdges(q, y) },
+  { name: 'goGrpcEdges', gate: (has) => has('go'), run: (q, c, y) => goGrpcStubImplEdges(q, c, y) },
   { name: 'rnEventEdgesList', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => rnEventEdges(c, y) },
   { name: 'fabricNativeEdges', gate: ALWAYS, run: (_q, c, y) => fabricNativeImplEdges(c, y) },
   // Expo module nodes (`expo-module:` ids) are emitted only from .swift/.kt
@@ -4758,7 +5797,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'rtkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => rtkQueryEdges(q, c, y) },
   { name: 'piniaEdges', gate: (has) => has('vue', ...JS_FAMILY), run: (_q, c, y) => piniaStoreEdges(c, y) },
   { name: VUEX_DISPATCH_PASS, gate: (has) => has('vue', ...JS_FAMILY), run: (_q, c, y) => vuexDispatchEdges(c, y) },
-  { name: 'celeryEdges', gate: (has) => has('python'), run: (_q, c, y) => celeryDispatchEdges(c, y) },
+  { name: 'celeryEdges', gate: (has) => has('python'), run: (q, c, y) => celeryDispatchEdges(q, c, y) },
   { name: 'springEdges', gate: (has) => has('java'), run: (_q, c, y) => springEventEdges(c, y) },
   { name: 'mediatrEdges', gate: (has) => has('csharp'), run: (_q, c, y) => mediatrDispatchEdges(c, y) },
   { name: 'sidekiqEdges', gate: (has) => has('ruby'), run: (_q, c, y) => sidekiqDispatchEdges(c, y) },
@@ -4776,7 +5815,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   // `Txn::Put(…)` in `template <typename Txn> class Mixin` onto each class the project writes as `Txn`.
   // After the other C++ passes: a pair one of them bridges keeps its edge.
   { name: 'cppTemplateEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppTemplateArgumentEdges(q, c, y) },
-  { name: 'goframeEdges', gate: (has) => has('go'), run: (_q, c, y) => goframeRouteEdges(c, y) },
+  { name: 'goframeEdges', gate: (has) => has('go'), run: (q, c, y) => goframeRouteEdges(q, c, y) },
   // `d.refreshf(ctx)` onto the functions put in that func field (`RefreshF: d.refresh`).
   // After the Go framework passes: a pair one of them bridges keeps its more specific edge.
   { name: GO_FUNC_FIELD_PASS, gate: (has) => has('go'), run: (q, c, y, _sub, capture) => goFuncFieldEdges(q, c, y, MAX_CALLBACKS_PER_CHANNEL, capture) },
@@ -4843,7 +5882,10 @@ export async function synthesizeCallbackEdges(
   // A live resolver pool to fan the independent passes across (structural type
   // so this file never imports the pool — resolver-worker imports THIS file).
   // Null/omitted → the sequential path, byte-identical to the pool path.
-  pool?: { runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>; readonly size?: number } | null,
+  pool?: {
+    runSynthPass(name: string, options?: { capture: boolean; goProof: boolean }): Promise<SynthPassRun & { ms: number }>;
+    readonly size?: number;
+  } | null,
   // WAL-valve writer backstop (WalCheckpointValve.backpressure), called at
   // pool-idle points in the edge-insert loops below — the passes themselves
   // only read; every write in this function happens with the pool idle.
@@ -4925,9 +5967,10 @@ export async function synthesizeCallbackEdges(
   };
 
   const completeEdgeSpan = goSynthesis?.captureEdgeSpan?.();
-  const goOwnershipReads: DerivedRead[][] | undefined = goSynthesis?.sealProposals ? [] : undefined;
+  // Each partition's reads and its proposals with the order keyed replay keys them by.
+  const goOwnership: OwnershipPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
   const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop,
-    goOwnershipReads && (result => goOwnershipReads.push(result.reads))) : NONE;
+    goOwnership && (partition => goOwnership.push(partition))) : NONE;
   for (let i = 0; i < goMethodContains.length; i += 2000) {
     queries.insertEdges(goMethodContains.slice(i, i + 2000));
     await yieldToLoop();
@@ -4967,93 +6010,39 @@ export async function synthesizeCallbackEdges(
     emit(passesDone);
   };
   let goFuncFieldProof: GoFuncFieldProof | undefined;
-  const emitterPartitions: EventEmitterPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
-  let tier: TierSynthesisSeal | undefined;
-  const orderedPasses = new Map<string, OrderedSynthesisPass>();
-  async function captureOrderedPass(name: string, evaluate: (
-    capture: (partition: DerivedPartitionUpdate & { proposals: readonly SynthesisProposal[] }) => void,
-  ) => Promise<Edge[]>): Promise<Edge[]> {
-    const attempts: SynthesisProposal[] = [];
-    const derivedPartitions: DerivedPartitionUpdate[] = [];
-    const edges = await evaluate(partition => {
-      derivedPartitions.push(partition);
-      for (const proposal of partition.proposals) attempts.push(proposal);
-    });
-    if (name === FIELD_CHANNEL_PASS) attempts.sort((a, b) => compareSynthesisProposalOrders(a.order!, b.order!));
-    orderedPasses.set(name, { attempts, derivedPartitions });
-    return edges;
-  }
-  const ifaceActive = interfaceOverrideGate(has);
-  const ifaceSeal = goSynthesis?.sealProposals ? createInterfaceOverrideCapture(ifaceActive) : undefined;
-  if (ifaceSeal) {
-    if (!ifaceActive) await interfaceOverrideEdges(queries, ctx, yieldToLoop, ifaceSeal.capture, false);
-    orderedPasses.set(IFACE_OVERRIDE_PASS, ifaceSeal);
-  }
-  if (goSynthesis?.sealProposals && !has('go')) {
-    const sealed = await sealGoFuncFieldSynthesis(queries, ctx, yieldToLoop, MAX_CALLBACKS_PER_CHANNEL);
-    orderedPasses.set(GO_FUNC_FIELD_PASS, sealed);
-  }
-  if (goSynthesis?.sealProposals && !has(...JS_FAMILY)) {
-    tier = await captureTierSynthesis(ctx, yieldToLoop, false);
-    await captureOrderedPass(JSX_SYNTHESIS_PASS, capture => reactJsxChildEdges(ctx, yieldToLoop, { active: false, capture }));
-    orderedPasses.set(CONST_ALIAS_PASS, { attempts: [], derivedPartitions: [constAliasReady()] });
-  }
-  if (goSynthesis?.sealProposals && !has('vue', ...JS_FAMILY)) {
-    await captureOrderedPass(VUEX_DISPATCH_PASS, capture => vuexDispatchEdges(ctx, yieldToLoop, { active: false, capture }));
-  }
-  if (goSynthesis?.sealProposals && !has('c', 'cpp')) {
-    orderedPasses.set(C_FN_PTR_PASS, await captureCFnPtrSynthesis(queries, ctx, yieldToLoop, undefined, false));
-  }
+  // A base build that seals synthesis captures every pass's reads and proposals
+  // through its evaluator (synthesis-pass-evaluators.ts), gated-out passes included.
+  const capture = goSynthesis?.sealProposals !== undefined;
+  const evaluators = synthPassEvaluators();
+  const gates = SYNTH_PASSES.map(pass => recordSynthPassGate(pass, langs));
+  const passCaptures: (SynthPassCapture | undefined)[] = new Array<SynthPassCapture | undefined>(SYNTH_PASSES.length);
+  const environment: SynthPassEnvironment = {
+    queries, ctx, onYield: yieldToLoop, capture, goProof: goSynthesis?.sealProposals !== undefined, progress: subProgress,
+  };
+  const settlePass = (i: number, run: SynthPassRun): void => {
+    passEdges[i] = run.edges;
+    if (run.capture) {
+      passCaptures[i] = { pass: evaluators[i]!.pass, version: evaluators[i]!.version, gate: gates[i]!.asked, ...run.capture };
+    }
+    if (run.proof) goFuncFieldProof = run.proof;
+  };
   let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
     const t0 = Date.now();
-    const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.sealProposals ? new GoFuncFieldCapture() : undefined;
-    let edges: Edge[];
-    if (pass.name === EMITTER_PASS && emitterPartitions) {
-      edges = await eventEmitterEdges(queries, ctx, yieldToLoop, partition => emitterPartitions.push(partition));
-    } else if (pass.name === TIER_PASS && goSynthesis?.sealProposals) {
-      tier = await captureTierSynthesis(ctx, yieldToLoop, true);
-      edges = tier.edges;
-    } else if (pass.name === IFACE_OVERRIDE_PASS && ifaceSeal) {
-      edges = await interfaceOverrideEdges(queries, ctx, yieldToLoop, ifaceSeal.capture, true);
-    } else if (pass.name === OBJECT_REGISTRY_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => objectRegistryEdges(ctx, yieldToLoop, capture));
-    } else if (pass.name === FIELD_CHANNEL_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => fieldChannelEdges(queries, ctx, yieldToLoop, capture));
-    } else if (pass.name === JSX_SYNTHESIS_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => reactJsxChildEdges(ctx, yieldToLoop, { capture }));
-    } else if (pass.name === VUEX_DISPATCH_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => vuexDispatchEdges(ctx, yieldToLoop, { capture }));
-    } else if (pass.name === REACT_ROUTER_LINK_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => reactRouterLinkEdges(ctx, yieldToLoop, capture));
-    } else if (pass.name === CONST_ALIAS_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture => constAliasEdges(queries, ctx, yieldToLoop, capture));
-    } else if (pass.name === REACT_RENDER_PASS && goSynthesis?.sealProposals) {
-      edges = await captureOrderedPass(pass.name, capture =>
-        reactRenderEdges(queries, ctx, yieldToLoop, MAX_CALLBACKS_PER_CHANNEL, capture));
-    } else if (pass.name === C_FN_PTR_PASS && goSynthesis?.sealProposals) {
-      const sealed = await captureCFnPtrSynthesis(queries, ctx, yieldToLoop, subProgress);
-      orderedPasses.set(C_FN_PTR_PASS, sealed);
-      edges = sealed.edges;
-    } else if (pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.sealProposals) {
-      const sealed = await sealGoFuncFieldSynthesis(queries, ctx, yieldToLoop, MAX_CALLBACKS_PER_CHANNEL, capture);
-      orderedPasses.set(GO_FUNC_FIELD_PASS, sealed);
-      edges = sealed.edges;
-    } else {
-      edges = await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
-    }
-    passEdges[i] = edges;
-    const proof = capture?.proof();
-    if (proof) goFuncFieldProof = proof;
+    settlePass(i, await runSynthPassEvaluator(evaluators[i]!, environment, true));
     await yieldToLoop();
     markPass(pass.name, Date.now() - t0);
   };
 
   const gatedIn: number[] = [];
   for (let i = 0; i < SYNTH_PASSES.length; i++) {
-    if (SYNTH_PASSES[i]!.gate(has)) gatedIn.push(i);
-    else markPass(SYNTH_PASSES[i]!.name, 0);
+    if (gates[i]!.open) {
+      gatedIn.push(i);
+      continue;
+    }
+    if (capture) settlePass(i, await runSynthPassEvaluator(evaluators[i]!, environment, false));
+    markPass(SYNTH_PASSES[i]!.name, 0);
   }
 
   // Above this node count, a pass that OOM-killed its worker must NOT be
@@ -5096,18 +6085,12 @@ export async function synthesizeCallbackEdges(
   if (pool && gatedIn.length > 1) {
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
-      // The sealed base needs the same partition reads as scoped replay, even
-      // for channels that produce no edges. Workers currently return edges only.
-      if (goSynthesis?.sealProposals &&
-          [EMITTER_PASS, TIER_PASS, IFACE_OVERRIDE_PASS, OBJECT_REGISTRY_PASS,
-            GO_FUNC_FIELD_PASS, JSX_SYNTHESIS_PASS, CONST_ALIAS_PASS, FIELD_CHANNEL_PASS,
-            REACT_RENDER_PASS, C_FN_PTR_PASS, VUEX_DISPATCH_PASS, REACT_ROUTER_LINK_PASS].includes(pass.name)) {
-        await runPassOnMain(i);
-        return;
-      }
       try {
-        const out = await pool.runSynthPass(pass.name);
-        passEdges[i] = out.edges;
+        // A worker evaluates the pass as the main thread would, and returns its
+        // captured reads, proposals and Go proof with its edges.
+        const out = await pool.runSynthPass(pass.name, { capture, goProof: environment.goProof === true });
+        if (capture && !out.capture) throw new Error(`resolver-worker: synth pass '${pass.name}' returned no capture`);
+        settlePass(i, out);
         markPass(pass.name, out.ms);
       } catch (err) {
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
@@ -5186,17 +6169,17 @@ export async function synthesizeCallbackEdges(
   // failure cannot certify that its slot would have been empty.
   if (goSynthesis?.sealProposals && allPassesCompleted) {
     await goSynthesis.sealProposals({
-      passes: SYNTH_PASSES.map(({ name }, i) => ({ name, edges: passEdges[i]! })),
+      passes: passCaptures.map((passCapture, i) => {
+        if (!passCapture) throw new Error(`synthesis capture: pass '${SYNTH_PASSES[i]!.name}' left no capture`);
+        return passCapture;
+      }),
       goMethodContains,
       goImplements: goImpl,
       goFuncFieldProof,
-      emitterPartitions,
-      tier,
-      goOwnershipReads,
+      goOwnership,
       goImplementsPartitions,
       admissionReads: admission?.reads(),
       inputMembershipReads,
-      orderedPasses,
     }, async () => {
       await yieldToLoop();
       await foldIfOver();

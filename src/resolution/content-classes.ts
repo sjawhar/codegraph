@@ -28,6 +28,8 @@
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { isDeclarationFile } from './ambient-modules';
 import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
+import { blankStringContents, stripCommentsForRegex } from './strip-comments';
+import { angularElementSelectors } from './frameworks/angular-component-text';
 import type { ResolutionContext } from './types';
 
 export interface ContentClass {
@@ -108,6 +110,31 @@ function inAnyCase(endings: readonly string[]): string[] {
   return endings.flatMap(spellings);
 }
 
+export const TAURI_OPEN_LISTS = 'tauri-open-lists';
+
+/** A Rust handler macro's own list contains an unexpanded metavariable. */
+function hasTauriOpenList(text: string): boolean {
+  if (!text.includes('$') || !(text.includes('generate_handler') || text.includes('collect_commands'))) return false;
+  const code = blankStringContents(stripCommentsForRegex(text, 'rust'));
+  const closer: Readonly<Record<string, string>> = { '[': ']', '(': ')', '{': '}' };
+  for (const match of code.matchAll(/\b(?:generate_handler|collect_commands)\s*!\s*([[({])/g)) {
+    const ends = [closer[match[1]!]!];
+    const start = match.index! + match[0].length;
+    for (let i = start; i < code.length; i++) {
+      const char = code[i]!;
+      if (closer[char]) ends.push(closer[char]!);
+      else if (char === ends[ends.length - 1]) {
+        ends.pop();
+        if (ends.length === 0) {
+          if (code.slice(start, i).replace(/#\s*\[[^\]]*\]/g, ' ').includes('$')) return true;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export const CONTENT_CLASSES: readonly ContentClass[] = [
   {
     // Every indexed file under a `__mocks__/` directory, whatever its
@@ -137,6 +164,12 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     extensions: ['.rs'],
     needles: ['path'],
     matches: text => /\bpath\s*=/.test(text) && /#\s*\[\s*(?:path|cfg_attr)\b/.test(text),
+  },
+  {
+    id: TAURI_OPEN_LISTS,
+    extensions: ['.rs'],
+    needles: ['generate_handler', 'collect_commands'],
+    matches: hasTauriOpenList,
   },
   {
     // name-matcher csharpProjectStaticUsings: every `global using static A.B;`, comments included.
@@ -200,6 +233,9 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
   },
 ];
 
+/** The family of the TypeScript files whose Angular components declare an element selector, one class per selector. */
+export const ANGULAR_SELECTOR_FAMILY = 'angular-selector';
+
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [
   {
     // c-feature-variants isDefinedIn: the C and C++ files (its C_FAMILY_FILE) that `#define` a flag.
@@ -208,6 +244,14 @@ export const CONTENT_FAMILIES: readonly ContentFamily[] = [
     ignoreCase: true,
     needles: ['define'],
     keysOf: cDefinedNames,
+  },
+  {
+    // angular-template-synthesizer componentsWithSelector: the files that declare a component's element
+    // selector, by the parser the pass reads the selectors with (angularElementSelectors).
+    id: ANGULAR_SELECTOR_FAMILY,
+    extensions: ['.ts', '.cts', '.mts'],
+    needles: ['@Component'],
+    keysOf: angularElementSelectors,
   },
 ];
 
