@@ -24,3 +24,8 @@ export { manifestStamp, parseManifestStamp, trustedManifestList } from './resolu
 export { FileWatcher } from './sync/watcher';
 export { captureGoFuncFieldSynthesis } from './shared/go-func-field-replay';
 export { ResolutionProducers } from './shared/resolution-producers';
+export { openBaseBuildProgress } from './shared/base-build-progress';
+export { observeSharedPhases } from './shared/phases';
+export { sealReferenceGroups } from './shared/reference-groups';
+export { ReferenceWitnesses } from './shared/reference-witnesses';
+export { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';

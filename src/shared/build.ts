@@ -8,7 +8,7 @@ import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
 import { checkoutOrigin, git, readSharedConfig } from './config';
-import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
+import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readPublishedBuildManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
@@ -31,6 +31,23 @@ function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
 const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
+
+function recoverSourceCreation(sourceClone: string, source: string, marker: string, gitDir: string): boolean {
+  try { ownedEntry(marker); }
+  catch (error) { if (missing(error)) return false; throw error; }
+  if (fs.readFileSync(marker, 'utf8') !== gitDir) throw new Error(`Interrupted base source belongs to another clone: ${source}`);
+
+  // The marker is created only while the private source pathname is absent.
+  // Ask Git to remove its exact worktree registration and any partial checkout.
+  try { ownedEntry(source, true); }
+  catch (error) { if (!missing(error)) throw error; }
+  const registeredSource = path.join(fs.realpathSync(path.dirname(source)), path.basename(source));
+  const registered = git(sourceClone, ['worktree', 'list', '--porcelain', '-z']).split('\0')
+    .includes(`worktree ${registeredSource}`);
+  if (registered) git(sourceClone, ['worktree', 'remove', '--force', '--', source]);
+  else if (fs.existsSync(source)) fs.rmdirSync(source);
+  return true;
+}
 
 export async function buildBase(repo: string): Promise<BaseManifest> {
   const config = readSharedConfig();
@@ -64,12 +81,16 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     const refs = git(sourceClone, ['for-each-ref', '--format=%(refname)', remoteRef, localRef]).trim().split('\n');
     const ref = refs.includes(remoteRef) ? remoteRef : localRef;
     const commit = git(sourceClone, ['rev-parse', '--verify', `${ref}^{commit}`]).trim();
-    if (!fs.existsSync(source)) {
+    const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
+    const creating = path.join(repoDir, 'source.creating');
+    const recovering = recoverSourceCreation(sourceClone, source, creating, gitDir);
+    const initialize = !fs.existsSync(source);
+    if (initialize) {
+      if (!recovering) atomicWrite(creating, gitDir);
       git(sourceClone, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', source, commit]);
     }
     ownedEntry(source, true);
     ownedEntry(path.join(source, '.git'));
-    const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
     const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
     if (gitDir !== sourceGitDir || checkoutOrigin(source) !== repo ||
       fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
@@ -86,6 +107,10 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       git(source, ['ls-files', '-t', '-z']).split('\0').some((row) => row.startsWith('S ')) ||
       git(source, statusArgs)) {
       throw new Error(`Base source is not a clean, full worktree at ${commit}: ${source}`);
+    }
+    if (initialize) {
+      fs.unlinkSync(creating);
+      fsyncPath(repoDir);
     }
 
     const generation = randomUUID();

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCheck, expectCheckFailure, isCheckFailure } from './shared-graph/check-failure.mjs';
+import { auditSharedRead } from './shared-graph/audit-shared-read.mjs';
 import { run } from './shared-graph/command.mjs';
 import { compareStreams } from './shared-graph/rows.mjs';
 import { runHarness } from './shared-graph/run.mjs';
@@ -391,7 +392,7 @@ function timeReads(cli, arms, cases) {
   assertReadBudget(results);
 }
 
-function compareCli(cli, scratch, arms, samples, members = []) {
+function compareCli(cli, scratch, arms, samples, members, pair) {
   const cases = [
     [['files', '--format', 'flat'], (stdout) => {
       assert(stdout.includes(samples[0].file), `UNKNOWN: files did not list ${samples[0].file}`);
@@ -458,7 +459,14 @@ function compareCli(cli, scratch, arms, samples, members = []) {
     if (arms.length === 3) {
       equalBytes(first, run(cli, args, arms[1], { permitFailure: true }), `fresh oracles disagree: ${label}`, i);
     }
-    equalBytes(first, run(cli, args, arms.at(-1), { permitFailure: true }), `shared differs from fresh: ${label}`, i);
+    const arm = arms.at(-1);
+    const trace = join(scratch, `cli-read-${i}.jsonl`);
+    const preload = fileURLToPath(new URL('./shared-graph/trace-shared-read.cjs', import.meta.url));
+    const result = run(cli, args, { ...arm, env: { ...arm.env, CODEGRAPH_TEST_READ_DATABASES: trace,
+      NODE_OPTIONS: `${arm.env.NODE_OPTIONS ?? ''} --require=${JSON.stringify(preload)}`.trim(),
+    } }, { permitFailure: true });
+    equalBytes(first, result, `shared differs from fresh: ${label}`, i);
+    auditSharedRead(trace, pair, label);
   }
   console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched fresh`);
   return [['status', '--json'], ...cases.map(([args]) => args)];

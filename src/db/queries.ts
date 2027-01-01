@@ -29,7 +29,7 @@ import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberN
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
 import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEMAS, SharedNodeSearch, visibleOwner } from '../shared/search';
-import { compareReplayEdgePositions, replayEdgePosition, replayReferenceOrderTie, type ReplayEdgePosition } from '../shared/replay-logical-order';
+import { compareReplayEdgePositions, replayEdgePosition, replayReferenceOrderTie, type ReplayEdgePosition } from './replay-order';
 
 // A vocabulary row proposes a name; a mask can remove its last definition.
 const VISIBLE_VOCAB_NAME = "AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import'))";

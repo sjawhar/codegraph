@@ -62,12 +62,8 @@ import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegmen
 import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
 import { sharedCheckout, type SharedCheckout } from './shared/config';
-import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from './shared/store';
-import { observeSharedPhases } from './shared/phases';
-import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
-import { ReferenceWitnesses } from './shared/reference-witnesses';
-import { sealReferenceGroups } from './shared/reference-groups';
-import { openBaseBuildProgress } from './shared/base-build-progress';
+import type { SharedIndex } from './shared/store';
+import { sharedStore } from './lazy-shared';
 
 // Re-export types for consumers
 export * from './types';
@@ -630,6 +626,7 @@ export class CodeGraph {
   }
 
   static openShared(checkout: SharedCheckout): { status: SharedIndex; graph: CodeGraph | null } {
+    const { openSharedIndex } = sharedStore();
     const { status, connection } = openSharedIndex(checkout);
     if (!connection) return { status, graph: null };
     try {
@@ -641,6 +638,7 @@ export class CodeGraph {
   }
 
   private static requireShared(checkout: SharedCheckout, readOnly?: boolean): CodeGraph {
+    const { SharedIndexError, readFailure } = sharedStore();
     if (!readOnly) throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
     const { status, graph } = CodeGraph.openShared(checkout);
     if (!graph) throw readFailure(status);
@@ -760,8 +758,8 @@ export class CodeGraph {
         walValve.start();
       }
       try {
-        const phases = observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
-        const baseProgress = options.captureRawFacts ? openBaseBuildProgress() : undefined;
+        const phases = engine().observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
+        const baseProgress = options.captureRawFacts ? engine().openBaseBuildProgress() : undefined;
         if (options.captureRawFacts && !freshDb) throw new Error('Raw extraction facts require a fresh database');
         if (options.captureReferenceWitnesses && !options.captureRawFacts) {
           throw new Error('Reference witnesses require preserved raw facts');
@@ -826,8 +824,8 @@ export class CodeGraph {
         if (options.captureRawFacts && result.success) {
           const db = this.db.getDb();
           const finish = baseProgress?.('capture-raw-facts');
-          captureBaseFacts(db);
-          captureExtractionContext(db, (file, language) => this.orchestrator.extractionSignature(file, language));
+          engine().captureBaseFacts(db);
+          engine().captureExtractionContext(db, (file, language) => this.orchestrator.extractionSignature(file, language));
           finish?.();
         }
 
@@ -868,7 +866,7 @@ export class CodeGraph {
           } : undefined;
 
           if (options.captureReferenceWitnesses) {
-            this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
+            this.resolver.referenceWitnesses = new (engine().ReferenceWitnesses)(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new (engine().ResolutionProducers)(this.db.getDb());
             this.resolver.baseDerivedDb = this.db.getDb();
             this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
@@ -898,13 +896,13 @@ export class CodeGraph {
           }
           if (options.captureReferenceWitnesses) {
             const finish = baseProgress?.('group-seal');
-            await sealReferenceGroups(this.db.getDb());
+            await engine().sealReferenceGroups(this.db.getDb());
             finish?.();
           }
         }
         if (options.captureRawFacts && result.success) {
           const finish = baseProgress?.('raw-facts-seal');
-          sealBaseFacts(this.db.getDb());
+          engine().sealBaseFacts(this.db.getDb());
           finish?.();
         }
         phases?.enter('maintenance');

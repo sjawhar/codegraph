@@ -19,6 +19,29 @@ import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 const DIST = path.resolve(__dirname, '../dist');
 const BIN = path.join(DIST, 'bin', 'codegraph.js');
 const ENGINE_FILES = ['extraction/index.js', 'extraction/tree-sitter.js', 'resolution/index.js', 'resolution/name-matcher.js', 'sync/watcher.js'];
+const SHARED_ONLY_FILES = [
+  'shared/store.js', 'shared/attachment.js', 'shared/files.js', 'shared/replay-facts.js',
+  'shared/reference-witnesses.js', 'shared/reference-groups.js', 'shared/replay-logical-order.js',
+];
+
+it('lists unfiltered entries in filesystem order without a filter pass', () => {
+  const script = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const { createInputReader } = require(${JSON.stringify(path.join(DIST, 'resolution', 'input-reader.js'))});
+    const original = Array.prototype.filter;
+    let calls = 0;
+    Array.prototype.filter = function (...args) {
+      if (new Error().stack.includes('input-reader.js:')) calls++;
+      return original.apply(this, args);
+    };
+    const reader = createInputReader(process.cwd());
+    assert.deepEqual(reader.list('.', { entries: 'any' }), fs.readdirSync('.'));
+    assert.equal(calls, 0);
+    assert(reader.list('.', { entries: 'any', skip: ['package.json'], dot: false }).includes('src'));
+  `;
+  node(['-e', script], path.resolve(DIST, '..'));
+});
 
 const env = { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_WASM_RELAUNCHED: '1' };
 
@@ -79,6 +102,7 @@ describe('the engine stays unloaded until something needs it', () => {
     expect(stdout).toContain(expected);
     expect(loaded).toContain('index.js');
     expect(loaded.filter((f) => ENGINE_FILES.includes(f))).toEqual([]);
+    expect(loaded.filter((f) => SHARED_ONLY_FILES.includes(f))).toEqual([]);
   });
 
   it('`codegraph status` loads it for what only the engine can answer', () => {

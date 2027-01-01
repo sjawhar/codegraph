@@ -31,10 +31,41 @@ export interface Snapshot {
   blobs: Map<string, string>;
   paths: string[];
   sourcePaths: readonly string[];
+  changedSinceRead?: () => string | undefined;
 }
 
 // Bind each reusable scan to the exact, immutable hash inputs that it scoped.
 const sourceScans = new WeakMap<readonly InputFile[], OrderedSourceScan>();
+
+type PathStamp = readonly [dev: number, ino: number, mode: number, size: number, mtimeMs: number, ctimeMs: number];
+
+function pathStamp(stat: fs.Stats | undefined): PathStamp | undefined {
+  return stat && [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs];
+}
+
+function stampsDiffer(current: PathStamp | undefined, previous: PathStamp | undefined): boolean {
+  return current && previous ? current.some((value, index) => value !== previous[index]) : current !== previous;
+}
+
+class SnapshotChanges {
+  private readonly paths = new Map<string, { file: string; stamp: PathStamp | undefined }>();
+  private readonly links = new Map<string, { file: string; stamp: PathStamp | undefined }>();
+
+  record(filename: string, file: string, stat: fs.Stats | undefined, followsLink = false): void {
+    const records = followsLink ? this.links : this.paths;
+    if (!records.has(filename)) records.set(filename, { file, stamp: pathStamp(stat) });
+  }
+
+  changedPath(): string | undefined {
+    for (const [records, stat] of [[this.paths, fs.lstatSync], [this.links, fs.statSync]] as const) {
+      for (const [filename, expected] of records) {
+        const current = pathStamp(stat(filename, { throwIfNoEntry: false }));
+        if (stampsDiffer(current, expected.stamp)) return expected.file;
+      }
+    }
+    return undefined;
+  }
+}
 
 export function authorizedSourceScan(root: string, inputs: readonly InputFile[]): OrderedSourceScan | undefined {
   const scan = sourceScans.get(inputs);
@@ -74,7 +105,7 @@ export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta
   let current: Snapshot;
   let candidates: Map<string, boolean>;
   try {
-    current = readSnapshot(root, indexed);
+    current = readSnapshot(root, indexed, undefined, true);
     candidates = trackedCandidates(root, base, current.blobs);
   } finally {
     if (noLazyFetch === undefined) delete process.env.GIT_NO_LAZY_FETCH;
@@ -197,8 +228,8 @@ const SNAPSHOT_READ_SIZE = 128 * 1024;
 /** A read required by discovery before the snapshot knows which files it owns. */
 type PriorTextRead = { path: string; bytes: Buffer | null };
 
-export function snapshot(root: string, priorTextRead?: PriorTextRead): Snapshot {
-  return readSnapshot(root, undefined, priorTextRead);
+export function snapshot(root: string, priorTextRead?: PriorTextRead, options?: { trackChanges: boolean }): Snapshot {
+  return readSnapshot(root, undefined, priorTextRead, options?.trackChanges);
 }
 
 function untrackedInputs(root: string): string[] {
@@ -216,7 +247,11 @@ function untrackedInputs(root: string): string[] {
   return listing.stdout.split('\0');
 }
 
-function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead): Snapshot {
+function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead, trackChanges = false): Snapshot {
+  const changes = trackChanges ? new SnapshotChanges() : undefined;
+  const gitIndex = changes && path.resolve(root, git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).trimEnd());
+  const indexStamp = gitIndex ? pathStamp(fs.lstatSync(gitIndex, { throwIfNoEntry: false })) : undefined;
+  changes?.record(root, '.', fs.lstatSync(root));
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
   // When discovery cannot use the combined list, read each snapshot list
@@ -260,13 +295,23 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
   const scope = new Set(sourcePaths);
   for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
 
+  if (changes) {
+    const directories = new Set(['.']);
+    for (const file of entries.keys()) {
+      for (let directory = path.dirname(file); !directories.has(directory); directory = path.dirname(directory)) {
+        directories.add(directory);
+        const name = path.join(root, directory);
+        changes.record(name, directory, fs.statSync(name, { throwIfNoEntry: false }), true);
+      }
+    }
+  }
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
   const inputs: InputFile[] = [];
   const paths: string[] = [];
   for (const file of [...entries.keys()].sort()) {
     const kind = entries.get(file)!;
     const priorBytes = priorTextRead?.path === file ? priorTextRead.bytes : undefined;
-    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, priorBytes)]);
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, priorBytes, changes)]);
     if (kind === 'file') paths.push(file);
   }
   // A filesystem fallback has no Git evidence. Replay can still scan normally.
@@ -275,7 +320,22 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
     Object.freeze(inputs);
     sourceScans.set(inputs, Object.freeze({ root, paths: Object.freeze(sourcePaths), skipStats, manifestEvidence }));
   }
-  return { inputs, blobs, paths, sourcePaths };
+  const result = { inputs, blobs, paths, sourcePaths };
+  if (!changes || !gitIndex) return result;
+  return {
+    ...result,
+    changedSinceRead() {
+      const changed = changes.changedPath();
+      if (changed !== undefined) return changed;
+      const currentStamp = pathStamp(fs.lstatSync(gitIndex, { throwIfNoEntry: false }));
+      if (!stampsDiffer(currentStamp, indexStamp)) return undefined;
+      // Git may refresh cached stat data without changing any staged path.
+      // Only reread the staged records when the index file itself changed.
+      const args = listings ? ['ls-files', '--stage', '-t', '-z'] : ['ls-files', '--stage', '-z'];
+      const original = listings ? `${staged.join('\0')}${staged.length ? '\0' : ''}` : staged.join('\0');
+      return git(root, args) === original ? undefined : 'Git index';
+    },
+  };
 }
 
 function confirmSnapshotText(
@@ -290,7 +350,7 @@ function confirmSnapshotText(
 
 function hashEntry(
   root: string, file: string, kind: string, indexed: boolean, buffer: Buffer, indexedFiles?: Map<string, number>,
-  expectedSize?: number, priorBytes?: Buffer | null,
+  expectedSize?: number, priorBytes?: Buffer | null, changes?: SnapshotChanges,
 ): string {
   if (kind !== 'file') {
     return confirmSnapshotText(file, fileDigest(indexed).update(`${kind}\0`).digest('hex'), priorBytes, indexed);
@@ -302,10 +362,12 @@ function hashEntry(
   try {
     stat = fs.lstatSync(filename);
     if (stat.isSymbolicLink()) {
+      changes?.record(filename, file, stat);
       link = fs.readlinkSync(filename, { encoding: 'buffer' });
       sourcePath = fs.realpathSync(filename);
       stat = fs.lstatSync(sourcePath);
       if (stat.isDirectory()) {
+        changes?.record(filename, file, stat, true);
         const relative = path.relative(root, sourcePath);
         if (escapesRoot(relative) ||
             relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
@@ -316,10 +378,14 @@ function hashEntry(
     }
   } catch (error) {
     if (!isMissingPathError(error)) throw error;
+    changes?.record(filename, file, undefined, link !== undefined);
     return confirmSnapshotText(file, fileDigest(indexed, link).update('missing\0').digest('hex'), priorBytes, indexed, link);
   }
   const digest = fileDigest(indexed, link);
-  if (stat.isDirectory()) return confirmSnapshotText(file, digest.update('directory\0').digest('hex'), priorBytes, indexed, link);
+  if (stat.isDirectory()) {
+    changes?.record(filename, file, stat);
+    return confirmSnapshotText(file, digest.update('directory\0').digest('hex'), priorBytes, indexed, link);
+  }
   if (!stat.isFile()) throw new Error(`Non-regular file in shared checkout: ${file}`);
   const fd = fs.openSync(sourcePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
@@ -347,6 +413,7 @@ function hashEntry(
     }
     const after = fs.fstatSync(fd);
     if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) throw new Error(`File changed during shared snapshot: ${file}`);
+    changes?.record(filename, file, after, link !== undefined);
     if (indexed && !skipped) indexedFiles?.set(file, before.size);
     return confirmSnapshotText(file, digest.digest('hex'), priorBytes, indexed, link, true);
   } finally {

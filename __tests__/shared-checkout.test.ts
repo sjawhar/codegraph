@@ -110,6 +110,45 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
       expect(initialized.status, initialized.stderr).toBe(0);
     }
     await runContending(root, path.join(tmp, 'sync-tools'), environment(true), ['sync']);
+    const file = path.join(root, 'main.ts');
+    const original = fs.readFileSync(file, 'utf8');
+    const preload = path.join(tmp, 'edit-at-verification-end.cjs');
+    const receipt = path.join(tmp, 'edit-at-verification-end.receipt');
+    fs.writeFileSync(preload, `
+      const fs = require('node:fs');
+      globalThis[Symbol.for('codegraph.harness.verification-window')] = ({ window, edge }) => {
+        if (window === 'initial-verification' && edge === 'end') {
+          if (process.env.CODEGRAPH_TEST_RACE_INDEX) {
+            require('node:child_process').execFileSync('git', ['rm', '--cached', '--', 'main.ts']);
+            fs.writeFileSync(${JSON.stringify(receipt)}, 'staged');
+          } else {
+            fs.writeFileSync(${JSON.stringify(file)}, ${JSON.stringify(original.replace('sharedFixture', 'racingFixture'))});
+            fs.writeFileSync(${JSON.stringify(receipt)}, 'edited');
+          }
+        }
+      };
+    `);
+    const edited = spawnSync(process.execPath, [cli, 'sync'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000,
+      env: { ...environment(true), NODE_OPTIONS: `--require=${preload}`, CODEGRAPH_HARNESS_FAULT: '{}' },
+    });
+    expect(fs.readFileSync(receipt, 'utf8')).toBe('edited');
+    expect(Buffer.byteLength(fs.readFileSync(file, 'utf8'))).toBe(Buffer.byteLength(original));
+    expect(edited.status, edited.stdout + edited.stderr).toBe(1);
+    expect(run(true, 'query', 'sharedFixture', '--json').status).toBe(1);
+    fs.writeFileSync(file, original);
+    const resynced = run(true, 'sync');
+    expect(resynced.status, resynced.stdout + resynced.stderr).toBe(0);
+    const stagedEdit = spawnSync(process.execPath, [cli, 'sync'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000,
+      env: { ...environment(true), NODE_OPTIONS: `--require=${preload}`, CODEGRAPH_HARNESS_FAULT: '{}',
+        CODEGRAPH_TEST_RACE_INDEX: '1' },
+    });
+    expect(fs.readFileSync(receipt, 'utf8')).toBe('staged');
+    expect(stagedEdit.status, stagedEdit.stdout + stagedEdit.stderr).toBe(1);
+    expect(stagedEdit.stderr).toContain('Checkout changed during overlay publication: Git index');
+    git('reset', '-q', 'HEAD', '--', 'main.ts');
+    expect(run(true, 'sync').status).toBe(0);
     const otherPolicy = spawnSync(process.execPath, [cli, 'init', '--yes'], {
       cwd: root, encoding: 'utf8', timeout: 45_000,
       env: { ...environment(true), CODEGRAPH_AMBIGUOUS_NAME_CEILING: AMBIGUOUS_NAME_CEILING === 1 ? '2' : '1' },
@@ -565,6 +604,33 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
       expect(documents).toBeGreaterThan(0);
       expect(sealed.prepare('SELECT count(*) AS count FROM shared_node_fts_tokens').get().count).toBe(documents);
     } finally { sealed.close(); }
+
+    const interruptedStore = path.join(tmp, 'interrupted-store');
+    const preload = path.join(tmp, 'interrupt-worktree-add.cjs');
+    fs.writeFileSync(preload, `
+      const cp = require('node:child_process');
+      const original = cp.execFileSync;
+      cp.execFileSync = function(cmd, args, options) {
+        const i = args?.indexOf('worktree') ?? -1;
+        if (cmd === 'git' && i >= 0 && args[i + 1] === 'add') {
+          original(cmd, [...args.slice(0, i + 2), '--no-checkout', ...args.slice(i + 2)], options);
+          process.kill(process.pid, 'SIGKILL');
+        }
+        return original(cmd, args, options);
+      };
+    `);
+    const recoveryBuild = (extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [cli, 'base', 'build', '--repo', repo], {
+      cwd: source, encoding: 'utf8', timeout: 45_000,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config), CODEGRAPH_SHARED_DIR: interruptedStore, ...extra },
+    });
+    const killed = recoveryBuild({ NODE_OPTIONS: `--require=${preload}` });
+    expect(killed.signal === 'SIGKILL' || (killed.status === 137 && /killed by SIGKILL/.test(killed.stderr))).toBe(true);
+    const interruptedSource = path.join(interruptedStore, repo, 'source');
+    expect(fs.statSync(path.join(interruptedSource, '.git')).isFile()).toBe(true);
+    expect(fs.existsSync(path.join(interruptedSource, 'main.ts'))).toBe(false);
+    const recovered = recoveryBuild();
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+    expect(fs.readFileSync(path.join(interruptedSource, 'main.ts'), 'utf8')).toContain('return 2');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

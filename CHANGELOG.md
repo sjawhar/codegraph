@@ -34,6 +34,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
 - Editing a C# or VB.NET project or props file now updates resolution on the next `codegraph sync`.
 - `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
+- Shared `codegraph sync` reports a checkout edit that races with publication so a successful sync does not leave an older answer.
+- A shared base build can retry after it is interrupted while creating its private Git worktree.
 
 ## [1.6.7] - 2026-11-30
 

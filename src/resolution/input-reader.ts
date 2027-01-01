@@ -300,6 +300,7 @@ export function createInputReader(root: string, record?: InputRecorder, options:
             const names = operation.entries === 'any' ? fs.readdirSync(full) : fs.readdirSync(full, { withFileTypes: true })
               .filter(entry => operation.entries === 'directory' ? entry.isDirectory() : entry.isFile())
               .map(entry => entry.name);
+            if (operation.dot !== false && !operation.skip?.length) return names;
             return names.filter(name => (operation.dot !== false || !name.startsWith('.')) && !operation.skip?.includes(name));
           } catch { return []; }
         });

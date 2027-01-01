@@ -15,7 +15,7 @@ import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
-import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
+import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta, type Snapshot } from './snapshot';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
   SharedIndexError, type BaseManifest } from './store';
@@ -61,7 +61,13 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
     const finish = holdLock(lease, 'shared');
     try {
       makeGitignoreLocalOnly(checkout.root);
-      await publishOverlay(checkout, overlay, base, prepared);
+      try { await publishOverlay(checkout, overlay, base, prepared); }
+      catch (error) {
+        if (error instanceof SharedIndexError && error.state === 'needs-rebase' && hasOverlay(overlay)) {
+          persistRefusal(checkout, overlay, generation, error.detail);
+        }
+        throw error;
+      }
     } finally { finish(); }
   } finally { unlock(); }
   return generation;
@@ -180,15 +186,30 @@ function writePublication(
 
 function verifyPublicationInputs(
   root: string, delta: CheckoutDelta, replayPaths?: readonly string[],
-): void {
+): Snapshot {
   const stop = startSharedPhase('hashing');
-  const current = snapshot(root);
+  const current = snapshot(root, undefined, { trackChanges: true });
   const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
   stop();
   if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay build: ${changed}`);
   if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
       replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
     throw new SharedIndexError('needs-rebase', 'Checkout changed during overlay build: source discovery order');
+  }
+  return current;
+}
+
+function verifyPublishedInputs(root: string, verified: Snapshot, witnesses: readonly InputWitness[]): void {
+  if (!verified.changedSinceRead) throw new Error('Missing checkout observations for publication');
+  try {
+    // Check the identities of files and directories that the last census saw.
+    // Repeating discovery or opening their contents would add another census.
+    const changed = verified.changedSinceRead();
+    if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay publication: ${changed}`);
+    verifyReplayWitnesses(root, witnesses);
+  } catch (error) {
+    if (error instanceof SharedIndexError) throw error;
+    throw new SharedIndexError('needs-rebase', `Could not verify the checkout at publication: ${String(error)}`);
   }
 }
 
@@ -233,9 +254,10 @@ async function publishOverlay(
   // replay only when the prior receipt proves the checkout is already current.
   if (receipt && donor && receipt.discovery?.paths.length === 0 && fallback === undefined &&
       inherited && isCurrentOverlay(donor, delta.snapshot.sourcePaths)) {
-    verifyPublicationInputs(checkout.root, delta, delta.snapshot.sourcePaths);
+    const verified = verifyPublicationInputs(checkout.root, delta, delta.snapshot.sourcePaths);
     verifyReplayWitnesses(checkout.root, inherited);
     reportVerificationWindow('initial-verification', null, 'end');
+    verifyPublishedInputs(checkout.root, verified, inherited);
     endVerification(overlay);
     return;
   }
@@ -290,12 +312,12 @@ async function publishOverlay(
         // Overlay edges may refer to nodes in the attached base.
         db.pragma('foreign_keys = OFF');
         attachBase(db, base);
-        db.transaction(() => {
+        const verified = db.transaction(() => {
           apply(db);
           writePublication(db, manifest, differences, receipt, witnesses, patch, true);
           stop();
           reportVerificationWindow('late-revalidation', 'wal', 'start', 'commit');
-          verifyPublicationInputs(checkout.root, delta, replayPaths);
+          const current = verifyPublicationInputs(checkout.root, delta, replayPaths);
           patch.validate(db);
           verifyReplayWitnesses(checkout.root, witnesses);
           reportVerificationWindow('late-revalidation', 'wal', 'end', 'commit');
@@ -303,8 +325,10 @@ async function publishOverlay(
           // private writes back, and fresh readers get the previous generation.
           endVerification(overlay);
           reportVerificationWindow('publication', 'wal', 'start', 'commit');
+          return current;
         }, { immediate: true })();
         reportVerificationWindow('publication', 'wal', 'end', 'commit');
+        verifyPublishedInputs(checkout.root, verified, witnesses);
       } finally { db.close(); }
       return;
     }
@@ -338,7 +362,7 @@ async function publishOverlay(
 
     const publishStep = prior?.walPageSize !== undefined ? 'backup' : 'rename';
     reportVerificationWindow('late-revalidation', 'private-swap', 'start', publishStep);
-    verifyPublicationInputs(checkout.root, delta, replayPaths);
+    const verified = verifyPublicationInputs(checkout.root, delta, replayPaths);
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
       try {
@@ -374,6 +398,9 @@ async function publishOverlay(
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
     reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
+    // The previously verified graph stays readable during publication.
+    // An edit during that publication must still make the writer report failure.
+    verifyPublishedInputs(checkout.root, verified, witnesses ?? manifest.resolutionInputs);
     return;
   } catch (error) {
     publication?.discardSnapshots();
@@ -500,6 +527,8 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         return generation;
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
+      reportVerificationWindow('initial-verification', null, 'end');
+      verifyPublishedInputs(checkout.root, prepared.delta.snapshot, prepared.manifest.resolutionInputs);
     } finally { connection.close(); }
   } catch (error) {
     // The pending record replaced any earlier sidecar, so store the concrete
@@ -509,7 +538,6 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
     }
     throw error;
   }
-  reportVerificationWindow('initial-verification', null, 'end');
   if (storedRefusal) writeRefusal(overlay, null);
   endVerification(overlay);
   return generation;

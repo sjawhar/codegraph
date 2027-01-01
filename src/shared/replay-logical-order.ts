@@ -1,4 +1,5 @@
 import { FLOW_MARK } from '../db/parameter-flow-queries';
+import { installedReplayOrder, type ReplayEdgePosition, type ReplayLogicalOrder } from '../db/replay-order';
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import { replayOrderReaders } from './lazy-replay-order';
 import { DEPENDENCY_COVERAGE, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
@@ -23,23 +24,12 @@ export const REPLAY_EDGE_PHASE = {
 
 type ReferenceEdgePhase = ReferencePhase | DeferredReferencePhase;
 type AnchoredEdgePhase = 'raw' | 'post-extract' | 'synthesis' | 'parameter-flow';
-export type ReplayEdgePosition = readonly [phase: number, position: number | string, tie: number, local: number];
-type DerivedReferencePosition = readonly [anchor: number | string, position: number];
 type FlowPosition = ReturnType<typeof openReplayFlowOutputOrder>['edge'];
 type OrderSchema = 'main' | 'prior_overlay';
 
 type EdgeWinner =
   | { phase: ReferenceEdgePhase; raw_id: number; owner: null; attempt: number }
   | { phase: AnchoredEdgePhase; raw_id: null; owner: string; attempt: number };
-
-interface ReplayLogicalOrder {
-  readonly referenceOrdinal?: (visibleId: number) => number;
-  readonly derivedReferences?: {
-    readonly position: (visibleId: number) => DerivedReferencePosition | undefined;
-    readonly rawTotal: number;
-  };
-  readonly edgePosition?: (visibleId: number) => ReplayEdgePosition | undefined;
-}
 
 interface ReplayEdgePositionOptions {
   readonly schemas: readonly OrderSchema[];
@@ -48,7 +38,6 @@ interface ReplayEdgePositionOptions {
   readonly flow?: FlowPosition;
 }
 
-const installed = new WeakMap<SqliteDatabase, ReplayLogicalOrder>();
 const edgeOrderParts = ['phase', 'position', 'tie', 'local'];
 const edgeOrdinal = `CASE WHEN replay_edge_order_phase(id) >= 0 THEN rank() OVER (
   ORDER BY ${edgeOrderParts.map(part => `replay_edge_order_${part}(id)`).join(', ')}
@@ -85,12 +74,12 @@ export function installReplayLogicalOrder(db: SqliteDatabase, order: ReplayLogic
     }
     db.exec(`CREATE TEMP VIEW logical_edge_order AS SELECT id, ${edgeOrdinal} AS ordinal FROM temp.edges`);
   }
-  installed.set(db, order);
+  installedReplayOrder.set(db, order);
 }
 
 /** Copy order into a diagnostic phase snapshot after copying its visible graph rows. */
 export function materializeReplayLogicalOrderCheckpoint(db: SqliteDatabase): void {
-  const order = installed.get(db);
+  const order = installedReplayOrder.get(db);
   if (order?.referenceOrdinal) {
     db.exec(`CREATE TABLE checkpoint.logical_reference_order AS
       SELECT id, ${referenceOrdinalSql(order)} AS ordinal FROM checkpoint.unresolved_refs`);
@@ -98,24 +87,6 @@ export function materializeReplayLogicalOrderCheckpoint(db: SqliteDatabase): voi
   if (order?.edgePosition) {
     db.exec(`CREATE TABLE checkpoint.logical_edge_order AS SELECT id, ${edgeOrdinal} AS ordinal FROM checkpoint.edges`);
   }
-}
-
-export function replayEdgePosition(db: SqliteDatabase): ReplayLogicalOrder['edgePosition'] {
-  return installed.get(db)?.edgePosition;
-}
-
-export function replayReferenceOrderTie(db: SqliteDatabase): string {
-  return installed.get(db)?.referenceOrdinal
-    ? ', replay_reference_is_derived(id), replay_reference_ordinal(id), replay_reference_at_cut(id)' : '';
-}
-
-export function compareReplayEdgePositions(left: ReplayEdgePosition, right: ReplayEdgePosition): number {
-  const phase = left[0] - right[0];
-  if (phase) return phase;
-  const a = left[1], b = right[1];
-  if (typeof a !== typeof b) return typeof a === 'number' ? -1 : 1;
-  if (a !== b) return a < b ? -1 : 1;
-  return left[2] - right[2] || left[3] - right[3];
 }
 
 /** Store only the winning owner of added or replaced edges and moves of base owners. */

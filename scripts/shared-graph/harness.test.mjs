@@ -9,6 +9,50 @@ import { DatabaseSync } from 'node:sqlite';
 import { fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
+import { auditSharedRead } from './audit-shared-read.mjs';
+
+test('a second SQLite connection cannot supply a shared graph read', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'codegraph-read-databases-'));
+  try {
+    const base = join(scratch, 'base.db');
+    const overlay = join(scratch, 'overlay.db');
+    const other = join(scratch, 'standalone.db');
+    const log = join(scratch, 'reads.jsonl');
+    for (const file of [base, overlay, other]) {
+      const db = new DatabaseSync(file);
+      db.exec('CREATE TABLE nodes(id); INSERT INTO nodes VALUES (1); CREATE TABLE project_metadata(key);');
+      db.exec('CREATE VIRTUAL TABLE nodes_fts USING fts5(id);');
+      db.close();
+    }
+    const preload = fileURLToPath(new URL('./trace-shared-read.cjs', import.meta.url));
+    const script = `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(${JSON.stringify(overlay)});
+      db.prepare('ATTACH DATABASE ? AS base').run(${JSON.stringify(base)});
+      db.prepare('SELECT id FROM base.nodes').get();
+      const standalone = new DatabaseSync(${JSON.stringify(other)});
+      standalone.prepare('SELECT key FROM main.project_metadata').all();
+      standalone.exec('SELECT * FROM nodes_fts LIMIT 0');
+      standalone.prepare('SELECT * FROM main.nodes_fts_config').all();
+      if (process.argv[1] === 'wrong') standalone.prepare('SELECT id FROM main.nodes').get();
+    `;
+    for (const type of ['clean', 'wrong']) {
+      const trace = `${log}.${type}`;
+      const child = spawnSync(process.execPath, ['--require', preload, '-e', script, type], {
+        env: { ...process.env, CODEGRAPH_TEST_READ_DATABASES: trace },
+        encoding: 'utf8',
+      });
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, child.stderr);
+      if (type === 'clean') auditSharedRead(trace, { overlay, base }, type);
+      else assert.throws(() => auditSharedRead(trace, { overlay, base }, type), {
+        code: 'WRONG_DATABASE', detail: { path: other, table: 'nodes' },
+      });
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 test('its origin oracle detects an absent base parent without correlated scans', () => {
   const db = new DatabaseSync(':memory:');

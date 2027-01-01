@@ -11,8 +11,7 @@ import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
 import { getCodeGraphDir, statInode } from '../directory';
 import { toDatabaseOpenError } from './open-error';
-import { attachBase } from '../shared/attachment';
-import { holdLock, ownedEntry } from '../shared/files';
+import { sharedAttachment } from '../lazy-shared';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 export { DatabaseOpenError } from './open-error';
@@ -215,6 +214,7 @@ export class DatabaseConnection {
   static openShared(
     overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read', releaseOverlay?: () => void,
   ): DatabaseConnection {
+    const { attachBase, holdLock, ownedEntry } = sharedAttachment();
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
       ownedEntry(basePath);

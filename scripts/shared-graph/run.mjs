@@ -396,7 +396,8 @@ export async function runHarness(deps) {
   assert(!existsSync(join(overlayDir, 'codegraph.db')), 'shared checkout left a standalone database');
   const expected = new DatabaseSync(join(a.status.indexPath, 'codegraph.db'), { readOnly: true });
   const second = new DatabaseSync(join(b.status.indexPath, 'codegraph.db'));
-  const attached = DatabaseConnection.openShared(join(overlayDir, overlayNames[0]), base.database);
+  const pair = { overlay: join(overlayDir, overlayNames[0]), base: base.database };
+  const attached = DatabaseConnection.openShared(pair.overlay, pair.base);
   const sharedDb = attached.getDb();
   let readCases;
   try {
@@ -444,7 +445,7 @@ export async function runHarness(deps) {
       { name: 'fixtureHeldMember', file: 'src/caller.ts', line: 6 },
       { name: 'fixtureNewMember', file: 'src/core.ts', line: 7 },
     ];
-    readCases = compareCli(cli, scratch, arms, samples, members);
+    readCases = compareCli(cli, scratch, arms, samples, members, pair);
   } finally {
     attached.close();
     second.close();

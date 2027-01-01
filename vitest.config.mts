@@ -83,6 +83,10 @@ export default defineConfig({
               replacement: fileURLToPath(new URL('./__tests__/lazy-engine-eager.ts', import.meta.url)),
             },
             {
+              find: /^\.\.?\/lazy-shared$/,
+              replacement: fileURLToPath(new URL('./__tests__/lazy-shared-eager.ts', import.meta.url)),
+            },
+            {
               find: /^\.\/lazy-frameworks$/,
               replacement: fileURLToPath(new URL('./__tests__/lazy-frameworks-eager.ts', import.meta.url)),
             },
