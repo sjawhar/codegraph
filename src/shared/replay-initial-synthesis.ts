@@ -88,6 +88,10 @@ export function captureInitialSynthesis(db: SqliteDatabase): InitialSynthesisCap
       const before = proposalGroups(db, 'base', base);
       const after = proposalGroups(db, 'main', current);
       if (!before || !after) return { unsealed: 'unproved-initial-synthesis-receipt' };
+      // The schedule seal accounts for hidden base synthesized edges only inside the base's certified span.
+      // An older base, a base whose seal declined the span, or a damaged span certifies none: record why the
+      // overlay is no keyed predecessor instead of refusing the rebuild at the closure check.
+      if ((before.size || after.size) && !readBaseSynthesisEdgeSpan(db)) return { unsealed: 'unproved-initial-synthesis-span' };
       const replacements: SynthesisProposalReplacement[] = [];
       for (const [address, group] of new Map([...before, ...after])) {
         const next = after.get(address)?.proposals ?? [];
