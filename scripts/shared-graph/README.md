@@ -433,6 +433,8 @@ The steps of `run`, in order:
   `--fixture full` run declares, in order) and the comparison the mode makes
   has a population: graph row parity, c-r9 verdicts, measure-first records or
   read-timing cases. A receipt alone is UNKNOWN.
+  A result file that the mode's run does not write makes the summary UNKNOWN,
+  and its name is not copied.
 - `canary-check`: every route pod's log and Cloud Logging entries, the Job and
   pod objects and their events, the session receipts and the object names
   under both prefixes, searched in raw, case, base64, hex and URL-encoded

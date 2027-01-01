@@ -463,13 +463,34 @@ const scored = list => Array.isArray(list) && list.length > 0 && list.every(item
 // The shape of the harness result files the summary reads.
 const RESULT_FILE = /^(?:[a-z0-9][a-z0-9-]*-stages\.json|seal-stage\.json|r6-timing\.result\.json|measure-first-summary\.json)$/;
 
+// The result files a mode's harness run writes: the stage ledger of each part that
+// declares stages (run.mjs `${part}-stages.json`), seal.mjs's seal-stage.json in
+// --part seal, test-shared-graph.mjs's r6-timing.result.json in --part
+// read-timing, and performance.mjs's measure-first-summary.json with
+// --measure-first. These are the only artifact names a summary may carry.
+function modeResultFiles(mode, parts, ledgerParts) {
+  return new Set([
+    ...ledgerParts.map(part => `${part}-stages.json`),
+    ...(parts.includes('seal') ? ['seal-stage.json'] : []),
+    ...(parts.includes('read-timing') ? ['r6-timing.result.json'] : []),
+    ...(mode === 'measure-first' ? ['measure-first-summary.json'] : []),
+  ]);
+}
+
 // Result files by basename, from plain files under the results directory and
-// from members of observations.tgz. The same name with different bytes is
-// ambiguous and is not read.
-function collectResultFiles(dir, reasons) {
+// from members of observations.tgz. Only the names in `expected` (the mode's own
+// result files) are read. A file of the result shape under any other name makes
+// the summary UNKNOWN, and its name is never copied: the pod chose that name, so
+// it may carry private text. The same name with different bytes is ambiguous and
+// is not read.
+function collectResultFiles(dir, reasons, expected) {
   const found = new Map();
   const add = (name, body) => {
     if (!RESULT_FILE.test(name)) return;
+    if (!expected.has(name)) {
+      reasons.add('result-file-unexpected');
+      return;
+    }
     const seen = found.get(name);
     if (!seen) found.set(name, body);
     else if (seen !== 'ambiguous' && !seen.equals(body)) found.set(name, 'ambiguous');
@@ -614,7 +635,7 @@ async function buildSummary({ mode, results }) {
     const ledger = declaredLedger(vocabulary.declaredStages, part);
     if (ledger) declared.set(part, ledger);
   }
-  const files = collectResultFiles(results, reasons);
+  const files = collectResultFiles(results, reasons, modeResultFiles(mode, parts ?? [], [...declared.keys()]));
   // Ruling 112 and D1: a comparison of empty populations is UNKNOWN, and a zero
   // exit in the receipt is not evidence. A summary is PASS only with every ledger
   // its mode's parts declare, each complete, and the population of the comparison

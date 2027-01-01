@@ -786,3 +786,64 @@ test('summary of a mode the generator refuses is UNKNOWN, with or without harnes
   const [, sealJob] = [...await routeModes()].find(([, job]) => job.parts.includes('seal'));
   assert.equal((await summaryOf(t, mode, harnessRun(t, sealJob))).status, 'UNKNOWN');
 });
+
+// canary-check of one summary as a receipt source, with the given canary.
+function checkSummary(t, value, body) {
+  const files = writeCase(scratch(t), [{ id: 'summary', kind: 'receipt', body }]);
+  const result = cli(['canary-check', '--canary', value, '--sentinels', files.sentinelFile, '--sources', files.manifest,
+    '--out', files.out]);
+  return { ...result, ...readVerdict(files.out) };
+}
+
+test('an artifact basename that is not a result file of the mode never reaches the written summary', async (t) => {
+  const generated = cli(['new-canary']);
+  assert.equal(generated.status, 0, generated.stderr);
+  const planted = generated.stdout.trim();
+  assert.match(planted, /^cgcanary-[0-9a-f]{32}$/);
+  const [mode, job] = [...await routeModes()].find(([, candidate]) => candidate.parts.length === 1 && candidate.parts[0] === 'seal');
+  const run = harnessRun(t, job);
+  const write = packed => summarize(mode, resultsDir(t, { top: { 'receipt.json': receipt(mode) }, packed, runLog: run.runLog }));
+  const clean = write(run.packed);
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.equal(clean.summary.status, 'PASS');
+  const cleanCheck = checkSummary(t, planted, clean.text);
+  assert.equal(cleanCheck.status, 0, cleanCheck.stdout);
+  assert.equal(cleanCheck.verdict.verdict, 'PASS');
+
+  const basename = `${planted}-stages.json`;
+  const leaky = write({ ...run.packed, [basename]: { part: planted, stages: [] } });
+  t.diagnostic(`written summary: ${leaky.text.trim()}`);
+  assert.equal(leaky.status, 0, leaky.stderr);
+  assert(!leaky.text.includes(planted), 'the written summary carries the planted basename');
+  assert(leaky.summary.reasons.includes('result-file-unexpected'), leaky.summary.reasons);
+  assert.equal(leaky.summary.status, 'UNKNOWN');
+  assert.deepEqual(leaky.summary.parts, clean.summary.parts);
+  const leakyCheck = checkSummary(t, planted, leaky.text);
+  assert.equal(leakyCheck.status, 0, leakyCheck.stdout);
+  assert.equal(leakyCheck.verdict.verdict, 'PASS');
+  // Control: the check finds the basename when a summary does carry it.
+  const carried = JSON.parse(leaky.text);
+  carried.dropped.push({ file: basename, key: 'part' });
+  const caught = checkSummary(t, planted, JSON.stringify(carried));
+  assert.equal(caught.status, 1, caught.stdout);
+});
+
+test('a result file another mode writes is not read, and only result files of the mode are named', async (t) => {
+  const modes = [...await routeModes()];
+  const [mode, job] = modes.find(([, candidate]) => candidate.parts.length === 1 && candidate.parts[0] === 'seal');
+  const [, other] = modes.find(([, candidate]) => candidate.parts.some(part => !job.parts.includes(part) && harnessStages(part, {})));
+  const foreignPart = other.parts.find(part => !job.parts.includes(part) && harnessStages(part, {}));
+  const run = harnessRun(t, job);
+  const foreign = { [`${foreignPart}-stages.json`]: harnessLedger(t, foreignPart), 'r6-timing.result.json': readTimingReport(),
+    'measure-first-summary.json': measureFirstRecords() };
+  for (const [name, value] of Object.entries(foreign)) {
+    const { summary, text } = summarize(mode, resultsDir(t, { top: { 'receipt.json': receipt(mode) },
+      packed: { ...run.packed, [name]: value }, runLog: run.runLog }));
+    assert.equal(summary.status, 'UNKNOWN', name);
+    assert(summary.reasons.includes('result-file-unexpected'), `${name}: ${summary.reasons}`);
+    assert.deepEqual(summary.parts.map(({ part }) => part), job.parts, name);
+    assert(!text.includes(name), `${name} is named in the summary`);
+    // A dropped key names a file the mode's harness run writes, or run.log.
+    for (const { file } of summary.dropped) assert([...Object.keys(run.packed), 'run.log'].includes(file), file);
+  }
+});
