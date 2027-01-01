@@ -26,6 +26,7 @@ import { compareRows } from '../scripts/shared-graph/rows.mjs';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { FIELD_CHANNEL_PASS } from '../src/resolution/field-channel-synthesizer';
+import { GO_FUNC_FIELD_PASS } from '../src/resolution/go-func-field-synthesizer';
 import { IFACE_OVERRIDE_PASS } from '../src/resolution/interface-override-synthesis';
 import { REACT_RENDER_PASS } from '../src/resolution/react-render-synthesizer';
 import { TIER_PASS } from '../src/resolution/tier-synthesizer';
@@ -201,6 +202,42 @@ const SETTLERS: readonly Settler[] = [
     growth: {
       title: 'a deleted fetch',
       edit: { 'src/client.js': "async function loadUsers () { return [] }\nmodule.exports = { loadUsers }\n" },
+      evaluated: 3,
+    },
+  },  {
+    // Partitions span boundaries: files (FILE and SELECTOR share the path), struct
+    // owners (TYPE and LITERAL share the node ID), channels, and Go directories
+    // (the first indexed Go file of each). The cases name how many distinct keys.
+    pass: GO_FUNC_FIELD_PASS,
+    shape: 'settler',
+    settlerKinds: [],
+    cases: [
+      {
+        // job.go, the Job struct, and its fn channel.
+        title: 'a deleted func-field assignment is met through its file and owner partitions',
+        edit: { 'job.go': "package runs\n\ntype Job struct{ fn func() int }\n\nfunc Handler() int { return 1 }\nfunc Fallback() int { return 2 }\nfunc newJob() *Job { return &Job{} }\nfunc (j *Job) Run() int { return j.fn() }\n" },
+        evaluated: 3,
+      },
+      {
+        // Both files, the Job struct, its fn channel (the literal's site moved), and
+        // directory '.' (factory.go is now its first Go file).
+        title: 'a func-field literal that moves to a new file re-runs both files, its owner and its channel',
+        edit: {
+          'job.go': "package runs\n\ntype Job struct{ fn func() int }\n\nfunc Handler() int { return 1 }\nfunc Fallback() int { return 2 }\nfunc (j *Job) Run() int { return j.fn() }\n",
+          'factory.go': 'package runs\n\nfunc newJob() *Job { return &Job{fn: Handler} }\n',
+        },
+        evaluated: 5,
+      },
+      {
+        title: 'a settler that skips a met partition takes the typed exit',
+        edit: C3_PASS_FIXTURES[GO_FUNC_FIELD_PASS]!.meetingEdit,
+        evaluated: 0,
+        skipsMet: true,
+      },
+    ],
+    growth: {
+      title: 'a deleted func-field assignment',
+      edit: { 'job.go': "package runs\n\ntype Job struct{ fn func() int }\n\nfunc Handler() int { return 1 }\nfunc Fallback() int { return 2 }\nfunc newJob() *Job { return &Job{} }\nfunc (j *Job) Run() int { return j.fn() }\n" },
       evaluated: 3,
     },
   },
