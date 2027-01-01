@@ -207,8 +207,10 @@ for that generation in a build job.
 
 For older preparation, add `--sync-generation old-pinned`, point
 `--sealed-store` at the older store, and keep the same `--from` and history.
-Preparation reports examined, skipped and selected counts and the output
-digest. It exits nonzero if any size has fewer than ten qualifying edits.
+Preparation reports examined, skipped and selected counts and the selected
+pull requests. If any size has fewer than ten qualifying edits, it exits
+nonzero and writes no file. Otherwise it writes the sample and reports its
+digest.
 The manifest has `version: 1` and `repositories`, keyed by normalized
 repository name. Each entry holds the verified `historySha256`, `base` and
 `sha256` for the newest sample and an `old` object with the older `base` and

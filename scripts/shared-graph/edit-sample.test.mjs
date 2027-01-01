@@ -159,21 +159,21 @@ test('sample preparation uses the sealed base for ancestry and sizes while keepi
   t.mock.method(console, 'log', line => {
     if (line.startsWith(prefix)) trace.push(JSON.parse(line.slice(prefix.length)));
   });
-  for (const [base, number, path] of [[older, 1, 'a.ts'], [newest, 3, 'b.ts']]) {
+  for (const [base, number] of [[older, 1], [newest, 3]]) {
     const output = join(checkout, '.git', base + '.sample.json');
-    assert.throws(() => prepareEditSample(ctx, { manifest: { commit: base } }, historyFile, historySha256, output),
-      /selected \{"1":1,"10":0,"30":0\}/);
-    const bytes = readFileSync(output);
-    const sample = JSON.parse(bytes);
-    assert.equal(sample.base, base);
-    assert.equal(sample.historySha256, historySha256);
-    assert.deepEqual(sample.edits.map(edit => [edit.number, ...edit.paths]), [[number, path]]);
-    assert.deepEqual(trace.splice(0), [{
-      repo, base, historySha256,
-      examined: { 1: { sized: 2, noIndexedDifference: 1, selected: 1 },
-        10: { sized: 0, noIndexedDifference: 0, selected: 0 }, 30: { sized: 0, noIndexedDifference: 0, selected: 0 } },
-      sha256: createHash('sha256').update(bytes).digest('hex'),
-    }]);
+    // An incomplete sample is refused before anything is written, so a second
+    // preparation to the same path meets the same refusal, not the first file.
+    for (const attempt of ['first', 'retry']) {
+      assert.throws(() => prepareEditSample(ctx, { manifest: { commit: base } }, historyFile, historySha256, output),
+        /selected \{"1":1,"10":0,"30":0\}/, `${attempt} preparation at ${base}`);
+      assert.equal(existsSync(output), false, `${attempt} preparation at ${base} wrote an incomplete sample`);
+      assert.deepEqual(trace.splice(0), [{
+        repo, base, historySha256,
+        examined: { 1: { sized: 2, noIndexedDifference: 1, selected: 1 },
+          10: { sized: 0, noIndexedDifference: 0, selected: 0 }, 30: { sized: 0, noIndexedDifference: 0, selected: 0 } },
+        selected: [number],
+      }]);
+    }
   }
   writeFileSync(historyFile, JSON.stringify({ ...history, base: older }));
   const invalid = join(checkout, '.git', 'wrong-history.sample.json');
