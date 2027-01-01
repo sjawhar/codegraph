@@ -836,7 +836,7 @@ test.runIf(process.platform === 'linux')('stamps competing Python import roots i
 
 test.runIf(process.platform === 'linux').each([
   { scenario: 'intact', reason: null, mutation: null },
-  { scenario: 'truncated', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'truncated', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1' },
   { scenario: 'missing after publication', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
@@ -844,11 +844,11 @@ test.runIf(process.platform === 'linux').each([
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
   { scenario: 'masked after publication', reason: 'damaged-prior-dependency-guard', mutation: null },
   { scenario: 'masked without a source edit', reason: 'damaged-prior-dependency-guard', mutation: null },
-  { scenario: 'unreadable receipt', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'unreadable receipt', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)' },
   { scenario: 'incompatible proposal receipt', reason: 'unproved-synthesis-proposal-receipt',
     mutation: 'UPDATE synthesis_proposal_receipt SET version = 999' },
-  { scenario: 'substituted receipt', reason: 'unproved-predecessor-derived-output', mutation: null },
+  { scenario: 'substituted receipt', reason: 'damaged-predecessor-synthesis-span', mutation: null },
   { scenario: 'changed output', reason: null, mutation: null },
   { scenario: 'appended reference edge', reason: null, mutation: null },
 ] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
@@ -936,12 +936,12 @@ test.runIf(process.platform === 'linux').each([
       ? { route: 'keyed', donorBytes: 0 }
       : { route: 'fallback', reason });
     // Every row with a reason injects damage above, and the sync rebuilds from the base (ruling 136 §5).
-    // Three rows edit from the base itself: the predecessor staged from the damaged base computes
-    // edge_closure 0, the value its writer also stores for a healthy edit it cannot close, so that
-    // exit stays an edit shape (pending, b2).
+    // Three rows (truncated, unreadable and substituted receipt) edit from the base itself: the
+    // predecessor staged from the damaged base computes edge_closure 0, which its writer also stores
+    // for a healthy edit it cannot close. The proof reads the base's own seal record first, so the
+    // damage is refused as damage, not as that edit shape (finding F9).
     if (reason !== null) {
-      const route = reason === 'unproved-predecessor-derived-output' ? 'edit-shape-fallback' : `rebuild:${reason}`;
-      expect(JSON.parse(fs.readFileSync(record, 'utf8')), 'sync record').toMatchObject({ route, reason });
+      expect(JSON.parse(fs.readFileSync(record, 'utf8')), 'sync record').toMatchObject({ route: `rebuild:${reason}`, reason });
     }
     if (reason === null) expect(execution!.exactAttempts).toBeGreaterThan(0);
     for (const [i, phase] of phases.entries()) {

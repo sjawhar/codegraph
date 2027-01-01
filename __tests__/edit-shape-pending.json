@@ -108,24 +108,6 @@
     "closedBy": "b3"
   },
   {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('substituted receipt')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('truncated')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('unreadable receipt')",
-    "closedBy": "b2"
-  },
-  {
     "reason": "changed-inherited-resolver-input",
     "testFile": "__tests__/shared-dependency-execution.test.ts",
     "testName": "rechecks inherited resolver inputs before reusing a clean base",
