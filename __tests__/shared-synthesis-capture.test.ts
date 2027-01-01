@@ -99,3 +99,75 @@ describe('tierFileCollector: a partition served from the shared file cache', () 
     expect(readSet(warmB.reads)).toContain(JSON.stringify(['graph-file', 'b.ts', false]));
   });
 });
+
+// Design 3.1, "Capture through one exhaustive observer": the view keys every
+// ResolutionContext member as the resolver's observer does (dependency-reads.ts).
+describe('the synthesis view', () => {
+  const parent = fnNode('base.ts', 'Base', 1, 3);
+  const raw = (): ResolutionContext => ({
+    input: { readText: () => null },
+    readFile: () => 'text',
+    getAllFiles: () => ['a.ts'],
+    getNodesInFile: () => [],
+    getNodesByName: () => [],
+    getNearestAliases: () => null,
+    getSuperclassNodes: () => [parent],
+    filesInContentClass: () => ['a.vue'],
+    getFilesInDirectory: () => ['src/a.ts'],
+    getNodesByKind: () => [],
+    getNodesByQualifiedName: () => [],
+  }) as unknown as ResolutionContext;
+
+  function recorded(reads: SynthesisReads, partition: string): string[] {
+    return readSet(reads.reads(partition));
+  }
+
+  test('records the resolver keys of members the hand-bound view passed through unobserved', () => {
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const view = reads.context(raw());
+    reads.inPartition('P', () => {
+      view.filesInContentClass!('vue-sfc');
+      view.getFilesInDirectory!('src');
+      view.getNodesByKind('route');
+      view.getNodesByQualifiedName('a.ts::A');
+    });
+    expect(recorded(reads, 'P')).toEqual([
+      JSON.stringify(['content-class', 'vue-sfc', false]),
+      JSON.stringify(['node-kind', 'route', true]),
+      JSON.stringify(['qualified', 'a.ts::A', true]),
+      JSON.stringify(['source-order', '', false]),
+    ]);
+  });
+
+  test('keeps the keys of members the hand-bound view recorded', () => {
+    const reads = new SynthesisReads('capture-test', 'capturePass');
+    const view = reads.context(raw());
+    reads.inPartition('P', () => {
+      view.getSuperclassNodes!('Leaf');
+      view.readFile('a.ts');
+      view.getNodesInFile('a.ts');
+      view.getNearestAliases!('a.ts');
+    });
+    expect(recorded(reads, 'P')).toEqual([
+      JSON.stringify(['alias-config', '', true]),
+      JSON.stringify(['extends', 'Leaf', false]),
+      JSON.stringify(['graph-file', 'a.ts', true]),
+      JSON.stringify(['node', parent.id, false]),
+      JSON.stringify(['source', 'a.ts', false]),
+    ]);
+  });
+
+  test('a member a pass assigns on its view stays on the view', () => {
+    const context = raw();
+    const original = context.getNodesByName;
+    const view = new SynthesisReads('capture-test', 'capturePass').context(context);
+    view.getNodesByName = () => [parent];
+    expect(context.getNodesByName).toBe(original);
+    expect(view.getNodesByName('Base')).toEqual([parent]);
+  });
+
+  test('control: a capture that is off hands the context back unchanged', () => {
+    const context = raw();
+    expect(new SynthesisReads('capture-test', 'capturePass', false).context(context)).toBe(context);
+  });
+});
