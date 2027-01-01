@@ -468,9 +468,18 @@ function notServing(reason) {
   return error;
 }
 
+// The archive members of each mode (contract, Pod side 6; cluster-job.cjs route_package): receipt.json, route.log
+// and observations.tgz always, phase-snapshots.tgz exactly in the modes that make phase snapshots (graph and
+// c-r2), and run.log when the harness ran.
+function outputMembers(mode) {
+  const required = ['receipt.json', 'route.log', 'observations.tgz', ...(mode === 'graph' || mode === 'c-r2' ? ['phase-snapshots.tgz'] : [])];
+  return { required, optional: ['run.log'] };
+}
+
 // Reads the pod's output ciphertext through the collect pod, authenticates it with
 // the collector key, checks the receipt, and only then has the collect pod delete
-// that generation and prove 404 notFound.
+// that generation and prove 404 notFound. A refusal (the collect pod's REFUSED line
+// or a failed check here) still has that generation deleted (D2) and is a fixed code.
 async function collect({
   privateDir, profile, run, repositoryId, expected, resultLine, collectJob, exec = defaultExec, contexts,
   forward = portForward, port = COLLECT_PORT, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -512,57 +521,78 @@ async function collect({
   };
   const log = logOf();
   if (log === null) throw notServing('its log cannot be read');
-  const serving = log.filter((line) => line.startsWith('SERVING '));
-  if (serving.length === 0) throw notServing('no SERVING line');
-  need(serving.length === 1, 'collect', `the collect pod printed ${serving.length} SERVING lines`);
-  need(serving[0] === `SERVING ${result.bucket} ${result.object} ${result.generation} ${result.sha256}`, 'collect',
-    'the SERVING line differs from RESULT_OBJECT (object, generation or sha256)');
+  // Review 8 (D2): the readiness line is SERVING, or REFUSED when the collect pod found the pinned generation's
+  // size or sha256 unlike RESULT_OBJECT; it then serves no byte but still deletes that generation when asked.
+  const ready = log.filter((line) => line.startsWith('SERVING ') || line.startsWith('REFUSED '));
+  if (ready.length === 0) throw notServing('no SERVING or REFUSED line');
+  need(ready.length === 1, 'collect', `the collect pod printed ${ready.length} SERVING or REFUSED lines`);
+  const pinnedLine = `${result.bucket} ${result.object} ${result.generation} ${result.sha256}`;
+  const podRefusal = ['size', 'sha256'].find((reason) => ready[0] === `REFUSED ${pinnedLine} ${reason}`) ?? null;
+  need(ready[0] === `SERVING ${pinnedLine}` || podRefusal !== null, 'collect',
+    'the SERVING or REFUSED line differs from RESULT_OBJECT (object, generation or sha256)');
 
   const tunnel = await forward({ context: found.context, pod: found.pod, port });
   try {
-    const response = await fetch(`${tunnel.url}/results.p7m`);
-    // No bytes read: no readback happened, so nothing is deleted.
-    need(response.ok, 'collect', `the collect pod answered HTTP ${response.status} for results.p7m`);
     const pinned = { object: record.object, generation: record.generation, sha256: record.sha256, plainSha256: record.plainSha256 };
     // The authenticated readback. D2: a refusal here (digest, OID, decrypt or receipt) keeps no plaintext and
     // still has the collect pod delete that generation and prove 404; the run fails on the refusal.
+    // Review 6: the refusal is the fixed code of the check that failed, never an error text or a member name.
     let read = null;
     let receipt = null;
-    let entries = [];
-    let refusal = null;
-    try {
-      read = await saveBody(response, envelope);
-      need(read.size === result.size && read.sha256 === result.sha256, 'collect',
-        'the sha256 of the served ciphertext differs from RESULT_OBJECT and the SERVING line');
-      decrypt(envelope, path.join(dir, 'collector.pem'), path.join(dir, 'collector.key'), tar, 'collect-decrypt');
-
-      entries = extract(tar, unverified, 'collect');
-      receipt = readJson(path.join(unverified, 'receipt.json'), 'collect');
-      const identity = { route: ROUTE, run, head, target, mode, pod, podUid };
-      for (const [key, value] of Object.entries(identity)) {
-        need(receipt[key] === value, 'collect', `receipt.json names another ${key}`);
+    let refusal = podRefusal === null ? null : `collect-pod-${podRefusal}`;
+    if (refusal === null) {
+      const response = await fetch(`${tunnel.url}/results.p7m`);
+      // No bytes read: no readback happened, so nothing is deleted.
+      need(response.ok, 'collect', `the collect pod answered HTTP ${response.status} for results.p7m`);
+      let check = 'sha256';
+      try {
+        read = await saveBody(response, envelope);
+        need(read.size === result.size && read.sha256 === result.sha256, 'collect',
+          'the sha256 of the served ciphertext differs from RESULT_OBJECT and the SERVING line');
+        check = 'envelope';
+        need(authEnveloped(envelope), 'collect', 'results.p7m is not CMS AuthEnvelopedData');
+        check = 'decrypt';
+        decrypt(envelope, path.join(dir, 'collector.pem'), path.join(dir, 'collector.key'), tar, 'collect-decrypt');
+        check = 'archive';
+        const names = extract(tar, unverified, 'collect').map((entry) => entry.name);
+        check = 'members';
+        const { required, optional } = outputMembers(mode);
+        need(required.every((name) => names.includes(name)) && names.every((name) => required.includes(name) || optional.includes(name)),
+          'collect', 'the archive members are not the fixed member set of this mode');
+        check = 'receipt-unreadable';
+        receipt = readJson(path.join(unverified, 'receipt.json'), 'collect');
+        need(receipt !== null && typeof receipt === 'object' && !Array.isArray(receipt), 'collect', 'receipt.json is not an object');
+        check = 'receipt-identity';
+        const identity = { route: ROUTE, run, head, target, mode, pod, podUid };
+        for (const [key, value] of Object.entries(identity)) {
+          need(receipt[key] === value, 'collect', `receipt.json names another ${key}`);
+        }
+        check = 'receipt-input';
+        const input = receipt.input;
+        need(input !== null && typeof input === 'object' && Object.keys(input).length === 4
+          && Object.keys(pinned).every((key) => Object.hasOwn(input, key) && input[key] === pinned[key]), 'collect',
+        'receipt.json input differs from the staged input record');
+        check = 'receipt-exit';
+        need(Number.isInteger(receipt.harnessExit), 'collect', 'receipt.json harnessExit is not an integer');
+        check = 'receipt-step';
+        need(receipt.failedStep === null || STEPS.includes(receipt.failedStep), 'collect', 'receipt.json failedStep is not a pod step');
+        check = 'receipt-files';
+        const files = receipt.files;
+        const members = names.filter((name) => name !== 'receipt.json');
+        need(files !== null && typeof files === 'object' && Object.keys(files).length === members.length, 'collect',
+          'receipt.json files differ from the archive members');
+        for (const name of members) {
+          const digest = await digestFile(path.join(unverified, name));
+          need(Object.hasOwn(files, name) && files[name]?.size === digest.size && files[name]?.sha256 === digest.sha256, 'collect',
+            'receipt.json files differ from an archive member');
+        }
+        fs.renameSync(unverified, results);
+      } catch (error) {
+        if (!(error instanceof RouteError)) throw error;
+        refusal = check;
+        fs.rmSync(tar, { force: true });
+        fs.rmSync(unverified, { recursive: true, force: true });
       }
-      const input = receipt.input;
-      need(input !== null && typeof input === 'object' && Object.keys(input).length === 4
-        && Object.keys(pinned).every((key) => Object.hasOwn(input, key) && input[key] === pinned[key]), 'collect',
-      'receipt.json input differs from the staged input record');
-      need(Number.isInteger(receipt.harnessExit), 'collect', 'receipt.json harnessExit is not an integer');
-      need(receipt.failedStep === null || STEPS.includes(receipt.failedStep), 'collect', 'receipt.json failedStep is not a pod step');
-      const files = receipt.files;
-      const members = entries.map((entry) => entry.name).filter((name) => name !== 'receipt.json');
-      need(files !== null && typeof files === 'object' && Object.keys(files).length === members.length, 'collect',
-        'receipt.json files differ from the archive members');
-      for (const name of members) {
-        const digest = await digestFile(path.join(unverified, name));
-        need(Object.hasOwn(files, name) && files[name]?.size === digest.size && files[name]?.sha256 === digest.sha256, 'collect',
-          `receipt.json files differ from the archive member ${name}`);
-      }
-      fs.renameSync(unverified, results);
-    } catch (error) {
-      if (!(error instanceof RouteError)) throw error;
-      refusal = error.message;
-      fs.rmSync(tar, { force: true });
-      fs.rmSync(unverified, { recursive: true, force: true });
     }
 
     // After the readback (authenticated or refused): delete that generation and prove 404.
@@ -594,7 +624,6 @@ async function collect({
       result: { object: gsUrl(result), generation: result.generation, size: result.size, sha256: result.sha256 },
       collectPod: found.pod, collectPodUid: found.podUid, context: found.context,
       input: pinned, harnessExit: accepted ? receipt.harnessExit : null, failedStep: accepted ? receipt.failedStep : null,
-      members: accepted ? entries.map((e) => e.name) : [],
       output: {
         object: gsUrl(result), generation: result.generation, status,
         http: Number.isInteger(reply?.status) ? reply.status : null, reason: typeof reply?.reason === 'string' ? reply.reason : null, line,
@@ -826,7 +855,7 @@ function routeJob(template, route, role, script) {
 }
 
 // The collect pod's server (python3 -B). It holds only ciphertext. stdout carries
-// only SERVING, DELETED, COLLECT_FAILED <step> and the end marker COLLECT_EXIT <n>;
+// only SERVING, REFUSED, DELETED, COLLECT_FAILED <step> and the end marker COLLECT_EXIT <n>;
 // the request log is off.
 const COLLECT_SERVER = String.raw`
 import hashlib
@@ -892,27 +921,32 @@ try:
         meta = read_json(response) if response.status == 200 else {}
 except Exception:
     fail('metadata')
-if (meta.get('bucket'), meta.get('name'), meta.get('generation'), meta.get('size')) != (
-        C['bucket'], C['object'], C['generation'], str(C['size'])):
+if (meta.get('bucket'), meta.get('name'), meta.get('generation')) != (C['bucket'], C['object'], C['generation']):
     fail('metadata')
-digest = hashlib.sha256()
-size = 0
-try:
-    with storage('GET', {'generation': C['generation'], 'alt': 'media'}) as response, open(FILE, 'xb') as out:
-        if response.status != 200:
-            raise OSError('download')
-        while True:
-            chunk = response.read(1 << 20)
-            if not chunk:
-                break
-            digest.update(chunk)
-            size += len(chunk)
-            out.write(chunk)
-except Exception:
-    fail('download')
-if size != C['size'] or digest.hexdigest() != C['sha256']:
-    os.remove(FILE)
-    fail('download-sha256')
+# Review 8 (D2): the pinned generation is there but its size or sha256 is not RESULT_OBJECT's. Refuse it with a
+# fixed reason, serve no byte of it, and still delete that exact generation when the session asks.
+refused = None
+if meta.get('size') != str(C['size']):
+    refused = 'size'
+else:
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with storage('GET', {'generation': C['generation'], 'alt': 'media'}) as response, open(FILE, 'xb') as out:
+            if response.status != 200:
+                raise OSError('download')
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+                out.write(chunk)
+    except Exception:
+        fail('download')
+    if size != C['size'] or digest.hexdigest() != C['sha256']:
+        os.remove(FILE)
+        refused = 'size' if size != C['size'] else 'sha256'
 
 state = {'stopped': False, 'deleted': False, 'last': time.monotonic()}
 
@@ -931,7 +965,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         state['last'] = time.monotonic()
-        if self.path == '/results.p7m' and not state['deleted']:
+        if self.path == '/results.p7m' and refused:
+            self.answer(410, {})
+        elif self.path == '/results.p7m' and not state['deleted']:
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Content-Length', str(C['size']))
@@ -980,7 +1016,8 @@ class Handler(BaseHTTPRequestHandler):
 
 server = HTTPServer(('127.0.0.1', C['port']), Handler)
 server.timeout = 5
-say('SERVING %s %s %s %s' % (C['bucket'], C['object'], C['generation'], C['sha256']))
+pinned = '%s %s %s %s' % (C['bucket'], C['object'], C['generation'], C['sha256'])
+say('REFUSED %s %s' % (pinned, refused) if refused else 'SERVING ' + pinned)
 while not state['stopped'] and time.monotonic() - state['last'] < C['idle']:
     server.handle_request()
 server.server_close()
@@ -991,7 +1028,8 @@ leave(0 if state['deleted'] else 1)
 
 // The collect Job: as the profile account, download <output><uid>/results.p7m at the
 // RESULT_OBJECT generation (metadata, size and sha256 checked) and serve it on the
-// pod's loopback for `kubectl port-forward`; delete it only when the session asks.
+// pod's loopback for `kubectl port-forward`, or refuse it (REFUSED, no byte served);
+// delete that generation only when the session asks.
 function collectJob({ template, profile, run, repositoryId, podUid, resultLine, port = COLLECT_PORT, storageUrl = STORAGE_URL, scratch = '/scratch' }) {
   const route = profileRoute(profile, run, repositoryId);
   need(UID.test(podUid ?? ''), 'collect-job', 'the pod UID is not a Kubernetes UID');
@@ -1061,6 +1099,20 @@ function harnessOutcome(log) {
     harnessExit: exits.length === 1 ? Number(exits[0][1]) : null,
     privateStepFailed: failed.filter((step) => STEPS.includes(step)), otherStepFailed: failed.filter((step) => !STEPS.includes(step)).length,
   };
+}
+
+// result.json (review 6): typed fields only. The RESULT_OBJECT line stays in memory; its object is recorded only
+// after the line parses and names this pod's output object.
+function resultRecord(ended, route, podUid) {
+  const { resultLine, ...fields } = ended;
+  let resultObject = null;
+  try {
+    const parsed = parseResultLine(resultLine);
+    if (sameObject(parsed, outputObject(route, podUid))) resultObject = parsed;
+  } catch (error) {
+    if (!(error instanceof RouteError)) throw error;
+  }
+  return { ...fields, resultObject };
 }
 
 const eventsArgs = (name) => ['get', 'events', '--field-selector', `involvedObject.name=${name}`, '-o', 'json'];
@@ -1394,9 +1446,11 @@ async function run({
       // RESULT_OBJECT and Harness exit come from the stream; a stream without the end marker is UNKNOWN.
       const log = pods.harness.complete();
       const ended = { job: pods.harness.managerEnd, logStream: log === null ? 'UNKNOWN' : 'COMPLETE', ...harnessOutcome(log ?? '') };
-      receipt('result.json', ended);
+      const recorded = resultRecord(ended, route, found.podUid);
+      receipt('result.json', recorded);
       need(log !== null, 'wait', 'the harness pod log stream ended without its Harness exit line: UNKNOWN');
       need(ended.resultLine !== null, 'wait', `the harness pod printed ${ended.resultLines} RESULT_OBJECT lines`);
+      need(recorded.resultObject !== null, 'wait', 'the RESULT_OBJECT line does not name this pod\'s output object');
       return ended;
     });
     await step('collect-job', () => {
