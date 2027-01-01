@@ -1025,7 +1025,7 @@ function harnessOutcome(log) {
 }
 
 // The canary check's sources (contract, Session side canary-check), all kept in <private>/canary.
-async function canarySources({ dir, session, exec, jobs, pods, route, storage }) {
+async function canarySources({ dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false } }) {
   const out = path.join(dir, 'canary');
   fs.mkdirSync(out, { mode: 0o700 });
   const sources = [];
@@ -1071,7 +1071,9 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage })
     } catch {
       listed = false;
     }
-    save(id, 'object-names', names, listed ? { allowEmpty: true } : {});
+    // D3: an empty listing reads as a listing only after that prefix's ciphertext was proven deleted.
+    const proven = id === 'object-names-input' ? absent.input : absent.output;
+    save(id, 'object-names', names, listed && proven ? { allowEmpty: true } : {});
   }
   const manifest = path.join(out, 'sources.json');
   writeJson(manifest, { sources }, 'wx');
@@ -1135,6 +1137,8 @@ async function run({
   const receipt = (name, value) => writeJson(path.join(session, name), value, 'wx');
   const jobs = {};
   const pods = {};
+  // Which ciphertext generations were proven deleted (404 notFound): input copy, output object.
+  const absent = { input: false, output: false };
   const step = async (name, action) => {
     try {
       const value = await action();
@@ -1220,6 +1224,7 @@ async function run({
         }
         pods.collect = { context: value.context, pod: value.collectPod, markers: ['SERVING '] };
         receipt('collect.json', value);
+        absent.output = value.output.status === 'ABSENT';
         need(value.output.status === 'ABSENT', 'collect', `the output generation is ${value.output.status}, not proven absent`);
         return value;
       }
@@ -1241,6 +1246,8 @@ async function run({
       }
       const cleanup = await deleteObjects({ objects: objects.map((o) => routeTarget(route, `${gsUrl(o)}#${o.generation}`, 'delete')), storage });
       receipt('cleanup.json', { route: ROUTE, run: runId, profile, objects: cleanup });
+      absent.input = cleanup[0].status === 'ABSENT';
+      if (cleanup.length > 1) absent.output = absent.output || cleanup[1].status === 'ABSENT';
       need(cleanup.every((entry) => entry.status === 'ABSENT'), 'delete', 'a ciphertext generation is not proven absent');
     }).catch(() => {});
   }
@@ -1253,7 +1260,7 @@ async function run({
   }
   if (Object.keys(jobs).length > 0) {
     await step('canary-check', async () => {
-      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage });
+      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage, absent });
       const answer = exec(process.execPath, [routeCanary, 'canary-check', '--canary-file', canary, '--sources', manifest, '--out', path.join(session, 'canary-verdict.json')]);
       record.canaryCheck = canaryLines(answer);
       need(record.canaryCheck.verdict === 'PASS', 'canary-check', `the canary check verdict is ${record.canaryCheck.verdict}`);

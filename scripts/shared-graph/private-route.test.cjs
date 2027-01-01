@@ -1099,9 +1099,14 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
       harnessExit: 0, failedStep: null,
     };
     const { bytes } = podResults({ receipt, runLog: `harness printed ${world.canaryValue}\n`, cert: path.join(world.privateDir, 'collector.pem') });
+    // A pod whose upload failed (PRIVATE_STEP_FAILED upload) made no output object.
+    if (harnessPrints !== 'result') {
+      west.logs[podName] += 'PRIVATE_STEP_FAILED upload\nHarness exit: 1\n';
+      return;
+    }
     const generation = storage.put('theorem-build-io', outputName, bytes);
     world.resultLine = resultLineOf('theorem-build-io', outputName, generation, bytes);
-    west.logs[podName] += harnessPrints === 'result' ? `${world.resultLine}\nHarness exit: 0\n` : 'PRIVATE_STEP_FAILED upload\nHarness exit: 1\n';
+    west.logs[podName] += `${world.resultLine}\nHarness exit: 0\n`;
   };
   const startCollect = () => {
     const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine: world.resultLine, port, storageUrl: storage.baseUrl, scratch: plainDir('scratch') });
@@ -1333,9 +1338,24 @@ test('run deletes each Job only with its UID as a precondition, and only when as
 
 test('run still deletes the input copy and runs the canary check when the harness pod gives no result', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage, { world: { harnessPrints: 'failed' } });
-  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6), [['wait', 'failed'], ['delete', 'ok'], ['canary-check', 'ok']]);
+  // No output object was made or proven absent: its empty listing is not a read (D3), so the check is UNKNOWN.
+  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6), [['wait', 'failed'], ['delete', 'ok'], ['canary-check', 'failed']]);
   assert.equal(record.status, 'FAIL');
+  assert.deepEqual([record.canaryCheck.verdict, record.canaryCheck.unknown], ['UNKNOWN', [{ source: 'object-names-output', reason: 'no-entries' }]]);
+  const sources = Object.fromEntries(world.manifest.sources.map((s) => [s.id, s]));
+  assert.deepEqual([sources['object-names-input'].allowEmpty, sources['object-names-output'].allowEmpty], [true, undefined]);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'result.json'), 'utf8')).privateStepFailed, ['upload']);
   assert.equal([...storage.objects.keys()].some((key) => key.includes('/in/') || key.startsWith('theorem-build-io/in/')), false);
   assert.equal(world.calls.some((c) => c.kind === 'create' && c.job === 'infra-6812-t2b-collect-'), false);
+}));
+
+test('run gives allowEmpty to a prefix listing only after that prefix\'s delete was proven (D3)', () => withStorage(async (storage) => {
+  // Storage answers the input delete but keeps the object: the input copy is PRESENT, not proven absent.
+  storage.faults.ignoreDelete.add(`theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m`);
+  const { world, record, session } = await runCase(storage);
+  const cleanup = JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8')).objects.map((o) => o.status);
+  assert.deepEqual(cleanup, ['PRESENT', 'ABSENT']);
+  const sources = Object.fromEntries(world.manifest.sources.map((s) => [s.id, s]));
+  assert.deepEqual([sources['object-names-input'].allowEmpty, sources['object-names-output'].allowEmpty], [undefined, true]);
+  assert.equal(record.status, 'FAIL');
 }));
