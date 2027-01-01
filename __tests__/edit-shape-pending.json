@@ -66,6 +66,12 @@
     "closedBy": "b3"
   },
   {
+    "reason": "changed-base-predecessor-input",
+    "testFile": "__tests__/shared-keyed-exit-reason.test.ts",
+    "testName": "a changed base resolver input reports the exit the sync record keeps",
+    "closedBy": "b3"
+  },
+  {
     "reason": "unproved-synthesis-passes: flutterEdges",
     "testFile": "__tests__/shared-memo-dependencies.test.ts",
     "testName": "memoized Dart package reads a pubspec rename reaches a later reader through the keyed patch",
