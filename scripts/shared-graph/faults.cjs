@@ -29,7 +29,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { isUtf8 } = require('node:buffer');
-const { DatabaseSync } = require('node:sqlite');
 const { isProxy } = require('node:util/types');
 const { fileURLToPath } = require('node:url');
 const workerThreads = require('node:worker_threads');
@@ -64,6 +63,9 @@ if (kind === undefined) {
     return rename.call(this, from, to);
   };
 } else {
+  // Loaded only here: requiring node:sqlite prints an ExperimentalWarning on
+  // the product child's stderr, which a preload must not add to every child.
+  const { DatabaseSync } = require('node:sqlite');
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function (sql) {
     const stmt = prepare.call(this, sql);
