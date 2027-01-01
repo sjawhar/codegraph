@@ -5070,6 +5070,41 @@ function bareCallReceiver(ref: UnresolvedRef, context: ResolutionContext): { rec
   if (ref.referenceKind !== 'calls' || !/^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) return null;
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
   if (!lines) return null;
+  let written: BareCallWritten | undefined;
+  if (isResolutionFileLineSnapshot(lines)) {
+    let calls = BARE_CALLS_WRITTEN.get(lines);
+    if (!calls) BARE_CALLS_WRITTEN.set(lines, (calls = new Map()));
+    const key = `${ref.line}\0${ref.column}\0${ref.referenceName}`;
+    written = calls.get(key);
+    if (written === undefined) calls.set(key, (written = bareCallWritten(lines, ref)));
+  } else {
+    written = bareCallWritten(lines, ref);
+  }
+  if (!written) return null;
+  // A JS `self` the file doesn't bind is the global object's own `self` — a
+  // worker's scope, or the page's `window` — never `this`, and is read as the
+  // path it is (`'self'` alone would read as `this`).
+  if (written.selfName && isBrowserHostGlobal('self', ref, context)) return { receiver: 'globalThis.self', links: [] };
+  return { receiver: written.receiver, links: [...written.links] };
+}
+
+/**
+ * How a call recorded by its bare name is written, from the file's lines alone:
+ * null for a call written bare (or not found); else whether the code before
+ * its `.` ends with a JS `self`, which names the global object where the file
+ * doesn't bind it, and the receiver and links bareCallReceiver gives otherwise.
+ */
+type BareCallWritten = { selfName: boolean; receiver: string; links: string[] } | null;
+
+/**
+ * By a file's frozen lines, and a call's line, column and name: how it is
+ * written. Resolving one call asks bareCallReceiver about four times, each
+ * compiling the name's pattern and running it on the line again. Each still
+ * reads the lines through its own view.
+ */
+const BARE_CALLS_WRITTEN = new WeakMap<readonly string[], Map<string, BareCallWritten>>();
+
+function bareCallWritten(lines: readonly string[], ref: UnresolvedRef): BareCallWritten {
   const name = ref.referenceName.replace(/\$/g, '\\$');
   const call = new RegExp(`(?<![\\w$])${name}\\s*(?:<[^<>()]*>|\\[(?:[^\\[\\]]|\\[[^\\[\\]]*\\])*\\])?\\s*[({]`);
   // Search the ref's own line first: a minified bundle is one line, and
@@ -5090,14 +5125,12 @@ function bareCallReceiver(ref: UnresolvedRef, context: ResolutionContext): { rec
   const before = text.slice(0, at.index).replace(/\s+$/, '');
   if (!/\??\.$/.test(before)) return null;
   const head = before.replace(/\??\.$/, '').replace(/\s+$/, '');
-  // A JS `self` the file doesn't bind is the global object's own `self` — a
-  // worker's scope, or the page's `window` — never `this`, and is read as the
-  // path it is (`'self'` alone would read as `this`).
-  if (isJsGlobalSelf(head, ref, context)) return { receiver: 'globalThis.self', links: [] };
-  if (/(?:^|[^\w$.])(?:this|self|super|Self)$/.test(head) || /(?:^|[^\w$.])super\s*\([^()]*\)$/.test(head)) return { receiver: 'self', links: [] };
+  const selfName = /(?:^|[^\w$.])self$/.test(head);
+  if (/(?:^|[^\w$.])(?:this|self|super|Self)$/.test(head) || /(?:^|[^\w$.])super\s*\([^()]*\)$/.test(head)) return { selfName, receiver: 'self', links: [] };
   const chain = /(?:^|[^\w$.#])((?:this|super)(?:\s*\??\.\s*#?[\w$]+)+)$/.exec(head);
   const links = chain ? chain[1]!.split('.').slice(1).map((l) => l.replace(/[\s?]/g, '')) : [];
-  return { receiver: head.slice(-40), links };
+  // Copies (as ownedString): a slice of the joined lines would keep all of them alive in the memo.
+  return { selfName, receiver: (' ' + head.slice(-40)).slice(1), links: links.map((l) => (' ' + l).slice(1)) };
 }
 
 /**
@@ -5147,11 +5180,6 @@ function usesNameOnlyAsReceiver(name: string, filePath: string, context: Resolut
   }
   memo.set(key, only);
   return only;
-}
-
-/** Whether `head`, the code before a call's `.`, ends with a JS `self` that names the global object. */
-function isJsGlobalSelf(head: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  return /(?:^|[^\w$.])self$/.test(head) && isBrowserHostGlobal('self', ref, context);
 }
 
 /**
@@ -25169,6 +25197,25 @@ type AwaitedFile = {
 const AWAITED_TYPE_MEMO = new WeakMap<ResolutionContext, Map<string, AwaitedType | null>>();
 const AWAITED_FILES = new WeakMap<ResolutionContext, Map<string, AwaitedSource | AwaitedFile | null>>();
 
+/**
+ * A base build wraps the context anew for each witnessed reference, so each
+ * started with no scan states. Witnessed views share them by the file's frozen
+ * lines, which each reads through its own view, where matching a line reads
+ * nothing through the context: not Python's (pythonPatternTypeHolds), Pascal's
+ * (pascalPointee, nested routines) or Kotlin's (code outside functions).
+ */
+const WITNESSED_INFER_SCAN_STATES = new WeakMap<readonly string[], Map<string, InferScanState>>();
+const CONTEXT_READING_MATCHES = new Set(['python', 'pascal', 'kotlin']);
+
+function inferScanStates(lines: readonly string[], language: string, context: ResolutionContext): Map<string, InferScanState> {
+  if (!witnessedResolutionViewOwner(context) || CONTEXT_READING_MATCHES.has(language) || !isResolutionFileLineSnapshot(lines)) {
+    return getInferScanStates(context);
+  }
+  let m = WITNESSED_INFER_SCAN_STATES.get(lines);
+  if (!m) WITNESSED_INFER_SCAN_STATES.set(lines, (m = new Map()));
+  return m;
+}
+
 function getInferScanStates(context: ResolutionContext): Map<string, InferScanState> {
   let m = INFER_SCAN_STATES.get(context);
   if (!m) {
@@ -25378,6 +25425,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   WITNESSED_DYNAMIC_IMPORT_SCANS.delete(resolutionViewOwner(context));
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
+  WITNESSED_GET_STATE_FILES.delete(resolutionViewOwner(context));
   DESTRUCTURED_FILES.delete(context);
   WITNESSED_DESTRUCTURED_FILES.delete(resolutionViewOwner(context));
   JS_FN_LOCAL_MEMO.delete(context);
@@ -26174,11 +26222,31 @@ function pascalNestedRoutineLines(filePath: string, startIdx: number, context: R
 /** 1-based start line of the tightest function/method enclosing the call. */
 function enclosingScopeStartLine(ref: UnresolvedRef, context: ResolutionContext): number {
   const around = fileScan(context, `scope-starts\0${ref.filePath}\0${ref.language}`, () =>
-    latestAround(context.getNodesInFile(ref.filePath).filter((n) =>
-      (n.kind === 'function' || n.kind === 'method') && n.language === ref.language &&
-      // Pascal fields precede separately implemented methods; only nested routines bound this scan.
-      !(n.language === 'pascal' && (n.kind !== 'function' || !n.qualifiedName.includes('::'))))));
+    scopeStarts(context.getNodesInFile(ref.filePath), ref.language));
   return (ref.line >= 0 ? around[ref.line]?.startLine : undefined) ?? 1;
+}
+
+/**
+ * By a file's nodes, as the resolver's node cache holds them, and a language:
+ * latestAround over its functions and methods. A base build wraps the context
+ * anew for each witnessed reference, and fileScan keeps what it finds per
+ * context, so each reference built this table again; each still reads the
+ * file's nodes through its own view.
+ */
+const SCOPE_STARTS = new WeakMap<readonly Node[], Map<string, Array<Node | undefined>>>();
+
+function scopeStarts(nodes: readonly Node[], language: string): Array<Node | undefined> {
+  let byLanguage = SCOPE_STARTS.get(nodes);
+  if (!byLanguage) SCOPE_STARTS.set(nodes, (byLanguage = new Map()));
+  let around = byLanguage.get(language);
+  if (!around) {
+    around = latestAround(nodes.filter((n) =>
+      (n.kind === 'function' || n.kind === 'method') && n.language === language &&
+      // Pascal fields precede separately implemented methods; only nested routines bound this scan.
+      !(n.language === 'pascal' && (n.kind !== 'function' || !n.qualifiedName.includes('::')))));
+    byLanguage.set(language, around);
+  }
+  return around;
 }
 
 /** What `scan` reads from a file, kept for the context under `key` and shared by every reference of the file (pythonNameScan, for any language). */
@@ -26408,7 +26476,7 @@ export function inferLocalReceiverType(
   // out — its position-independent whole-file sweep below has different
   // semantics.
   if (!componentScoped) {
-    const states = getInferScanStates(context);
+    const states = inferScanStates(lines, ref.language, context);
     // What Kotlin code outside any function sees depends on the class it is
     // in, so its scans are kept by that class, apart from a function's that
     // starts on the file's first line.
@@ -37561,6 +37629,25 @@ function resolveStoreAction(inner: string, member: string, ref: UnresolvedRef, c
 // to avoid per-hit LRU churn. Eviction merely repeats the source scan.
 const GET_STATE_FILES = new WeakMap<ResolutionContext, Map<string, boolean>>();
 const GET_STATE_FILES_CAP = 8192;
+// A base build wraps the context anew for each witnessed reference, so each
+// would search its file again. Witnessed views share the answer under their
+// owner, for the same text only: each reader still reads the file through its
+// own view.
+const WITNESSED_GET_STATE_FILES = new WeakMap<ResolutionContext, Map<string, { text: string; eligible: boolean }>>();
+const WITNESSED_GET_STATE_FILES_KEEP = 16;
+
+function holdsGetState(filePath: string, source: string, context: ResolutionContext): boolean {
+  const owner = witnessedResolutionViewOwner(context);
+  if (!owner) return source.includes('.getState');
+  let files = WITNESSED_GET_STATE_FILES.get(owner);
+  if (!files) WITNESSED_GET_STATE_FILES.set(owner, (files = new Map()));
+  const shared = files.get(filePath);
+  if (shared?.text === source) return shared.eligible;
+  if (!shared && files.size >= WITNESSED_GET_STATE_FILES_KEEP) files.delete(files.keys().next().value!);
+  const eligible = source.includes('.getState');
+  files.set(filePath, { text: source, eligible });
+  return eligible;
+}
 
 /** A const destructuring is a bound reference, so it is eligible even though
  * arbitrary locally-bound bare calls must never guess a cross-file target. */
@@ -37571,7 +37658,7 @@ function matchDestructuredStoreCall(ref: UnresolvedRef, context: ResolutionConte
   let source: string | null | undefined;
   if (eligible === undefined) {
     source = context.readFile(ref.filePath);
-    eligible = source?.includes('.getState') ?? false;
+    eligible = source ? holdsGetState(ref.filePath, source, context) : false;
     if (files.size >= GET_STATE_FILES_CAP) {
       const oldest = files.keys().next().value;
       if (oldest !== undefined) files.delete(oldest);
