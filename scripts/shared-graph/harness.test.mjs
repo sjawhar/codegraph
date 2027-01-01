@@ -12,6 +12,7 @@ import { CheckFailure, expectCheckFailure } from './check-failure.mjs';
 import { run } from './command.mjs';
 import { fullScenario, writeRevisionPaths } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
+import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
 import * as rowChecks from './rows.mjs';
 import * as harnessChecks from '../test-shared-graph.mjs';
 
@@ -711,4 +712,35 @@ test('writing revision paths replaces a directory that the revision holds as a f
   assert.throws(() => writeRevisionPaths(revision, names, checkout, git, blob),
     /refusing to replace a directory that still holds a\/nested\/untracked\.txt with a file/);
   assert.equal(readFileSync(join(checkout, 'a', 'nested', 'untracked.txt'), 'utf8'), 'kept\n');
+});
+
+// project-query-json.mjs removes node.updatedAt from `query --json` output.
+
+test('removing node.updatedAt decodes each byte of the output a bounded number of times', t => {
+  const results = Array.from({ length: 400 }, (_, i) => ({ node: { id: `n${i}`, updatedAt: 1767225600000 + i, startLine: i },
+    score: i / 7 }));
+  const stdout = Buffer.from(JSON.stringify(results, null, 2));
+  let decoded = 0;
+  const { toString } = Buffer.prototype;
+  t.mock.method(Buffer.prototype, 'toString', function counted(...args) {
+    decoded += this.length;
+    return toString.apply(this, args);
+  });
+  const projected = removeNodeUpdatedAt(stdout);
+  t.mock.restoreAll();
+  // The scanner reads its strings and numbers once and the meaning check parses
+  // each buffer once; a scanner that decodes the rest of the output for every
+  // number decodes a multiple of the output that grows with the output.
+  assert(decoded <= 8 * stdout.length, `decoded ${decoded} bytes for a ${stdout.length}-byte output`);
+  assert.deepEqual(JSON.parse(projected), results.map(({ node: { updatedAt, ...node }, score }) => ({ node, score })));
+});
+
+test('removing node.updatedAt as the first member of a node gives the bytes printed without it', () => {
+  for (const indent of [0, 2]) {
+    const print = node => Buffer.from(JSON.stringify([{ node, score: 1 }], null, indent));
+    const pristine = print({ updatedAt: 1767225600000, id: 'n1', name: 'first' });
+    const fork = print({ id: 'n1', name: 'first' });
+    assert.equal(removeNodeUpdatedAt(pristine).toString(), fork.toString(), `indent ${indent}`);
+    compareForkPatchedQueryJson(fork, pristine);
+  }
 });
