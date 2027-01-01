@@ -48,6 +48,18 @@
     "closedBy": "b3"
   },
   {
+    "reason": "unproved-post-extract-reference-delta",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: a changed React route table",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unsealed-exact-appended-references",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: a changed React route table",
+    "closedBy": "b3"
+  },
+  {
     "reason": "unselected-incident-edge",
     "testFile": "__tests__/shared-graph-harness-codes.test.ts",
     "testName": "(hooks)",
