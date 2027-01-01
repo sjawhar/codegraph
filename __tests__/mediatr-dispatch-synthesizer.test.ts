@@ -15,6 +15,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { CodeGraph } from '../src';
+import {
+  MEDIATR_FANOUT_CAP, mediatrDomain, mediatrSites, mediatrTypeEdges,
+} from '../src/resolution/callback-synthesizer';
+import { expectChannelsFromSiteFiles, indexedView, passRun } from './synthesis-channel-split';
 
 describe('mediatr-dispatch synthesizer', () => {
   let dir: string;
@@ -27,16 +31,17 @@ describe('mediatr-dispatch synthesizer', () => {
     fs.writeFileSync(p, body);
   };
 
-  it('bridges Send/Publish to the matching Handle across inline, local, and param arg forms', async () => {
-    write('Requests.cs', `namespace Shop;
+  /** The first test's project: four handled types sent inline, by parameter and by local, one unhandled type, one non-mediator `.Send`. */
+  const THINGS_PROJECT: Record<string, string> = {
+    'Requests.cs': `namespace Shop;
 using MediatR;
 public record GetThingsQuery : IRequest<ThingsVm>;
 public record CreateThingCommand(string Name) : IRequest<int>;
 public record DeleteThingCommand(int Id) : IRequest;
 public record ThingDeletedNotification(int Id) : INotification;
 public class UnhandledCommand : IRequest<int> { }
-`);
-    write('Handlers.cs', `namespace Shop;
+`,
+    'Handlers.cs': `namespace Shop;
 using MediatR;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,8 +57,8 @@ public class DeleteThingCommandHandler : IRequestHandler<DeleteThingCommand> {
 public class ThingDeletedNotificationHandler : INotificationHandler<ThingDeletedNotification> {
     public Task Handle(ThingDeletedNotification notification, CancellationToken ct) => Task.CompletedTask;
 }
-`);
-    write('ThingsController.cs', `namespace Shop;
+`,
+    'ThingsController.cs': `namespace Shop;
 using MediatR;
 using System.Threading.Tasks;
 public class ThingsController {
@@ -80,7 +85,15 @@ public class ThingsController {
         MessagingCenter.Send(this, "evt", new CreateThingCommand("x"));
     }
 }
-`);
+`,
+  };
+
+  const writeProject = (files: Record<string, string>): void => {
+    for (const [rel, text] of Object.entries(files)) write(rel, text);
+  };
+
+  it('bridges Send/Publish to the matching Handle across inline, local, and param arg forms', async () => {
+    writeProject(THINGS_PROJECT);
 
     const cg = await CodeGraph.init(dir, { silent: true });
     await cg.indexAll();
@@ -295,6 +308,65 @@ public class Generic {
 }
 `);
     expect(await bridges()).toEqual([]);
+  });
+
+  // INFRA-6812 R9 (D6, PR c4): a type's re-run is given only the files that
+  // hold its sites (its dispatches and its handlers).
+  it('gives each sent type its edges from only the files that hold its sites', async () => {
+    writeProject(THINGS_PROJECT);
+    const cg = await CodeGraph.init(dir, { silent: true });
+    try {
+      await cg.indexAll();
+      const { ctx } = indexedView(cg);
+      expectChannelsFromSiteFiles({
+        ctx,
+        domain: mediatrDomain(ctx),
+        scan: (file, view) => mediatrSites(file, view),
+        channel: (type, files, view) => mediatrTypeEdges(type, files, view),
+        run: await passRun('mediatrEdges', cg),
+        minChannels: 4,
+      });
+    } finally {
+      cg.close?.();
+    }
+  });
+
+  // The fan-out cap counts per (dispatching file, sent type): one file that
+  // publishes two types, each under the cap, emits every edge of both even when
+  // their total passes the cap. Every file is at the root, so a Publish reaches
+  // every handler of its type.
+  it('caps fan-out per dispatching file and sent type, not per file', async () => {
+    const perType = Math.floor(MEDIATR_FANOUT_CAP / 2);
+    const handlersOf = (type: string): string[] => Array.from({ length: perType }, (_, i) => `${type}Handler${i}`);
+    const handlerFile = (type: string): string => [
+      'namespace Bus;',
+      'using MediatR;',
+      ...handlersOf(type).flatMap((name) => [
+        `public class ${name} : INotificationHandler<${type}Note> {`,
+        `    public Task Handle(${type}Note notification, CancellationToken ct) => Task.CompletedTask;`,
+        '}',
+      ]),
+      '',
+    ].join('\n');
+    const published: Array<[string, string]> = [['M1', 'A'], ['M2', 'B'], ['M3', 'A'], ['M4', 'B']];
+    writeProject({
+      'Notes.cs': 'namespace Bus;\nusing MediatR;\npublic record ANote : INotification;\npublic record BNote : INotification;\n',
+      'AHandlers.cs': handlerFile('A'),
+      'BHandlers.cs': handlerFile('B'),
+      'Publisher.cs': [
+        'namespace Bus;',
+        'using System.Threading.Tasks;',
+        'public class Publisher {',
+        '    private readonly IPublisher _mediator;',
+        '    public Publisher(IPublisher mediator) { _mediator = mediator; }',
+        ...published.map(([method, type]) => `    public async Task ${method}() { await _mediator.Publish(new ${type}Note()); }`),
+        '}',
+        '',
+      ].join('\n'),
+    });
+    const expected = published.flatMap(([method, type]) => handlersOf(type).map((h) => `${method} > ${h} via ${type}Note`));
+    expect(expected.length).toBeGreaterThan(MEDIATR_FANOUT_CAP);
+    expect(await bridges()).toEqual(expected.sort());
   });
 
   it('produces no edges in a C# project with no MediatR (clean control)', async () => {
