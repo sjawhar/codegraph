@@ -202,6 +202,15 @@ const FILE_NODE_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 65_536 };
 // Project-wide names can return many rows and recur across unrelated files. Exported for the tests
 // that ask for a name with more rows than this.
 export const NAME_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 131_072 };
+/**
+ * How many answers with more rows than NAME_CACHE_BUDGET each name lookup keeps, which its cache
+ * refuses. A name with that many rows is a name that many references name: a Scala file of one
+ * `import pkg.modN.NameN` a line makes an import node named `pkg` and a reference to `pkg` on each
+ * line, 138,700 of each at 3.9 MB, and every one of those references asked for the whole row list
+ * again, by its name and by its lower-case name. Two, not one, so that two such names asked in turn
+ * (a Rust file's `crate` and `std`) do not take each other's place.
+ */
+const OVERSIZE_NAMES_KEPT = 2;
 const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
 
 // Re-export types
@@ -618,6 +627,14 @@ export class ReferenceResolver {
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
   private lowerNameCache: LRUCache<string, Node[]>; // lower(name) → nodes cache
+  /**
+   * The answers nameCache and lowerNameCache refuse, which hold more rows than their budget: the
+   * last OVERSIZE_NAMES_KEPT of each lookup. Each is one name's rows, which the query builds in
+   * full for every lookup that misses, so keeping them holds no answer larger than one query
+   * already makes. Same window as the caches beside them; dropped in clearCaches.
+   */
+  private oversizeNames = new LRUCache<string, Node[]>(OVERSIZE_NAMES_KEPT);
+  private oversizeLowerNames = new LRUCache<string, Node[]>(OVERSIZE_NAMES_KEPT);
   private qualifiedNameCache: LRUCache<string, Node[]>; // qualified_name → nodes cache
   private fileLinesCache: LRUCache<string, string[] | null>; // file → split lines cache
   // id → node for the resolver's own point reads. Every resolved reference
@@ -1058,6 +1075,8 @@ export class ReferenceResolver {
     this.reExportCache.clear();
     this.nameCache.clear();
     this.lowerNameCache.clear();
+    this.oversizeNames.clear();
+    this.oversizeLowerNames.clear();
     this.qualifiedNameCache.clear();
     this.fileLinesCache.clear();
     this.nodeByIdCache.clear();
@@ -1213,16 +1232,30 @@ export class ReferenceResolver {
 
 
   /**
+   * A project-wide name's nodes, as `lookup` queries them: from `cache`, else from `oversize`, the
+   * answers `cache` refuses for their size, else queried and kept in the one of the two that takes
+   * them. The same array for every lookup of the name while it is kept, so the indexes the name
+   * matchers build on an answer (withoutImportNodes, callableNodes) are built once.
+   */
+  private namedNodes(
+    cache: LRUCache<string, Node[]>,
+    oversize: LRUCache<string, Node[]>,
+    lookup: 'getNodesByName' | 'getNodesByLowerName',
+    name: string,
+  ): Node[] {
+    const cached = cache.get(name) ?? oversize.get(name);
+    if (cached !== undefined) return cached;
+    const result = withoutObjectDataMembers(this.queries[lookup](name));
+    if (NAME_CACHE_BUDGET.measure(result) > NAME_CACHE_BUDGET.max) oversize.set(name, result);
+    else cache.set(name, result);
+    return result;
+  }
+
+  /**
    * Create the resolution context
    */
   private createContext(): ResolutionContext {
-    const getNodesByName = (name: string) => {
-      const cached = this.nameCache.get(name);
-      if (cached !== undefined) return cached;
-      const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
-      this.nameCache.set(name, result);
-      return result;
-    };
+    const getNodesByName = (name: string) => this.namedNodes(this.nameCache, this.oversizeNames, 'getNodesByName', name);
 
     return {
       input: this.input,
@@ -1432,13 +1465,8 @@ export class ReferenceResolver {
       },
 
 
-      getNodesByLowerName: (lowerName: string) => {
-        const cached = this.lowerNameCache.get(lowerName);
-        if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByLowerName(lowerName));
-        this.lowerNameCache.set(lowerName, result);
-        return result;
-      },
+      getNodesByLowerName: (lowerName: string) =>
+        this.namedNodes(this.lowerNameCache, this.oversizeLowerNames, 'getNodesByLowerName', lowerName),
 
       getNodeNamesOfKinds: (language, kinds) => this.queries.getNodeNamesOfKinds(language, kinds),
 
