@@ -9,7 +9,7 @@ import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import { replayInput } from '../resolution/input-reader';
 import type { Language } from '../types';
-import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER } from './attachment';
+import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER, type BaseAttachGuard } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
 import { replayExtractionSelection } from './replay-extraction';
@@ -42,6 +42,8 @@ export class PriorOverlayRefused extends Error {
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
   baseDbPath: string;
+  /** Runs each SQLite attachment of the installed base at baseDbPath. */
+  baseAttachGuard?: BaseAttachGuard;
   added: readonly string[];
   changed: readonly string[];
   deleted: readonly string[];
@@ -151,7 +153,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
   let verificationError: unknown;
   try {
     // Only a sealed base can be attached without opening its journal.
-    attachImmutableBase(db, baseDbPath);
+    attachImmutableBase(db, baseDbPath, options.baseAttachGuard);
     const baseDependencyReceipt = dependencyReceipt(db, 'base');
     let postExtractReferencesStreamed = false;
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) => {

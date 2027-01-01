@@ -11,7 +11,7 @@ import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
 import { getCodeGraphDir, statInode } from '../directory';
 import { toDatabaseOpenError } from './open-error';
-import { attachBase } from '../shared/attachment';
+import { attachBase, type BaseAttachGuard } from '../shared/attachment';
 import { holdLock, ownedEntry } from '../shared/files';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
@@ -214,7 +214,7 @@ export class DatabaseConnection {
 
   static openShared(
     overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read', releaseOverlay?: () => void,
-    beforeAttach?: () => void,
+    guardAttach?: BaseAttachGuard,
   ): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
@@ -230,8 +230,7 @@ export class DatabaseConnection {
           db.exec('BEGIN');
           db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
         }
-        beforeAttach?.();
-        connection.differenceCount = attachBase(db, basePath);
+        connection.differenceCount = attachBase(db, basePath, guardAttach);
         connection.releaseSharedLocks = () => {
           try { release(); } finally { releaseOverlay?.(); }
         };

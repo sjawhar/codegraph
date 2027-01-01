@@ -4,7 +4,7 @@ import { DatabaseConnection } from '../db';
 import { backupDatabase, canBackupDatabase, createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
 import { replayInput } from '../resolution/input-reader';
-import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
+import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences, type BaseAttachGuard } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
@@ -20,9 +20,9 @@ import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
 import { noteSyncReach, noteSyncRoute, startSyncRecord } from './sync-record';
-import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalTombstone,
-  openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker,
-  refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
+import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalMark,
+  holdUnlessWithdrawn, missingOrWithdrawn, openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure,
+  readManifest, readRefusalMarker, refusalMarkerPath, SharedIndexError, whileNotWithdrawn, type BaseManifest } from './store';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
@@ -46,12 +46,12 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   if (!generation) {
     throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${checkout.repository.repo}" on the host`);
   }
-  if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+  if (hasWithdrawalMark(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
   const baseDir = generationDirectory(checkout.repoDir, generation);
   const base = path.join(baseDir, 'codegraph.db');
   const lease = path.join(baseDir, 'lease');
   // A refused first init must not create a checkout index directory.
-  const release = holdLock(lease, 'shared');
+  const release = holdGenerationLease(checkout, generation, lease);
   let prepared: PreparedOverlay;
   try {
     reportVerificationWindow('initial-verification', null, 'start');
@@ -68,15 +68,56 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
       const finishRecord = startSyncRecord();
       try { return await syncLocked(checkout, overlay); } finally { finishRecord(); }
     }
-    const finish = holdLock(lease, 'shared');
+    const finish = holdGenerationLease(checkout, generation, lease);
     try {
-      if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+      if (hasWithdrawalMark(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
       makeGitignoreLocalOnly(checkout.root);
-      await publishOverlay(checkout, overlay, base, prepared);
-      registerOverlay(checkout, generation, engineHash);
+      await publishOverlay(checkout, overlay, base, prepared, publicationGuard(checkout, generation));
     } finally { finish(); }
   } finally { unlock(); }
   return generation;
+}
+
+/** The selected generation's shared lease; a generation gc removed after a withdrawal refuses as withdrawn. */
+function holdGenerationLease(checkout: SharedCheckout, generation: string, lease: string): () => void {
+  try {
+    return holdLock(lease, 'shared');
+  } catch (error) {
+    throw missingOrWithdrawn(checkout, generation, error);
+  }
+}
+
+/**
+ * An overlay attaches its base, and becomes usable and registered, only while the base generation
+ * has no withdrawal mark. Each step runs under the withdrawal writers' lock after a final check of
+ * the marks. The caller holds the checkout lock and the generation lease, and the steps never wait
+ * for a lease: a reader can hold a lease while it waits for that lock.
+ */
+interface PublicationGuard {
+  /** Runs one SQLite attachment of the base. */
+  attach: BaseAttachGuard;
+  /** Runs one synchronous step that publishes the overlay or makes it readable, then registers it. */
+  publish(step: () => void): void;
+  /** The same for a step that replaces a live overlay asynchronously: the lock is held throughout. */
+  publishAsync(step: () => Promise<void>): Promise<void>;
+}
+
+function publicationGuard(checkout: SharedCheckout, generation: string): PublicationGuard {
+  const register = () => registerOverlay(checkout, generation, engineHash);
+  return {
+    attach: attach => whileNotWithdrawn(checkout, generation, attach),
+    publish: step => whileNotWithdrawn(checkout, generation, () => {
+      step();
+      register();
+    }),
+    publishAsync: async step => {
+      const release = holdUnlessWithdrawn(checkout, generation);
+      try {
+        await step();
+        register();
+      } finally { release(); }
+    },
+  };
 }
 
 interface PreparedOverlay {
@@ -91,7 +132,8 @@ function verifyInputs(root: string, manifest: BaseManifest): void {
 }
 
 function prepareOverlay(checkout: SharedCheckout, generation: string, base: string): PreparedOverlay {
-  const manifest = readManifest(checkout.repoDir, generation);
+  // The caller holds the generation lease. The manifest is read under the withdrawal writers' lock.
+  const manifest = whileNotWithdrawn(checkout, generation, () => readManifest(checkout.repoDir, generation));
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
   if (manifest.repositoryId !== checkout.repository.repositoryId) {
     throw new SharedIndexError('incompatible', 'Base has a different GitHub repository ID');
@@ -244,7 +286,7 @@ function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean
 }
 
 async function publishOverlay(
-  checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
+  checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay, guard: PublicationGuard,
   prior?: PriorOverlay,
   sparsePublicationFallback?: string,
   rebuildReason?: string,
@@ -274,7 +316,7 @@ async function publishOverlay(
     verifyPublicationInputs(checkout.root, delta, delta.snapshot.sourcePaths);
     verifyReplayWitnesses(checkout.root, inherited);
     reportVerificationWindow('initial-verification', null, 'end');
-    endVerification(overlay);
+    guard.publish(() => endVerification(overlay));
     noteSyncRoute('unchanged');
     return;
   }
@@ -292,7 +334,7 @@ async function publishOverlay(
     if (receipt) {
       const added = new Set(delta.added);
       const result = await replayOverlay({
-        checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
+        checkoutRoot: checkout.root, baseDbPath: base, baseAttachGuard: guard.attach, added: delta.added, changed: delta.changed,
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
         reuseSourceScan: true,
         previousOverlayPath: prior?.hasDelta ? overlay : undefined,
@@ -333,7 +375,7 @@ async function publishOverlay(
         db.pragma('synchronous = FULL');
         // Overlay edges may refer to nodes in the attached base.
         db.pragma('foreign_keys = OFF');
-        attachBase(db, base);
+        attachBase(db, base, guard.attach);
         db.transaction(() => {
           apply(db);
           writePublication(db, manifest, differences, receipt, witnesses, patch, true);
@@ -343,11 +385,16 @@ async function publishOverlay(
           patch.validate(db);
           verifyReplayWitnesses(checkout.root, witnesses);
           reportVerificationWindow('late-revalidation', 'wal', 'end', 'commit');
-          // Every input check has passed. A kill from here to COMMIT rolls the
-          // private writes back, and fresh readers get the previous generation.
-          endVerification(overlay);
-          reportVerificationWindow('publication', 'wal', 'start', 'commit');
-        }, { immediate: true })();
+        }, {
+          immediate: true,
+          // Every input check has passed. A kill from here to COMMIT rolls the private writes back,
+          // and fresh readers get the previous generation. A withdrawal mark rolls them back too.
+          commit: commit => guard.publish(() => {
+            endVerification(overlay);
+            reportVerificationWindow('publication', 'wal', 'start', 'commit');
+            commit();
+          }),
+        })();
         reportVerificationWindow('publication', 'wal', 'end', 'commit');
         noteSyncRoute('keyed');
       } finally { db.close(); }
@@ -359,7 +406,7 @@ async function publishOverlay(
     const db = connection?.getDb() ?? createDatabase(stagedDb).db;
     try {
       if (!replay) initializeMasks(db);
-      attachImmutableBase(db, base);
+      attachImmutableBase(db, base, guard.attach);
       db.transaction(() => writePublication(db, manifest, differences, receipt, witnesses, publication, prior?.hasDelta))();
       db.exec('DETACH DATABASE base');
       const walBytes = fs.statSync(`${stagedDb}-wal`, { throwIfNoEntry: false })?.size ?? 0;
@@ -387,7 +434,7 @@ async function publishOverlay(
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
       try {
-        attachBase(candidate, base);
+        attachBase(candidate, base, guard.attach);
         publication?.validate(candidate);
         verifyReplayWitnesses(checkout.root, witnesses);
       } finally { candidate.close(); }
@@ -413,10 +460,11 @@ async function publishOverlay(
       prior.db.close();
       ownedEntry(overlay);
       overlaySidecars(overlay);
-      await backupDatabase(stagedDb, overlay);
+      // SQLite commits the replacement when the backup completes, so the lock spans all of it.
+      await guard.publishAsync(() => backupDatabase(stagedDb, overlay));
     } else {
       reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
-      publishPrivateOverlay(stagedDb, overlay, publishWal);
+      guard.publish(() => publishPrivateOverlay(stagedDb, overlay, publishWal));
     }
     reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
     if (publication) noteSyncRoute('keyed');
@@ -430,11 +478,13 @@ async function publishOverlay(
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   // Nothing was published: rebuild from the base as a checkout with no published delta does,
   // on the keyed route, so the new overlay is a keyed predecessor (ruling 136 section 5).
-  if (refusedPrior !== undefined) return publishOverlay(checkout, overlay, base, prepared, { ...prior!, hasDelta: false }, undefined, refusedPrior);
+  if (refusedPrior !== undefined) return publishOverlay(
+    checkout, overlay, base, prepared, guard, { ...prior!, hasDelta: false }, undefined, refusedPrior,
+  );
   // The private-swap route verifies its inputs again: refuse fresh reads first.
   // A first init has no published overlay for a reader to see.
   if (prior) beginVerification(overlay, prepared.manifest.generation);
-  return publishOverlay(checkout, overlay, base, prepared, prior, failedPatch);
+  return publishOverlay(checkout, overlay, base, prepared, guard, prior, failedPatch);
 }
 
 function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean): void {
@@ -443,8 +493,9 @@ function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean):
     if (overlaySidecars(overlay).length) throw new Error('Cannot replace a sealed overlay with live SQLite sidecars');
     if (wal) {
       const lease = overlayLeasePath(overlay);
+      // Only a writer under the checkout lock creates the lease, so it cannot be busy; do not wait for it.
       try { ownedEntry(lease); }
-      catch (error) { if (!missing(error)) throw error; holdLock(lease, 'exclusive')(); }
+      catch (error) { if (!missing(error)) throw error; holdLock(lease, 'try-exclusive')(); }
     }
     fs.renameSync(stagedDb, overlay);
     fsyncPath(path.dirname(overlay));
@@ -536,8 +587,11 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
     connection.close();
     throw readFailure(status);
   }
-  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const baseDir = generationDirectory(checkout.repoDir, generation);
+  const base = path.join(baseDir, 'codegraph.db');
+  const guard = publicationGuard(checkout, generation);
   let storedRefusal = false;
+  let releaseBase: (() => void) | undefined;
   try {
     try {
       // Fresh readers refuse from here until every input check has passed.
@@ -551,13 +605,18 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       if (prepared.replay || hasDelta) {
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
-        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
-        registerOverlay(checkout, generation, engineHash);
+        await publishOverlay(checkout, overlay, base, prepared, guard, { db, hasDelta, walPageSize });
         return generation;
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
-      registerOverlay(checkout, generation, engineHash);
+      // Keep the base leased past closing the pair, until the overlay is readable and registered.
+      releaseBase = holdLock(path.join(baseDir, 'lease'), 'shared');
     } finally { connection.close(); }
+    reportVerificationWindow('initial-verification', null, 'end');
+    guard.publish(() => {
+      if (storedRefusal) writeRefusal(overlay, null);
+      endVerification(overlay);
+    });
   } catch (error) {
     // The pending record replaced any earlier sidecar, so store the concrete
     // reason even when it matches the one the checkout already had.
@@ -575,10 +634,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       throw new SharedIndexError('needs-rebase', detail);
     }
     throw error;
-  }
-  reportVerificationWindow('initial-verification', null, 'end');
-  if (storedRefusal) writeRefusal(overlay, null);
-  endVerification(overlay);
+  } finally { releaseBase?.(); }
   noteSyncRoute('unchanged');
   return generation;
 }

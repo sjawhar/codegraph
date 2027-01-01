@@ -15,7 +15,7 @@ import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
-import { attachImmutableBase, initializeMasks } from './attachment';
+import { attachImmutableBase, initializeMasks, type BaseAttachGuard } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
 import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
@@ -78,11 +78,13 @@ function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
-function stageBasePredecessor(filename: string, base: string, paths: readonly string[], pageSize?: number): boolean {
+function stageBasePredecessor(
+  filename: string, base: string, paths: readonly string[], pageSize?: number, guard?: BaseAttachGuard,
+): boolean {
   const connection = DatabaseConnection.initialize(filename, { pageSize });
   try {
     const db = connection.getDb();
-    attachImmutableBase(db, base);
+    attachImmutableBase(db, base, guard);
     initializeMasks(db);
     seedReplayExtraction(db, 'main');
     // The stage restamps the framework record only when it extracts a file, so a
@@ -133,14 +135,15 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   const discardSnapshots = () => { for (const filename of snapshots) fs.unlinkSync(filename); };
   let verifiedExtractionPath: string | undefined;
   try {
-    attachImmutableBase(db, baseDbPath);
+    attachImmutableBase(db, baseDbPath, options.baseAttachGuard);
     const schedule = readProvenBaseSchedule(db);
     if (fromBase) {
       // The base build seals both receipts; a base without them has an older format.
       requireIntact(schedule, 'missing-base-dependency-schedule');
       const baseSourcePaths = readBaseSourcePaths(db);
       requireIntact(baseSourcePaths, 'missing-base-source-paths');
-      if (!stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize)) return undefined;
+      if (!stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize,
+        options.baseAttachGuard)) return undefined;
     }
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
     if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) {
@@ -512,7 +515,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       const { db: candidate } = createDatabase(predecessor);
       try {
         candidate.pragma('foreign_keys = OFF');
-        attachImmutableBase(candidate, baseDbPath);
+        attachImmutableBase(candidate, baseDbPath, options.baseAttachGuard);
         candidate.transaction(() => apply(candidate))();
       } finally { candidate.close(); }
     }

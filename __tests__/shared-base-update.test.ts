@@ -18,6 +18,8 @@ const generationId = '19dc80e3-bbb8-41df-8ba5-1ad3d04df039';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const engineHash = sha256(JSON.stringify(engine));
 const dayMs = 24 * 60 * 60 * 1000;
+// A test that builds a base and runs several commands against it.
+const CHAINED_COMMANDS_MS = 120_000;
 const scratch: string[] = [];
 
 function sha256(text: string): string {
@@ -67,7 +69,7 @@ interface Fixture {
   bases: string;
   newest: string;
   initial: string;
-  configure(sourceClone: string, id?: unknown): void;
+  configure(sourceClone: string | undefined, id?: unknown): void;
   run(args: string[], env?: NodeJS.ProcessEnv, cwd?: string, fd?: number): SpawnSyncReturns<string>;
   database(generation: string): string;
 }
@@ -98,7 +100,7 @@ function fixture(files?: Record<string, string>): Fixture {
     route(source, 'first');
   }
   const initial = commit(source, 'Add caller and two implementations');
-  const configure = (sourceClone: string, id?: unknown) => fs.writeFileSync(config, JSON.stringify({
+  const configure = (sourceClone: string | undefined, id?: unknown) => fs.writeFileSync(config, JSON.stringify({
     store, repositories: [{ repo, repositoryId: id, defaultBranch: 'main', sourceClone }],
   }));
   configure(source);
@@ -165,6 +167,14 @@ function shallowClone(f: Fixture, name: string, target: string, missingParent: s
   });
   expect(parentType.trim()).toBe(`${missingParent} missing`);
   return checkout;
+}
+
+// A `.ts` file that is an MPEG transport stream: 188-byte packets that each open with the
+// sync byte 0x47, then binary payload. The scope scan lists it; the parser skips it.
+function transportStream(): Buffer {
+  const packets = Buffer.alloc(188 * 20);
+  for (let offset = 0; offset < packets.length; offset += 188) packets[offset] = 0x47;
+  return packets;
 }
 
 function readValue<T>(database: string, read: (db: DatabaseSync) => T): T {
@@ -259,15 +269,20 @@ function writeBytes(result: SpawnSyncReturns<string>): number | null {
 
 function expectInvariantFailure(f: Fixture, args: string[], fault: string, invariant: string): void {
   const report = path.join(f.tmp, 'fault-applied');
+  const trace = path.join(f.tmp, 'phases.jsonl');
   const result = f.run(args, {
     NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
-    CODEGRAPH_TRACE_SHARED_PHASES: path.join(f.tmp, 'phases.jsonl'),
+    CODEGRAPH_TRACE_SHARED_PHASES: trace,
     BASE_TEST_BASES: f.bases, BASE_TEST_FAULT: fault, BASE_TEST_FAULT_REPORT: report,
   });
   expect(result.status, result.stdout + result.stderr).toBe(4);
   expect(fs.readFileSync(report, 'utf8')).toBe(fault);
   expect(result.stdout.trim().split('\n')).toHaveLength(1);
   expect(JSON.parse(result.stdout)).toMatchObject({ invariant });
+  // A phase line records a completed phase; checks that failed did not complete.
+  const phases = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).phase);
+  expect(phases.at(-1)).toBe('base-materialize');
+  expect(phases).not.toContain('base-invariants');
 }
 
 function registrationFilename(f: Fixture, checkout: string): string {
@@ -276,6 +291,107 @@ function registrationFilename(f: Fixture, checkout: string): string {
 
 function register(f: Fixture, checkout: string, generation: string, lastCommand: number): void {
   fs.writeFileSync(registrationFilename(f, checkout), JSON.stringify({ checkout, generation, engine: engineHash, lastCommand }));
+}
+
+type MarkKind = 'own withdrawal mark' | 'repository tombstone' | 'both withdrawal marks';
+
+function withdrawalMarks(f: Fixture, generation: string, kind: MarkKind): string[] {
+  const tombstone = path.join(f.repoDir, 'withdrawn', generation);
+  const local = path.join(f.bases, generation, 'withdrawn');
+  if (kind === 'own withdrawal mark') return [local];
+  return kind === 'repository tombstone' ? [tombstone] : [tombstone, local];
+}
+
+/** The environment that loads the fault preload with these hooks, and reports the verification windows to it. */
+function faults(hooks: Record<string, unknown>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, CODEGRAPH_HARNESS_FAULT: '{}' };
+  for (const [name, value] of Object.entries(hooks)) env[name] = typeof value === 'string' ? value : JSON.stringify(value);
+  return env;
+}
+
+function readJson(filename: string) {
+  return JSON.parse(fs.readFileSync(filename, 'utf8'));
+}
+
+function overlayFile(checkout: string): string {
+  return path.join(checkout, '.codegraph', `overlay-${engineHash}.db`);
+}
+
+/** A digest of every row of the overlay's ordinary tables, whatever journal or sidecar holds them. */
+function overlayRows(overlay: string): string {
+  const db = new DatabaseSync(overlay);
+  try {
+    const tables = db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+      AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name`).all() as { name: string }[];
+    return sha256(JSON.stringify(tables.map(({ name }) =>
+      [name, db.prepare(`SELECT * FROM "${name}"`).all().map((row: unknown) => JSON.stringify(row)).sort()])));
+  } finally { db.close(); }
+}
+
+function stagingDirectories(directory: string, prefix: string): string[] {
+  return fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.startsWith(prefix)) : [];
+}
+
+type Operation = { type: string; path: string };
+
+const readers = ['update parent', 'first init replay', 'status', 'query', 'sync verification'] as const;
+
+/** A command that attaches an installed base, ready to run; `after` is the operation after which it attaches next. */
+function readerCase(f: Fixture, reader: typeof readers[number]) {
+  const { generation } = legacyBuild(f);
+  const baseDir = path.join(f.bases, generation);
+  const manifest: Operation = { type: 'read', path: path.join(baseDir, 'manifest.json') };
+  if (reader === 'update parent') {
+    advance(f.source);
+    return { generation, baseDir, args: ['base', 'update', '--repo', repo, '--parent', generation], cwd: f.tmp, after: manifest };
+  }
+  if (reader === 'first init replay') {
+    fs.writeFileSync(path.join(f.source, 'local.ts'), 'export function localOnly() { return 3; }\n');
+    return { generation, baseDir, args: ['init', '--yes'], cwd: f.source, after: manifest };
+  }
+  succeeded(f.run(['init', '--yes'], {}, f.source));
+  register(f, f.source, generation, Date.now() - 8 * dayMs);
+  const args = reader === 'status' ? ['status', '--json'] : reader === 'query' ? ['query', 'caller', '--json'] : ['sync'];
+  return { generation, baseDir, args, cwd: f.source, after: undefined };
+}
+
+const overlayRoutes = [
+  'private-swap rename', 'WAL commit', 'private-swap backup', 'verification-only readiness', 'no-change init',
+] as const;
+
+/**
+ * A command on an initialized checkout that publishes by one route. `window` is the verification window it reports
+ * last before the publication, and `publication` the operation that makes the new overlay or its readiness visible.
+ */
+function routeCase(f: Fixture, route: typeof overlayRoutes[number]) {
+  const { generation } = legacyBuild(f);
+  const overlay = overlayFile(f.source);
+  const write = (file: string, text: string) => fs.writeFileSync(path.join(f.source, file), text);
+  succeeded(f.run(['init', '--yes'], {}, f.source));
+  if (route !== 'no-change init') {
+    write('first.ts', 'export function run() { return 11; }\n');
+    if (route !== 'private-swap rename') succeeded(f.run(['sync'], {}, f.source));
+  }
+  if (route === 'WAL commit') write('caller.ts', "import { run } from './barrel';\nexport function caller() { return run() + 5; }\n");
+  if (route === 'private-swap backup') write('package.json', '{"name": "fixture", "type": "module"}\n');
+  if (route === 'no-change init') {
+    const db = new DatabaseSync(overlay);
+    try {
+      db.prepare(`INSERT INTO project_metadata (key, value, updated_at) VALUES ('shared_refusal', 'fixture refusal', 0)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
+    } finally { db.close(); }
+  }
+  register(f, f.source, generation, Date.now() - 8 * dayMs);
+  const marker: Operation = { type: 'unlink', path: `${overlay}.refusal` };
+  const routes = {
+    'private-swap rename': ['publication:private-swap:start:rename', { type: 'rename', path: overlay }],
+    'WAL commit': ['late-revalidation:wal:end:commit', { type: 'commit', path: overlay }],
+    'private-swap backup': ['publication:private-swap:start:backup', { type: 'backup', path: overlay }],
+    'verification-only readiness': ['initial-verification::end:', marker],
+    'no-change init': ['initial-verification::end:', marker],
+  } as const;
+  const [window, publication] = routes[route];
+  return { generation, args: route === 'no-change init' ? ['init', '--yes'] : ['sync'], window, publication };
 }
 
 function install(f: Fixture, name: string): BaseManifest {
@@ -644,6 +760,31 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['first.ts']);
   });
 
+  test('publishes an empty base when the scope keeps only a .ts transport stream the parser skips', () => {
+    const f = fixture();
+    git(f.source, 'rm', '-q', '--', 'barrel.ts', 'caller.ts', 'obsolete.ts', 'second.ts');
+    fs.writeFileSync(path.join(f.source, 'clip.ts'), transportStream());
+    commit(f.source, 'Keep one source file beside a video clip');
+    const parent = legacyBuild(f);
+    expect(parent.files.map(file => file.path)).toEqual(['first.ts']);
+
+    fs.writeFileSync(path.join(f.source, '.gitignore'), '/first.ts\n');
+    const target = commit(f.source, 'Exclude the last source file');
+    expect(git(f.source, 'diff', '--name-only', parent.commit, target)).toBe('.gitignore');
+    expect(git(f.source, 'ls-files')).toBe('.gitignore\nclip.ts\nfirst.ts');
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation]));
+    const oracle = freshTarget(f, target);
+    expect(updated).toMatchObject({ parent: parent.generation, commit: target, files: [], emptyScope: true });
+    expect(oracle.manifest).toMatchObject({ commit: target, files: [], emptyScope: true });
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
+    expect(fs.statSync(f.database(updated.generation)).mode & 0o777).toBe(0o400);
+    readValue(f.database(updated.generation), db => {
+      expect(db.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+      expect(graphRows(db)).toEqual({ files: [], nodes: [], edges: [], unresolved_refs: [] });
+      expect(graphRows(db)).toEqual(readValue(oracle.database, graphRows));
+    });
+  });
+
   test.each(['missing', 'truncated', 'empty'])('refuses a %s manifest without verified scope', kind => {
     const f = fixture();
     const parent = legacyBuild(f);
@@ -935,6 +1076,32 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expectSealed(f, parent);
   });
 
+  test.each(['build', 'update'])('times the seal invariant checks as their own phase after base-materialize on base %s', command => {
+    const f = fixture();
+    let args = ['base', 'build', '--repo', repo, '--commit', f.initial];
+    if (command === 'update') {
+      const parent = legacyBuild(f);
+      advance(f.source);
+      args = ['base', 'update', '--repo', repo, '--parent', parent.generation];
+    }
+    const trace = path.join(f.tmp, 'phases.jsonl');
+    const slowQuickCheckMs = 400;
+    const manifest = manifestLine(f.run(args, {
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      CODEGRAPH_TRACE_SHARED_PHASES: trace, BASE_TEST_SLOW_QUICK_CHECK: String(slowQuickCheckMs),
+    }));
+    expectSealed(f, manifest);
+    const rows: Array<{ phase: string; wallMs: number; cpuMicros: number }> =
+      fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const names = rows.map(row => row.phase);
+    expect(names.filter(name => name === 'base-invariants')).toHaveLength(1);
+    expect(names.slice(names.indexOf('base-materialize'))).toEqual(['base-materialize', 'base-invariants']);
+    // The held quick_check lands in this phase, so the phase encloses the seal's checks.
+    const invariants = rows.at(-1)!;
+    expect(invariants.wallMs).toBeGreaterThanOrEqual(slowQuickCheckMs);
+    expect(Number.isSafeInteger(invariants.cpuMicros)).toBe(true);
+  });
+
   test.each([false, true])('reports Linux process write bytes, unavailable=%s', unavailable => {
     const f = fixture();
     const parent = legacyBuild(f);
@@ -1059,6 +1226,553 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(after.stderr).toContain('base-withdrawn');
   });
 
+  test.each([
+    ['own withdrawal mark', 'an initialized checkout'],
+    ['repository tombstone', 'an initialized checkout'],
+    ['own withdrawal mark', 'a checkout with no overlay'],
+    ['repository tombstone', 'a checkout with no overlay'],
+  ])('status reports base-withdrawn for a generation whose %s exists, from %s', (kind, checkout) => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const initialized = checkout === 'an initialized checkout';
+    if (initialized) {
+      succeeded(f.run(['init', '--yes'], {}, f.source));
+      const before = f.run(['query', 'caller', '--json'], {}, f.source);
+      succeeded(before);
+      expect(before.stdout).toContain('caller');
+    }
+    const tombstones = path.join(f.repoDir, 'withdrawn');
+    const mark = kind === 'repository tombstone' ? path.join(tombstones, generation) : path.join(f.bases, generation, 'withdrawn');
+    fs.mkdirSync(path.dirname(mark), { recursive: true });
+    fs.writeFileSync(mark, '', { flag: 'wx' });
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+    if (initialized) {
+      const query = f.run(['query', 'caller', '--json'], {}, f.source);
+      expect(query.status, query.stdout + query.stderr).toBe(1);
+      expect(query.stdout).toBe('');
+      expect(query.stderr).toContain('base-withdrawn');
+    }
+    expect(fs.existsSync(tombstones)).toBe(kind === 'repository tombstone');
+  });
+
+  test.each(['own withdrawal mark', 'repository tombstone'])('init refuses a generation whose %s appears after it read the manifest', kind => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const tombstones = path.join(f.repoDir, 'withdrawn');
+    const mark = kind === 'repository tombstone' ? path.join(tombstones, generation) : path.join(baseDir, 'withdrawn');
+    // The writer marks the generation once init has read the manifest and asks for the lease again to publish.
+    const result = f.run(['init', '--yes'], {
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      BASE_TEST_REOPEN_MARK: JSON.stringify({
+        manifest: path.join(baseDir, 'manifest.json'), lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), mark,
+      }),
+    }, f.source);
+    expect(fs.statSync(mark).size).toBe(0);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(new RegExp(`base-withdrawn\\b[\\s\\S]*${generation}`));
+    expect(fs.existsSync(path.join(f.source, '.codegraph', `overlay-${engineHash}.db`))).toBe(false);
+    expect(fs.existsSync(path.join(f.repoDir, 'overlays', `${sha256(f.source)}.json`))).toBe(false);
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+    expect(fs.existsSync(tombstones)).toBe(kind === 'repository tombstone');
+  });
+
+  test.each([
+    ['own withdrawal mark', 'base-withdrawn'],
+    ['repository tombstone', 'base-withdrawn'],
+    ['no withdrawal mark', 'not-initialized'],
+  ])('status of a checkout with no overlay, while base gc runs on a generation with %s, reports %s', (kind, state) => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const tombstone = path.join(f.repoDir, 'withdrawn', generation);
+    const local = path.join(baseDir, 'withdrawn');
+    const withdrawn = kind !== 'no withdrawal mark';
+    if (withdrawn) {
+      const mark = kind === 'repository tombstone' ? tombstone : local;
+      fs.mkdirSync(path.dirname(mark), { recursive: true });
+      fs.writeFileSync(mark, '', { flag: 'wx' });
+    }
+    const receipt = path.join(f.tmp, 'collect-receipt.json');
+    // The real gc runs just after status's first lookup of a withdrawal mark returns. For a generation with only its
+    // own mark, gc writes the tombstone, then removes the generation directory with the mark in it.
+    const status = f.run(['status', '--json'], {
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      BASE_TEST_COLLECT_AFTER_PROBE: JSON.stringify({ probes: [tombstone, local], baseDir, tombstone, repo, receipt }),
+    }, f.source);
+    expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toMatchObject({ tombstone: withdrawn, retained: !withdrawn });
+    expect(fs.existsSync(f.newest)).toBe(!withdrawn);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state, generation });
+  }, CHAINED_COMMANDS_MS);
+
+  test.each([
+    ['update', 'own withdrawal mark'],
+    ['update', 'repository tombstone'],
+    ['first init', 'own withdrawal mark'],
+    ['first init', 'repository tombstone'],
+  ] as const)('%s refuses a generation whose withdrawal (%s) appears just before it reads the manifest', (command, kind) => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const manifest = path.join(baseDir, 'manifest.json');
+    const marks = withdrawalMarks(f, generation, kind);
+    const receipt = path.join(f.tmp, 'mark-receipt.json');
+    const trace = path.join(f.tmp, 'parse.log');
+    fs.writeFileSync(trace, '');
+    const update = command === 'update';
+    if (update) advance(f.source);
+    // With the generation leased, a writer marks it at the last instant it can before the command reads the manifest:
+    // as the command opens the repository fetch lock for that read, or else at the read itself.
+    const result = f.run(update ? ['base', 'update', '--repo', repo, '--parent', generation] : ['init', '--yes'], {
+      CODEGRAPH_TRACE_PARSE: trace,
+      ...faults({ BASE_TEST_MARK_AT: {
+        at: { type: 'read', path: manifest }, lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), marks, receipt,
+        count: [{ step: 'manifest', at: { type: 'read', path: manifest } }, { step: 'attached', at: { type: 'attached', path: baseDir } }],
+      } }),
+    }, update ? f.tmp : f.source);
+    expect(readJson(receipt)).toEqual({
+      at: 'fetch-lock', leaseHeld: true, fetchLockFree: true, marked: marks.length, counts: { manifest: 0, attached: 0 },
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(new RegExp(`base-withdrawn\\b[\\s\\S]*${generation} was withdrawn`));
+    expect(fs.readFileSync(trace, 'utf8')).toBe('');
+    expect(fs.readdirSync(f.bases)).toEqual([generation]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(generation);
+    if (update) expect(result.stdout).toBe('');
+    else {
+      // A refused first init creates no checkout index directory.
+      expect(fs.existsSync(path.join(f.source, '.codegraph'))).toBe(false);
+      expect(fs.existsSync(registrationFilename(f, f.source))).toBe(false);
+    }
+  }, CHAINED_COMMANDS_MS);
+
+  test.each(['update', 'first init'] as const)('%s holds the repository fetch lock while it reads the manifest', command => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const receipt = path.join(f.tmp, 'fetch-lock-probe.json');
+    const update = command === 'update';
+    if (update) advance(f.source);
+    // An independent writer tries the lock without waiting as the command reads the manifest, and must find it busy.
+    const result = f.run(update ? ['base', 'update', '--repo', repo, '--parent', generation] : ['init', '--yes'], faults({
+      BASE_TEST_FETCH_LOCK_PROBE: {
+        lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt,
+        steps: [{ step: 'manifest', at: { type: 'read', path: path.join(baseDir, 'manifest.json') } }],
+      },
+    }), update ? f.tmp : f.source);
+    succeeded(result);
+    expect(readJson(receipt)).toEqual([{ step: 'manifest', leaseHeld: true, fetchLockFree: false }]);
+  }, CHAINED_COMMANDS_MS);
+
+  test.each([
+    ['update', 'withdrawn and collected'],
+    ['update', 'removed without a mark'],
+    ['first init', 'withdrawn and collected'],
+    ['first init', 'removed without a mark'],
+  ] as const)('%s reports a selected generation %s before it takes the lease truthfully', (command, race) => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const tombstone = path.join(f.repoDir, 'withdrawn', generation);
+    const receipt = path.join(f.tmp, 'mark-receipt.json');
+    const attachments = path.join(f.tmp, 'attachments.log');
+    fs.writeFileSync(attachments, '');
+    const update = command === 'update';
+    if (update) advance(f.source);
+    const withdrawn = race === 'withdrawn and collected';
+    // After the command's first check, as it opens the generation lease: a writer marks the generation and the real
+    // gc collects it, or the generation directory goes away with no mark.
+    const result = f.run(update ? ['base', 'update', '--repo', repo, '--parent', generation] : ['init', '--yes'], faults({
+      BASE_TEST_ATTACH_REPORT: attachments, BASE_TEST_ATTACH_MATCH: baseDir,
+      BASE_TEST_MARK_AT: {
+        at: { type: 'open', path: path.join(baseDir, 'lease') }, operationOnly: true, fetchLock: path.join(f.repoDir, 'fetch.lock'),
+        marks: withdrawn ? [path.join(baseDir, 'withdrawn')] : [], receipt,
+        ...(withdrawn ? { collect: { repo, baseDir, tombstone } } : { remove: baseDir }),
+      },
+    }), update ? f.tmp : f.source);
+    expect(readJson(receipt)).toMatchObject({
+      at: 'operation', fetchLockFree: true, marked: withdrawn ? 1 : 0, ...(withdrawn ? { collected: 0, tombstone: true, retained: false } : {}),
+    });
+    expect(fs.existsSync(baseDir)).toBe(false);
+    expect(fs.existsSync(tombstone)).toBe(withdrawn);
+    expect(fs.readFileSync(attachments, 'utf8')).toBe('');
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    if (withdrawn) expect(result.stdout + result.stderr).toMatch(new RegExp(`base-withdrawn\\b[\\s\\S]*${generation} was withdrawn`));
+    else expect(result.stdout + result.stderr).not.toContain('base-withdrawn');
+  }, CHAINED_COMMANDS_MS);
+
+  test.each([
+    ['own withdrawal mark', 'before it attaches the base'],
+    ['both withdrawal marks', 'before it attaches the base'],
+    ['own withdrawal mark', 'before it installs the overlay'],
+    ['both withdrawal marks', 'before it installs the overlay'],
+  ] as const)('first init refuses a generation whose %s appears just %s', (kind, when) => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const marks = withdrawalMarks(f, generation, kind);
+    const overlay = overlayFile(f.source);
+    const receipt = path.join(f.tmp, 'mark-receipt.json');
+    const attachments = path.join(f.tmp, 'attachments.log');
+    fs.writeFileSync(attachments, '');
+    const beforeAttach = when === 'before it attaches the base';
+    // With init holding the generation lease, a writer marks the generation at the last instant it can: once init has
+    // read the manifest, before its SQLite attachment of the base; or, once init has attached it, before it installs
+    // the overlay. It marks as init opens the repository fetch lock for that step, or else at the step itself.
+    const result = f.run(['init', '--yes'], faults({
+      BASE_TEST_ATTACH_REPORT: attachments, BASE_TEST_ATTACH_MATCH: baseDir,
+      BASE_TEST_MARK_AT: {
+        after: beforeAttach ? { type: 'read', path: path.join(baseDir, 'manifest.json') } : { type: 'attached', path: baseDir },
+        at: beforeAttach ? { type: 'attach', path: baseDir } : { type: 'rename', path: overlay },
+        lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), marks, receipt,
+        count: [{ step: 'attached', at: { type: 'attached', path: baseDir } }, { step: 'install', at: { type: 'rename', path: overlay } }],
+      },
+    }), f.source);
+    expect(readJson(receipt)).toEqual({
+      at: 'fetch-lock', leaseHeld: true, fetchLockFree: true, marked: marks.length, counts: { attached: 0, install: 0 },
+    });
+    for (const mark of marks) expect(fs.statSync(mark).size).toBe(0);
+    // Refused before attaching the marked base, or after a real attachment and before publishing anything.
+    expect(fs.readFileSync(attachments, 'utf8').split('\n').filter(Boolean)).toHaveLength(beforeAttach ? 0 : 1);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(new RegExp(`base-withdrawn\\b[\\s\\S]*${generation}`));
+    expect(result.stdout + result.stderr).not.toContain('Ready on shared base');
+    expect(fs.existsSync(overlay)).toBe(false);
+    expect(stagingDirectories(path.dirname(overlay), '.overlay-')).toEqual([]);
+    expect(fs.existsSync(registrationFilename(f, f.source))).toBe(false);
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+  }, CHAINED_COMMANDS_MS);
+
+  test('first init holds the repository fetch lock across its manifest read, base attachment, overlay install and registration', () => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const overlay = overlayFile(f.source);
+    const receipt = path.join(f.tmp, 'fetch-lock-probe.json');
+    // An independent writer tries the lock without waiting at each actual operation, and must find it busy.
+    const result = f.run(['init', '--yes'], faults({
+      BASE_TEST_FETCH_LOCK_PROBE: {
+        lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt, steps: [
+          { step: 'manifest', at: { type: 'read', path: path.join(baseDir, 'manifest.json') } },
+          { step: 'attachment', at: { type: 'attach', path: baseDir } },
+          { step: 'install', at: { type: 'rename', path: overlay } },
+          { step: 'registration', at: { type: 'rename', path: registrationFilename(f, f.source) } },
+        ],
+      },
+    }), f.source);
+    succeeded(result);
+    expect(result.stdout + result.stderr).toContain(`Ready on shared base ${generation}`);
+    expect(readJson(receipt)).toEqual(['manifest', 'attachment', 'install', 'registration'].map(step => ({
+      step, leaseHeld: true, fetchLockFree: false,
+    })));
+    expect(fs.existsSync(overlay)).toBe(true);
+    expect(readJson(registrationFilename(f, f.source))).toMatchObject({ generation });
+    expect(fs.existsSync(path.join(f.repoDir, 'withdrawn'))).toBe(false);
+    expect(fs.existsSync(path.join(baseDir, 'withdrawn'))).toBe(false);
+  }, CHAINED_COMMANDS_MS);
+
+  test.each(readers.flatMap(reader => (['own withdrawal mark', 'both withdrawal marks'] as const).map(kind => [reader, kind] as const)))(
+    '%s refuses a generation whose %s appears just before it attaches the base', (reader, kind) => {
+      const f = fixture();
+      const { generation, baseDir, args, cwd, after } = readerCase(f, reader);
+      const marks = withdrawalMarks(f, generation, kind);
+      const receipt = path.join(f.tmp, 'mark-receipt.json');
+      const trace = path.join(f.tmp, 'parse.log');
+      fs.writeFileSync(trace, '');
+      const registration = registrationFilename(f, f.source);
+      const savedRegistration = fs.existsSync(registration) ? fs.readFileSync(registration, 'utf8') : null;
+      const overlay = overlayFile(f.source);
+      const savedRows = fs.existsSync(overlay) ? overlayRows(overlay) : null;
+      // With the generation leased, a writer marks it at the last instant it can before the command's SQLite
+      // attachment of the base: as the command opens the repository fetch lock for it, or else at the attachment.
+      const result = f.run(args, {
+        CODEGRAPH_TRACE_PARSE: trace,
+        ...faults({ BASE_TEST_MARK_AT: {
+          after, at: { type: 'attach', path: baseDir }, lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'),
+          marks, receipt, count: [{ step: 'attached', at: { type: 'attached', path: baseDir } }],
+        } }),
+      }, cwd);
+      expect(readJson(receipt)).toEqual({
+        at: 'fetch-lock', leaseHeld: true, fetchLockFree: true, marked: marks.length, counts: { attached: 0 },
+      });
+      const output = result.stdout + result.stderr;
+      if (reader === 'status') {
+        succeeded(result);
+        expect(JSON.parse(result.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+      } else {
+        expect(result.status, output).toBe(1);
+        expect(output).toMatch(new RegExp(`base-withdrawn\\b[\\s\\S]*${generation}`));
+      }
+      if (reader === 'query' || reader === 'update parent') expect(result.stdout).toBe('');
+      expect(output).not.toMatch(/Ready on shared base|Up to date on shared base/);
+      expect(fs.readFileSync(trace, 'utf8')).toBe('');
+      expect(fs.existsSync(registration) ? fs.readFileSync(registration, 'utf8') : null).toBe(savedRegistration);
+      expect(fs.existsSync(overlay) ? overlayRows(overlay) : null).toBe(savedRows);
+      expect(stagingDirectories(path.dirname(overlay), '.overlay-')).toEqual([]);
+      expect(fs.readdirSync(f.bases)).toEqual([generation]);
+      expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(generation);
+    }, CHAINED_COMMANDS_MS);
+
+  test.each(readers)('%s attaches the base and registers only while it holds the repository fetch lock', reader => {
+    const f = fixture();
+    const { baseDir, args, cwd } = readerCase(f, reader);
+    const receipt = path.join(f.tmp, 'fetch-lock-probe.json');
+    // An independent writer tries the lock without waiting at each SQLite attachment of the base and at the
+    // registration's rename, and must find it busy every time.
+    const result = f.run(args, faults({
+      BASE_TEST_FETCH_LOCK_PROBE: {
+        lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt, steps: [
+          { step: 'attachment', at: { type: 'attach', path: baseDir } },
+          { step: 'registration', at: { type: 'rename', path: registrationFilename(f, f.source) } },
+        ],
+      },
+    }), cwd);
+    succeeded(result);
+    const observed: { step: string }[] = readJson(receipt);
+    expect([...new Set(observed.map(({ step }) => step))]).toEqual(reader === 'update parent' ? ['attachment'] : ['attachment', 'registration']);
+    expect(observed).toEqual(observed.map(({ step }) => ({ step, leaseHeld: true, fetchLockFree: false })));
+  }, CHAINED_COMMANDS_MS);
+
+  test.each(['own withdrawal mark', 'both withdrawal marks'] as const)(
+    'status keeps the registration and refuses Ready when a %s appears after it attached the base', kind => {
+      const f = fixture();
+      const { generation } = legacyBuild(f);
+      succeeded(f.run(['init', '--yes'], {}, f.source));
+      const baseDir = path.join(f.bases, generation);
+      const tombstone = path.join(f.repoDir, 'withdrawn', generation);
+      register(f, f.source, generation, Date.now() - 8 * dayMs);
+      const registration = registrationFilename(f, f.source);
+      const saved = fs.readFileSync(registration, 'utf8');
+      const marks = withdrawalMarks(f, generation, kind);
+      const receipt = path.join(f.tmp, 'mark-receipt.json');
+      // Once status has attached the base, a writer marks the generation as status opens the repository fetch lock
+      // to refresh the registration, or else at the registration's rename. The real gc then runs while status holds
+      // the lease.
+      const status = f.run(['status', '--json'], faults({
+        BASE_TEST_MARK_AT: {
+          after: { type: 'attached', path: baseDir }, at: { type: 'rename', path: registration },
+          lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), marks, receipt,
+          collect: { repo, baseDir, tombstone }, count: [{ step: 'registration', at: { type: 'rename', path: registration } }],
+        },
+      }), f.source);
+      expect(readJson(receipt)).toMatchObject({
+        at: 'fetch-lock', leaseHeld: true, fetchLockFree: true, marked: marks.length,
+        collected: 0, retained: true, tombstone: kind === 'both withdrawal marks', counts: { registration: 0 },
+      });
+      succeeded(status);
+      expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+      expect(fs.readFileSync(registration, 'utf8')).toBe(saved);
+      succeeded(f.run(['base', 'gc', '--repo', repo]));
+      expect(fs.existsSync(baseDir)).toBe(false);
+      expect(fs.existsSync(tombstone)).toBe(true);
+      const after = f.run(['status', '--json'], {}, f.source);
+      succeeded(after);
+      expect(JSON.parse(after.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+    }, CHAINED_COMMANDS_MS);
+
+  test('gc skips a withdrawn generation that a reader holds while the reader waits for the repository fetch lock, and collects it after', () => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    const baseDir = path.join(f.bases, generation);
+    const tombstone = path.join(f.repoDir, 'withdrawn', generation);
+    const receipt = path.join(f.tmp, 'mark-receipt.json');
+    // Holding the lease, status is about to take the repository fetch lock to attach the base. First a writer marks
+    // the generation under that lock, then the real gc takes the lock and tries the lease; status waits for both.
+    // A gc that waited for the lease would wait for status, which waits for gc, until the gc times out.
+    const status = f.run(['status', '--json'], faults({
+      BASE_TEST_MARK_AT: {
+        at: { type: 'attach', path: baseDir }, lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'),
+        marks: [path.join(baseDir, 'withdrawn')], receipt, collect: { repo, baseDir, tombstone },
+        count: [{ step: 'attached', at: { type: 'attached', path: baseDir } }],
+      },
+    }), f.source);
+    const observed = readJson(receipt);
+    expect(observed).toMatchObject({
+      at: 'fetch-lock', leaseHeld: true, fetchLockFree: true, marked: 1, collected: 0, tombstone: false, retained: true, counts: { attached: 0 },
+    });
+    expect(observed.collectMs).toBeLessThan(15_000);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+    succeeded(f.run(['base', 'gc', '--repo', repo]));
+    expect(fs.existsSync(baseDir)).toBe(false);
+    expect(fs.statSync(tombstone).size).toBe(0);
+    const after = f.run(['status', '--json'], {}, f.source);
+    succeeded(after);
+    expect(JSON.parse(after.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+  }, CHAINED_COMMANDS_MS);
+
+  test.each([
+    ['build', 'repository tombstone', 'the new generation'],
+    ['update', 'own withdrawal mark', 'the parent'],
+    ['update', 'repository tombstone', 'the parent'],
+  ] as const)('%s publishes nothing when a withdrawal (%s) of %s appears just before it installs the generation', (command, kind, target) => {
+    const f = fixture();
+    const parent = legacyBuild(f).generation;
+    advance(f.source);
+    const child = generationId;
+    const marks = withdrawalMarks(f, target === 'the parent' ? parent : child, kind);
+    const receipt = path.join(f.tmp, 'mark-receipt.json');
+    const trace = path.join(f.tmp, 'parse.log');
+    fs.writeFileSync(trace, '');
+    const update = command === 'update';
+    const parentDir = path.join(f.bases, parent);
+    // A writer marks at the last instant it can before installation: as the command opens the repository fetch lock
+    // to install, or else as it renames the generation into place. An update arms once it has attached its parent.
+    const result = f.run(update
+      ? ['base', 'update', '--repo', repo, '--parent', parent, '--generation', child]
+      : ['base', 'build', '--repo', repo, '--generation', child], {
+      CODEGRAPH_TRACE_PARSE: trace,
+      ...faults({ BASE_TEST_MARK_AT: {
+        ...(update ? { after: { type: 'attached', path: parentDir } } : {}),
+        at: { type: 'rename', path: path.join(f.bases, child) }, fetchLock: path.join(f.repoDir, 'fetch.lock'), marks, receipt,
+        count: [{ step: 'install', at: { type: 'rename', path: path.join(f.bases, child) } }, { step: 'newest', at: { type: 'rename', path: f.newest } }],
+      } }),
+    });
+    expect(readJson(receipt)).toEqual({ at: 'fetch-lock', fetchLockFree: true, marked: marks.length, counts: { install: 0, newest: 0 } });
+    // An update attached its parent and parsed only its differences before installation refused it.
+    const parsed = fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).sort();
+    expect(parsed).toEqual(update ? ['added.ts', 'barrel.ts'] : expect.arrayContaining(['caller.ts', 'second.ts']));
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(new RegExp(`base-withdrawn: (?:Parent base|Base) ${target === 'the parent' ? parent : child} was withdrawn`));
+    expect(fs.readdirSync(f.bases)).toEqual([parent]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent);
+  }, CHAINED_COMMANDS_MS);
+
+  test.each(['build', 'update'] as const)('%s installs the generation and advances newest only while it holds the repository fetch lock', command => {
+    const f = fixture();
+    const parent = legacyBuild(f).generation;
+    advance(f.source);
+    const child = generationId;
+    const receipt = path.join(f.tmp, 'fetch-lock-probe.json');
+    // An independent writer tries the lock without waiting at both renames, and must find it busy at each.
+    const result = f.run(command === 'update'
+      ? ['base', 'update', '--repo', repo, '--parent', parent, '--generation', child]
+      : ['base', 'build', '--repo', repo, '--generation', child], faults({
+      BASE_TEST_FETCH_LOCK_PROBE: {
+        fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt, steps: [
+          { step: 'generation', at: { type: 'rename', path: path.join(f.bases, child) } },
+          { step: 'newest', at: { type: 'rename', path: f.newest } },
+        ],
+      },
+    }));
+    succeeded(result);
+    expect(readJson(receipt)).toEqual([{ step: 'generation', fetchLockFree: false }, { step: 'newest', fetchLockFree: false }]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(child);
+  }, CHAINED_COMMANDS_MS);
+
+  test.each(overlayRoutes)('%s publishes nothing for a generation withdrawn just before it publishes', route => {
+    const f = fixture();
+    const { generation, args, window, publication } = routeCase(f, route);
+    const overlay = overlayFile(f.source);
+    const baseDir = path.join(f.bases, generation);
+    const registration = registrationFilename(f, f.source);
+    const savedRows = overlayRows(overlay);
+    const savedRegistration = fs.readFileSync(registration, 'utf8');
+    const receipt = path.join(f.tmp, 'mark-receipt.json');
+    // Once the command reports its last step before publication, a writer marks the generation as the command opens
+    // the repository fetch lock, or else at the publication itself.
+    const result = f.run(args, faults({
+      BASE_TEST_MARK_AT: {
+        after: { type: 'window', path: window }, at: publication,
+        lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), marks: [path.join(baseDir, 'withdrawn')], receipt,
+        count: [{ step: 'publication', at: publication }, { step: 'registration', at: { type: 'rename', path: registration } }],
+      },
+    }), f.source);
+    expect(readJson(receipt)).toEqual({
+      at: 'fetch-lock', leaseHeld: true, fetchLockFree: true, marked: 1, counts: { publication: 0, registration: 0 },
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(new RegExp(`base-withdrawn\\b[\\s\\S]*${generation}`));
+    expect(result.stdout + result.stderr).not.toMatch(/Ready on shared base|Up to date on shared base/);
+    expect(overlayRows(overlay)).toBe(savedRows);
+    expect(fs.readFileSync(registration, 'utf8')).toBe(savedRegistration);
+    expect(stagingDirectories(path.dirname(overlay), '.overlay-')).toEqual([]);
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+  }, CHAINED_COMMANDS_MS);
+
+  test.each(overlayRoutes)('%s publishes and registers only while it holds the repository fetch lock', route => {
+    const f = fixture();
+    const { generation, args, publication } = routeCase(f, route);
+    const receipt = path.join(f.tmp, 'fetch-lock-probe.json');
+    const baseDir = path.join(f.bases, generation);
+    // An independent writer tries the lock without waiting at each SQLite attachment of the base, at the
+    // publication and at the registration's rename, and must find it busy every time.
+    const result = f.run(args, faults({
+      BASE_TEST_FETCH_LOCK_PROBE: {
+        lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt, steps: [
+          { step: 'attachment', at: { type: 'attach', path: baseDir } },
+          { step: 'publication', at: publication },
+          { step: 'registration', at: { type: 'rename', path: registrationFilename(f, f.source) } },
+        ],
+      },
+    }), f.source);
+    succeeded(result);
+    const observed: { step: string }[] = readJson(receipt);
+    expect(observed.filter(({ step }) => step !== 'attachment').map(({ step }) => step)).toEqual(['publication', 'registration']);
+    expect(observed.filter(({ step }) => step === 'attachment').length).toBeGreaterThan(0);
+    expect(observed).toEqual(observed.map(({ step }) => ({ step, leaseHeld: true, fetchLockFree: false })));
+  }, CHAINED_COMMANDS_MS);
+
+  test('a failed overlay replacement releases the withdrawal writers\' repository fetch lock', () => {
+    const f = fixture();
+    const { args } = routeCase(f, 'private-swap rename');
+    const overlay = overlayFile(f.source);
+    const receipt = path.join(f.tmp, 'failure-receipt.json');
+    const failed = f.run(args, faults({
+      BASE_TEST_FAIL_AT: { at: { type: 'rename', path: overlay }, fetchLock: path.join(f.repoDir, 'fetch.lock'), receipt },
+    }), f.source);
+    expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+    expect(failed.stdout + failed.stderr).toContain('EIO: injected failure');
+    // At exit, before the process closes its descriptors, an independent writer can take the lock.
+    expect(readJson(receipt)).toEqual({ failed: true, fetchLockFree: true });
+    succeeded(f.run(args, {}, f.source));
+  }, CHAINED_COMMANDS_MS);
+
+  test('a managed store orders init and status with withdrawal writers on the repository fetch lock beside its configuration', () => {
+    const f = fixture();
+    const config = path.join(f.storeRoot, 'shared.json');
+    fs.mkdirSync(f.repoDir, { recursive: true });
+    fs.writeFileSync(config, JSON.stringify({ store: f.store }));
+    const managed = { CODEGRAPH_SHARED_CONFIG: config, CODEGRAPH_SHARED_DIR: f.store };
+    succeeded(f.run(['base', 'build', '--repo', repo], managed));
+    const generation = fs.readFileSync(f.newest, 'utf8').trim();
+    const baseDir = path.join(f.bases, generation);
+    const fetchLock = path.join(f.storeRoot, repo, 'fetch.lock');
+    expect(fs.existsSync(fetchLock)).toBe(true);
+    expect(fs.existsSync(path.join(f.repoDir, 'fetch.lock'))).toBe(false);
+    const probe = path.join(f.tmp, 'fetch-lock-probe.json');
+    succeeded(f.run(['init', '--yes'], { ...managed, ...faults({
+      BASE_TEST_FETCH_LOCK_PROBE: { lease: path.join(baseDir, 'lease'), fetchLock, receipt: probe, steps: [
+        { step: 'attachment', at: { type: 'attach', path: baseDir } },
+        { step: 'install', at: { type: 'rename', path: overlayFile(f.source) } },
+        { step: 'registration', at: { type: 'rename', path: registrationFilename(f, f.source) } },
+      ] },
+    }) }, f.source));
+    expect(readJson(probe)).toEqual(['attachment', 'install', 'registration'].map(step => ({ step, leaseHeld: true, fetchLockFree: false })));
+    expect(fs.existsSync(path.join(f.repoDir, 'fetch.lock'))).toBe(false);
+    const receipt = path.join(f.tmp, 'mark-receipt.json');
+    const status = f.run(['status', '--json'], { ...managed, ...faults({
+      BASE_TEST_MARK_AT: {
+        at: { type: 'attach', path: baseDir }, lease: path.join(baseDir, 'lease'), fetchLock, marks: [path.join(baseDir, 'withdrawn')], receipt,
+        count: [{ step: 'attached', at: { type: 'attached', path: baseDir } }],
+      },
+    }) }, f.source);
+    expect(readJson(receipt)).toEqual({ at: 'fetch-lock', leaseHeld: true, fetchLockFree: true, marked: 1, counts: { attached: 0 } });
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+  }, CHAINED_COMMANDS_MS);
+
   test.each(['path', 'lease', 'attachment'])('reader refuses a withdrawal at the %s boundary', boundary => {
     const f = fixture();
     const { generation } = legacyBuild(f);
@@ -1076,6 +1790,50 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(raced.status, raced.stdout + raced.stderr).toBe(1);
     expect(raced.stdout).toBe('');
     expect(raced.stderr).toContain('base-withdrawn');
+  });
+
+  test.each([
+    ['own withdrawal mark', 'before-open'],
+    ['own withdrawal mark', 'at-lease'],
+    ['own withdrawal mark', 'after-recheck'],
+    ['repository tombstone', 'after-recheck'],
+    ['own withdrawal mark', 'at-staging'],
+  ])('update refuses a parent whose %s appears %s', (kind, when) => {
+    const f = fixture();
+    const parent = legacyBuild(f);
+    advance(f.source);
+    const parentDir = path.dirname(f.database(parent.generation));
+    const tombstones = path.join(f.repoDir, 'withdrawn');
+    const mark = kind === 'repository tombstone' ? path.join(tombstones, parent.generation) : path.join(parentDir, 'withdrawn');
+    if (when === 'before-open') fs.writeFileSync(mark, '');
+    const trace = path.join(f.tmp, 'parse.log');
+    const attachments = path.join(f.tmp, 'attachments.log');
+    fs.writeFileSync(trace, '');
+    fs.writeFileSync(attachments, '');
+    const writer = { lease: path.join(parentDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), mark };
+    // at-lease: a writer marks the parent under the repository fetch lock just as the update asks for
+    // the parent lease. after-recheck: a writer takes that lock as soon as the update, holding the lease,
+    // releases it after its check, and marks the parent before the update reads the parent manifest.
+    // at-staging: the mark appears as the update, holding its parent, stages the child, before it attaches the parent.
+    const result = f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+      CODEGRAPH_TRACE_PARSE: trace,
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      BASE_TEST_ATTACH_REPORT: attachments, BASE_TEST_ATTACH_MATCH: parentDir,
+      ...(when === 'at-lease' ? { BASE_TEST_LEASE_MARK: JSON.stringify(writer) } : {}),
+      ...(when === 'after-recheck' ? { BASE_TEST_RECHECK_MARK: JSON.stringify(writer) } : {}),
+      ...(when === 'at-staging' ? { BASE_TEST_BASES: f.bases, BASE_TEST_STAGE_MARK: mark } : {}),
+    });
+    expect(fs.statSync(mark).size).toBe(0);
+    // Refused before it attached or parsed anything. A mark after the attachment is refused at installation, in
+    // 'update publishes nothing when a withdrawal ... appears just before it installs the generation'.
+    expect(fs.readFileSync(attachments, 'utf8').split('\n').filter(Boolean)).toHaveLength(0);
+    expect(fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean)).toEqual([]);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(new RegExp(`base-withdrawn: (?:Parent base|Base) ${parent.generation} was withdrawn`));
+    expect(fs.existsSync(tombstones)).toBe(kind === 'repository tombstone');
+    expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
   });
 
   test('garbage collection clears an already dangling newest pointer', () => {
@@ -1105,6 +1863,29 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.statSync(fetchLock)).toMatchObject({ dev: lock.dev, ino: lock.ino });
     expect(fs.existsSync(path.join(f.tmp, repo, 'fetch.lock'))).toBe(false);
     expect(fs.existsSync(baseDir)).toBe(false);
+  });
+
+  test('a consumer configuration with no source clone reads and collects bases but refuses to build one', () => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const unused = install(f, 'unused').generation;
+    f.configure(undefined);
+    expect(JSON.parse(fs.readFileSync(path.join(f.tmp, 'config', 'codegraph', 'shared.json'), 'utf8')).repositories)
+      .toEqual([{ repo, defaultBranch: 'main' }]);
+    expect(fs.readdirSync(f.bases).sort()).toEqual([generation, unused].sort());
+    succeeded(f.run(['base', 'gc', '--repo', repo]));
+    expect(fs.readdirSync(f.bases)).toEqual([generation]);
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'ready', generation });
+    for (const args of [['base', 'build', '--repo', repo], ['base', 'update', '--repo', repo, '--parent', generation]]) {
+      const refused = f.run(args);
+      expect(refused.status, refused.stdout + refused.stderr).toBe(1);
+      expect(refused.stderr).toContain(`No source clone is configured for shared CodeGraph repository ${repo}`);
+    }
+    expect(fs.readdirSync(f.bases)).toEqual([generation]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(generation);
   });
 
   test('collects unused bases from the store override while the consumer holds fetch.lock', () => {

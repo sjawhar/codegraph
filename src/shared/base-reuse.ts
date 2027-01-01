@@ -3,7 +3,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { hashContent, type ExtractionSelection } from '../extraction';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import type { Language } from '../types';
-import { attachImmutableBase } from './attachment';
+import { attachImmutableBase, type BaseAttachGuard } from './attachment';
 import { BaseInvariantError } from './base-invariants';
 import type { RetainedReferenceSpan } from './base-resolution-replay';
 import { baseRawRows, columns, EXTRACTION_CONTEXT } from './replay-facts';
@@ -23,8 +23,9 @@ export interface BaseExtractionReuse {
 
 export function reuseBaseExtraction(
   db: SqliteDatabase, queries: QueryBuilder, filename: string, parent: BaseManifest, delta: CheckoutDelta,
+  guard?: BaseAttachGuard,
 ): BaseExtractionReuse {
-  attachImmutableBase(db, filename);
+  attachImmutableBase(db, filename, guard);
   const close = () => db.exec('DETACH DATABASE base');
   try {
     const identity = new Map(db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')

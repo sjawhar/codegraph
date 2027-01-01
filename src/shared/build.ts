@@ -9,6 +9,7 @@ import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
+import type { BaseAttachGuard } from './attachment';
 import { reuseBaseExtraction, type BaseExtractionReuse } from './base-reuse';
 import { attachImmutableBase } from './attachment';
 import { BaseResolutionReplay, matchPostExtractReferences } from './base-resolution-replay';
@@ -27,7 +28,8 @@ import {
   admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, snapshotFileDigest, withoutGitFetch,
   type CheckoutDelta, type InputFile,
 } from './snapshot';
-import { engine, engineId, generationDirectory, generationName, hasWithdrawalTombstone, META, readManifest, SharedIndexError, type BaseManifest } from './store';
+import { engine, engineId, generationDirectory, generationName, hasWithdrawalMark, META, missingOrWithdrawn, readManifest, SharedIndexError,
+  whileNotWithdrawn, type BaseManifest, type WithdrawalScope } from './store';
 import { inputOperationKey, openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
@@ -131,6 +133,13 @@ export function updateBase(repo: string, parent: string, generation?: string): P
   return buildGeneration(repo, { generation }, parent);
 }
 
+/** An admitted update parent; `guard` runs each SQLite attachment of it. */
+interface ParentBase {
+  manifest: BaseManifest;
+  database: string;
+  guard: BaseAttachGuard;
+}
+
 async function buildGeneration(repo: string, options: BuildOptions, parentId?: string): Promise<BaseManifest> {
   const generation = options.generation ?? randomUUID();
   if (!generationName(generation)) throw new Error(`Invalid base generation identifier: ${generation}`);
@@ -169,13 +178,23 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       requireDefaultBranchOrDetached(sourceClone, entry.defaultBranch);
       return head;
     });
-    let parent: { manifest: BaseManifest; database: string } | undefined;
+    let parent: ParentBase | undefined;
     if (parentId !== undefined) {
-      if (hasWithdrawalTombstone(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
+      const scope: WithdrawalScope = { store: config.store, repoDir, repository: entry };
+      if (hasWithdrawalMark(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
       const parentDir = generationDirectory(repoDir, parentId);
-      ownedEntry(parentDir, true);
-      releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
-      const manifest = readManifest(repoDir, parentId, 'update-parent');
+      try {
+        ownedEntry(parentDir, true);
+        releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
+      } catch (error) {
+        // gc may have collected a parent withdrawn since the check above.
+        throw missingOrWithdrawn(scope, parentId, error, 'Parent base');
+      }
+      // Withdrawal writers mark under the repository fetch lock, and gc deletes only a generation
+      // whose lease it can take. With the lease held, the manifest read and each SQLite attachment
+      // of the parent run under that lock after a final check; the installation check covers later marks.
+      const guard: BaseAttachGuard = attach => whileNotWithdrawn(scope, parentId, attach, 'Parent base');
+      const manifest = whileNotWithdrawn(scope, parentId, () => readManifest(repoDir, parentId, 'update-parent'), 'Parent base');
       if (manifest.repo !== repo) throw new Error('Parent base belongs to another repository');
       if (manifest.repositoryId !== entry.repositoryId) throw new Error('Parent base has a different GitHub repository ID');
       if (!manifest.extractionContextDigest) {
@@ -183,7 +202,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       }
       const database = path.join(parentDir, 'codegraph.db');
       ownedEntry(database);
-      parent = { manifest, database };
+      parent = { manifest, database, guard };
     }
     const staged = fs.mkdtempSync(path.join(bases, '.building-'));
     try {
@@ -200,7 +219,9 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       const database = path.join(staged, 'codegraph.db');
       const { db } = createDatabase(database);
       try {
+        const invariants = startSharedPhase('base-invariants');
         verifyBaseInvariants(db, manifest);
+        invariants();
         const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
           throw new Error('Could not seal base in rollback-journal mode');
@@ -221,8 +242,8 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       try {
         const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
         try {
-          if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
-          if (parentId !== undefined && hasWithdrawalTombstone(repoDir, parentId)) {
+          if (hasWithdrawalMark(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+          if (parentId !== undefined && hasWithdrawalMark(repoDir, parentId)) {
             throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
           }
           fs.renameSync(staged, destination);
@@ -241,7 +262,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
 
 async function indexGeneration(
   source: string, staged: string, { repo, repositoryId }: SharedRepository, generation: string, commit: string, tree: string,
-  parent?: { manifest: BaseManifest; database: string },
+  parent?: ParentBase,
   memory?: ReturnType<typeof openBaseBuildMemory>,
 ): Promise<BaseManifest> {
   const dirSetting = process.env.CODEGRAPH_DIR;
@@ -283,6 +304,7 @@ async function indexGeneration(
       : undefined;
     // Retained resolver inputs whose parent posting includes an unowned read (producer 0).
     const retainedUnowned: InputWitness[] = [];
+    let indexedFiles = 0;
     try {
       const graph = await CodeGraph.init(source);
       try {
@@ -291,7 +313,7 @@ async function indexGeneration(
           captureReferenceWitnesses: true,
           onProgress: memory?.sample,
           prepareExtraction: (db, orchestrator, queries) => {
-            reuse = parent && delta && reuseBaseExtraction(db, queries, parent.database, parent.manifest, delta);
+            reuse = parent && delta && reuseBaseExtraction(db, queries, parent.database, parent.manifest, delta, parent.guard);
             return {
               close: reuse?.close,
               selection: {
@@ -345,9 +367,13 @@ async function indexGeneration(
             }
           } : undefined,
         });
-        const indexedScope = emptyScope
-          ? result.filesDiscovered === 0 && result.filesIndexed === 0
-          : result.filesIndexed > 0;
+        // The scope scan lists paths by extension, so it can list one that the parser skips as
+        // not source and stores no row for, such as an MPEG transport stream named `.ts`. A run
+        // that took every scanned path and skipped each one built that scope's fresh graph: empty.
+        const indexedScope = result.filesIndexed > 0
+          ? !emptyScope
+          : result.filesDiscovered === before.sourcePaths.length && result.filesSkipped === result.filesDiscovered;
+        indexedFiles = result.filesIndexed;
         if (!result.success || result.filesErrored || graph.getIndexState() !== 'complete' || !indexedScope || !context) {
           throw new Error(`Base build is incomplete: indexed ${result.filesIndexed}, errors ${result.filesErrored}, state ${graph.getIndexState()}`);
         }
@@ -392,7 +418,7 @@ async function indexGeneration(
         finishReadStatistics({ databasePageBytesAdded: (pagesAfter - pagesBefore) * pageSize });
       }
       files = db.prepare(BASE_FILE_ROWS).all().map(file => ({ ...file, blob: after.blobs.get(file.path) ?? null }));
-      if ((files.length === 0) !== emptyScope) {
+      if (emptyScope ? files.length > 0 : files.length === 0 && indexedFiles > 0) {
         throw new BaseInvariantError('manifest_files', 'Base file rows disagree with the scanned scope');
       }
     } finally { db.close(); }
@@ -408,7 +434,7 @@ async function indexGeneration(
       repo, generation, parent: parent?.manifest.generation ?? null, commit, tree, engine,
       ...(repositoryId === undefined ? {} : { repositoryId }),
       extractionInputs: after.inputs, extractionContextDigest: context, resolutionInputs, files,
-      ...(emptyScope ? { emptyScope: true } : {}),
+      ...(files.length === 0 ? { emptyScope: true } : {}),
       ...(reuse ? { reparsedRetainedFiles: reuse.reparsedRetainedFiles } : {}),
       ...(resolutionScope ? { resolutionScope } : {}),
     };

@@ -15,7 +15,7 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { matchFunctionRef } from '../src/resolution/name-matcher';
-import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../src/resolution/types';
+import { observeResolutionView, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../src/resolution/types';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 
@@ -27,6 +27,17 @@ interface Reader {
   column: number;
   name: string;
   kind?: UnresolvedRef['referenceKind'];
+  /** Text the reader's view reads for a file in place of the file's own. */
+  reads?: { file: string; text: string };
+}
+
+/** A view over `view`'s owner whose readFile answers `text` for `file`. */
+function readingAs(view: ResolutionContext, file: string, text: string): ResolutionContext {
+  return observeResolutionView(view, {
+    get: (context, property) => property === 'readFile'
+      ? (read: string) => read === file ? text : context.readFile(read)
+      : Reflect.get(context, property),
+  }, 'dependencies');
 }
 
 /**
@@ -65,8 +76,9 @@ async function captureReaders(files: Record<string, string>, language: Unresolve
         const fromNodeId = graph.getNodesInFile(reader.file).find(node => node.name === reader.caller)!.id;
         const ref: UnresolvedRef = { filePath: reader.file, line: reader.line, column: reader.column, fromNodeId,
           language, referenceKind: reader.kind ?? 'calls', referenceName: reader.name };
+        const reading = reader.reads ? readingAs(view, reader.reads.file, reader.reads.text) : view;
         dependencies.begin(reader.producer, fromNodeId);
-        const outcome = witnesses.capture(ref, undefined, view, () => undefined, v => ({ result: match ? match(ref, v) : resolver.resolveOne(ref, v) }));
+        const outcome = witnesses.capture(ref, undefined, reading, () => undefined, v => ({ result: match ? match(ref, v) : resolver.resolveOne(ref, v) }));
         dependencies.end(true);
         const target = outcome.result?.targetNodeId;
         targets.push(target ? graph.getNode(target)?.qualifiedName : undefined);
@@ -128,4 +140,49 @@ it("reads an inherited TypeScript class's declaration once across witnessed refe
   expect(run.posted(104)).toContainEqual({ kind: 'source', key: 'lib.ts' });
   expect(run.posted(104)).not.toContainEqual({ kind: 'scope', key: 'project' });
   expect(run.scans).toBe(1);
+}, 60_000);
+
+// Witnessed views share a Python file's lines under their owner. A reader whose
+// view reads other text for the file must get that text's lines.
+it("reads a Python file's lines again when a witnessed view reads different text for it", async () => {
+  const app = 'from lib import Store, Other\n\ndef register(f):\n    return f\n\ndef drive():\n    s = Store()\n    register(s.get)\n    register(s.get)\n';
+  // The same lines, with the local built from the other class.
+  const edited = 'from lib import Store, Other\n\ndef register(f):\n    return f\n\ndef drive():\n    s = Other()\n    register(s.get)\n    register(s.get)\n';
+  const run = await captureReaders({
+    'lib.py': 'MARKER_SHARED = 1\n\nclass Store:\n    def get(self):\n        return 1\n\nclass Other:\n    def get(self):\n        return 2\n',
+    'app.py': app,
+  }, 'python', 'lib.py', [], [
+    { producer: 8, file: 'app.py', caller: 'drive', line: 8, column: 13, name: 's.get', kind: 'function_ref' },
+    { producer: 9, file: 'app.py', caller: 'drive', line: 9, column: 13, name: 's.get', kind: 'function_ref', reads: { file: 'app.py', text: edited } },
+  ], matchFunctionRef);
+  // The first text builds `s` from `Store`; the second from `Other`.
+  expect(run.targets).toEqual(['Store::get', 'Other::get']);
+}, 60_000);
+
+// Witnessed views share a TypeScript class's declaration under their owner,
+// by its span. A reader whose view reads other text for the class's file, the
+// class on the same lines, must get the field type that text declares.
+it("reads an inherited TypeScript class's declaration again when a witnessed view reads different text for its file", async () => {
+  const lib = [
+    'export const MARKER_SHARED = 1;',
+    'export class Service { run(): number { return 1; } }',
+    'export class Base { protected svc = new Service(); }',
+    'export class Engine { run(): number { return 2; } }',
+  ].join('\n');
+  // The same lines and spans, with the field built from the other class.
+  const edited = [
+    'export const MARKER_SHARED = 1;',
+    'export class Service { run(): number { return 1; } }',
+    'export class Base { protected svc = new Engine(); }',
+    'export class Engine { run(): number { return 2; } }',
+  ].join('\n');
+  const run = await captureReaders({
+    'lib.ts': lib,
+    'app.ts': "import { Base } from './lib';\nexport class App extends Base {\n  go(): void {\n    this.svc.run();\n    this.svc.run();\n  }\n}\n",
+  }, 'typescript', 'lib.ts', [], [
+    { producer: 4, file: 'app.ts', caller: 'go', line: 4, column: 4, name: 'this.svc.run' },
+    { producer: 5, file: 'app.ts', caller: 'go', line: 5, column: 4, name: 'this.svc.run', reads: { file: 'lib.ts', text: edited } },
+  ]);
+  // The first text builds `svc` from `Service`; the second from `Engine`.
+  expect(run.targets).toEqual(['Service::run', 'Engine::run']);
 }, 60_000);
