@@ -546,6 +546,11 @@ class StepChecks {
     this.diagnostic(`${event} ordered-payload/edges (numeric ID order)`, () => compareOrdered(wanted, observed, schema, 'edges',
       'source,target,kind,line,col,provenance,json(metadata) AS metadata',
       (db, namespace, fields) => storageRows(db, namespace, 'edges', fields)));
+    // Edge order is asserted in the logical order, as reference order is: storage IDs differ by design
+    // (the diagnostic above), but the order an overlay publishes for its edges must be the fresh order.
+    this.record('parity', `${event} ordered-payload/edges (logical order)`, () => compareOrdered(wanted, observed, schema, 'edges',
+      'source,target,kind,line,col,provenance,json(metadata) AS metadata',
+      (db, namespace, fields) => logicalRows(db, namespace, 'edges', fields)));
     if (schema === 'temp') {
       this.record('parity', `${event} search-and-object-members`, () => compareSearch(wanted, observed, schema, event));
     } else {
