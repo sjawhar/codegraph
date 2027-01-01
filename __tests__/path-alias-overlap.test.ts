@@ -15,6 +15,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { applyAliases, loadProjectAliases } from '../src/resolution/path-aliases';
+import { createInputReader } from '../src/resolution/input-reader';
 
 let dirs: string[] = [];
 let graphs: CodeGraph[] = [];
@@ -41,7 +42,7 @@ const tsconfig = (paths: Record<string, string[]>): string =>
 describe('a wildcard alias whose prefix and suffix overlap', () => {
   it('does not match a specifier that leaves nothing for the wildcard', () => {
     const root = project({ 'tsconfig.json': tsconfig({ '@x/*/index': ['widgets/*/index'] }) });
-    const aliases = loadProjectAliases(root)!;
+    const aliases = loadProjectAliases(root, createInputReader(root))!;
 
     expect(applyAliases('@x/index', aliases, root)).toEqual([]);
     expect(applyAliases('@x/button/index', aliases, root)).toEqual(['src/widgets/button/index']);
@@ -51,7 +52,7 @@ describe('a wildcard alias whose prefix and suffix overlap', () => {
     // Both prefixes are `@x/`, so the first-declared pattern is tried first,
     // as in tsc. Skipping it must not end the search.
     const root = project({ 'tsconfig.json': tsconfig({ '@x/*/index': ['widgets/*/index'], '@x/*': ['lib/*'] }) });
-    const aliases = loadProjectAliases(root)!;
+    const aliases = loadProjectAliases(root, createInputReader(root))!;
 
     expect(applyAliases('@x/index', aliases, root)).toEqual(['src/lib/index']);
     expect(applyAliases('@x/button/index', aliases, root)).toEqual(['src/widgets/button/index']);
@@ -62,7 +63,7 @@ describe('a wildcard alias whose prefix and suffix overlap', () => {
     // a character, so `*` matches the empty string.
     const root = project({ 'tsconfig.json': tsconfig({ '@x/*/index': ['widgets/*/index'] }) });
 
-    expect(applyAliases('@x//index', loadProjectAliases(root)!, root)).toEqual(['src/widgets/index']);
+    expect(applyAliases('@x//index', loadProjectAliases(root, createInputReader(root))!, root)).toEqual(['src/widgets/index']);
   });
 
   it('links neither the import nor its calls to the file the empty capture named', async () => {

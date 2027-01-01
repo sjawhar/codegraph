@@ -194,9 +194,10 @@ function cleanPath(memberPath: string): string {
   return memberPath.replace(/\\/g, '/').replace(/\/$/, '');
 }
 
-function expandGlobMember(member: string, context: ResolutionContext): string[] {
-  if (!context.listDirectories) return [];
+/** The two reads the crate map makes: a file's text, and a folder's subfolders. */
+type CargoReads = Pick<ResolutionContext, 'readFile' | 'listDirectories'>;
 
+function expandGlobMember(member: string, context: CargoReads): string[] {
   const firstGlobIdx = member.search(GLOB_CHARS);
   const staticPrefix = member
     .slice(0, firstGlobIdx)
@@ -209,7 +210,7 @@ function expandGlobMember(member: string, context: ResolutionContext): string[] 
 
   function walk(dir: string, depth: number): void {
     if (depth > MAX_GLOB_WALK_DEPTH) return;
-    const children = context.listDirectories!(dir);
+    const children = context.listDirectories(dir);
     for (const child of children) {
       if (SKIP_DIRS.has(child) || child.startsWith('.')) continue;
       const rel = dir === '.' ? child : `${dir}/${child}`;
@@ -225,7 +226,7 @@ function expandGlobMember(member: string, context: ResolutionContext): string[] 
   return matches;
 }
 
-function expandMembers(members: string[], context: ResolutionContext): string[] {
+function expandMembers(members: string[], context: CargoReads): string[] {
   const expanded: string[] = [];
   const seen = new Set<string>();
   for (const member of members) {
@@ -254,9 +255,9 @@ export function getCargoWorkspaceCrateMap(context: ResolutionContext): Map<strin
  * Example: "mytool-core" and "mytool_core" -> "crates/mytool-core"
  *
  * Supports glob members (e.g. `members = ["crates/*"]`) via picomatch
- * when the context exposes `listDirectories`.
+ * over the context's `listDirectories`.
  */
-export function readCargoWorkspaceCrateMap(context: ResolutionContext): Map<string, string> {
+export function readCargoWorkspaceCrateMap(context: CargoReads): Map<string, string> {
   const result = new Map<string, string>();
   const rootCargoToml = context.readFile('Cargo.toml');
   if (!rootCargoToml) return result;

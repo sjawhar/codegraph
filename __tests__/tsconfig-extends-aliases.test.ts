@@ -27,6 +27,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
 import { loadProjectAliases, applyAliases, aliasAndBaseUrlCandidates } from '../src/resolution/path-aliases';
+import { createInputReader } from '../src/resolution/input-reader';
 
 function write(file: string, content: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -53,7 +54,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     });
     write(path.join(root, 'tsconfig.json'), { extends: './tsconfig.base.json', compilerOptions: {} });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(aliases).not.toBeNull();
     expect(applyAliases('@scope/lib-name', aliases!, root)).toEqual(['libs/lib-name/src/index.ts']);
     expect(applyAliases('@scope/other', aliases!, root)).toEqual(['libs/other/src/index.ts']);
@@ -66,7 +67,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     write(path.join(root, 'tsconfig.mid.json'), { extends: './tsconfig.root' });
     write(path.join(root, 'tsconfig.json'), { extends: './tsconfig.mid.json' });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('@app/ui', aliases!, root)).toEqual(['packages/ui/src']);
   });
 
@@ -77,7 +78,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     });
     write(path.join(root, 'tsconfig.json'), { extends: '@acme/tsconfig' });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('@acme/thing', aliases!, root)).toEqual(['src/thing']);
   });
 
@@ -90,7 +91,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     });
     write(path.join(root, 'tsconfig.json'), { extends: './config/tsconfig.base.json' });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('~/foo', aliases!, root)).toEqual(['config/src/foo']);
   });
 
@@ -100,7 +101,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     });
     write(path.join(root, 'tsconfig.json'), { extends: './config/tsconfig.base.json' });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('~/foo', aliases!, root)).toEqual(['src/foo']);
   });
 
@@ -113,7 +114,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
       compilerOptions: { baseUrl: 'own-dir', paths: { '@x/*': ['from-child/*'] } },
     });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('@x/y', aliases!, root)).toEqual(['own-dir/from-child/y']);
   });
 
@@ -131,7 +132,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     write(path.join(root, target), 'export const value = 1;');
     write(path.join(root, 'main.ts'), "import { value } from '@local/lib'; export const result = value;");
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('@local/lib', aliases!, root)).toEqual([target]);
 
     const graph = await CodeGraph.init(root, { index: true });
@@ -156,7 +157,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     });
     write(path.join(root, 'b.json'), { extends: './a.json' });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('@cycle/x', aliases!, root)).toEqual(['from-a/x']);
   });
 
@@ -174,7 +175,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
       references: [{ path: './libs/lib-name' }],
     });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(aliases).not.toBeNull();
     expect(applyAliases('@scope/lib-name', aliases!, root)).toEqual(['libs/lib-name/src/index.ts']);
   });
@@ -186,7 +187,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
       compilerOptions: { baseUrl: '.', paths: { '@scope/*': ['libs/*/src/index.ts'] } },
     });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(aliases).not.toBeNull();
     expect(applyAliases('@scope/lib-name', aliases!, root)).toEqual(['libs/lib-name/src/index.ts']);
   });
@@ -201,7 +202,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
       compilerOptions: { baseUrl: '.', paths: { '@x/*': ['from-root/*'] } },
     });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(applyAliases('@x/y', aliases!, root)).toEqual(['from-root/y']);
   });
 
@@ -209,7 +210,7 @@ describe('tsconfig `extends` chains (#1534)', () => {
     write(path.join(root, 'tsconfig.base.json'), { compilerOptions: { strict: true } });
     write(path.join(root, 'tsconfig.json'), { extends: './tsconfig.base.json' });
 
-    expect(loadProjectAliases(root)).toBeNull();
+    expect(loadProjectAliases(root, createInputReader(root))).toBeNull();
   });
 });
 
@@ -227,7 +228,7 @@ describe('a baseUrl with no paths', () => {
   it('loads a jsconfig that sets only baseUrl (CRA / Vite admin templates)', () => {
     write(path.join(root, 'jsconfig.json'), { compilerOptions: { baseUrl: 'src' } });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(aliases).not.toBeNull();
     expect(aliases!.patterns).toEqual([]);
     expect(aliases!.declaresBaseUrl).toBe(true);
@@ -238,7 +239,7 @@ describe('a baseUrl with no paths', () => {
     write(path.join(root, 'config/tsconfig.base.json'), { compilerOptions: { baseUrl: '../src' } });
     write(path.join(root, 'tsconfig.json'), { extends: './config/tsconfig.base.json' });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(aliases?.declaresBaseUrl).toBe(true);
     expect(aliasAndBaseUrlCandidates('utils/format', aliases!, root)).toEqual(['src/utils/format']);
   });
@@ -248,7 +249,7 @@ describe('a baseUrl with no paths', () => {
       compilerOptions: { baseUrl: '.', paths: { 'shared/*': ['libs/shared/src/*'] } },
     });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(aliasAndBaseUrlCandidates('shared/date', aliases!, root)).toEqual(['libs/shared/src/date', 'shared/date']);
     expect(aliasAndBaseUrlCandidates('components/Button', aliases!, root)).toEqual(['components/Button']);
   });
@@ -258,17 +259,17 @@ describe('a baseUrl with no paths', () => {
     // anchored at the config's own directory (TypeScript 4.1+).
     write(path.join(root, 'jsconfig.json'), { compilerOptions: { paths: { '*': ['./src/*'] } } });
 
-    const aliases = loadProjectAliases(root);
+    const aliases = loadProjectAliases(root, createInputReader(root));
     expect(aliases?.declaresBaseUrl).toBe(false);
     expect(aliasAndBaseUrlCandidates('pages/auth/Register', aliases!, root)).toEqual(['src/pages/auth/Register']);
 
     write(path.join(root, 'jsconfig.json'), { compilerOptions: { paths: { '@/*': ['./src/*'] } } });
-    expect(aliasAndBaseUrlCandidates('pages/auth/Register', loadProjectAliases(root)!, root)).toEqual([]);
+    expect(aliasAndBaseUrlCandidates('pages/auth/Register', loadProjectAliases(root, createInputReader(root))!, root)).toEqual([]);
   });
 
   it('drops a candidate that leaves the project', () => {
     write(path.join(root, 'jsconfig.json'), { compilerOptions: { baseUrl: 'src' } });
 
-    expect(aliasAndBaseUrlCandidates('../../outside/x', loadProjectAliases(root)!, root)).toEqual([]);
+    expect(aliasAndBaseUrlCandidates('../../outside/x', loadProjectAliases(root, createInputReader(root))!, root)).toEqual([]);
   });
 });

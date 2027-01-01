@@ -18,6 +18,7 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { CodeGraph } from '../src';
 import { countWalkedFolders, loadWorkspacePackages, workspaceFingerprint } from '../src/resolution/workspace-packages';
+import { createInputReader } from '../src/resolution/input-reader';
 
 // A copy of `fs` whose functions can be spied on (an ES module namespace can't be).
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
@@ -123,7 +124,7 @@ function moduleImports(graph: CodeGraph, file: string): string[] {
 function fingerprints(graph: CodeGraph, root: string): { synced: string | null; fresh: string } {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const synced = (graph as any).queries.getMetadata('js_workspace_fingerprint') as string | null;
-  return { synced, fresh: workspaceFingerprint(loadWorkspacePackages(root)) };
+  return { synced, fresh: workspaceFingerprint(loadWorkspacePackages(root, createInputReader(root))) };
 }
 
 describe('a full sync finds the package manifests without walking when git shows none came or went', () => {

@@ -36,6 +36,7 @@ import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
+import { contextReads, createInputReader, type InputReader, type InputRecorder } from '../resolution/input-reader';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
 export { oversizeStamp };
@@ -240,11 +241,15 @@ function diskSignature(fullPath: string, isFolder = false): string {
         .sort()
         .join('/');
     }
-    const stats = fs.statSync(fullPath, { throwIfNoEntry: false });
-    return stats ? `${stats.size}:${stats.mtimeMs}` : '-';
+    return statSignature(fs.statSync(fullPath, { throwIfNoEntry: false }));
   } catch {
     return '-';
   }
+}
+
+/** A file's signature (see diskSignature) from its stats; '-' for none. */
+function statSignature(stats: fs.Stats | undefined): string {
+  return stats ? `${stats.size}:${stats.mtimeMs}` : '-';
 }
 
 /** Whether these bytes, read from `filePath`, are a `.ts` MPEG transport stream (#1910). */
@@ -2666,9 +2671,16 @@ export class ExtractionOrchestrator {
    */
   private scopedMatcher: { key: string; matcher: ScopeIgnore } | null = null;
 
-  constructor(rootDir: string, queries: QueryBuilder) {
+  /** Told each read detection and a sync's import reader make (see input-reader.ts). */
+  private readonly inputRecorder: InputRecorder | undefined;
+  /** What framework detection reads the project through. */
+  private readonly detectionInput: InputReader;
+
+  constructor(rootDir: string, queries: QueryBuilder, inputRecorder?: InputRecorder) {
     this.rootDir = rootDir;
     this.queries = queries;
+    this.inputRecorder = inputRecorder;
+    this.detectionInput = createInputReader(rootDir, inputRecorder, { profile: 'detection' });
   }
 
   /**
@@ -2726,6 +2738,7 @@ export class ExtractionOrchestrator {
    */
   private buildDetectionContext(files: string[], inputs?: NonNullable<ExtractionOrchestrator['detectionInputs']>): ResolutionContext {
     const rootDir = this.rootDir;
+    const input = this.detectionInput;
     const listed = inputs ? new Set(files) : null;
     const reads = inputs ? this.detectionReads : null;
     // What is at a path, once per path until a sync says it changed.
@@ -2733,9 +2746,15 @@ export class ExtractionOrchestrator {
       const rel = normalizePath(relativePath);
       let known = reads?.get(rel);
       if (!known) {
-        const full = validatePathWithinRoot(rootDir, relativePath, { readOnly: true });
+        const full = input.validatePathWithinRoot(rootDir, relativePath, { readOnly: true });
         if (!full) return null;
-        known = { full, signature: diskSignature(full) };
+        let signature: string;
+        try {
+          signature = statSignature(input.statSync(full, { throwIfNoEntry: false }));
+        } catch {
+          signature = '-';
+        }
+        known = { full, signature };
         reads?.set(rel, known);
       }
       if (inputs) {
@@ -2745,6 +2764,8 @@ export class ExtractionOrchestrator {
       return known;
     };
     return {
+      input,
+      ...contextReads(input, rootDir),
       getNodesInFile: () => [],
       getNodesByName: () => [],
       getNodesByQualifiedName: () => [],
@@ -2764,7 +2785,7 @@ export class ExtractionOrchestrator {
           try {
             // Framework detectors scan source by name; a file over the size
             // limit was never indexed and must not be decoded here either (#1910).
-            known.content = readBoundedSourceSync(known.full).bytes?.toString('utf8') ?? null;
+            known.content = input.readBoundedSourceSync(known.full).bytes?.toString('utf8') ?? null;
           } catch {
             known.content = null;
           }
@@ -2786,7 +2807,7 @@ export class ExtractionOrchestrator {
           if (!inputs.diskPaths.has(key)) inputs.diskPaths.set(key, diskSignature(target, true));
         }
         try {
-          return fs
+          return input
             .readdirSync(target, { withFileTypes: true })
             .filter((entry) => entry.isDirectory())
             .map((entry) => entry.name);
@@ -2882,7 +2903,7 @@ export class ExtractionOrchestrator {
     const rel = dir ? `${dir}/package.json` : 'package.json';
     if (this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
     try {
-      const pkg = JSON.parse(readRegularFileSync(manifest, 'utf8')) as Record<string, unknown>;
+      const pkg = JSON.parse(this.detectionInput.readRegularFileSync(manifest, 'utf8')) as Record<string, unknown>;
       declared = new Set();
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
         const group = pkg[field];
@@ -4570,7 +4591,7 @@ export class ExtractionOrchestrator {
     // pairs below to derive `definitionDelta` (CG-33).
     const pairsBefore = new Set<string>();
     // Importers' import statements, read once per sync for the files it removes.
-    const importReader = createImportReader(this.rootDir);
+    const importReader = createImportReader(this.rootDir, createInputReader(this.rootDir, this.inputRecorder));
 
     onProgress?.({
       phase: 'scanning',

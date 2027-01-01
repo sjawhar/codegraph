@@ -16,6 +16,7 @@ import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 import { loadWorkspacePackages } from '../src/resolution/workspace-packages';
+import { createInputReader } from '../src/resolution/input-reader';
 
 type Files = Record<string, string>;
 
@@ -44,7 +45,7 @@ const pnpm = (...globs: string[]) => `packages:\n${globs.map((g) => `  - '${g}'`
 
 /** The loader's member map, as sorted `name -> dir` lines. */
 function members(root: string): string[] {
-  const ws = loadWorkspacePackages(root);
+  const ws = loadWorkspacePackages(root, createInputReader(root));
   return [...(ws?.byName ?? new Map<string, string>())].map(([name, dir]) => `${name} -> ${dir}`).sort();
 }
 

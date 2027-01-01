@@ -16,6 +16,7 @@ import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 import { loadWorkspacePackages } from '../src/resolution/workspace-packages';
+import { createInputReader } from '../src/resolution/input-reader';
 
 type Files = Record<string, string>;
 
@@ -60,7 +61,7 @@ async function calleesOfRun(project: string): Promise<string[]> {
   return cg.getCallees(run.node.id).map((c) => `${c.node.name} @ ${c.node.filePath}`);
 }
 
-const memberNames = (project: string): string[] => [...(loadWorkspacePackages(project)?.byName.keys() ?? [])].sort();
+const memberNames = (project: string): string[] => [...(loadWorkspacePackages(project, createInputReader(project))?.byName.keys() ?? [])].sort();
 
 describe('workspaces entries outside the project (#3093)', () => {
   it("doesn't bind an import of a package outside the project to a project namesake", async () => {

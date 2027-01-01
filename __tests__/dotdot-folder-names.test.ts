@@ -23,6 +23,7 @@ import { applyAliases, aliasAndBaseUrlCandidates, loadProjectAliases } from '../
 import { scanDirectory } from '../src/extraction';
 import { clearProjectConfigCache } from '../src/project-config';
 import { FileWatcher, __emitWatchEventForTests } from '../src/sync/watcher';
+import { createInputReader } from '../src/resolution/input-reader';
 
 let dirs: string[] = [];
 let graphs: CodeGraph[] = [];
@@ -70,12 +71,12 @@ describe('a path alias into a folder named like `..generated`', () => {
     const root = project({
       'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@generated/*': ['..generated/*', '../outside/*'] } } }),
     });
-    expect(applyAliases('@generated/client', loadProjectAliases(root)!, root)).toEqual(['..generated/client']);
+    expect(applyAliases('@generated/client', loadProjectAliases(root, createInputReader(root))!, root)).toEqual(['..generated/client']);
   });
 
   it('reads a specifier from a baseUrl that is such a folder', () => {
     const root = project({ 'jsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '..generated' } }) });
-    expect(aliasAndBaseUrlCandidates('client', loadProjectAliases(root)!, root)).toEqual(['..generated/client']);
+    expect(aliasAndBaseUrlCandidates('client', loadProjectAliases(root, createInputReader(root))!, root)).toEqual(['..generated/client']);
   });
 
   it('links the import and the calls through it', async () => {

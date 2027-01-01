@@ -17,6 +17,7 @@ import type { UnresolvedRef } from '../src/resolution/types';
 import { detectFrameworks, getAllFrameworkResolvers } from '../src/resolution/frameworks';
 import { QueryBuilder } from '../src/db/queries';
 import { DatabaseConnection } from '../src/db';
+import { createInputReader } from '../src/resolution/input-reader';
 
 describe('Resolution Module', () => {
   let tempDir: string;
@@ -3872,7 +3873,7 @@ int run() {
   });
 
   describe('C/C++ Import Resolution', () => {
-    const loadCppIncludeDirs = (root: string): string[] => loadCppIncludeDirsFromCompileDB(root) ?? loadCppIncludeDirsHeuristic(root);
+    const loadCppIncludeDirs = (root: string): string[] => loadCppIncludeDirsFromCompileDB(root, createInputReader(root)) ?? loadCppIncludeDirsHeuristic(root, createInputReader(root));
 
     it('should resolve C include to header in same directory', () => {
       const context: ResolutionContext = {
