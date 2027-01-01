@@ -331,7 +331,7 @@ function deriveChangedReaders(
     }
   }
   // Prior receipts and resolvers with unkeyed reads still rely on this contact.
-  if (change.changedPaths.length || change.inputPaths.length) add('scope', 'project');
+  // DIAGNOSTIC (L5Heap2, not for landing): the ('scope','project') selection contact is removed, as c2's D4 does.
   const candidateRows = retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges);
   // Hierarchy reads (section 6 kind table, read through hierarchyFeed). A type's
   // supertype answer can change when it extends or implements a changed node, when a
