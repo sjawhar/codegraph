@@ -81,10 +81,9 @@ async function cleanCheckout(repo: string): Promise<{ checkout: SharedCheckout; 
 
 linuxTest('a changed base resolver input reports the exit the sync record keeps', async () => {
   const { checkout, directory } = await cleanCheckout('github.com/example/keyed-exit-base-input');
-  const census = path.join(directory, 'census');
   const recordPath = path.join(directory, 'record.json');
-  // Census mode: the edit-shape exit is recorded and the sync continues, as in production.
-  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', census);
+  // Strict mode: the exit is allowed only by its entry in __tests__/edit-shape-pending.json, which names
+  // b3 (b3 deletes the exit, the entry and this test's exit assertions; B2 review batch 3 L-2).
   vi.stubEnv('CODEGRAPH_SYNC_RECORD', recordPath);
   write(checkout.root, 'quiet.py', 'def quiet():\n    return 1\n');
   // The sync checks the base's resolver inputs before it replays. The input changes
@@ -99,10 +98,8 @@ linuxTest('a changed base resolver input reports the exit the sync record keeps'
   });
   const outcome = await syncShared(checkout).then(value => value, (error: unknown) => error);
   const record = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as { route: string | null; reason: string | null };
-  const lines = fs.existsSync(census) ? fs.readdirSync(census).flatMap(file =>
-    fs.readFileSync(path.join(census, file), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))) : [];
   const observed = JSON.stringify({ outcome: outcome instanceof Error ? `${outcome.name}: ${outcome.message}` : outcome,
-    record, executions, census: lines.map(({ class: kind, reason, site }) => ({ kind, reason, site })) });
+    record, executions });
   // Reach: the keyed route from the base met the changed input and recorded that exit first.
   expect(record, `the record keeps the keyed route's exit; ${observed}`)
     .toMatchObject({ route: 'edit-shape-fallback', reason: 'changed-base-predecessor-input' });
