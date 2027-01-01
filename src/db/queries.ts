@@ -2111,12 +2111,22 @@ export class QueryBuilder {
    *
    * Note this hardens the query, not its one caller: `matchFuzzy` still lowers
    * in JavaScript before calling, so the non-ASCII gap remains open there.
+   *
+   * The ORDER BY is load-bearing, as in getNodesByName: resolvers take the
+   * first match of this list (pascalPointee, VB.NET's extensionFor). Without
+   * it the rows came in the order SQLite read them: rowid order in a standalone
+   * index, and in a shared checkout's nodes view the overlay's rows before the
+   * base's. A keyed sync that re-ran such a reader then picked another node
+   * than a fresh index of the same tree (INFRA-6812, R9 parity).
+   * `(file_path, start_line, id)` is a property of the code (`id` is the
+   * logical node id, not a storage id), so every index lists the same rows in
+   * the same order.
    */
   getNodesByLowerName(name: string): Node[] {
     if (!this.stmts.getNodesByLowerName) {
       this.stmts.getNodesByLowerName = prepareNodeStatement(
         this.db,
-        'SELECT * FROM nodes WHERE lower(name) = lower(?)'
+        'SELECT * FROM nodes WHERE lower(name) = lower(?) ORDER BY file_path, start_line, id'
       );
     }
     return this.stmts.getNodesByLowerName.all(name);
