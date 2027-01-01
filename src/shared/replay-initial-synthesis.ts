@@ -1,14 +1,15 @@
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { SYNTH_PASSES } from '../resolution/callback-synthesizer';
 import { GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer';
 import type { GoFuncFieldSynthesis } from './go-func-field-replay';
-import { readBaseSynthesisEdgeSpan } from './replay-base-schedule';
+import { readBaseSynthesisEdgeSpan, recordsSealedSynthesisSpan } from './replay-base-schedule';
 import { publishDerivedPartitions } from './replay-derived-dependencies';
 import { initializeReplayEdgeOrder, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import { EDGE_PAYLOAD } from './replay-row-fields';
 import type { BundleSynthesisPhase } from './replay-bundle-synthesis';
 import { openSynthesisEdgeOrder, synthesisAttempt, synthesisEdgePhase, type SynthesisEdgeOrder } from './replay-synthesis-edge-order';
 import { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
+import type { Unsealed } from './replay-unsealed-cause';
 import { deleteDerivedReadsByPartition, DEPENDENCY_POSTINGS, DERIVED_PARTITION_POSTING_KIND,
   seekDerivedReadsByPartition } from './resolution-dependencies';
 import { SYNTHESIS_MEMBERSHIP } from './scoped-synthesis-membership';
@@ -48,7 +49,7 @@ export interface InitialSynthesisCapture {
   /** The base build's synthesis capture into this stage (`ReferenceResolver.goFuncFieldSynthesis`). */
   readonly synthesis: GoFuncFieldSynthesis;
   /** After resolution: the seed, or why the captured outputs cannot seed keyed receipts. */
-  prepare(): InitialSynthesisSeed | { unsealed: string };
+  prepare(): InitialSynthesisSeed | Unsealed;
   /** Drop the capture from an overlay that publishes no keyed receipts. */
   discard(): void;
 }
@@ -80,24 +81,30 @@ export function captureInitialSynthesis(db: SqliteDatabase): InitialSynthesisCap
     synthesis: { sealProposals: (run, betweenBatches) => sealSynthesisProposals(db, run, betweenBatches) },
     discard,
     prepare() {
+      // The capture seals this stage's receipt from every pass with the registry it reads: a miss is a defect.
       const current = openSynthesisProposalReceipt(db, registry, 'main');
-      if (!current) return { unsealed: 'missing-initial-synthesis-receipt' };
+      if (!current) throw new Error('The exact replay synthesis capture sealed no proposal receipt');
+      // The base's receipt is one the keyed route reads and exact replay does not. Another version, registry or ICU
+      // stamp, or an older receipt without scoped emitters, is a receipt format: the exact graph publishes, and the
+      // next edit refuses the base as the keyed route does (review2 finding 6).
       const base = openSynthesisProposalReceipt(db, registry, 'base');
       if (!base || base.scopedEmitter !== current.scopedEmitter || base.scopedTier !== current.scopedTier) {
-        return { unsealed: 'unproved-initial-synthesis-receipt' };
+        return { unsealed: 'unproved-synthesis-proposal-receipt' };
       }
       const order = openSynthesisEdgeOrder(db);
-      if (!order) return { unsealed: 'unproved-initial-synthesis-receipt' };
+      if (!order) return { unsealed: 'unproved-synthesis-proposal-receipt' };
       const candidates = changedProposalAddresses(db, base, current);
       if (!(candidates instanceof Set)) return candidates;
       const before = proposalGroups(db, 'base', base, candidates);
       if (!('groups' in before)) return before;
       const after = proposalGroups(db, 'main', current, candidates, order);
       if (!('groups' in after)) return after;
-      // The schedule seal accounts for hidden base synthesized edges only inside the base's certified span.
-      // An older base, a base whose seal declined the span, or a damaged span certifies none: record why the
-      // overlay is no keyed predecessor instead of refusing the rebuild at the closure check.
-      if ((before.proposals || after.proposals) && !readBaseSynthesisEdgeSpan(db)) return { unsealed: 'unproved-initial-synthesis-span' };
+      // The schedule seal accounts for hidden base synthesized edges only inside the base's certified span. A schedule
+      // that records a sealed span its span row no longer certifies is damage (F9); a schedule that records none is an
+      // engine older than the span seal, which declines on no base this engine builds (review2 finding 4).
+      if ((before.proposals || after.proposals) && !readBaseSynthesisEdgeSpan(db)) {
+        return { unsealed: recordsSealedSynthesisSpan(db) ? 'damaged-predecessor-synthesis-span' : 'missing-base-synthesis-span' };
+      }
       const replacements: SynthesisProposalReplacement[] = [];
       for (const [address, group] of new Map([...before.groups, ...after.groups])) {
         const next = after.groups.get(address)?.proposals ?? [];
@@ -109,7 +116,9 @@ export function captureInitialSynthesis(db: SqliteDatabase): InitialSynthesisCap
       }
       if (!after.ownersProved) return { unsealed: 'unproved-initial-synthesis-owner' };
       const derived = changedDerivedPartitions(db);
-      if (!derived) return { unsealed: 'unproved-initial-synthesis-reads' };
+      // Before the seed publishes, the capture is the only writer of derived reads in this stage (post-extract
+      // partitions publish after it): a partition of another pass is a defect.
+      if (!derived) throw new Error('A derived partition of a pass the synthesis capture does not run is in the exact replay stage');
       return {
         publish() {
           // A partition equal to the base's is inherited; another writer's partitions (post-extract) stay.
@@ -153,31 +162,40 @@ const endpoint = (field: string) => `CASE WHEN json_valid(edge) THEN
   coalesce(json_extract(edge, '$.edge.${field}'), json_extract(edge, '$.${field}')) END`;
 
 /**
+ * A stored proposal that is not what its writer stores (a payload that is not JSON, an unknown pass or shape). In the
+ * base's receipt it is damage: the seal stores JSON.stringify output of known proposals (B1Lead decision D-c), so the
+ * seed records it as the overlay's cause, the exact rebuild publishes its graph, and the next edit raises the damage
+ * the keyed route raises. In the stage's receipt, which this capture wrote, it is a defect and throws (review MEDIUM-2).
+ */
+function unreadableProposal(schema: 'base' | 'main'): Unsealed {
+  if (schema === 'main') throw new Error('The exact replay synthesis capture stored a proposal it cannot read');
+  return { unsealed: 'damaged-synthesis-proposal-receipt' };
+}
+
+/**
  * The (pass, partition) addresses whose proposals can differ from the base's: every address of a
  * pair with a receipt row the other schema does not have, or why the receipts prove none. A group
  * whose proposals differ has such a row, so the seed reads only these addresses, not every proposal
  * of the repository (review finding 7).
  */
 function changedProposalAddresses(db: SqliteDatabase, base: SynthesisProposalReceipt,
-  current: SynthesisProposalReceipt): Set<string> | { unsealed: string } {
+  current: SynthesisProposalReceipt): Set<string> | Unsealed {
   const addresses = new Set<string>();
   for (const [table, seek] of PROPOSAL_TABLES) {
-    const changed = (schema: string, other: string) => `SELECT json_valid(edge) AS valid, ${endpoint('source')} AS source,
-        ${endpoint('target')} AS target FROM ${schema}.${table} r
+    const changed = (schema: 'base' | 'main', other: string) => `SELECT '${schema}' AS schema, json_valid(edge) AS valid,
+        ${endpoint('source')} AS source, ${endpoint('target')} AS target FROM ${schema}.${table} r
       WHERE NOT EXISTS (SELECT 1 FROM ${other}.${table} o WHERE o.pair_key = r.pair_key AND o.pass_index = r.pass_index
         AND o.ordinal = r.ordinal AND o.edge = r.edge)`;
     const pairs = new Map<string, { source: string; target: string }>();
-    for (const { valid, source, target } of db.prepare(`${changed('base', 'main')} UNION ALL ${changed('main', 'base')}`).iterate()) {
-      // A payload that is not JSON is damage: the seal stores JSON.stringify output (B1Lead decision D-c). The
-      // seed records it as the overlay's cause, and the exact rebuild publishes its graph. This engine writes
-      // the stage's rows, so a damaged base row never equals one of them.
-      if (!valid) return { unsealed: 'damaged-synthesis-proposal-receipt' };
+    for (const { schema, valid, source, target } of db.prepare(`${changed('base', 'main')} UNION ALL ${changed('main', 'base')}`).iterate()) {
+      // This engine writes the stage's rows, so a damaged base row never equals one of them.
+      if (!valid) return unreadableProposal(schema);
       pairs.set(synthesisProposalKey(source, target), { source, target });
     }
     for (const { source, target } of pairs.values()) {
-      for (const receipt of [base, current]) {
+      for (const [schema, receipt] of [['base', base], ['main', current]] as const) {
         const proposals = receipt[seek](source, target);
-        if (!proposals) return { unsealed: 'unproved-initial-synthesis-receipt' };
+        if (!proposals) return unreadableProposal(schema);
         for (const proposal of proposals) addresses.add(JSON.stringify([proposal.pass, synthesisProposalPartition(proposal)]));
       }
     }
@@ -194,18 +212,19 @@ function changedProposalAddresses(db: SqliteDatabase, base: SynthesisProposalRec
  */
 function proposalGroups(db: SqliteDatabase, schema: 'base' | 'main', receipt: SynthesisProposalReceipt,
   candidates: ReadonlySet<string>, order?: SynthesisEdgeOrder,
-): { groups: Map<string, Group>; proposals: number; ownersProved: boolean } | { unsealed: string } {
+): { groups: Map<string, Group>; proposals: number; ownersProved: boolean } | Unsealed {
   const groups = new Map<string, Group>();
   let proposals = 0;
   let ownersProved = true;
+  const baseNode = order && db.prepare('SELECT file_path, start_line FROM base.nodes WHERE id = ?');
   for (const [table, seek] of PROPOSAL_TABLES) {
     // Every row of a pair has the same endpoints; a payload that is not JSON is damage, found above.
     for (const { source, target } of db.prepare(`SELECT ${endpoint('source')} AS source, ${endpoint('target')} AS target
       FROM ${schema}.${table} WHERE json_valid(edge) GROUP BY pair_key`).iterate()) {
       const pair = receipt[seek](source, target);
-      if (!pair) return { unsealed: 'unproved-initial-synthesis-receipt' };
+      if (!pair) return unreadableProposal(schema);
       proposals += pair.length;
-      if (order && ownersProved) ownersProved = provesOwners(pair, order);
+      if (order && baseNode && ownersProved) ownersProved = provesOwners(baseNode, pair, order);
       for (const proposal of pair) {
         const partition = synthesisProposalPartition(proposal);
         const address = JSON.stringify([proposal.pass, partition]);
@@ -231,16 +250,21 @@ const orderedPhase = (proposal: SynthesisProposal): BundleSynthesisPhase | undef
   return synthesisEdgePhase(proposal.edge.metadata === undefined ? null : JSON.stringify(proposal.edge.metadata)) === phase ? phase : undefined;
 };
 
-/** Whether each ordered proposal of one pair has a winning position, as the base build's receipt gives a base edge (baseOwner). */
-function provesOwners(proposals: readonly SynthesisProposal[], order: SynthesisEdgeOrder): boolean {
-  try {
-    for (const proposal of proposals) {
-      const phase = orderedPhase(proposal);
-      if (phase) order.owner(phase, proposal);
+/**
+ * Whether each ordered proposal of one pair has a winning position, as the base build's receipt gives a base edge
+ * (baseOwner). The one proposal it cannot order is a structural proposal with no stored order whose target the base
+ * lacks: it takes its position from its target's base node (openSynthesisEdgeOrder). Any other error is a defect and
+ * propagates (b1's M5 condition, review2 finding 5).
+ */
+function provesOwners(baseNode: SqliteStatement, proposals: readonly SynthesisProposal[], order: SynthesisEdgeOrder): boolean {
+  for (const proposal of proposals) {
+    const phase = orderedPhase(proposal);
+    if (!phase) continue;
+    if (phase !== 'registry' && !proposal.order) {
+      const target = baseNode.get(proposal.edge.target);
+      if (typeof target?.file_path !== 'string' || typeof target.start_line !== 'number') return false;
     }
-  } catch {
-    // A structural proposal without a stored order needs its target in the base (openSynthesisEdgeOrder).
-    return false;
+    order.owner(phase, proposal);
   }
   return true;
 }

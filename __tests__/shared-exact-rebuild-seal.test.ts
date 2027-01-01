@@ -47,38 +47,6 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
   '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'b3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
-  // Review MEDIUM-2 (L5Review) and review2 findings 4-6 (L6Review): the recorded cause is an open string that the next
-  // edit reads as an edit shape, and some recorded causes are damage, an older format or a broken invariant.
-  'a recorded cause outside the closed list is damage': { pr: 'b2',
-    reason: /^the next edit took a foreign recorded cause for an edit shape: .*EditShapeFallback: not-a-recorded-cause/s },
-  'a rebuild over a damaged synthesis span records damage': { pr: 'b2',
-    reason: /^the next edit after the rebuild over a damaged synthesis span is no damage exit: .*EditShapeFallback: unproved-initial-synthesis-span/s },
-  'a rebuild over a base without a synthesis span leaves for its format': { pr: 'b2',
-    reason: /^the next edit after the rebuild over a base without a synthesis span is no format exit: .*EditShapeFallback: unproved-initial-synthesis-span/s },
-  'a rebuild over an older synthesis receipt leaves for its format': { pr: 'b2',
-    reason: /^the next edit after the rebuild over an older synthesis receipt is no format exit: .*EditShapeFallback: unproved-initial-synthesis-receipt/s },
-  'a rebuild over unsafe base reference IDs records damage': { pr: 'b2',
-    reason: /^the next edit after the rebuild over unsafe base reference IDs is no damage exit: .*EditShapeFallback: unsafe-initial-reference-id/s },
-  'an exact rebuild over a base proposal payload that is not JSON records the damage': { pr: 'b2',
-    reason: /^the next edit does not leave for the recorded damage: .*"recordedReason":"damaged-synthesis-proposal-receipt"/s },
-  // Review2 finding 5 (b1's M5 condition): a bare catch turned every error ordering the seed's owners into a cause.
-  'a TypeError ordering the synthesis seed\'s owners propagates': { pr: 'b2',
-    reason: /^the exact rebuild did not reject with the injected defect: .*"kind":"ready"/s },
-  // Review MEDIUM-2: a seed check that this replay's own writes make true is an invariant, never a recorded cause or damage.
-  'a broken seed invariant is a defect: hierarchy phase': { pr: 'b2',
-    reason: /^the exact rebuild took a broken invariant for a cause or damage: .*"recordedReason":"unproved-initial-hierarchy-phase"/s },
-  'a broken seed invariant is a defect: reference population': { pr: 'b2',
-    reason: /^the exact rebuild took a broken invariant for a cause or damage: .*"recordedReason":"unproved-initial-reference-population"/s },
-  'a broken seed invariant is a defect: node posting': { pr: 'b2',
-    reason: /^the exact rebuild took a broken invariant for a cause or damage: .*"recordedReason":"missing-initial-node-posting"/s },
-  'a broken seed invariant is a defect: visible references': { pr: 'b2',
-    reason: /^the exact rebuild took a broken invariant for a cause or damage: .*"recordedReason":"unproved-initial-visible-references"/s },
-  'a broken seed invariant is a defect: synthesis receipt': { pr: 'b2',
-    reason: /^the exact rebuild took a broken invariant for a cause or damage: .*"recordedReason":"missing-initial-synthesis-receipt"/s },
-  'a broken seed invariant is a defect: synthesis reads': { pr: 'b2',
-    reason: /^the exact rebuild took a broken invariant for a cause or damage: .*"recordedReason":"unproved-initial-synthesis-reads"/s },
-  'a broken seed invariant is a defect: extraction receipt': { pr: 'b2',
-    reason: /^the exact rebuild took a broken invariant for a cause or damage: .*unproved-initial-reference-order/s },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

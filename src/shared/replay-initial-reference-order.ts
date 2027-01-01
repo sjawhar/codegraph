@@ -12,6 +12,7 @@ import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import type { InitialSynthesisSeed } from './replay-initial-synthesis';
+import type { EditShapeCause, Unsealed } from './replay-unsealed-cause';
 import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND } from './resolution-dependencies';
@@ -51,7 +52,7 @@ export interface InitialReferenceOrder {
 class UnclosedDerivedEdges extends Error {}
 
 /** The cause an exact replay records when publish() returns undefined (UnclosedDerivedEdges). */
-export const UNPROVED_INITIAL_DERIVED_OUTPUTS = 'unproved-initial-derived-outputs';
+export const UNPROVED_INITIAL_DERIVED_OUTPUTS = 'unproved-initial-derived-outputs' satisfies EditShapeCause;
 
 /**
  * The exact overlay does not record deferred or Ruby parameter-flow producers, so their
@@ -63,19 +64,15 @@ export function hasRubyFile(db: SqliteDatabase): boolean {
 }
 
 /**
- * Why the seed cannot order this exact replay (repair plan D2: the seed seals or ends typed).
- * The caller records it on the overlay, and the next edit names it as an edit-shape exit.
- */
-export interface UnsealedInitialOrder { unsealed: string }
-
-/**
  * Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage.
  * Returns why it cannot seal, or undefined for a checkout with a Ruby file (b3 lifts that limit).
+ * Each other check compares rows this replay's own capture wrote, so a failure is an engine defect
+ * and throws (review MEDIUM-2); it is never a recorded cause.
  */
 export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
   synthesis?: InitialSynthesisSeed,
-): InitialReferenceOrder | UnsealedInitialOrder | undefined {
+): InitialReferenceOrder | Unsealed | undefined {
   const base = readBaseDependencySchedule(db);
   // The caller seeds only from a sealed version 1 or 2 schedule on a base with the bundle index.
   if (!base || (base.version !== 1 && base.version !== 2) || !hasBaseReferenceBundleIndex(db)) {
@@ -85,7 +82,8 @@ export function prepareInitialReferenceOrder(
   installInitialReferenceOrder(db);
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
       WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) {
-    return { unsealed: 'unproved-initial-hierarchy-phase' };
+    // `extends` and `implements` are prerequisite references (PREREQUISITE_REFERENCES): the batched pass settles them there.
+    throw new Error('An extends or implements attempt settled outside the prerequisite phase');
   }
   // A dependent producer the ordinary pass deferred settles in one deferred pass; its final
   // outcome is the deferred row's (the rows keyed replay's settlement writes).
@@ -102,21 +100,23 @@ export function prepareInitialReferenceOrder(
       db.prepare(`SELECT count(*) AS n FROM ${REPLAY_ORDER}`).get().n || db.prepare(`SELECT count(*) AS n
         FROM main.${DEFERRED_PRODUCERS}`).get().n !== db.prepare(`SELECT count(*) AS n FROM main.${PRODUCERS}
         WHERE outcome = 'deferred'`).get().n) {
-    // A deferred-phase producer has no ordinary outcome the seed can order.
-    const deferred = db.prepare(`SELECT 1 FROM main.${PRODUCERS} WHERE outcome = 'deferred' LIMIT 1`).get();
-    return { unsealed: deferred ? 'unsealed-exact-deferred-producers' : 'unproved-initial-reference-population' };
+    // The capture writes one producer row for each reference the batched pass settles and one deferred row for
+    // each producer it defers (ReplayDependencyOutcomes); a producer it could not name is unproved-initial-deferred-producers.
+    throw new Error('The exact replay capture does not cover the reference population it resolved');
   }
   if (db.prepare(`SELECT 1 FROM ${INITIAL_REFERENCE_INPUT} r WHERE NOT EXISTS (
       SELECT 1 FROM main.${DEPENDENCY_POSTINGS} p
       WHERE p.kind = 'node' AND p.key = r.from_node_id AND p.producer = r.id
-    ) LIMIT 1`).get()) return { unsealed: 'missing-initial-node-posting' };
+    ) LIMIT 1`).get()) throw new Error('A captured producer has no posting of its own node'); // the capture posts it first
   const sameRaw = REFERENCE_FIELDS.split(', ').map(field => `f.${field} IS r.${field}`).join(' AND ');
   if (db.prepare(`SELECT 1 FROM temp.replay_visible_refs f
       LEFT JOIN main.${PRODUCERS} p ON p.raw_id = f.id
       LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = f.id
       LEFT JOIN ${INITIAL_REFERENCE_INPUT} r ON r.id = f.id
       WHERE f.status <> 'failed' OR coalesce(d.outcome, p.outcome) IS NOT 'failed' OR NOT (${sameRaw}) LIMIT 1`).get() || proof.failed !==
-      db.prepare('SELECT count(*) AS n FROM temp.replay_visible_refs').get().n) return { unsealed: 'unproved-initial-visible-references' };
+      db.prepare('SELECT count(*) AS n FROM temp.replay_visible_refs').get().n) {
+    throw new Error('The visible failed references differ from the failed producers the capture recorded');
+  }
 
   const offset = db.prepare(`SELECT max(?, ?,
     coalesce((SELECT seq FROM base.sqlite_sequence WHERE name = 'unresolved_refs'), 0),
@@ -125,7 +125,8 @@ export function prepareInitialReferenceOrder(
     coalesce((SELECT max(id) FROM main.raw_unresolved_refs), 0)) AS id`).get(base.population, expectedPopulation).id as number;
   const localMax = db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.raw_unresolved_refs').get().id as number;
   const highWaterMark = offset + localMax;
-  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(highWaterMark)) return { unsealed: 'unsafe-initial-reference-id' };
+  // This stage's own IDs are small: an ID past the safe range comes from the base, which is damage.
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(highWaterMark)) return { unsealed: 'unsafe-base-reference-id' };
   const fields = columns(db, 'unresolved_refs').filter(field => field !== 'id');
   const csv = fields.join(', ');
   const storageId = `CASE r.local WHEN 1 THEN r.fact + ${offset} ELSE r.fact END`;
@@ -134,7 +135,10 @@ export function prepareInitialReferenceOrder(
       FROM temp.replay_visible_refs f CROSS JOIN ${REPLAY_ORDER} r ON r.id = f.id;`);
   // Preserve observed multiplicity and keep retired base failures masked even
   // when a replacement emitted an identical payload under a different ID.
-  if (db.prepare(`SELECT count(*) AS n FROM ${FAILURES}`).get().n !== proof.failed) return { unsealed: 'unproved-initial-failure-count' };
+  // Each visible failed reference has its producer (checked above), and the order covers every producer.
+  if (db.prepare(`SELECT count(*) AS n FROM ${FAILURES}`).get().n !== proof.failed) {
+    throw new Error('The staged failures differ from the failed producers the capture recorded');
+  }
   const inherits = fields.map(field => `f.${field} IS b.${field}`).join(' AND ');
   const unmasked = 'NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id)';
   return {
@@ -144,7 +148,9 @@ export function prepareInitialReferenceOrder(
           const pathRows = db.prepare('SELECT path FROM main.mask_path UNION SELECT path FROM main.raw_files');
           const paths = new Set<string>(pathRows.all().map(row => row.path));
           const sourcePositions = new Map(sourcePaths.map((path, position) => [path, position] as const));
-          requirePatch(sourcePositions.size === sourcePaths.length, 'duplicate-initial-source-path');
+          // The scan lists each source path once, and every local raw file and reference has its extraction receipt:
+          // this replay's own writes, so a failure below is a defect (review MEDIUM-2), not damage.
+          if (sourcePositions.size !== sourcePaths.length) throw new Error('The exact replay scan lists a source path twice');
           const baseSources = readBaseSourcePaths(db) ?? db.prepare(`SELECT path FROM base.${DEPENDENCY_FILES} ORDER BY first_raw`).all()
             .map(row => row.path as string);
           const moved = movedSourcePaths(baseSources, sourcePositions, paths);
@@ -160,15 +166,16 @@ export function prepareInitialReferenceOrder(
           const inserted: RawReference[] = [];
           for (const path of paths) {
             const receipt = bounds.get(path);
-            requirePatch(receipt || !localFile.get(path), 'missing-initial-extraction-receipt');
+            if (!receipt && localFile.get(path)) throw new Error('A raw file of the exact replay has no extraction receipt');
             const before = baseRefs.all(path) as RawReference[];
             const after = receipt ? localRefs.all(offset, receipt.after, receipt.through) as RawReference[] : [];
             for (const ref of before) withdrawn.add(ref.id);
             for (const ref of after) inserted.push(ref);
             changes.push({ path, before, after });
           }
-          requirePatch(inserted.length === db.prepare('SELECT count(*) AS n FROM main.raw_unresolved_refs').get().n,
-            'uncovered-initial-extraction-references');
+          if (inserted.length !== db.prepare('SELECT count(*) AS n FROM main.raw_unresolved_refs').get().n) {
+            throw new Error('The extraction receipts do not cover the exact replay\'s raw references');
+          }
           const order = seedBundleOrder(db, { changes, withdrawn, inserted, highWaterMark }, sourcePositions, batchSize, moved);
           requirePatch(base.population - withdrawn.size + inserted.length === expectedPopulation, 'wrong-initial-reference-population');
 
@@ -220,8 +227,8 @@ export function prepareInitialReferenceOrder(
         })();
       } catch (error) {
         if (error instanceof UnclosedDerivedEdges) return undefined;
-        // The seed runs only in exact replay from a sealed version 1 base. Each other check compares
-        // a sealed receipt with the facts this replay has just read, so a refusal is verified damage.
+        // The seed runs only in exact replay from a sealed version 1 or 2 base. Each other check compares
+        // a sealed base receipt with the facts this replay has just read, so a refusal is verified damage.
         if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder) {
           throw Object.assign(new IncompatibleOrDamaged('unproved-initial-reference-order'), { cause: error });
         }

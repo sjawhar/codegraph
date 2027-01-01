@@ -121,6 +121,15 @@ const INTACT_REASONS = {
   'unproved-initial-reference-order': 'verified-corruption',
   /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
   'missing-predecessor-bundle-order': 'receipt-format',
+  /** The prior overlay records a cause for having no keyed receipts that no exact replay records (replay-unsealed-cause.ts). */
+  'damaged-unsealed-cause': 'verified-corruption',
+  /**
+   * The base has synthesis proposals but its schedule records no sealed synthesis edge span: an engine older than the
+   * span seal built it. This engine's span seal declines on no base it builds (C3GoOwn's measurement, 51 of 51 sealed).
+   */
+  'missing-base-synthesis-span': 'receipt-format',
+  /** A base reference ID (its sequence or largest row ID) leaves no room for the next storage IDs in the safe integer range. */
+  'unsafe-base-reference-id': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {

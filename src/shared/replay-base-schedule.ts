@@ -54,7 +54,7 @@ export function readProvenBaseSynthesisEdgeSpan(db: SqliteDatabase): SynthesisEd
 }
 
 /** An older base, or a base whose seal declined the span, records none. */
-function recordsSealedSynthesisSpan(db: SqliteDatabase): boolean {
+export function recordsSealedSynthesisSpan(db: SqliteDatabase): boolean {
   if (!db.prepare(`PRAGMA base.table_info(${DEPENDENCY_SCHEDULE})`).all().some(column => column.name === 'synthesis_span')) {
     return false;
   }
