@@ -9,6 +9,7 @@ import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
+import { readBaseDependencySchedule } from '../src/shared/replay-base-schedule';
 import { BUNDLE_REFERENCE_ORDER_TABLES, openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import * as replay from '../src/shared/replay';
@@ -220,6 +221,163 @@ test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrence
   const large = await measure(128);
   expect(large).toEqual(small);
 }, 60_000);
+
+test.runIf(process.platform === 'linux')('seeks affected failed producers in order as unrelated references grow', async () => {
+  vi.stubEnv('CODEGRAPH_TRACE_REPLAY_WORK', '0');
+  const results = [];
+  for (const count of [4, 128]) {
+    const baseCalls = Array.from({ length: count }, (_, i) => `backgroundMissing${i}`);
+    const localCalls = Array.from({ length: count }, (_, i) => `localMissing${i}`);
+    const { checkout, generation, basePath } = await fixture(0, 'independent files', {
+      'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+      'client.go': ['package contacts', 'func steadyTarget() {}', 'func reader() {',
+        '  editedFirst()', '  steadyTarget()', '  editedSecond()', ...baseCalls.map(name => `  ${name}()`), '}', ''].join('\n'),
+    });
+
+    const base = createDatabase(basePath, { readOnly: true }).db;
+    let rawIds: number[];
+    try {
+      const raw = base.prepare(`SELECT id, reference_name AS name FROM raw_unresolved_refs
+        WHERE file_path = 'client.go' AND reference_kind = 'calls' ORDER BY id`).all();
+      expect(raw.map(row => row.name)).toEqual(['editedFirst', 'steadyTarget', 'editedSecond', ...baseCalls]);
+      rawIds = [raw[0]!.id, raw[2]!.id];
+      expect(base.prepare(`SELECT reference_name AS name FROM unresolved_refs
+        WHERE file_path = 'client.go' AND status = 'failed' ORDER BY id`).all().map(row => row.name))
+        .toEqual(['editedFirst', 'editedSecond', ...baseCalls]);
+    } finally { base.close(); }
+
+    write(checkout.root, 'prior.go', ['package contacts', 'func priorReader() {',
+      ...localCalls.map(name => `  ${name}()`), '}', ''].join('\n'));
+    expect(await syncShared(checkout)).toBe(generation);
+
+    const prior = openSharedIndex(checkout, 'verify').connection;
+    if (!prior) throw new Error('The previously published overlay did not open');
+    try {
+      const db = prior.getDb();
+      expect(db.prepare(`SELECT path FROM main.raw_extraction_reuse_v1 WHERE path = 'prior.go'`).all())
+        .toEqual([{ path: 'prior.go' }]);
+      expect(db.prepare(`SELECT reference_name AS name FROM main.raw_unresolved_refs
+        WHERE file_path = 'prior.go' ORDER BY id`).all().map(row => row.name)).toEqual(localCalls);
+      expect(db.prepare(`SELECT reference_name AS name FROM main.unresolved_refs
+        WHERE file_path = 'prior.go' AND status = 'failed' ORDER BY id`).all().map(row => row.name)).toEqual(localCalls);
+      expect(db.prepare(`SELECT r.reference_name AS name, p.outcome
+        FROM main.raw_unresolved_refs r JOIN main.resolution_reference_producers p ON p.raw_id = r.id
+        WHERE r.file_path = 'prior.go' ORDER BY r.id`).all()).toEqual(localCalls.map(name => ({ name, outcome: 'failed' })));
+
+      const callsToProvider = (db: SqliteDatabase) => db.prepare(`SELECT s.name AS source, t.name AS target, e.line
+        FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+        WHERE s.file_path = 'client.go' AND t.file_path = 'provider.go' AND e.kind = 'calls'
+        ORDER BY e.id`).all();
+      expect(callsToProvider(db)).toEqual([]);
+
+      const observed: replay.OverlayReplay[] = [];
+      const run = replay.replayOverlay;
+      const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+        const result = await run({ ...options, measureReplayWork: true });
+        observed.push(result);
+        return result;
+      });
+      write(checkout.root, 'provider.go', 'package contacts\nfunc editedFirst() {}\nfunc editedSecond() {}\n');
+      const resolve = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
+      const keyedPostingQuery = /^SELECT producer FROM (base|prior_overlay)\.resolution_dependency_posting WHERE kind = \? AND key = \?$/;
+      const adapter = Object.getPrototypeOf(db) as SqliteDatabase;
+      const prepareSql = adapter.prepare;
+      const replayPlans: { schema: string; details: string[] }[] = [];
+      const prepareReplay = vi.spyOn(adapter, 'prepare').mockImplementation(function (this: SqliteDatabase, sql) {
+        const schema = keyedPostingQuery.exec(sql)?.[1];
+        if (schema) {
+          const details = prepareSql.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('name', 'editedFirst').map(row => row.detail);
+          replayPlans.push({ schema, details });
+        }
+        return prepareSql.call(this, sql);
+      });
+      try {
+        try { expect(await syncShared(checkout)).toBe(generation); } finally { observe.mockRestore(); }
+        expect(resolve.mock.calls.filter(([ref]) => ref.referenceKind === 'calls' &&
+          (ref.filePath === 'client.go' || ref.filePath === 'prior.go')).map(([ref]) => ref.rowId)).toEqual(rawIds);
+        expect(replayPlans.map(({ schema }) => schema)).toEqual(['base', 'prior_overlay']);
+        for (const { details } of replayPlans) {
+          expect(details).toEqual([expect.stringMatching(/SEARCH .* USING PRIMARY KEY \(kind=\? AND key=\?\)/)]);
+        }
+        resolve.mockClear();
+        expect(await syncShared(checkout)).toBe(generation);
+        expect(resolve.mock.calls.filter(([ref]) => ref.referenceKind === 'calls')).toEqual([]);
+      } finally {
+        prepareReplay.mockRestore();
+        resolve.mockRestore();
+      }
+      expect(callsToProvider(db)).toEqual([]);
+      await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, current => {
+        expect(callsToProvider(current)).toEqual([
+          { source: 'reader', target: 'editedFirst', line: 4 },
+          { source: 'reader', target: 'editedSecond', line: 6 },
+        ]);
+        return graphRows(current);
+      }));
+
+      expect(observed).toHaveLength(1);
+      const work = observed[0]!.replayWork;
+      expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
+      expect(work.dependencySelection?.producers).toEqual(expect.arrayContaining(rawIds));
+
+      results.push({ rawIds, producerVisits: work.dependencyExecution?.producerVisits,
+        postingReads: work.dependencyExecution?.postingReads });
+    } finally { prior.close(); }
+  }
+  expect(results[0]).toEqual(results[1]);
+}, 60_000);
+
+test.runIf(process.platform === 'linux').each([
+  ['a renamed producer outcome column',
+    'ALTER TABLE resolution_reference_producers RENAME COLUMN outcome TO unavailable'],
+  ['an unsupported producer version',
+    `DROP TABLE resolution_producer_version;
+     CREATE TABLE resolution_producer_version (version INTEGER PRIMARY KEY);
+     INSERT INTO resolution_producer_version VALUES (3)`],
+] as const)('uses exact-capable sync after %s in a private base', async (_damage, corrupt) => {
+  const { checkout, generation, basePath } = await fixture(0, 'independent files', {
+    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
+    'replaced.go': 'package contacts\nfunc replacedReader() { editedTarget() }\n',
+  });
+  inspectOverlay(checkout, generation, 0, db => {
+    expect(readBaseDependencySchedule(db)).toBeDefined();
+  });
+
+  const mode = fs.statSync(basePath).mode & 0o777;
+  fs.chmodSync(basePath, mode | 0o200);
+  try {
+    const { db } = createDatabase(basePath);
+    try {
+      expect(db.prepare('SELECT version FROM resolution_producer_version').all()).toEqual([{ version: 2 }]);
+      db.exec(corrupt);
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(basePath, mode); }
+
+  inspectOverlay(checkout, generation, 0, db => {
+    expect(readBaseDependencySchedule(db)).toBeUndefined();
+  });
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  write(checkout.root, 'replaced.go', 'package contacts\nfunc replacedReader() {}\n');
+  const { work, calls } = await syncWithReferenceCalls(checkout, generation);
+  expect(calls.filter(call => call.path === 'client.go' || call.path === 'replaced.go').map(call => call.name))
+    .toEqual(['editedTarget']);
+  // A base whose schedule receipt cannot be proven has an older or damaged format:
+  // IncompatibleOrDamaged (ruling 136 §5; repair plan 1.3 R2 row `:121-122`, b1), so the sync
+  // rebuilds from the base (repair plan D2, the section 5 rebuild).
+  expect(work.dependencyExecution).toMatchObject({ route: 'fallback', reason: 'missing-base-dependency-schedule' });
+
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE name = 'resolution_dependency_schedule_coverage'`).get())
+      .toBeUndefined();
+    expect(db.prepare(`SELECT s.name AS source, t.name AS target
+      FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE e.kind = 'calls' AND t.file_path = 'provider.go'`).all())
+      .toEqual([{ source: 'reader', target: 'editedTarget' }]);
+    return graphRows(db);
+  }));
+});
 
 async function syncWithOverlayWork(checkout: SharedCheckout, generation: string) {
   const work: replay.OverlayReplay['replayWork'][] = [];
