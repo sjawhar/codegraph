@@ -289,7 +289,9 @@ function readSnapshot(
   }
   if (priorTextRead && !entries.has(priorTextRead.path) &&
       (priorTextRead.bytes !== null || !priorTextRead.confirmAbsent())) {
-    throw new Error(`Source input changed before parsing or resolution: ${priorTextRead.path}`);
+    // The same concurrent change as verifySourceReads (ruling 136 §5).
+    throw Object.assign(new RetryOrRefuse('checkout-changed-during-sync'),
+      { cause: new Error(`Source input changed before parsing or resolution: ${priorTextRead.path}`) });
   }
 
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
