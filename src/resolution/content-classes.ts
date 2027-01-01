@@ -27,6 +27,7 @@
  */
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { isDeclarationFile } from './ambient-modules';
+import { C_RENAME_HEADERS, C_RENAME_HEADERS_CLASS, indexCRenames } from './c-macro-rename-text';
 import { cppMacroTypeNamesIn } from './cpp-macro-type-text';
 import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
 import { kotlinReceiverNamesIn } from './kotlin-receiver-text';
@@ -240,6 +241,18 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     matches: text => {
       const { receivers, extended } = kotlinReceiverNamesIn(text);
       return receivers.length > 0 || extended.length > 0;
+    },
+  },
+  {
+    // c-macro-renames renameIndex: the headers whose `#define`s rename one name to another.
+    id: C_RENAME_HEADERS_CLASS,
+    extensions: C_RENAME_HEADERS,
+    ignoreCase: true,
+    needles: ['define'],
+    matches: text => {
+      const found = new Map<string, string[]>();
+      indexCRenames('', text, found);
+      return found.size > 0;
     },
   },
 ];

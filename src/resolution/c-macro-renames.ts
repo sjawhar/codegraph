@@ -5,12 +5,15 @@
  * src/sds.h says. The preprocessor sees this and the parser doesn't.
  *
  * A macro with no parameters gets no node, so only the source says what one
- * does. Headers are read once per resolver, in one pass over their `define`s,
- * into an index by macro name: a name no header renames costs one lookup,
- * however many files write it. So are the source files something includes
- * (`#include "impl.c"`), which reach their includers as a header does. A
- * vendor's register maps can run to hundreds of megabytes, so the pass stops at
- * a budget, past which a name is left as written. Any other source file reaches
+ * does. The headers that write a rename, the members of the content class
+ * c-rename-headers (content-classes.ts, ruling 199), are read once per
+ * resolver, in one pass over their `define`s, into an index by macro name: a
+ * name no header renames costs one lookup, however many files write it, and a
+ * file added, deleted or edited outside the class reaches no reader. So are
+ * the source files something includes (`#include "impl.c"`), which reach their
+ * includers as a header does. A vendor's register maps can run to hundreds of
+ * megabytes, so the pass stops at a budget, past which a name is left as
+ * written. Any other source file reaches
  * itself alone, so it is read when a name in it is asked about, for its own
  * answers: the index is fixed once built, and no answer depends on which files
  * have asked. A rename counts where the translation unit from the asking file
@@ -21,6 +24,8 @@
 import type { ResolutionContext, UnresolvedRef } from './types';
 import { cppIncludedSources, cppIncluders } from './cpp-includers';
 import { directiveLines, isCppMacroDefinedAt } from './cpp-macro-visibility';
+import { C_RENAME_HEADERS_CLASS, indexCRenames, isCRenameHeader, RENAME_LINE } from './c-macro-rename-text';
+import { contentClassMembers } from './content-classes';
 
 interface Memo {
   /** Macro name → the headers and included source files with a `#define` of it to one name (built on first use). */
@@ -37,26 +42,13 @@ export function clearCMacroRenames(context: ResolutionContext): void {
   MEMO.delete(context);
 }
 
-const HEADER_FILE = /\.(?:h|hh|hpp|hxx)$/i;
-/** Characters of the index one resolver reads for renames: redis has 2 MB of headers, rocksdb 9 MB, betaflight 109 MB. */
+/**
+ * Characters of the index one resolver reads for renames: redis has 2 MB of headers, rocksdb 9 MB, betaflight 109 MB.
+ * Spent on the headers that write a rename, in path order, then on the included sources: a header that writes
+ * none spends none of it, so under the budget every rename is read, and over it a fresh index and a keyed sync,
+ * which read the same members in the same order, stop at the same file.
+ */
 const HEADER_SCAN_BUDGET = 16_000_000;
-/** `#define sds hisds`, with a comment after it or none. */
-const RENAME_LINE = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*(?:\/[/*].*)?\r?$/;
-
-/** Add the renames `source` writes to the index, by a search for `define`: most of a file is no directive. */
-function index(file: string, source: string, byName: Map<string, string[]>): void {
-  for (let at = source.indexOf('define'); at >= 0; at = source.indexOf('define', at + 6)) {
-    const next = source.charCodeAt(at + 6);
-    if (next !== 32 && next !== 9) continue; // `defined(X)`
-    const end = source.indexOf('\n', at);
-    const line = source.slice(source.lastIndexOf('\n', at) + 1, end < 0 ? source.length : end);
-    const m = RENAME_LINE.exec(line);
-    if (!m) continue;
-    const files = byName.get(m[1]!);
-    if (!files) byName.set(m[1]!, [file]);
-    else if (files[files.length - 1] !== file) files.push(file);
-  }
-}
 
 function memoFor(context: ResolutionContext): Memo {
   let memo = MEMO.get(context);
@@ -90,16 +82,16 @@ function renameIndex(memo: Memo, context: ResolutionContext): Map<string, string
     const read = (file: string): void => {
       const source = context.readFile(file);
       if (!source) return;
-      index(file, source, byName);
+      indexCRenames(file, source, byName);
       budget -= source.length;
     };
-    for (const file of context.getAllFiles()) {
+    for (const file of contentClassMembers(context, C_RENAME_HEADERS_CLASS)) {
       if (budget <= 0) break;
-      if (HEADER_FILE.test(file)) read(file);
+      read(file);
     }
     for (const file of cppIncludedSources(context)) {
       if (budget <= 0) break;
-      if (!HEADER_FILE.test(file)) read(file);
+      if (!isCRenameHeader(file)) read(file);
     }
     return byName;
   };
@@ -113,7 +105,7 @@ const NO_FILES: readonly string[] = [];
 function ownRenames(file: string, memo: Memo, context: ResolutionContext): ReadonlySet<string> {
   return memoized(context, memo.own, file, () => {
     const names = new Map<string, string[]>();
-    index(file, context.readFile(file) ?? '', names);
+    indexCRenames(file, context.readFile(file) ?? '', names);
     return names.size > 0 ? new Set(names.keys()) : NO_NAMES;
   });
 }
@@ -128,7 +120,7 @@ export function cMacroRename(
 ): string | null {
   const memo = memoFor(context);
   const indexed = renameIndex(memo, context).get(name) ?? NO_FILES;
-  const own = !HEADER_FILE.test(file) && ownRenames(file, memo, context).has(name);
+  const own = !isCRenameHeader(file) && ownRenames(file, memo, context).has(name);
   if (!own && indexed.length === 0) return null;
   const key = `${file}\0${name}`;
   const renamed = memoized(context, memo.answers, key, () => {
