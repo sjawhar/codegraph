@@ -31,13 +31,13 @@ const ambientChange = { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n 
 
 const cases: Record<string, Case> = {
   // import-resolver luaFileBasenameIndexes (luaBasenameIndex): `require("util")`
-  // in a.lua fills the basename index from the file list, ('source-order', '');
+  // in a.lua fills the basename index from the lua-files class, ('content-class', 'lua-files');
   // `require("helper")` in b.lua takes it and finds no helper.lua. The change
   // adds helper.lua.
   'import-resolver luaFileBasenameIndexes': {
     spec: { before: { 'util.lua': utilLua, 'a.lua': 'local u = require("util")\nreturn u\n', 'b.lua': laterLua }, change: luaChange },
     control: { before: { 'util.lua': utilLua, 'b.lua': laterLua }, change: luaChange },
-    inputKeys: [['source-order', '']],
+    inputKeys: [['content-class', 'lua-files']],
   },
   // import-resolver cobolCopybookIndexes (resolveCobolCopybook): `COPY UTILREC`
   // in A.cpy fills the stem index from the file nodes, ('node-kind', 'file');

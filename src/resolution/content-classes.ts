@@ -229,6 +229,11 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     id: 'csharp-files',
     extensions: ['.cs'],
   },
+  {
+    // import-resolver luaBasenameIndex: every `.lua` and `.luau` file, by its path alone.
+    id: 'lua-files',
+    extensions: ['.lua', '.luau'],
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [

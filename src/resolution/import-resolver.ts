@@ -49,6 +49,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
+import { contentClassMembers } from './content-classes';
 
 /**
  * Extension resolution order by language
@@ -572,16 +573,19 @@ const cobolCopybookIndexes = new WeakMap<ResolutionContext, Map<string, string[]
  * (cobolCopybookIndexes pattern). resolveLuaRequire previously ran
  * `getAllFiles().filter(endsWith)` FOUR times per require ref — ~7.5k string
  * suffix scans each, measured at ~0.9ms/ref (2.7s combined on kong's 3k
- * requires). Buckets preserve getAllFiles() iteration order so the per-suffix
- * candidate list filters to exactly the array the full scan produced —
- * identical matches, identical stable sort, identical winner.
+ * requires). Buckets preserve path order (the lua-files class's, as
+ * getAllFiles() gives it) so the per-suffix candidate list filters to exactly
+ * the array the full scan produced — identical matches, identical stable
+ * sort, identical winner. Every suffix looked up names a `.lua` or `.luau`
+ * file, so only the class's members are indexed.
  */
 const luaFileBasenameIndexes = new WeakMap<ResolutionContext, Map<string, string[]>>();
 
 /**
- * Every reader of the index posts the file list it was built from: the fill
+ * Every reader of the index posts the class it was built from: the fill
  * captures its reads under the index itself and each later use replays them
- * (ruling 190), so a file added under a basename reaches every require.
+ * (ruling 190), so a Lua file added under a basename reaches every require,
+ * and a file of another language reaches none.
  */
 function luaBasenameIndex(context: ResolutionContext): Map<string, string[]> {
   const key = 'basenames';
@@ -592,7 +596,7 @@ function luaBasenameIndex(context: ResolutionContext): Map<string, string[]> {
   }
   const index = new Map<string, string[]>();
   const fill = (): Map<string, string[]> => {
-    for (const f of context.getAllFiles()) {
+    for (const f of contentClassMembers(context, 'lua-files')) {
       const base = f.split('/').pop() ?? '';
       const paths = index.get(base);
       if (paths) paths.push(f);
