@@ -200,6 +200,7 @@ function recordRead(method: PostExtractContextMethod, args: readonly unknown[], 
       // vocabulary covers them, and no post-extract pass reads them.
       return unkeyed(method);
     case 'filesInContentClass':
+    case 'filesInContentClassAmong':
       // A file that joins the class is in it now, which the class's key selects; a member that
       // leaves is selected through its own source, which its reader read (ruling 199).
       record('content-class', first, missing);

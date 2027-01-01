@@ -49,7 +49,7 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { contentClass, contentClassesOfBytes, contentFamilyOf, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
+import { comparePaths, contentClass, contentClassesOfBytes, contentFamilyOf, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
 import type { StagedContentClasses } from '../shared/content-class-stage';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -1262,6 +1262,28 @@ export class ReferenceResolver {
     });
   }
 
+  /**
+   * The members of a content class among `files`, in path order. A keyed
+   * sync, or a class (a family) already scanned, answers from its member
+   * list; else only the listed files of the class's extensions are read, as
+   * filesInContentClass reads them (no reader's), and nothing is cached: a
+   * bounded reader (React Native's detection window) must not cost a scan
+   * of the whole class.
+   */
+  private filesInContentClassAmong(id: string, files: readonly string[]): readonly string[] {
+    const family = contentFamilyOf(id);
+    const known = this.replayContentClasses?.members(id) ?? this.contentClassMembers.get(id) ??
+      (family && this.contentFamiliesScanned.has(family.id) ? NO_CONTENT_CLASS_MEMBERS : undefined);
+    if (known) {
+      const members = new Set(known);
+      return files.filter(file => members.has(file)).sort(comparePaths);
+    }
+    const named = contentClass(id);
+    return unownedInputReads(this.input, () => files.filter(file => hasContentClassExtension(named, file) && (!named.matches ||
+      contentClassesOfBytes(file, readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES).bytes).includes(id)))
+      .sort(comparePaths));
+  }
+
   /** Each content class's members as a keyed sync derives them, so resolution reads no other file of a class's extensions. */
   setReplayContentClasses(classes: StagedContentClasses): void {
     this.replayContentClasses = classes;
@@ -1530,6 +1552,7 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
       filesInContentClass: (id) => this.filesInContentClass(id),
+      filesInContentClassAmong: (id, files) => this.filesInContentClassAmong(id, files),
       stagedPythonRoots: () => this.replayPythonRoots,
       // The ambient-module scan's list (DECLARATION_FILES_CLASS); its readers post ('ambient', 'declaration-files').
       getDeclarationFiles: () => this.filesInContentClass(DECLARATION_FILES_CLASS),

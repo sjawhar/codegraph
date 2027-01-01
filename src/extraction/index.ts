@@ -2587,8 +2587,9 @@ export class ExtractionOrchestrator {
       getProjectRoot: () => rootDir,
       input,
       ...reads,
-      // A content class's members among the scanned files, each read as readFile reads it.
+      // A content class's members among the scanned files (or among a reader's own list), each read as readFile reads it.
       filesInContentClass: (id: string) => contentClassMembersAmong(contentClass(id), files, reads.readFile),
+      filesInContentClassAmong: (id: string, among: readonly string[]) => contentClassMembersAmong(contentClass(id), among, reads.readFile),
     };
   }
 
