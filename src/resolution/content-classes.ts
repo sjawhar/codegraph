@@ -219,7 +219,8 @@ export const CONTENT_FAMILIES: readonly ContentFamily[] = [
     id: ANGULAR_SELECTOR_FAMILY,
     extensions: ['.ts', '.cts', '.mts'],
     needles: ['@Component'],
-    keysOf: angularElementSelectors,
+    // CONTROL (job only): the family drops every selector.
+    keysOf: text => new Set([...angularElementSelectors(text)].slice(0, 0)),
   },
 ];
 
