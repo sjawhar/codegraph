@@ -1128,16 +1128,31 @@ export const PYTHON_TOOL_CONFIGS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * A changed path that is an input of the Python root set by its name (ruling
- * 202): a build or tool config, a `setup.py` or an `__init__.py`. The keyed
- * selection touches ('python-root-set','') for these and for a folder that
- * gains or loses its first `.py` file; this check holds without the bundles
+ * A config whose text the Python root set reads (ruling 202): a build config
+ * (`pyproject.toml`, `setup.cfg`) or a tool's own ({@link PYTHON_TOOL_CONFIGS}).
+ */
+export function isPythonRootConfig(file: string): boolean {
+  const name = path.posix.basename(file);
+  return PYTHON_TOOL_CONFIGS.has(name) || name === 'pyproject.toml' || name === 'setup.cfg';
+}
+
+/**
+ * Whether a change can move the Python root set through a root input (ruling
+ * 202): a config in `changed` whose text the set reads ({@link
+ * isPythonRootConfig}), or an `__init__.py` or `setup.py` in `enteredOrLeft`,
+ * the sources that entered or left the indexed list. The set reads those two
+ * only for whether each exists (buildPythonModuleIndex: `packageDirs`, and a
+ * service's `setup.py`), so an edit of one in place moves no root (C2Review
+ * H1). The keyed selection touches ('python-root-set','') for the same files,
+ * and for a folder that gains or loses its first `.py` file, which only a
+ * source entering or leaving can do; this check holds without the bundles
  * that a config touch there needs.
  */
-export function isPythonRootInput(file: string): boolean {
-  const name = path.posix.basename(file);
-  return PYTHON_TOOL_CONFIGS.has(name) || name === 'pyproject.toml' || name === 'setup.cfg' ||
-    name === 'setup.py' || name === '__init__.py';
+export function changesPythonRootInput(changed: readonly string[], enteredOrLeft: readonly string[]): boolean {
+  return changed.some(isPythonRootConfig) || enteredOrLeft.some(file => {
+    const name = path.posix.basename(file);
+    return name === '__init__.py' || name === 'setup.py';
+  });
 }
 
 /** The bodies of the tables of `content` named one of `names`; none for a file that is not there. */
