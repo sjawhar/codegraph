@@ -137,8 +137,9 @@ const tsNewReceiver: MemoCase = {
 
 /**
  * A C#, Dart or Swift project never takes the keyed patch: the synthesis pass
- * its language gates on (mediatrEdges, flutterEdges; closureCollEdges for any
- * Swift method) has no scoped provider, so the replay falls back
+ * its language gates on (mediatrEdges, flutterEdges; rnEventEdgesList for a
+ * Swift file, since closureCollEdges is a partitioner: C3PartG3, Job c3-g3-rega)
+ * has no scoped provider, so the replay falls back
  * (replay-bundle-synthesis.ts, `unproved-synthesis-passes`). No keyed
  * selection reads what their conformance readers post. The published graph
  * still equals a fresh index of the target.
@@ -163,8 +164,8 @@ describe.runIf(process.platform === 'linux')('D4: readers of the deferred passes
 
   test.each([
     ['C#', csharpChain, /\bmediatrEdges\b/],
-    ['Swift', swiftChain, /\bclosureCollEdges\b/],
-    ['Swift source-only conformance', swiftExtended, /\bclosureCollEdges\b/],
+    ['Swift', swiftChain, /\brnEventEdgesList\b/],
+    ['Swift source-only conformance', swiftExtended, /\brnEventEdgesList\b/],
     ['Dart', dartChain, /\bflutterEdges\b/],
   ] as const)('conformance pass: a %s project falls back from the keyed patch', async (_language, spec, pass) => {
     expectRefusedKeyedPatch(await runMemoCase(spec), pass);

@@ -76,8 +76,12 @@ type RowKind = keyof typeof ROWS;
 //   c3-drv4-i7-m2h). Both arms of the passes a scoped writer of the c3 base
 //   already captured (arm (i) only for reactRouterLinkEdges) turned green with
 //   ReplayWork.synthesis.passes (C3Activity, Job c3-act-table-1).
+// - both arms of the group G3 passes (closureCollEdges, pascalEdges, goGrpcEdges,
+//   ginEdges, celeryEdges, goframeEdges): each is a partitioner
+//   (synthesis-partitions.ts). The unrelated Python edit meets celeryEdges'
+//   '#domain' read only and names no candidate, so it evaluates nothing.
 /** c3 passes with no partitioner at this head: every sync refuses them by name. */
-const UNPROVED = ['closureCollEdges', 'pascalEdges', 'goGrpcEdges', 'rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'ginEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'celeryEdges', 'goframeEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'tanstackLinkEdges', 'angularTemplateEdges'];
+const UNPROVED = ['rnEventEdgesList', 'fabricNativeEdges', 'rnXPlatEdges', 'thunkEdges', 'rtkEdges', 'piniaEdges', 'expoRouterReturnEdges', 'nextLinkEdges', 'nextProxyEdges', 'tanstackLinkEdges', 'angularTemplateEdges'];
 
 const EXPECTED_RED: ExpectedRedTable = {
   ...c3Entries(),
@@ -88,16 +92,9 @@ expectedRedTableTest(EXPECTED_RED);
 
 function c3Entries(): ExpectedRedTable {
   const c3 = (reason: RegExp): ExpectedRed => ({ pr: 'c3', reason });
-  const refusedI = c3(/^arm \(i\) not keyed: routes \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; /);
   const refusedII = c3(/^unproved-synthesis-passes: [^;]+; arm \(ii\) routes /);
   return {
     ...Object.fromEntries(UNPROVED.map(pass => [ROWS.armII(pass), refusedII])),
-    // Activity by lookup (C3Activity2, Job c3-act2-green2): an unrelated edit meets no
-    // read of the other passes, so their arm (i) stays keyed. celeryEdges' run reads
-    // the Python files (language-kind JSON['python','file'] in its own partition),
-    // which the unrelated Python edit touches, so it is active and, with no
-    // partitioner, refused.
-    [ROWS.armI('celeryEdges')]: refusedI,
     // A scoped writer keeps its base reads and arm (i), but the meeting edit (a new
     // <Link to>) asks for the pass's proof, which has no partitioner yet.
     [ROWS.armII('reactRouterLinkEdges')]: refusedII,

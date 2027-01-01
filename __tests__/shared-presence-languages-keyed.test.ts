@@ -45,14 +45,12 @@ const title = (arm: string) => `tester item 1: an ordinary Python edit stays key
 // fresh index writes it (the sidekiqEdges refusal hid this before).
 const rubyRecordParity = (arm: string) => new RegExp(
   `^not keyed with parity: routes \\[\\{"route":"keyed"\\}\\]; refused no; parity differs: ${arm} overlay: project_metadata parameter_flow_record_ruby reads null; `);
-// Beside a Kotlin file the Python edit meets a read of closureCollEdges, which has
-// no partitioner yet, so the sync refuses it (Job c3-act2-green2).
-const refuses = (passes: string) => new RegExp(
-  `^not keyed with parity: routes \\[\\{"route":"fallback","reason":"unproved-synthesis-passes: ${passes}"\\}\\]; refused no; parity equal$`);
+// Beside a Kotlin file the Python edit meets no read of closureCollEdges, whose
+// domain read is the Swift and Kotlin methods and functions (C3PartG3); with all
+// five the Ruby record is the one failure left.
 const EXPECTED_RED: ExpectedRedTable = {
-  [title('a kotlin file')]: { pr: 'c3', reason: refuses('closureCollEdges') },
   [title('a ruby file')]: { pr: 'c3', reason: rubyRecordParity('a ruby file') },
-  [title('all five')]: { pr: 'c3', reason: refuses('closureCollEdges') },
+  [title('all five')]: { pr: 'c3', reason: rubyRecordParity('all five') },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

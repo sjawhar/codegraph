@@ -32,11 +32,11 @@ import { stripCommentsForRegex } from './strip-comments';
 import { escapeRegExp, maxOf } from '../utils';
 import { C_FN_PTR_PASS, cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
-import { goframeRouteEdges } from './goframe-synthesizer';
+import { goframeEvaluator, goframeRouteEdges } from './goframe-synthesizer';
 import { GO_FUNC_FIELD_PASS, goFuncFieldEdges } from './go-func-field-synthesizer';
 import { FIELD_CHANNEL_PASS, fieldChannelEdges, isFieldChannelName, MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
-import { goCrossFileMethodContainsEdges, type OwnershipPartition } from './go-method-contains-synthesizer';
+import { goCrossFileMethodContainsEdges, goOwnershipKey, type OwnershipPartition } from './go-method-contains-synthesizer';
 import type { GoImplementsPartition } from './go-implements-synthesis';
 import type { DerivedRead } from '../shared/resolution-dependencies';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
@@ -67,8 +67,12 @@ import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
 import { compareSynthesisPaths, EMITTER_PASS, eventEmitterEdges } from './event-emitter-synthesizer';
 import {
   recordSynthPassGate, runSynthPassEvaluator, synthPassEvaluators,
-  type SynthPassCapture, type SynthPassEnvironment, type SynthPassRun,
+  type CapturedView, type SynthesisEmit, type SynthPassCapture, type SynthPassEnvironment, type SynthPassEvaluator, type SynthPassRun,
 } from './synthesis-pass-evaluators';
+import { DOMAIN_PARTITION, SYNTH_PASS_BOUNDARY } from './synthesis-pass-constants';
+import {
+  emitInOrder, keyedEmitter, pairTie, PARTITIONED_PASS_VERSION, storedKeys, uncapturedEdges, yieldEvery, type KeyedProposal,
+} from './synthesis-partitions';
 import { resolveImportPath } from './import-resolver';
 import { cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
@@ -195,15 +199,142 @@ function releaseLineCaches(): void {
   releaseLineAtTexts();
 }
 
+/** The node kinds a closure collection is dispatched or filled in. */
+const CC_KINDS: readonly NodeKind[] = ['method', 'function'];
+
+export const CLOSURE_COLL_PASS = 'closureCollEdges';
+
+function isClosureCollNode(node: Pick<Node, 'kind' | 'language'>): boolean {
+  return (node.kind === 'method' || node.kind === 'function') && CC_LANGUAGES.has(node.language);
+}
+
+/** One method's closure-collection sites by field: its first dispatch (line, and offset in its own lines) and its first append line. */
+interface ClosureSites {
+  readonly dispatches: ReadonlyMap<string, { readonly line: number; readonly offset: number }>;
+  readonly appends: ReadonlyMap<string, number>;
+}
+
 /**
- * Stream method + function nodes lazily. The synthesizers only scan-and-filter
- * down to a tiny matched subset, so materializing every function/method (which
- * is gigabytes on a symbol-dense project) just to iterate it once is what OOM'd
- * #610. Iterating keeps memory O(1) in the node count.
+ * A Swift/Kotlin method or function's dispatch sites (the element-invoke gate:
+ * a `.forEach` that does NOT invoke its element is ignored) and append sites
+ * (both forms), read from its own lines of `content`; null when it has none.
  */
-function* methodAndFunctionNodes(queries: QueryBuilder): IterableIterator<Node> {
-  yield* queries.iterateNodesByKind('method');
-  yield* queries.iterateNodesByKind('function');
+function closureSites(m: Node, content: string | null): ClosureSites | null {
+  const src = content && sliceLines(content, m.startLine, m.endLine);
+  if (!src) return null;
+  const hasForEach = src.includes('.forEach');
+  const hasAppend = src.includes('.append(') || src.includes('.add(') || src.includes('.push(') || src.includes('.insert(');
+  if (!hasForEach && !hasAppend) return null;
+  const lineAt = makeLineAt(src, m.startLine ?? 1);
+  const dispatches = new Map<string, { line: number; offset: number }>();
+  const appends = new Map<string, number>();
+  if (hasForEach) {
+    CC_DISPATCH_RE.lastIndex = 0;
+    let d: RegExpExecArray | null;
+    while ((d = CC_DISPATCH_RE.exec(src))) {
+      if (!dispatches.has(d[1]!)) dispatches.set(d[1]!, { line: lineAt(d.index), offset: d.index });
+    }
+  }
+  const addReg = (field: string | undefined, index: number) => {
+    if (!field || /^\d+$/.test(field)) return; // `$0.append` mis-captures the `0`; the write-RE owns that field
+    if (!appends.has(field)) appends.set(field, lineAt(index));
+  };
+  if (hasAppend) {
+    CC_APPEND_WRITE_RE.lastIndex = 0;
+    let w: RegExpExecArray | null;
+    while ((w = CC_APPEND_WRITE_RE.exec(src))) addReg(w[2] || w[1], w.index); // nested `$0.streams` else the `.write` receiver
+    CC_APPEND_DIRECT_RE.lastIndex = 0;
+    let a: RegExpExecArray | null;
+    while ((a = CC_APPEND_DIRECT_RE.exec(src))) addReg(a[1], a.index);
+  }
+  return dispatches.size || appends.size ? { dispatches, appends } : null;
+}
+
+/**
+ * The files that hold each field's sites among `nodes`, and whether a dispatcher
+ * of the field is among them (only `field`'s, when named). Called with no
+ * partition active: it finds partitions and their members, and records nothing.
+ */
+async function closureFieldFiles(
+  ctx: ResolutionContext, nodes: Iterable<Node>, onYield: MaybeYield, field?: string,
+): Promise<Map<string, { files: Set<string>; dispatched: boolean }>> {
+  const byField = new Map<string, { files: Set<string>; dispatched: boolean }>();
+  const entry = (name: string) => {
+    let found = byField.get(name);
+    if (!found) byField.set(name, found = { files: new Set(), dispatched: false });
+    return found;
+  };
+  // Slices every Swift/Kotlin method/function's source (no cheap name-gate), so
+  // on a repo with a huge file this is the heaviest synthesis scan: yield so it
+  // can't wedge the #850 watchdog on its own (#1091, #1235).
+  const pause = yieldEvery(onYield, 127);
+  for (const m of nodes) {
+    const paused = pause();
+    if (paused) await paused;
+    if (!isClosureCollNode(m)) continue;
+    const sites = closureSites(m, ctx.readFile(m.filePath));
+    if (!sites) continue;
+    for (const name of sites.dispatches.keys()) {
+      if (field !== undefined && name !== field) continue;
+      const found = entry(name);
+      found.files.add(m.filePath);
+      found.dispatched = true;
+    }
+    for (const name of sites.appends.keys()) if (field === undefined || name === field) entry(name).files.add(m.filePath);
+  }
+  return byField;
+}
+
+/** The Swift/Kotlin methods and functions of `files`. */
+function* closureNodesOf(ctx: ResolutionContext, files: Iterable<string>): IterableIterator<Node> {
+  for (const file of files) for (const m of ctx.getNodesInFile(file)) if (isClosureCollNode(m)) yield m;
+}
+
+/**
+ * One field's proposals (the pass's partition): each dispatcher of the field onto
+ * each registrar of it, from the Swift/Kotlin methods of `files`, the files that
+ * hold the field's sites. Reads each file's text and nodes, so the partition
+ * records exactly its members. Each proposal's order key is (dispatcher's file,
+ * dispatch offset in the dispatcher, pair), so a pair two fields propose keeps
+ * the field whose dispatch comes first in the dispatcher: the key is stable while
+ * the dispatcher's file is unchanged, and every field the dispatcher's file holds
+ * reads that file.
+ */
+function closureFieldProposals(ctx: ResolutionContext, field: string, files: Iterable<string>): KeyedProposal[] {
+  const disps: Array<{ node: Node; line: number; offset: number }> = [];
+  const regs: Array<{ node: Node; line: number }> = [];
+  for (const file of [...files].sort(compareSynthesisPaths)) {
+    const content = ctx.readFile(file);
+    for (const m of ctx.getNodesInFile(file)) {
+      if (!isClosureCollNode(m)) continue;
+      const sites = closureSites(m, content);
+      const dispatch = sites?.dispatches.get(field);
+      if (dispatch) disps.push({ node: m, ...dispatch });
+      const append = sites?.appends.get(field);
+      if (append !== undefined) regs.push({ node: m, line: append });
+    }
+  }
+  if (disps.length === 0 || regs.length === 0) return [];
+  if (disps.length > CC_FANOUT_CAP || regs.length > CC_FANOUT_CAP) return []; // generic field — can't pair confidently
+  const proposals: KeyedProposal[] = [];
+  for (const disp of disps) for (const reg of regs) {
+    if (disp.node.id === reg.node.id) continue;
+    const edge: Edge = {
+      source: disp.node.id, target: reg.node.id, kind: 'calls', line: disp.line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'closure-collection', field, registeredAt: `${reg.node.filePath}:${reg.line}` },
+    };
+    proposals.push({ partition: field, edge, file: disp.node.filePath, offset: disp.offset, tie: pairTie(edge) });
+  }
+  return proposals;
+}
+
+async function closureFieldPartition(
+  view: CapturedView, field: string, files: Iterable<string>, out: KeyedProposal[], onYield: MaybeYield,
+): Promise<void> {
+  out.push(...view.reads.inPartition(field, () => closureFieldProposals(view.ctx, field, files)));
+  const paused = onYield();
+  if (paused) await paused;
 }
 
 /**
@@ -219,81 +350,67 @@ function* methodAndFunctionNodes(queries: QueryBuilder): IterableIterator<Node> 
  * base-class `Request.didCompleteTask` iterating `validators` appended by the
  * subclass `DataRequest.validate`), bounded by a fan-out cap so a generic field
  * name shared across unrelated classes can't fan out into noise.
+ *
+ * Partitioned by field (INFRA-6812 R9, D6): a field with a dispatcher is a
+ * partition, whose reads are the text and nodes of the files that hold its
+ * sites. The domain (every Swift/Kotlin method and function) is read in
+ * `DOMAIN_PARTITION` as its `language-kind` keys only. A scoped sync re-runs a
+ * field from its stored files plus the changed files; `candidates` are the fields
+ * a changed file dispatches or appends; a field that gains its first dispatcher
+ * finds its members with one scan of the domain.
  */
-async function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  const dispatchers = new Map<string, Array<{ node: Node; line: number }>>(); // field → dispatcher methods + forEach line
-  const registrars = new Map<string, Array<{ node: Node; line: number }>>();   // field → registrar methods + append line
-
-  const addReg = (field: string | undefined, node: Node, absLine: number) => {
-    if (!field || /^\d+$/.test(field)) return; // `$0.append` mis-captures the `0`; the write-RE owns that field
-    const arr = registrars.get(field) ?? [];
-    if (!arr.some((r) => r.node.id === node.id)) arr.push({ node, line: absLine });
-    registrars.set(field, arr);
+export function closureCollEvaluator(): SynthPassEvaluator {
+  const domain = (queries: QueryBuilder) => queries.iterateNodesByKindIn(CC_KINDS, [...CC_LANGUAGES]);
+  return {
+    pass: CLOSURE_COLL_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const nodes = view.reads.inPartition(DOMAIN_PARTITION, () => domain(view.queries));
+      const out: KeyedProposal[] = [];
+      for (const [field, { files, dispatched }] of await closureFieldFiles(view.ctx, nodes, onYield)) {
+        if (dispatched) await closureFieldPartition(view, field, files, out, onYield);
+      }
+      emitInOrder(emit, out);
+    },
+    partitioner: {
+      candidates(change, view) {
+        const fields = new Set<string>();
+        for (const file of change.changedFiles) {
+          let content: string | null | undefined;
+          for (const m of closureNodesOf(view.ctx, [file])) {
+            content ??= view.ctx.readFile(file);
+            const sites = closureSites(m, content);
+            for (const field of sites?.dispatches.keys() ?? []) fields.add(field);
+            for (const field of sites?.appends.keys() ?? []) fields.add(field);
+          }
+        }
+        return fields;
+      },
+      async evaluate(selection, view, emit, onYield) {
+        const changed = await closureFieldFiles(view.ctx, closureNodesOf(view.ctx, selection.change.changedFiles), onYield);
+        const out: KeyedProposal[] = [];
+        for (const field of [...selection.partitions].sort()) {
+          const now = changed.get(field);
+          const stored = storedKeys(selection.priorReads(field), 'source');
+          // A field with stored reads had a dispatcher when it last ran, so its
+          // stored files are all its members then; one with none had no
+          // dispatcher, so only a changed file can give it one, and then its
+          // members are found in the domain.
+          const members = stored.length
+            ? (await closureFieldFiles(view.ctx, closureNodesOf(view.ctx, stored), onYield, field)).get(field)
+            : now?.dispatched ? (await closureFieldFiles(view.ctx, domain(view.queries), onYield, field)).get(field) : undefined;
+          const files = new Set([...members?.files ?? [], ...now?.files ?? []]);
+          // With no dispatcher left the field proposes nothing and reads nothing.
+          if (!members?.dispatched && !now?.dispatched) continue;
+          await closureFieldPartition(view, field, files, out, onYield);
+        }
+        emitInOrder(emit, out);
+      },
+    },
   };
+}
 
-  // Slices EVERY Swift/Kotlin method/function's source (no cheap name-gate), so
-  // on a repo with a huge file this is the heaviest synthesis pass — yield
-  // mid-scan (and mid-match-loop below: a single generated function dense with
-  // matches must not starve the watchdog either) so it can't wedge the #850
-  // watchdog on its own (#1091, #1235).
-  let scanned = 0;
-  let matchTick = 0;
-  for (const m of methodAndFunctionNodes(queries)) {
-    if ((++scanned & 127) === 0) await onYield();
-    if (!CC_LANGUAGES.has(m.language)) continue;
-    const content = ctx.readFile(m.filePath);
-    const src = content && sliceLines(content, m.startLine, m.endLine);
-    if (!src) continue;
-    const hasForEach = src.includes('.forEach');
-    const hasAppend = src.includes('.append(') || src.includes('.add(') || src.includes('.push(') || src.includes('.insert(');
-    if (!hasForEach && !hasAppend) continue;
-    const lineAt = makeLineAt(src, m.startLine ?? 1);
-
-    if (hasForEach) {
-      CC_DISPATCH_RE.lastIndex = 0;
-      let d: RegExpExecArray | null;
-      while ((d = CC_DISPATCH_RE.exec(src))) {
-        if ((++matchTick & 255) === 0) await onYield();
-        const arr = dispatchers.get(d[1]!) ?? [];
-        if (!arr.some((n) => n.node.id === m.id)) arr.push({ node: m, line: lineAt(d.index) });
-        dispatchers.set(d[1]!, arr);
-      }
-    }
-    if (hasAppend) {
-      CC_APPEND_WRITE_RE.lastIndex = 0;
-      let w: RegExpExecArray | null;
-      while ((w = CC_APPEND_WRITE_RE.exec(src))) {
-        if ((++matchTick & 255) === 0) await onYield();
-        addReg(w[2] || w[1], m, lineAt(w.index)); // nested `$0.streams` else the `.write` receiver
-      }
-      CC_APPEND_DIRECT_RE.lastIndex = 0;
-      let a: RegExpExecArray | null;
-      while ((a = CC_APPEND_DIRECT_RE.exec(src))) {
-        if ((++matchTick & 255) === 0) await onYield();
-        addReg(a[1], m, lineAt(a.index));
-      }
-    }
-  }
-
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const [field, disps] of dispatchers) {
-    const regs = registrars.get(field);
-    if (!regs || regs.length === 0) continue;
-    if (disps.length > CC_FANOUT_CAP || regs.length > CC_FANOUT_CAP) continue; // generic field — can't pair confidently
-    for (const disp of disps) for (const reg of regs) {
-      if (disp.node.id === reg.node.id) continue;
-      const key = `${disp.node.id}>${reg.node.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.node.id, target: reg.node.id, kind: 'calls', line: disp.line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'closure-collection', field, registeredAt: `${reg.node.filePath}:${reg.line}` },
-      });
-    }
-  }
-  return edges;
+async function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(closureCollEvaluator(), queries, ctx, onYield);
 }
 
 /**
@@ -1471,6 +1588,140 @@ async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYiel
   return edges;
 }
 
+export const GO_GRPC_PASS = 'goGrpcEdges';
+const GRPC_STUB_RE = /^Unimplemented.*Server$/;
+// gRPC internal-helper methods that appear on every Unimplemented*Server;
+// not part of the service contract, so exclude when computing the RPC-method
+// signature used to match impls.
+const isGrpcInternalMarker = (n: string) => n.startsWith('mustEmbed') || n === 'testEmbeddedByValue';
+
+/** A Go struct's methods: the method nodes its `contains` edges reach. */
+function goStructMethods(queries: QueryBuilder, id: string): Node[] {
+  return queries
+    .getOutgoingEdges(id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n && n.kind === 'method');
+}
+
+/**
+ * A protoc stub: an `Unimplemented*Server` Go struct in a generated file. The
+ * generated-file gate tells a protoc-emitted scaffold from someone naming a
+ * struct `UnimplementedXxxServer` by hand, whose edges would mislead.
+ */
+function isGrpcStub(node: Node): boolean {
+  return node.kind === 'struct' && node.language === 'go' && GRPC_STUB_RE.test(node.name) && isGeneratedFile(node.filePath);
+}
+
+/**
+ * A candidate implementer: a Go struct outside generated files. Generated-file
+ * candidates are siblings (msgClient, UnsafeMsgServer, …) whose method sets
+ * coincidentally match.
+ */
+function isGrpcCandidate(node: Node): boolean {
+  return node.kind === 'struct' && node.language === 'go' && !isGeneratedFile(node.filePath);
+}
+
+/** The Go structs that contain a method named `name`. */
+function goStructsWithMethod(queries: QueryBuilder, name: string): Node[] {
+  const found = new Map<string, Node>();
+  for (const m of queries.getNodesByName(name)) {
+    if (m.kind !== 'method' || m.language !== 'go') continue;
+    for (const e of queries.getIncomingEdges(m.id, ['contains'])) {
+      const parent = queries.getNodeById(e.source);
+      if (parent?.kind === 'struct' && parent.language === 'go') found.set(parent.id, parent);
+    }
+  }
+  return [...found.values()];
+}
+
+/** A stub's RPC method names, once each; empty when it has none. */
+function grpcStubNames(queries: QueryBuilder, stub: Node): string[] {
+  return [...new Set(goStructMethods(queries, stub.id).map((m) => m.name).filter((n) => !isGrpcInternalMarker(n)))];
+}
+
+/**
+ * Subset: every RPC method must exist on the candidate by name. Signature-level
+ * match would tighten this further, but name-match alone already gives
+ * one-to-one pairing in real codebases because gRPC method-name sets are highly
+ * distinctive (Send + MultiSend + UpdateParams + SetSendEnabled is unique to
+ * bank's MsgServer).
+ */
+function grpcImplements(stubNames: readonly string[], candNames: ReadonlySet<string>): boolean {
+  return stubNames.length > 0 && stubNames.every((n) => candNames.has(n));
+}
+
+/** The implementers of a stub (candidates that hold each of its RPC method names), found through its first name. */
+function grpcImplementers(queries: QueryBuilder, stub: Node): Node[] {
+  const names = grpcStubNames(queries, stub);
+  if (names.length === 0) return [];
+  return goStructsWithMethod(queries, names[0]!).filter((cand) => cand.id !== stub.id && isGrpcCandidate(cand) &&
+    grpcImplements(names, new Set(goStructMethods(queries, cand.id).map((m) => m.name))));
+}
+
+/** The stubs a candidate implements, found through its method names; none when it is not a candidate. */
+function grpcStubsOf(queries: QueryBuilder, candId: string): Node[] {
+  const cand = queries.getNodeById(candId);
+  if (!cand || !isGrpcCandidate(cand)) return [];
+  const candNames = new Set(goStructMethods(queries, candId).map((m) => m.name));
+  const stubs = new Map<string, Node>();
+  for (const name of candNames) {
+    if (isGrpcInternalMarker(name)) continue;
+    for (const s of goStructsWithMethod(queries, name)) {
+      if (!stubs.has(s.id) && isGrpcStub(s) && grpcImplements(grpcStubNames(queries, s), candNames)) stubs.set(s.id, s);
+    }
+  }
+  return [...stubs.values()].sort((a, b) => compareSynthesisPaths(a.filePath, b.filePath) ||
+    a.startLine - b.startLine || compareSynthesisPaths(a.id, b.id));
+}
+
+/**
+ * One implementer's edges (the pass's partition is the implementer's id): each
+ * stub it implements, method onto same-named method. Re-reads the implementer,
+ * each stub and both method sets, so an edit to any of them meets the partition.
+ * Multiple candidates per stub is allowed and capped at MAX_CALLBACKS_PER_CHANNEL
+ * per (stub, implementer) — a service often has both a production impl and one or
+ * more test mocks; linking to all preserves trace utility without false-favoring.
+ */
+function grpcImplementerEdges(queries: QueryBuilder, candId: string, stubIds: readonly string[]): Edge[] {
+  const cand = queries.getNodeById(candId);
+  if (!cand || !isGrpcCandidate(cand)) return [];
+  const candMethods = goStructMethods(queries, candId);
+  const candNames = new Set(candMethods.map((m) => m.name));
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  for (const stubId of stubIds) {
+    const stub = queries.getNodeById(stubId);
+    if (!stub || stub.id === candId || !isGrpcStub(stub)) continue;
+    const stubMethods = goStructMethods(queries, stubId).filter((m) => !isGrpcInternalMarker(m.name));
+    if (!grpcImplements(stubMethods.map((m) => m.name), candNames)) continue;
+    let added = 0;
+    for (const sm of stubMethods) {
+      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+      for (const cm of candMethods) {
+        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+        if (cm.name !== sm.name) continue;
+        const key = `${sm.id}>${cm.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({
+          source: sm.id,
+          target: cm.id,
+          kind: 'calls',
+          line: sm.startLine,
+          provenance: 'heuristic',
+          metadata: {
+            synthesizedBy: 'go-grpc-stub-impl',
+            via: cm.name,
+            registeredAt: `${cm.filePath}:${cm.startLine}`,
+          },
+        });
+        added++;
+      }
+    }
+  }
+  return edges;
+}
+
 /**
  * Go gRPC stub → impl bridge. The protoc-gen-go-grpc codegen emits an
  * `UnimplementedXxxServer` struct in `*_grpc.pb.go` carrying one method
@@ -1495,90 +1746,104 @@ async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYiel
  *
  * Provenance: `heuristic`, `synthesizedBy: 'go-grpc-stub-impl'`. The
  * stub's source line is the wiring site shown in the trace trail.
+ *
+ * Partitioned by implementer (INFRA-6812 R9, D6): the domain is the Go structs,
+ * read in `DOMAIN_PARTITION` as one `language-kind` key; which stubs an
+ * implementer implements is found with no partition active, and the
+ * implementer's partition re-reads it and them. An implementer's partition, not a
+ * stub's: a new implementer of many stubs re-runs one partition. Each edge's
+ * target is a method of its implementer, so no two partitions propose one pair.
+ * `candidates` are the implementers a changed struct or method can create or
+ * join: a changed stub's implementers, a changed candidate that implements a stub
+ * now, and the same for the struct that owns a changed method (by its receiver,
+ * in its directory, so a deleted method still names it).
  */
-async function goGrpcStubImplEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-
-  const STUB_RE = /^Unimplemented.*Server$/;
-  // gRPC internal-helper methods that appear on every Unimplemented*Server;
-  // not part of the service contract, so exclude when computing the RPC-method
-  // signature used to match impls.
-  const isInternalMarker = (n: string) => n.startsWith('mustEmbed') || n === 'testEmbeddedByValue';
-
-  // Methods directly contained by each Go struct, name-only. Built once.
-  const methodNamesByStruct = new Map<string, Set<string>>();
-  const methodNodesByStruct = new Map<string, Node[]>();
-  const goStructs: Node[] = [];
-  for (const s of queries.iterateNodesByKindIn('struct', ['go'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    goStructs.push(s);
-    const ms = queries
-      .getOutgoingEdges(s.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n && n.kind === 'method');
-    methodNodesByStruct.set(s.id, ms);
-    methodNamesByStruct.set(s.id, new Set(ms.map((m) => m.name)));
-  }
-
-  for (const stub of goStructs) {
-    if (!STUB_RE.test(stub.name)) continue;
-    // The stub MUST live in a generated file — that's what tells us this is
-    // a protoc-emitted scaffold rather than someone naming a struct
-    // `UnimplementedXxxServer` by hand. Without this gate we'd also bridge
-    // such hand-written structs and create misleading edges.
-    if (!isGeneratedFile(stub.filePath)) continue;
-
-    const stubMethods = (methodNodesByStruct.get(stub.id) ?? []).filter(
-      (m) => !isInternalMarker(m.name),
-    );
-    if (stubMethods.length === 0) continue;
-    const stubMethodNames = stubMethods.map((m) => m.name);
-
-    for (const cand of goStructs) {
-      if (cand.id === stub.id) continue;
-      // Skip generated-file candidates — they're siblings (msgClient,
-      // UnsafeMsgServer, …) whose method sets coincidentally match.
-      if (isGeneratedFile(cand.filePath)) continue;
-
-      const candNames = methodNamesByStruct.get(cand.id);
-      if (!candNames) continue;
-      // Subset: every RPC method must exist on the candidate by name.
-      // Signature-level match would tighten this further, but name-match
-      // alone already gives one-to-one pairing in real codebases because
-      // gRPC method-name sets are highly distinctive (Send + MultiSend +
-      // UpdateParams + SetSendEnabled is unique to bank's MsgServer).
-      if (!stubMethodNames.every((n) => candNames.has(n))) continue;
-
-      const candMethods = methodNodesByStruct.get(cand.id) ?? [];
-      let added = 0;
-      for (const sm of stubMethods) {
-        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-        for (const cm of candMethods) {
-          if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-          if (cm.name !== sm.name) continue;
-          const key = `${sm.id}>${cm.id}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          edges.push({
-            source: sm.id,
-            target: cm.id,
-            kind: 'calls',
-            line: sm.startLine,
-            provenance: 'heuristic',
-            metadata: {
-              synthesizedBy: 'go-grpc-stub-impl',
-              via: cm.name,
-              registeredAt: `${cm.filePath}:${cm.startLine}`,
-            },
-          });
-          added++;
-        }
-      }
+export function goGrpcEvaluator(): SynthPassEvaluator {
+  async function implementerPartitions(
+    view: CapturedView, stubsOf: ReadonlyMap<string, readonly string[]>, emit: SynthesisEmit, onYield: MaybeYield,
+  ): Promise<void> {
+    const out = keyedEmitter(emit);
+    const pause = yieldEvery(onYield);
+    for (const [candId, stubIds] of stubsOf) {
+      const paused = pause();
+      if (paused) await paused;
+      for (const edge of view.reads.inPartition(candId, () => grpcImplementerEdges(view.queries, candId, stubIds))) out(candId, edge);
     }
+    out.flush();
   }
-  return edges;
+  const stubIdsOf = (queries: QueryBuilder, candId: string) => grpcStubsOf(queries, candId).map((s) => s.id);
+  return {
+    pass: GO_GRPC_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const implementers = new Map<string, Node>();
+      const pause = yieldEvery(onYield);
+      for (const s of view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('struct', ['go']))) {
+        const paused = pause();
+        if (paused) await paused;
+        if (!isGrpcStub(s)) continue;
+        for (const cand of grpcImplementers(view.queries, s)) implementers.set(cand.id, cand);
+      }
+      const order = [...implementers.values()].sort((a, b) => compareSynthesisPaths(a.filePath, b.filePath) ||
+        a.startLine - b.startLine || compareSynthesisPaths(a.id, b.id));
+      await implementerPartitions(view, new Map(order.map((cand): [string, string[]] => [cand.id, stubIdsOf(view.queries, cand.id)])), emit, onYield);
+    },
+    partitioner: {
+      candidates(change, view) {
+        const q = view.queries;
+        const structs = new Map<string, Node>();
+        for (const row of change.changedNodes) {
+          if (row.language !== 'go') continue;
+          if (row.kind === 'struct') {
+            const now = q.getNodeById(row.id);
+            if (now) structs.set(now.id, now);
+          } else if (row.kind === 'method') {
+            const owner = goOwnershipKey(row);
+            const sep = row.qualifiedName.lastIndexOf('::');
+            if (owner !== undefined && sep > 0) {
+              for (const s of q.getNodesByName(row.qualifiedName.slice(0, sep))) {
+                if (s.kind === 'struct' && goOwnershipKey(s) === owner) structs.set(s.id, s);
+              }
+            }
+            if (q.getNodeById(row.id)) {
+              for (const e of q.getIncomingEdges(row.id, ['contains'])) {
+                const parent = q.getNodeById(e.source);
+                if (parent?.kind === 'struct' && parent.language === 'go') structs.set(parent.id, parent);
+              }
+            }
+          }
+        }
+        const found = new Set<string>();
+        for (const s of structs.values()) {
+          if (isGrpcStub(s)) for (const cand of grpcImplementers(q, s)) found.add(cand.id);
+          else if (isGrpcCandidate(s) && grpcStubsOf(q, s.id).length > 0) found.add(s.id);
+        }
+        return found;
+      },
+      async evaluate(selection, view, emit, onYield) {
+        // A selected implementer that implements no stub now proposes nothing and reads nothing.
+        const stubsOf = new Map<string, string[]>();
+        for (const candId of [...selection.partitions].sort()) {
+          const stubIds = stubIdsOf(view.queries, candId);
+          if (stubIds.length) stubsOf.set(candId, stubIds);
+        }
+        await implementerPartitions(view, stubsOf, emit, onYield);
+      },
+    },
+  };
+}
+
+async function goGrpcStubImplEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(goGrpcEvaluator(), queries, ctx, onYield);
+}
+
+/**
+ * The evaluators of the passes with no settler before c3 that this module (and
+ * goframe-synthesizer.ts) partition by item (synthesis-partitions.ts), by pass
+ * name: their entries in `partitionedSynthPassEvaluators`.
+ */
+export function itemPartitionedSynthPassEvaluators(): Record<string, SynthPassEvaluator> {
+  return Object.fromEntries([closureCollEvaluator(), pascalEvaluator(), goGrpcEvaluator(), ginEvaluator(), celeryEvaluator(),
+    goframeEvaluator()].map((evaluator): [string, SynthPassEvaluator] => [evaluator.pass, evaluator]));
 }
 
 /** Kinds a JSX tag can name. A tag that resolves only to a type is markup we drop. */
@@ -3200,28 +3465,54 @@ function goHandlerIdent(expr: string): string | null {
   return m ? m[1]! : null;
 }
 
-async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  let scannedFiles = 0;
-  // 1. Find the chain dispatcher(s): a Go method that invokes a `handlers` slice by index.
+export const GIN_PASS = 'ginEdges';
+/** The pass's one partition: every dispatcher is linked to every registered handler, so the chain is one channel. */
+const GIN_CHAIN = 'chain';
+const GIN_ROUTE_CALL_RE = /\.(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any|Handle)\(/;
+
+/** A chain dispatcher: a Go method that invokes a `handlers` slice by index. */
+function isGinDispatcher(ctx: ResolutionContext, n: Node): boolean {
+  if (n.kind !== 'method' || n.language !== 'go') return false;
+  const content = ctx.readFile(n.filePath);
+  const src = content && sliceLines(content, n.startLine, n.endLine);
+  return !!src && GIN_DISPATCH_RE.test(src);
+}
+
+/** A Go file that may register handlers: it holds a `.Use(` or route-method call. */
+function isGinRegistrationFile(file: string, content: string | null): content is string {
+  return file.endsWith('.go') && !!content && (content.includes('.Use(') || GIN_ROUTE_CALL_RE.test(content));
+}
+
+/** The chain dispatchers among the Go methods of `files`. */
+function ginDispatchersIn(ctx: ResolutionContext, files: Iterable<string>): Node[] {
+  const found: Node[] = [];
+  for (const file of files) if (file.endsWith('.go')) for (const n of ctx.getNodesInFile(file)) if (isGinDispatcher(ctx, n)) found.push(n);
+  return found;
+}
+
+/**
+ * The chain's edges (its partition): each dispatcher of `dispatcherIds` onto
+ * each handler registered in `files` (gin registration calls `.Use` / `.GET` /
+ * … / `.Handle`), in path order. Re-reads each dispatcher's node and text, each
+ * file's text and each registered name, so the partition records what its edges
+ * depend on.
+ */
+function ginChainEdges(view: CapturedView, dispatcherIds: readonly string[], files: readonly string[]): Edge[] {
+  const ctx = view.ctx;
   const dispatchers: Node[] = [];
-  for (const n of queries.iterateNodesByKindIn('method', ['go'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const content = ctx.readFile(n.filePath);
-    const src = content && sliceLines(content, n.startLine, n.endLine);
-    if (src && GIN_DISPATCH_RE.test(src)) dispatchers.push(n);
+  for (const id of dispatcherIds) {
+    const n = view.queries.getNodeById(id);
+    if (n && isGinDispatcher(ctx, n)) dispatchers.push(n);
   }
   if (dispatchers.length === 0) return [];                              // not a gin repo — bail
 
-  // 2. Collect handler identifiers registered via gin registration calls
-  //    (.Use / .GET / … / .Handle). String args (paths/methods) and inline
-  //    closures are dropped by goHandlerIdent; the rest are HandlerFuncs.
+  // Collect handler identifiers registered via gin registration calls
+  // (.Use / .GET / … / .Handle). String args (paths/methods) and inline
+  // closures are dropped by goHandlerIdent; the rest are HandlerFuncs.
   const registered = new Map<string, string>();                         // name → registeredAt (file:line)
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.go')) continue;
+  for (const file of files) {
     const content = ctx.readFile(file);
-    if (!content || (!content.includes('.Use(') && !/\.(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any|Handle)\(/.test(content))) continue;
+    if (!isGinRegistrationFile(file, content)) continue;
     const safe = stripCommentsForRegex(content, 'go');
     GIN_REG_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -3238,7 +3529,7 @@ async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionCon
   }
   if (registered.size === 0) return [];
 
-  // 3. Link each dispatcher → each registered handler node (dedup, capped).
+  // Link each dispatcher → each registered handler node (dedup, capped).
   const edges: Edge[] = [];
   const seen = new Set<string>();
   for (const disp of dispatchers) {
@@ -3264,34 +3555,135 @@ async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionCon
 }
 
 /**
+ * Gin middleware chain, as one partition (INFRA-6812 R9, D6): every dispatcher
+ * links to every registered handler, a cross product no keyed lookup indexes, so
+ * the chain is one channel named `GIN_CHAIN`. The domain is the Go methods, read
+ * in `DOMAIN_PARTITION` as one `language-kind` key; which methods dispatch and
+ * which files register is found with no partition active, and the chain reads
+ * them only when a dispatcher exists, so a Go repo without gin stores nothing for
+ * it. A scoped run takes the chain's stored dispatchers and files plus the
+ * changed files' (all Go files when the chain had no dispatcher); `candidates`
+ * names the chain when a changed Go file holds a dispatcher or a registration call.
+ */
+export function ginEvaluator(): SynthPassEvaluator {
+  const byNode = (a: Node, b: Node) => compareSynthesisPaths(a.filePath, b.filePath) || a.startLine - b.startLine ||
+    compareSynthesisPaths(a.id, b.id);
+  const registrationFiles = (ctx: ResolutionContext, files: Iterable<string>) =>
+    [...new Set(files)].filter((file) => isGinRegistrationFile(file, ctx.readFile(file))).sort(compareSynthesisPaths);
+  function chain(view: CapturedView, dispatchers: readonly Node[], files: readonly string[], emit: SynthesisEmit): void {
+    if (dispatchers.length === 0) return;
+    const out = keyedEmitter(emit);
+    const ids = [...new Map(dispatchers.map((n): [string, Node] => [n.id, n])).values()].sort(byNode).map((n) => n.id);
+    for (const edge of view.reads.inPartition(GIN_CHAIN, () => ginChainEdges(view, ids, files))) out(GIN_CHAIN, edge);
+    out.flush();
+  }
+  return {
+    pass: GIN_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const dispatchers: Node[] = [];
+      const pause = yieldEvery(onYield);
+      for (const n of view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('method', ['go']))) {
+        const paused = pause();
+        if (paused) await paused;
+        if (isGinDispatcher(view.ctx, n)) dispatchers.push(n);
+      }
+      if (dispatchers.length === 0) return;
+      chain(view, dispatchers, registrationFiles(view.ctx, view.ctx.getAllFiles()), emit);
+    },
+    partitioner: {
+      candidates(change, view) {
+        const goFiles = change.changedFiles.filter((file) => file.endsWith('.go'));
+        const joins = ginDispatchersIn(view.ctx, goFiles).length > 0 ||
+          goFiles.some((file) => isGinRegistrationFile(file, view.ctx.readFile(file)));
+        return joins ? [GIN_CHAIN] : [];
+      },
+      async evaluate(selection, view, emit) {
+        const stored = selection.priorReads(GIN_CHAIN);
+        const dispatchers = [
+          ...storedKeys(stored, 'node').map((id) => view.queries.getNodeById(id))
+            .filter((n): n is Node => !!n && isGinDispatcher(view.ctx, n)),
+          ...ginDispatchersIn(view.ctx, selection.change.changedFiles),
+        ];
+        // With stored reads the chain had a dispatcher, so its stored texts hold
+        // every registration file then; without, every Go file is searched once.
+        const files = stored.length
+          ? [...storedKeys(stored, 'source'), ...selection.change.changedFiles]
+          : view.ctx.getAllFiles();
+        chain(view, dispatchers, dispatchers.length ? registrationFiles(view.ctx, files) : [], emit);
+      },
+    },
+  };
+}
+
+async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(ginEvaluator(), queries, ctx, onYield);
+}
+
+const PASCAL_FORM_RE = /\.(dfm|fmx)$/i;
+export const PASCAL_PASS = 'pascalEdges';
+
+/** One form's edge (the pass's partition is the form path): its unit's file node onto its own. Reads both files' nodes. */
+function pascalFormEdge(ctx: ResolutionContext, form: string): Edge | null {
+  const pasFile = form.replace(PASCAL_FORM_RE, '.pas');
+  const formNode = ctx.getNodesInFile(form).find((n) => n.kind === 'file');
+  const unitNode = ctx.getNodesInFile(pasFile).find((n) => n.kind === 'file');
+  if (!formNode || !unitNode) return null;
+  return {
+    source: unitNode.id,
+    target: formNode.id,
+    kind: 'references',
+    line: unitNode.startLine,
+    provenance: 'heuristic',
+    metadata: { synthesizedBy: 'pascal-form', registeredAt: pasFile },
+  };
+}
+
+/**
  * Delphi form code-behind: a form unit `UFRMAbout.pas` owns its visual form
  * definition `UFRMAbout.dfm` (VCL) / `.fmx` (FireMonkey) — paired by basename in
  * the same directory, wired by the `{$R *.dfm}` directive rather than a `uses`
  * clause. Link the unit → its form so a `.dfm`/`.fmx` used only as a form
  * definition isn't orphaned, and editing the form surfaces its code-behind unit.
+ *
+ * Partitioned by form path (INFRA-6812 R9, D6): the domain is the Pascal file
+ * nodes (`.dfm`/`.fmx` detect as Pascal), read in `DOMAIN_PARTITION` as one
+ * `language-kind` key; a form's partition reads its own and its unit's file
+ * nodes, so adding or removing the unit meets it. A changed form file is a
+ * candidate.
  */
-async function pascalFormEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  const edges: Edge[] = [];
-  const allFiles = new Set(ctx.getAllFiles());
-  for (const file of allFiles) {
-    if ((++scannedFiles & 255) === 0) await onYield();
-    if (!/\.(dfm|fmx)$/i.test(file)) continue;
-    const pasFile = file.replace(/\.(dfm|fmx)$/i, '.pas');
-    if (!allFiles.has(pasFile)) continue;
-    const formNode = ctx.getNodesInFile(file).find((n) => n.kind === 'file');
-    const unitNode = ctx.getNodesInFile(pasFile).find((n) => n.kind === 'file');
-    if (!formNode || !unitNode) continue;
-    edges.push({
-      source: unitNode.id,
-      target: formNode.id,
-      kind: 'references',
-      line: unitNode.startLine,
-      provenance: 'heuristic',
-      metadata: { synthesizedBy: 'pascal-form', registeredAt: pasFile },
-    });
+export function pascalEvaluator(): SynthPassEvaluator {
+  async function formPartition(view: CapturedView, form: string, emit: (partition: string, edge: Edge) => void): Promise<void> {
+    const edge = view.reads.inPartition(form, () => pascalFormEdge(view.ctx, form));
+    if (edge) emit(form, edge);
   }
-  return edges;
+  return {
+    pass: PASCAL_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const out = keyedEmitter(emit);
+      const pause = yieldEvery(onYield, 255);
+      const files = view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('file', ['pascal']));
+      const forms = new Set<string>();
+      for (const file of files) {
+        const paused = pause();
+        if (paused) await paused;
+        if (PASCAL_FORM_RE.test(file.filePath)) forms.add(file.filePath);
+      }
+      for (const form of [...forms].sort(compareSynthesisPaths)) await formPartition(view, form, out);
+      out.flush();
+    },
+    partitioner: {
+      candidates: (change) => change.changedFiles.filter((file) => PASCAL_FORM_RE.test(file)),
+      async evaluate(selection, view, emit) {
+        const out = keyedEmitter(emit);
+        for (const form of [...selection.partitions].sort(compareSynthesisPaths)) await formPartition(view, form, out);
+        out.flush();
+      },
+    },
+  };
+}
+
+async function pascalFormEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(pascalEvaluator(), queries, ctx, onYield);
 }
 
 /**
@@ -3586,8 +3978,23 @@ const CELERY_PY_EXT = /\.py$/;
 const CELERY_FANOUT_CAP = 80;
 const CELERY_DECORATOR_LOOKBACK = 12; // max lines above a `def` to scan for its decorators
 
-async function celeryDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
+export const CELERY_PASS = 'celeryEdges';
+
+/** A Python file that may dispatch a task: it holds a `.delay(` or `.apply_async(` site. */
+function isCeleryDispatchFile(file: string, content: string | null): content is string {
+  return CELERY_PY_EXT.test(file) && !!content && (content.includes('.delay(') || content.includes('.apply_async('));
+}
+
+/**
+ * One dispatch file's edges (the pass's partition is the file): the enclosing
+ * function/method at each `.delay(`/`.apply_async(` site → the task function body.
+ * Reads the file's text and nodes, each dispatched name, and the text of each
+ * same-named function's file (its decorator gate), so the partition records
+ * exactly what its edges depend on; the decorator memo is the partition's own.
+ */
+function celeryFileEdges(ctx: ResolutionContext, file: string): Edge[] {
+  const content = ctx.readFile(file);
+  if (!isCeleryDispatchFile(file, content)) return [];
   // Memoize the decorator check per task-candidate node: it reads the file and scans a few
   // lines above the def. Only called on names that are actually `.delay`/`.apply_async`
   // receivers, so the candidate set stays small.
@@ -3597,9 +4004,9 @@ async function celeryDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield):
     if (v !== undefined) return v;
     v = false;
     if (node.kind === 'function' && CELERY_PY_EXT.test(node.filePath)) {
-      const content = ctx.readFile(node.filePath);
-      if (content) {
-        const lines = content.split('\n');
+      const text = ctx.readFile(node.filePath);
+      if (text) {
+        const lines = text.split('\n');
         // startLine is the `def` line (decorators sit ABOVE it). Walk upward, stopping at the
         // previous declaration so a non-task def can never inherit the prior def's decorator.
         const stop = Math.max(0, node.startLine - 1 - CELERY_DECORATOR_LOOKBACK);
@@ -3614,49 +4021,85 @@ async function celeryDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield):
     return v;
   };
 
-  const resolve = (name: string, dispatchFile: string): Node | null => {
+  const resolve = (name: string): Node | null => {
     const cands = ctx.getNodesByName(name).filter((n) => n.kind === 'function' && isCeleryTask(n));
     if (!cands.length) return null;
     if (cands.length === 1) return cands[0]!;
     // Cross-module name collision: prefer a task defined in the dispatching file, else bail
     // (ambiguous — precision over recall, like vuex's root-key resolution).
-    return cands.find((c) => c.filePath === dispatchFile) ?? null;
+    return cands.find((c) => c.filePath === file) ?? null;
   };
 
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!CELERY_PY_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || (!content.includes('.delay(') && !content.includes('.apply_async('))) continue;
-    const safe = stripCommentsForRegex(content, 'python');
-    const nodesInFile = ctx.getNodesInFile(file);
-    CELERY_DISPATCH_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = CELERY_DISPATCH_RE.exec(safe)) && added < CELERY_FANOUT_CAP) {
-      const name = m[1]!;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue; // module-level dispatch — no source symbol to attribute
-      const target = resolve(name, file);
-      if (!target || target.id === disp.id) continue;
-      const key = `${disp.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'celery-dispatch', via: name, registeredAt: `${file}:${line}` },
-      });
-      added++;
-    }
+  const safe = stripCommentsForRegex(content, 'python');
+  const nodesInFile = ctx.getNodesInFile(file);
+  CELERY_DISPATCH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let added = 0;
+  while ((m = CELERY_DISPATCH_RE.exec(safe)) && added < CELERY_FANOUT_CAP) {
+    const name = m[1]!;
+    const line = lineOf(safe, m.index);
+    const disp = enclosingFn(nodesInFile, line);
+    if (!disp) continue; // module-level dispatch — no source symbol to attribute
+    const target = resolve(name);
+    if (!target || target.id === disp.id) continue;
+    const key = `${disp.id}>${target.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: disp.id,
+      target: target.id,
+      kind: 'calls',
+      line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'celery-dispatch', via: name, registeredAt: `${file}:${line}` },
+    });
+    added++;
   }
   return edges;
+}
+
+/**
+ * Celery task dispatch, partitioned by dispatch file (INFRA-6812 R9, D6). The
+ * domain is the Python file nodes, read in `DOMAIN_PARTITION` as one
+ * `language-kind` key; which of them dispatch is read with no partition active,
+ * and a file's partition reads what `celeryFileEdges` reads. Each edge's source
+ * is a node of its dispatch file, so no two partitions propose one pair. A
+ * changed Python file that now dispatches is a candidate; one that stopped is met
+ * by its stored text read and proposes nothing.
+ */
+export function celeryEvaluator(): SynthPassEvaluator {
+  async function filePartitions(view: CapturedView, files: Iterable<string>, emit: SynthesisEmit, onYield: MaybeYield): Promise<void> {
+    const out = keyedEmitter(emit);
+    const pause = yieldEvery(onYield, 15);
+    for (const file of files) {
+      const paused = pause();
+      if (paused) await paused;
+      if (!isCeleryDispatchFile(file, view.ctx.readFile(file))) continue;
+      for (const edge of view.reads.inPartition(file, () => celeryFileEdges(view.ctx, file))) out(file, edge);
+    }
+    out.flush();
+  }
+  return {
+    pass: CELERY_PASS, boundary: SYNTH_PASS_BOUNDARY, version: PARTITIONED_PASS_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      const files = new Set<string>();
+      for (const node of view.reads.inPartition(DOMAIN_PARTITION, () => view.queries.iterateNodesByKindIn('file', ['python']))) {
+        if (CELERY_PY_EXT.test(node.filePath)) files.add(node.filePath);
+      }
+      await filePartitions(view, [...files].sort(compareSynthesisPaths), emit, onYield);
+    },
+    partitioner: {
+      candidates: (change, view) => change.changedFiles.filter((file) => isCeleryDispatchFile(file, view.ctx.readFile(file))),
+      evaluate: (selection, view, emit, onYield) =>
+        filePartitions(view, [...selection.partitions].sort(compareSynthesisPaths), emit, onYield),
+    },
+  };
+}
+
+async function celeryDispatchEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  return uncapturedEdges(celeryEvaluator(), queries, ctx, onYield);
 }
 
 // ── Spring application events (Java) ──────────────────────────────────────────
@@ -4722,7 +5165,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: JSX_SYNTHESIS_PASS, gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => reactJsxChildEdges(c, y) },
   { name: 'vueEdges', gate: (has) => has('vue'), run: (_q, c, y) => vueTemplateEdges(c, y) },
   { name: 'svelteKitEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLoadEdges(c, y) },
-  { name: 'pascalEdges', gate: ALWAYS, run: (_q, c, y) => pascalFormEdges(c, y) },
+  { name: 'pascalEdges', gate: ALWAYS, run: (q, c, y) => pascalFormEdges(q, c, y) },
   { name: 'flutterEdges', gate: (has) => has('dart'), run: (q, c, y) => flutterBuildEdges(q, c, y) },
   { name: 'arkuiStateEdges', gate: (has) => has('arkts'), run: (q, c, y) => arkuiStateBuildEdges(q, c, y) },
   { name: 'arkuiEmitter', gate: (has) => has('arkts'), run: (_q, c, y) => arkuiEmitterEdges(c, y) },
@@ -4730,7 +5173,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   { name: IFACE_OVERRIDE_PASS, gate: interfaceOverrideGate, run: (q, c, y) => interfaceOverrideEdges(q, c, y) },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },
-  { name: 'goGrpcEdges', gate: (has) => has('go'), run: (q, _c, y) => goGrpcStubImplEdges(q, y) },
+  { name: 'goGrpcEdges', gate: (has) => has('go'), run: (q, c, y) => goGrpcStubImplEdges(q, c, y) },
   { name: 'rnEventEdgesList', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => rnEventEdges(c, y) },
   { name: 'fabricNativeEdges', gate: ALWAYS, run: (_q, c, y) => fabricNativeImplEdges(c, y) },
   // Expo module nodes (`expo-module:` ids) are emitted only from .swift/.kt
@@ -4755,7 +5198,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'rtkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => rtkQueryEdges(q, c, y) },
   { name: 'piniaEdges', gate: (has) => has('vue', ...JS_FAMILY), run: (_q, c, y) => piniaStoreEdges(c, y) },
   { name: VUEX_DISPATCH_PASS, gate: (has) => has('vue', ...JS_FAMILY), run: (_q, c, y) => vuexDispatchEdges(c, y) },
-  { name: 'celeryEdges', gate: (has) => has('python'), run: (_q, c, y) => celeryDispatchEdges(c, y) },
+  { name: 'celeryEdges', gate: (has) => has('python'), run: (q, c, y) => celeryDispatchEdges(q, c, y) },
   { name: 'springEdges', gate: (has) => has('java'), run: (_q, c, y) => springEventEdges(c, y) },
   { name: 'mediatrEdges', gate: (has) => has('csharp'), run: (_q, c, y) => mediatrDispatchEdges(c, y) },
   { name: 'sidekiqEdges', gate: (has) => has('ruby'), run: (_q, c, y) => sidekiqDispatchEdges(c, y) },
@@ -4773,7 +5216,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   // `Txn::Put(…)` in `template <typename Txn> class Mixin` onto each class the project writes as `Txn`.
   // After the other C++ passes: a pair one of them bridges keeps its edge.
   { name: 'cppTemplateEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppTemplateArgumentEdges(q, c, y) },
-  { name: 'goframeEdges', gate: (has) => has('go'), run: (_q, c, y) => goframeRouteEdges(c, y) },
+  { name: 'goframeEdges', gate: (has) => has('go'), run: (q, c, y) => goframeRouteEdges(q, c, y) },
   // `d.refreshf(ctx)` onto the functions put in that func field (`RefreshF: d.refresh`).
   // After the Go framework passes: a pair one of them bridges keeps its more specific edge.
   { name: GO_FUNC_FIELD_PASS, gate: (has) => has('go'), run: (q, c, y, _sub, capture) => goFuncFieldEdges(q, c, y, MAX_CALLBACKS_PER_CHANNEL, capture) },

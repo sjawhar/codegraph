@@ -60,6 +60,10 @@ const plantedRow = (family: Family) => `synthesis growth control: a planted in-p
 // entry that names no test, which the table test reports).
 // Rows green at this head, each with its reason:
 // - the family row: the c3 fixtures give every Legion language a family;
+// - the python rows, and the go forced and planted rows: goGrpcEdges, ginEdges,
+//   goframeEdges and celeryEdges are partitioners by item (C3PartG3), so the added
+//   file re-runs only the partitions it names, a forced replay re-runs every base
+//   partition, and the planted read meets every partition;
 // - the forced control for c, go, javascript/jsx and tsx/typescript: a forced
 //   exact replay runs whole-graph synthesis over base partitions that grow with
 //   the background, so the instrument sees the growth.
@@ -77,23 +81,18 @@ function growthEntries(): ExpectedRedTable {
   const c3 = (reason: RegExp): ExpectedRed => ({ pr: 'c3', reason });
   const family = (name: string) => ({ languages: name.split('/'), passes: [] as string[] });
   const refusedEverySize = c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; refused no; whole-graph synthesis at 2: 1; not keyed at 4: /);
-  const plantedRefused = c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; refused no; not keyed at 4: /);
   return {
     // cFnPtrEdges is settled by its scoped writer (keyed); its partitions are not opened through SynthesisReads.
     // With the counters (C3Activity, Job c3-act-table-1): the cFnPtr settler re-evaluates a partition per
     // background file; its partitioner on the shared selection (item 6) keeps it flat.
     [keyedRow(family('c'))]: c3(/^cFnPtrEdges evaluations grow: \[\d+,\d+,\d+\]$/),
     [plantedRow(family('c'))]: c3(/^UNKNOWN: the planted read is in no base partition: \[0,0,0\]$/),
-    // No partitioner for goGrpcEdges and ginEdges: every size refuses them.
-    [keyedRow(family('go'))]: refusedEverySize,
-    [plantedRow(family('go'))]: plantedRefused,
+    // The G3 passes stay flat (C3PartG3, Job c3-g3-grow1); goFuncFieldEdges (C3Settle2's settler) re-evaluates
+    // more partitions as the background grows ([5,7,11] in that Job).
+    [keyedRow(family('go'))]: c3(/^goFuncFieldEdges evaluations grow: \[\d+,\d+,\d+\]$/),
     [keyedRow(family('javascript/jsx'))]: refusedEverySize,
     // The planted read fails derived-edge synthesis before the refusal.
     [plantedRow(family('javascript/jsx'))]: c3(/^not keyed at 2: \[\{"route":"fallback","reason":"failed-derived-edge-synthesis"\}\]; /),
-    // celeryEdges has no partitioner: its default evaluator has one whole-run partition at every size.
-    [keyedRow(family('python'))]: refusedEverySize,
-    [forcedRow(family('python'))]: c3(/^control did not grow: evaluations \[1,1,1\]$/),
-    [plantedRow(family('python'))]: plantedRefused,
     [keyedRow(family('tsx/typescript'))]: refusedEverySize,
     [plantedRow(family('tsx/typescript'))]: c3(/^not keyed at 2: \[\{"route":"fallback","reason":"unproved-synthesis-passes: /),
   };
