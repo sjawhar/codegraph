@@ -30,6 +30,7 @@ import { isDeclarationFile } from './ambient-modules';
 import { C_RENAME_HEADERS, C_RENAME_HEADERS_CLASS, indexCRenames } from './c-macro-rename-text';
 import { cppMacroTypeNamesIn } from './cpp-macro-type-text';
 import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
+import { DART_NAMED_LIBRARIES, readDartDirectives } from './dart-libraries';
 import { kotlinReceiverNamesIn } from './kotlin-receiver-text';
 import type { ResolutionContext } from './types';
 
@@ -254,6 +255,13 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
       indexCRenames('', text, found);
       return found.size > 0;
     },
+  },
+  {
+    // dart-libraries libraryFilesNamed: the Dart files whose directives name their library (`library a.b;`).
+    id: DART_NAMED_LIBRARIES,
+    extensions: ['.dart'],
+    needles: ['library'],
+    matches: text => Boolean(readDartDirectives(text).libraryName),
   },
 ];
 

@@ -566,11 +566,22 @@ export function dartDirectiveFile(from: string, uri: string, context: Resolution
   return files.length === 1 ? files[0]! : null;
 }
 
-/** The files declaring `library <name>;`. */
+/**
+ * The content class of the Dart files whose directives name their library
+ * (`library a.b;`, by readDartDirectives): the files libraryFilesNamed reads
+ * (content-classes.ts, ruling 199).
+ */
+export const DART_NAMED_LIBRARIES = 'dart-named-libraries';
+
+/**
+ * The files declaring `library <name>;`: the members of
+ * {@link DART_NAMED_LIBRARIES}, so a Dart file added, deleted or edited
+ * outside the class reaches no reader.
+ */
 function libraryFilesNamed(name: string, context: ResolutionContext, memo: Memo): readonly string[] {
   const libraryNames = memoizedField(context, memo, 'libraryNames', () => {
     const byName = new Map<string, string[]>();
-    for (const file of context.getAllFiles()) {
+    for (const file of context.filesInContentClass?.(DART_NAMED_LIBRARIES) ?? context.getAllFiles()) {
       if (!file.endsWith('.dart') || context.fileContains?.(file, 'library') === false) continue;
       const declared = directivesOf(file, context, memo)?.libraryName;
       if (!declared) continue;
