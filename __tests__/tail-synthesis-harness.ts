@@ -6,12 +6,16 @@
  * edit in a second fresh index, with every read captured:
  *  1a. `evaluateAll` throws no `UncapturedQueryError`, and its edges are the
  *      legacy run's (the pass's `SYNTH_PASSES` entry) on the same index, in order;
+ *      for a pass whose proposals are ordered (two keys can propose one pair),
+ *      the first proposal of each pair is the legacy run's edge, in order, and
+ *      holds the lowest ordinal of that pair's proposals;
  *  1b. for each key of the domain, `evaluate` of that key alone (fresh reads,
  *      with the base's stored reads as `priorReads` and, on the meeting index,
  *      the edit as `change`) emits the edges `evaluateAll` emitted for it and
  *      records the same reads;
  *      on the meeting index, a base key the edit removed emits nothing and
- *      still records a read (the one that sees it come back);
+ *      still records a read (the one that sees it come back), or, for a channel
+ *      evaluator, records no read, as a fresh index holds none for it;
  *  1c. no key's partition holds a whole-domain read (design rule 2), and each
  *      holds at least one read (an item that reads past the view records none);
  *  1d. every key the edit creates (in the edited index's domain and not in the
@@ -185,6 +189,17 @@ export function readSet(reads: SynthesisReads, partition: string): string[] {
   return reads.reads(partition).map((read) => JSON.stringify([read.lookupKind, read.lookupKey, read.empty])).sort();
 }
 
+/** The first proposal of each (source, target) pair, in emit order: the one the legacy run's first-seen pair keeps. */
+function firstOfEachPair(emits: readonly SynthesisProposalEmit[]): SynthesisProposalEmit[] {
+  const seen = new Set<string>();
+  return emits.filter((emit) => {
+    const pair = JSON.stringify([emit.source, emit.target]);
+    if (seen.has(pair)) return false;
+    seen.add(pair);
+    return true;
+  });
+}
+
 /** The emits of one partition, as their edges in order. */
 function edgesOf(emits: readonly SynthesisProposalEmit[], partition: string): Edge[] {
   return emits.filter((emit) => emit.partition === partition).map((emit) => emit.edge);
@@ -294,12 +309,25 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
         }
         const legacy = await legacyRun(pass, index(name));
         if (name === 'base') expect(legacy.length, `${pass}: the fixture emits the pass's edges`).toBeGreaterThan(0);
-        expect(all.emits.map((emit) => emit.edge)).toEqual(legacy);
+        const ordered = all.emits.some((emit) => emit.ordered);
+        expect(all.emits.every((emit) => emit.ordered === ordered), `${pass}: every proposal is ordered, or none is`).toBe(true);
+        if (ordered) {
+          const winners = firstOfEachPair(all.emits);
+          expect(winners.map((emit) => emit.edge)).toEqual(legacy);
+          for (const winner of winners) {
+            const rivals = all.emits.filter((emit) => emit.source === winner.source && emit.target === winner.target);
+            expect(Math.min(...rivals.map((emit) => emit.ordinal)), `${pass} ${winner.source}>${winner.target}: the kept proposal has the lowest ordinal`).toBe(winner.ordinal);
+            expect(rivals.filter((emit) => emit.ordinal === winner.ordinal), `${pass} ${winner.source}>${winner.target}: one proposal at the lowest ordinal`).toHaveLength(1);
+          }
+        } else {
+          expect(all.emits.map((emit) => emit.edge)).toEqual(legacy);
+        }
         const keys = new Set(domainKeys(evaluator, index(name)));
         for (const [i, emit] of all.emits.entries()) {
           expect(keys.has(emit.partition), `${emit.partition} is a domain key`).toBe(true);
           expect([RECEIPT_PARTITION, DOMAIN_PARTITION]).not.toContain(emit.partition);
-          expect([emit.source, emit.target, emit.ordinal]).toEqual([emit.edge.source, emit.edge.target, i]);
+          expect([emit.source, emit.target]).toEqual([emit.edge.source, emit.edge.target]);
+          if (!ordered) expect(emit.ordinal).toBe(i);
         }
       }, TEST_MS);
 
@@ -320,7 +348,11 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
         for (const key of gone) {
           const one = await evaluateCaptured(evaluator, index(name), [key], prior);
           expect(one.emits, `${pass} ${key}: a key that is gone emits nothing`).toEqual([]);
-          expect(readSet(one.reads, key).length, `${pass} ${key}: a key that is gone records the read that sees it come back`).toBeGreaterThan(0);
+          if (evaluator.channel) {
+            expect(readSet(one.reads, key), `${pass} ${key}: a channel that is gone reads nothing, as on a fresh index`).toEqual([]);
+          } else {
+            expect(readSet(one.reads, key).length, `${pass} ${key}: a key that is gone records the read that sees it come back`).toBeGreaterThan(0);
+          }
         }
       }, TEST_MS);
 
@@ -329,8 +361,11 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
         const all = await evaluateAllCaptured(evaluator, index(name));
         const { keys, gone } = keysOf(evaluator, name);
         const partitions: Array<[string, DerivedRead[]]> = keys.map((key) => [key, all.reads.reads(key)]);
-        const prior = await priorRun(evaluator, name);
-        for (const key of gone) partitions.push([key, (await evaluateCaptured(evaluator, index(name), [key], prior)).reads.reads(key)]);
+        // A channel that is gone reads nothing (1b checks it); a keyed item's gone key reads what would see it return.
+        if (!evaluator.channel) {
+          const prior = await priorRun(evaluator, name);
+          for (const key of gone) partitions.push([key, (await evaluateCaptured(evaluator, index(name), [key], prior)).reads.reads(key)]);
+        }
         for (const [key, reads] of partitions) {
           expect(reads.length, `${pass} ${key}: its partition records its reads`).toBeGreaterThan(0);
           expect(reads.filter(wholeDomainRead).map((read) => [read.lookupKind, read.lookupKey]), `${pass} ${key}`).toEqual([]);
