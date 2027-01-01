@@ -48,14 +48,15 @@ import type { Edge, Node } from '../types';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { isTestPath } from '../search/query-utils';
-import { stripCommentsForRegex } from './strip-comments';
 import { lineAt, linesOf } from './synth-utils';
 import { nodesNamed, nodesUnder } from './nodes-around';
-import { matchBracket, readFields, skipString } from './frameworks/object-literal';
+import { matchBracket, skipString } from './frameworks/object-literal';
 import { dependsOn } from './frameworks/package-deps';
 import { appRootFor, HOLE, toHref, type HrefLiteral } from './frameworks/expo-router';
 import { destinationsForHref } from './frameworks/nextjs';
-import { angularDestination, angularRouteTable, angularRoutesFor, namesSomewhere, staticString, templatePathFor } from './frameworks/angular-router';
+import { angularDestination, angularRouteTable, angularRoutesFor, namesSomewhere, templatePathFor, type AngularRouteTable } from './frameworks/angular-router';
+import { angularComponentDeclarations, staticString } from './frameworks/angular-component-text';
+import { ANGULAR_SELECTOR_FAMILY, contentClassMembers } from './content-classes';
 
 interface AngularComponent {
   node: Node;
@@ -69,9 +70,6 @@ const MAX_LINKS_PER_COMPONENT = 24;
 /** Children a single template may render before the rest are left out. */
 const MAX_CHILDREN_PER_COMPONENT = 40;
 
-/** An element selector: `app-article-list`, not `[appDirective]` or `button[app-x]`. */
-const ELEMENT_SELECTOR = /^[a-zA-Z][\w-]*$/;
-
 /**
  * The 1-based line of `at` in `text`, from the text's newline index
  * (lineAt). Counted character by character from the text's start for each
@@ -80,75 +78,95 @@ const ELEMENT_SELECTOR = /^[a-zA-Z][\w-]*$/;
  */
 const lineOfOffset = (text: string, at: number): number => (at > 0 ? lineAt(text, at) : 1);
 
-/** Every `@Component` class a file declares, with its selectors and template. */
-function componentsIn(file: string, content: string, ctx: ResolutionContext): AngularComponent[] {
-  const out: AngularComponent[] = [];
-  const safe = stripCommentsForRegex(content, 'typescript');
-  const decorator = /@Component\s*\(/g;
-  let m: RegExpExecArray | null;
-  while ((m = decorator.exec(safe)) !== null) {
-    const paren = m.index + m[0].length - 1;
-    const close = matchBracket(safe, paren);
-    if (close < 0) continue;
-    decorator.lastIndex = close;
-    const open = safe.indexOf('{', paren);
-    if (open < 0 || open > close) continue;
-    const objEnd = matchBracket(safe, open);
-    if (objEnd < 0) continue;
-    const cls = /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(safe.slice(close + 1, close + 400));
-    if (!cls) continue;
-    const node = nodesNamed(ctx, file, cls[1]).find((n) => n.kind === 'class' && n.name === cls[1]);
-    if (!node) continue;
-    const fields = readFields(safe, open, objEnd);
-    const selectorText = fields.get('selector')?.text;
-    const selector = selectorText ? staticString(selectorText) : null;
-    const selectors = (selector ?? '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => ELEMENT_SELECTOR.test(s));
+/** The `SYNTH_PASSES` name of {@link angularTemplateEdges}. */
+export const ANGULAR_TEMPLATE_PASS = 'angularTemplateEdges';
 
-    let template: AngularComponent['template'] = null;
-    const url = fields.get('templateUrl')?.text;
-    const templateUrl = url ? staticString(url) : null;
-    if (templateUrl) {
-      const templateFile = templatePathFor(file, templateUrl);
-      const text = ctx.readFile(templateFile);
-      if (text) template = { file: templateFile, text, firstLine: 1, inline: false };
-    } else {
-      const inline = fields.get('template');
-      if (inline) {
-        // The template string's body, from the original source (stripping
-        // comments must not touch a template's text), at its own offset.
-        const quoteAt = content.indexOf(inline.text.trim()[0] ?? '`', inline.at + 'template'.length);
-        const end = quoteAt < 0 ? -1 : skipString(content, quoteAt);
-        if (end > quoteAt) {
-          template = { file, text: content.slice(quoteAt + 1, end), firstLine: lineOfOffset(content, quoteAt + 1), inline: true };
-        }
-      }
-    }
-    out.push({ node, file, selectors, template });
+/**
+ * Every `@Component` class a file declares, with its selectors, and its
+ * template unless `templates` is false (a child matched by its selector needs
+ * none, and reading it would tie the parent to the child's template).
+ */
+function componentsIn(file: string, content: string, ctx: ResolutionContext, templates = true): AngularComponent[] {
+  const out: AngularComponent[] = [];
+  for (const { className, selectors, fields } of angularComponentDeclarations(content)) {
+    const node = nodesNamed(ctx, file, className).find((n) => n.kind === 'class' && n.name === className);
+    if (!node) continue;
+    out.push({ node, file, selectors: [...selectors], template: templates ? templateOf(file, content, fields, ctx) : null });
   }
   return out;
 }
 
-/** Per context, renewed with the route list (whose identity changes when the resolver's caches do). */
-const componentIndexes = new WeakMap<ResolutionContext, { source: readonly Node[]; components: AngularComponent[] }>();
+/** A component's template: its `templateUrl` file, else its inline `template:` string. */
+function templateOf(
+  file: string,
+  content: string,
+  fields: ReadonlyMap<string, { text: string; at: number }>,
+  ctx: ResolutionContext
+): AngularComponent['template'] {
+  const url = fields.get('templateUrl')?.text;
+  const templateUrl = url ? staticString(url) : null;
+  if (templateUrl) {
+    const templateFile = templatePathFor(file, templateUrl);
+    const text = ctx.readFile(templateFile);
+    return text ? { file: templateFile, text, firstLine: 1, inline: false } : null;
+  }
+  const inline = fields.get('template');
+  if (!inline) return null;
+  // The template string's body, from the original source (stripping
+  // comments must not touch a template's text), at its own offset.
+  const quoteAt = content.indexOf(inline.text.trim()[0] ?? '`', inline.at + 'template'.length);
+  const end = quoteAt < 0 ? -1 : skipString(content, quoteAt);
+  return end > quoteAt ? { file, text: content.slice(quoteAt + 1, end), firstLine: lineOfOffset(content, quoteAt + 1), inline: true } : null;
+}
 
-/** Every component in the project, read once per resolution state. */
-export function angularComponents(ctx: ResolutionContext): AngularComponent[] {
-  const source = ctx.getNodesByKind('route');
-  const hit = componentIndexes.get(ctx);
-  if (hit && hit.source === source) return hit.components;
-  const components: AngularComponent[] = [];
+/** A file that can declare a component: TypeScript, not a declaration file, not a test. */
+function isComponentFile(file: string): boolean {
+  return /\.[cm]?ts$/.test(file) && !file.endsWith('.d.ts') && !isTestPath(file);
+}
+
+/** Whether a file's own text can declare a component. No other file decides it. */
+function mayDeclareComponents(ctx: ResolutionContext, file: string): boolean {
+  return isComponentFile(file) && (ctx.fileContains?.(file, '@Component') ?? ctx.readFile(file)?.includes('@Component')) === true;
+}
+
+/**
+ * The files angularTemplateEdges reads, in path order: each TypeScript file
+ * whose text names `@Component`. A file joins or leaves the list only by its
+ * own edit.
+ */
+export async function angularComponentFiles(ctx: ResolutionContext, onYield: MaybeYield): Promise<string[]> {
+  const files: string[] = [];
+  let scanned = 0;
   for (const file of ctx.getAllFiles()) {
-    if (!/\.[cm]?ts$/.test(file) || file.endsWith('.d.ts') || isTestPath(file)) continue;
-    if (!(ctx.fileContains?.(file, '@Component') ?? ctx.readFile(file)?.includes('@Component'))) continue;
+    if (!isComponentFile(file)) continue;
+    if ((++scanned & 63) === 0) await onYield();
+    if (mayDeclareComponents(ctx, file)) files.push(file);
+  }
+  return files;
+}
+
+/** Those of `files` that are in {@link angularComponentFiles} now. */
+export function angularComponentFilesAmong(ctx: ResolutionContext, files: Iterable<string>): string[] {
+  return [...files].filter((file) => isComponentFile(file) && ctx.isIndexedFile?.(file) !== false && mayDeclareComponents(ctx, file));
+}
+
+/**
+ * The components that answer to an element selector, project-wide: the
+ * members of the selector's `angular-selector` content class, read with the
+ * parser that decides the class. A file that starts to declare the selector
+ * touches the class; an edit to a declarer touches its source.
+ */
+function componentsWithSelector(ctx: ResolutionContext, selector: string): AngularComponent[] {
+  const found: AngularComponent[] = [];
+  for (const file of contentClassMembers(ctx, `${ANGULAR_SELECTOR_FAMILY}:${selector}`)) {
+    if (!isComponentFile(file)) continue;
     const content = ctx.readFile(file);
     if (!content) continue;
-    for (const component of componentsIn(file, content, ctx)) components.push(component);
+    for (const component of componentsIn(file, content, ctx, false)) {
+      if (component.selectors.includes(selector)) found.push(component);
+    }
   }
-  componentIndexes.set(ctx, { source, components });
-  return components;
+  return found;
 }
 
 // =============================================================================
@@ -633,35 +651,47 @@ function bindingTarget(
 // The pass
 // =============================================================================
 
+/**
+ * The pass: {@link angularTemplateFileEdges} over every file of
+ * {@link angularComponentFiles}, when the project declares `@angular/core`.
+ */
 export async function angularTemplateEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   if (!dependsOn(ctx, '@angular/core')) return [];
-  const components = angularComponents(ctx);
+  const edges: Edge[] = [];
+  for (const file of await angularComponentFiles(ctx, onYield)) {
+    for (const edge of angularTemplateFileEdges(ctx, file)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * One file's template edges: what its components render, the members their
+ * templates call, and where they link. Each edge's source is a component of
+ * the file, so no other file's components change another file's edges; a
+ * child is found through its selector's `angular-selector` content class.
+ */
+export function angularTemplateFileEdges(ctx: ResolutionContext, file: string): Edge[] {
+  if (!mayDeclareComponents(ctx, file) || ctx.isIndexedFile?.(file) === false) return [];
+  const content = ctx.readFile(file);
+  if (!content) return [];
+  const components = componentsIn(file, content, ctx);
   if (components.length === 0) return [];
 
   // Element selector → the components that answer to it, per app.
   const bySelector = new Map<string, AngularComponent[]>();
-  for (const c of components) {
-    for (const sel of c.selectors) {
-      const list = bySelector.get(sel);
-      if (list) list.push(c);
-      else bySelector.set(sel, [c]);
-    }
-  }
   const childFor = (tag: string, parent: AngularComponent): AngularComponent | null => {
-    const all = bySelector.get(tag);
-    if (!all || all.length === 0) return null;
+    let all = bySelector.get(tag);
+    if (!all) bySelector.set(tag, (all = componentsWithSelector(ctx, tag)));
+    if (all.length === 0) return null;
     if (all.length === 1) return all[0]!;
     const root = appRootFor(parent.file);
     const near = all.filter((c) => c.file.startsWith(root));
     return near.length === 1 ? near[0]! : null;
   };
-
-  const table = angularRouteTable(ctx);
+  let table: AngularRouteTable | undefined;
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  let scanned = 0;
   for (const component of components) {
-    if ((++scanned & 31) === 0) await onYield();
     const template = component.template;
     if (!template) continue;
     const text = template.text;
@@ -769,6 +799,7 @@ export async function angularTemplateEdges(ctx: ResolutionContext, onYield: Mayb
       });
     }
 
+    table ??= angularRouteTable(ctx);
     const routes = angularRoutesFor(table, component.file);
     if (!routes || routes.exact.size === 0) continue;
     let links = 0;
