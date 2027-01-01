@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { run as runCommand } from '../scripts/shared-graph/command.mjs';
 import * as performance from '../scripts/shared-graph/performance.mjs';
 import * as gate from '../scripts/shared-graph/timed-run-gate.mjs';
+import { WHOLE_SCANS } from '../src/shared/sync-record';
 
 const MODULE = path.resolve(__dirname, '..', 'scripts', 'shared-graph', 'timed-run-gate.mjs');
 
@@ -35,7 +36,7 @@ function keyedRecord(invocation: string, pid: number): Json {
     counters: {
       replayRuns: 1, exactAttempts: 4, resolveOneCalls: 6, exactReplays: 0,
       wholeGraphSynthesisCalls: 0, wholeProjectPythonFingerprints: 0,
-      wholeScansDuringResolve: { getAllFilePaths: 0, getAllNodeNames: 0, iterateNodeNames: 0, getAllNodes: 0, getAllFiles: 0 },
+      wholeScansDuringResolve: Object.fromEntries(WHOLE_SCANS.map(scan => [scan, 0])),
     },
     visited: 12, population: 4000, complete: true,
   };
@@ -138,7 +139,8 @@ describe('timed-run gate: the test design\'s U1-U5', () => {
 
 type Rule = { name: string; state: 'PASS' | 'FAIL' | 'UNKNOWN'; finding?: string; change: (run: Run, target: Json) => void };
 const setRecord = (change: (record: Json) => void) => (run: Run, target: Json) => editRecord(run, target, change);
-const scans = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'];
+// The record's whole scans, from the engine's list (src/shared/sync-record.ts).
+const scans: readonly string[] = WHOLE_SCANS;
 
 // One row per scorer rule that U1-U5 do not cover. Each row changes timed
 // sample 2 of a clean run; `finding` is what the gate must name for it.
@@ -228,8 +230,17 @@ const RULES: Rule[] = [
 
 describe('timed-run gate: one row per rule', () => {
   it('holds every row it was written with', () => {
-    expect(RULES).toHaveLength(43);
+    // 38 written rows, and one row for each whole scan the engine counts.
+    expect(RULES).toHaveLength(38 + WHOLE_SCANS.length);
     expect(new Set(RULES.map(rule => rule.name)).size).toBe(RULES.length);
+  });
+
+  // A record holds every scan the engine counts and the gate judges exactly
+  // those: a scan the gate lacks makes every record schema-invalid, and one
+  // it judges that the engine does not count is never nonzero.
+  it('judges the same whole scans the engine counts', () => {
+    expect(WHOLE_SCANS.length).toBeGreaterThan(5);
+    expect([...gate.WHOLE_SCANS]).toEqual([...WHOLE_SCANS]);
   });
 
   it.each(RULES)('$name: $state', ({ state, finding, change }) => {
@@ -419,7 +430,7 @@ if (!process.env.FAKE_RELAUNCHED) {
 }
 const route = process.env.FAKE_SYNC_ROUTE;
 if (process.env.CODEGRAPH_SYNC_RECORD && route !== 'none') {
-  const scans = { getAllFilePaths: 0, getAllNodeNames: 0, iterateNodeNames: 0, getAllNodes: 0, getAllFiles: 0 };
+  const scans = ${JSON.stringify(Object.fromEntries(WHOLE_SCANS.map(scan => [scan, 0])))};
   writeFileSync(process.env.CODEGRAPH_SYNC_RECORD, JSON.stringify({
     version: 1, invocation: process.env.CODEGRAPH_SYNC_RECORD_ID, pid: process.pid,
     launcherPid: Number(process.env.CODEGRAPH_LAUNCHER_PID), route,

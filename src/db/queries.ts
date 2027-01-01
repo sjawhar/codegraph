@@ -1724,6 +1724,7 @@ export class QueryBuilder {
   }
 
   private computeDominantFile(): { filePath: string; edgeCount: number; nextEdgeCount: number } | null {
+    countWholeScan('computeDominantFile');
     if (!this.stmts.getDominantFile) {
       // Every file ranked; test/generated files are then filtered out in
       // code (regex-grade matching that SQL LIKE can't express). The
@@ -1784,6 +1785,7 @@ export class QueryBuilder {
    * window saved next to nothing.
    */
   getTopRouteFile(): { filePath: string; routeCount: number; totalRoutes: number } | null {
+    countWholeScan('getTopRouteFile');
     if (!this.stmts.getTopRouteFile) {
       this.stmts.getTopRouteFile = this.db.prepare(`
         SELECT file_path, COUNT(*) AS cnt
@@ -1835,6 +1837,7 @@ export class QueryBuilder {
     topHandlerFileCount: number;
     totalRoutes: number;
   } | null {
+    countWholeScan('getRoutingManifest');
     const key = perRoute ? 'getRoutingManifestPerRoute' : 'getRoutingManifest';
     if (!this.stmts[key]) {
       // Edge kind varies across framework resolvers: Spring/Rails/
@@ -1911,6 +1914,7 @@ export class QueryBuilder {
    * Get all nodes of a specific kind
    */
   getNodesByKind(kind: NodeKind): Node[] {
+    countWholeScan('getNodesByKind');
     if (!this.stmts.getNodesByKind) {
       this.stmts.getNodesByKind = prepareNodeStatement(this.db, 'SELECT * FROM nodes WHERE kind = ? ORDER BY file_path, start_line, id');
     }
@@ -1925,6 +1929,7 @@ export class QueryBuilder {
    * memory O(1) in the node count rather than O(nodes) (#610).
    */
   *iterateNodesByKind(kind: NodeKind): IterableIterator<Node> {
+    countWholeScan('iterateNodesByKind');
     // Fresh statement per call (not a cached one): an iterator holds an open
     // cursor, so a shared statement would conflict across overlapping scans.
     // Synthesis uses first/last-match precedence and caps: insertion order
@@ -1943,6 +1948,7 @@ export class QueryBuilder {
    * the language filter keeps).
    */
   *iterateNodesByKindIn(kind: NodeKind | readonly NodeKind[], languages: readonly string[]): IterableIterator<Node> {
+    countWholeScan('iterateNodesByKindIn');
     const kinds: readonly NodeKind[] = typeof kind === 'string' ? [kind] : kind;
     if (kinds.length === 0 || languages.length === 0) return;
     const kindTest = kinds.length === 1 ? 'kind = ?' : `kind IN (${kinds.map(() => '?').join(', ')})`;
@@ -1960,6 +1966,7 @@ export class QueryBuilder {
    * so no node is built and nothing is sorted; `names` is the caller's to keep short.
    */
   getTopLevelSignaturesMentioning(kinds: readonly NodeKind[], languages: readonly string[], names: readonly string[]): string[] {
+    countWholeScan('getTopLevelSignaturesMentioning');
     const marks = (n: number): string => new Array(n).fill('?').join(', ');
     const rows = this.db.prepare(
       `SELECT signature FROM nodes WHERE kind IN (${marks(kinds.length)}) AND language IN (${marks(languages.length)})
@@ -1987,6 +1994,7 @@ export class QueryBuilder {
    * default heap on a 2M-node graph (#1212).
    */
   *iterateNodesByLanguageWithDecorator(language: Language, decorator: string): IterableIterator<Node> {
+    countWholeScan('iterateNodesByLanguageWithDecorator');
     // Fresh statement per call — an iterator holds an open cursor (see
     // iterateNodesByKind).
     const stmt = this.db.prepare(
@@ -2004,6 +2012,7 @@ export class QueryBuilder {
    * their cost is zero rather than a full-graph scan that finds nothing (#1212).
    */
   getDistinctFileLanguages(): Set<string> {
+    countWholeScan('getDistinctFileLanguages');
     const rows = this.db.prepare('SELECT DISTINCT language FROM files').all() as Array<{ language: string }>;
     return new Set(rows.map((r) => r.language));
   }
@@ -2132,6 +2141,7 @@ export class QueryBuilder {
 
   /** The paths of the index's files of this language. Seeks idx_files_language. */
   getFilePathsOfLanguage(language: string): string[] {
+    countWholeScan('getFilePathsOfLanguage');
     if (!this.stmts.getFilePathsOfLanguage) {
       this.stmts.getFilePathsOfLanguage = this.db.prepare('SELECT path FROM files WHERE language = ?');
     }
@@ -2379,6 +2389,7 @@ export class QueryBuilder {
     options: { kinds?: NodeKind[]; languages?: Language[]; limit: number; offset: number },
     filters?: FieldFilters,
   ): SearchResult[] {
+    countWholeScan('searchAllByFilters');
     const { kinds, languages, limit, offset } = options;
     let sql = 'SELECT * FROM nodes WHERE 1=1';
     const params: (string | number)[] = [];
@@ -3094,6 +3105,7 @@ export class QueryBuilder {
    * results break length ties by.
    */
   private readNameSubstringIndex(table: 'base.nodes' | 'nodes'): NameSubstringIndex | null {
+    countWholeScan('readNameSubstringIndex');
     const rows = this.db
       .prepare(
         `SELECT rowid AS rowid, kind, name FROM ${table} WHERE kind IN (${NAME_SUBSTRING_KINDS.map(() => '?').join(',')})`
@@ -3529,6 +3541,7 @@ export class QueryBuilder {
     kinds: readonly string[],
     limit: number
   ): Array<{ node: Node; generated: boolean }> {
+    countWholeScan('getUnreferencedNodes');
     if (kinds.length === 0 || limit <= 0) return [];
     const placeholders = kinds.map(() => '?').join(',');
     // Before schema v9 no file carries the flag, as its migration's default
@@ -3742,6 +3755,7 @@ export class QueryBuilder {
    * languages its candidates are actually in.
    */
   getLanguagesWithExports(languages: Iterable<string>): Set<string> {
+    countWholeScan('getLanguagesWithExports');
     const unique = [...new Set(languages)].filter((language) => language.length > 0);
     const found = new Set<string>();
     if (unique.length === 0) return found;
@@ -3774,6 +3788,7 @@ export class QueryBuilder {
    * would rank every file and class above the code they hold.
    */
   getTopDependedOn(limit: number): Array<{ nodeId: string; dependents: number }> {
+    countWholeScan('getTopDependedOn');
     if (limit <= 0) return [];
     const rows = this.db
       .prepare(
@@ -3815,6 +3830,7 @@ export class QueryBuilder {
   getTopCallingFiles(
     limit: number
   ): Array<{ nodeId: string; filePath: string; calls: number; reaches: number; score: number }> {
+    countWholeScan('getTopCallingFiles');
     if (limit <= 0) return [];
     return this.db
       .prepare(
@@ -4006,6 +4022,7 @@ export class QueryBuilder {
       declared: number;
     }>;
   } {
+    countWholeScan('aggregateModuleGraph');
     if (assignments.length === 0 || options.kinds.length === 0) return { links: [], pairs: [] };
 
     const CONFIDENCE = `COALESCE(json_extract(e.metadata, '$.confidence'), 1)`;
@@ -4081,6 +4098,7 @@ export class QueryBuilder {
    * dependency), and so are same-file edges and low-confidence name matches.
    */
   getCrossFileDependencyPairs(minConfidence: number): Array<{ source: string; target: string }> {
+    countWholeScan('getCrossFileDependencyPairs');
     return this.db
       .prepare(
         `SELECT DISTINCT sn.file_path AS source, tn.file_path AS target
@@ -4105,6 +4123,7 @@ export class QueryBuilder {
    * and the files of one Go package call each other freely.
    */
   getFileImportPairs(): Array<{ source: string; target: string }> {
+    countWholeScan('getFileImportPairs');
     if (this.shared) {
       // Keep the edge view's masks, but seek each import's endpoints by ID on
       // the physical shards. Joining the node view builds it twice.
@@ -4970,6 +4989,7 @@ export class QueryBuilder {
 
   /** How many indexed files carry the generated flag. Surfaced by `status`. */
   countGeneratedFiles(): number {
+    countWholeScan('countGeneratedFiles');
     // Before schema v9 no file carries the flag (#2913).
     if (!this.hasSchema('files', 'generated')) return 0;
     const row = this.db
@@ -5032,6 +5052,7 @@ export class QueryBuilder {
    * healthy index returns few or none, so this stays cheap on a large one.
    */
   getFilesWithoutNodesOrWithErrors(): FileRecord[] {
+    countWholeScan('getFilesWithoutNodesOrWithErrors');
     const rows = this.db
       .prepare('SELECT * FROM files WHERE node_count = 0 OR errors IS NOT NULL ORDER BY path')
       .all() as FileRow[];
@@ -5043,6 +5064,7 @@ export class QueryBuilder {
    * null when nothing is indexed yet. One indexed aggregate, no per-row scan. (#329)
    */
   getLastIndexedAt(): number | null {
+    countWholeScan('getLastIndexedAt');
     const row = this.db
       .prepare('SELECT MAX(indexed_at) AS last FROM files')
       .get() as { last: number | null } | undefined;
@@ -5060,6 +5082,7 @@ export class QueryBuilder {
    * count catches exactly that case.
    */
   getIndexRevision(): { lastIndexedAt: number | null; fileCount: number } {
+    countWholeScan('getIndexRevision');
     const row = this.db
       .prepare('SELECT MAX(indexed_at) AS last, COUNT(*) AS files FROM files')
       .get() as { last: number | null; files: number } | undefined;
@@ -5191,6 +5214,7 @@ export class QueryBuilder {
    * Get all unresolved references
    */
   getUnresolvedReferences(): UnresolvedReference[] {
+    countWholeScan('getUnresolvedReferences');
     const rows = this.db.prepare('SELECT * FROM unresolved_refs').all() as UnresolvedRefRow[];
     return rows.map((row) => ({
       fromNodeId: row.from_node_id,
@@ -5207,6 +5231,7 @@ export class QueryBuilder {
 
   /** The `#include`s of C and C++ files the graph holds: the file writing each, and the indexed file it names. */
   getCppIncludeEdges(): Array<{ source: string; target: string }> {
+    countWholeScan('getCppIncludeEdges');
     return this.db.prepare(
       `SELECT s.file_path AS source, t.file_path AS target FROM edges e
        JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
@@ -5391,11 +5416,15 @@ export class QueryBuilder {
    * {@link fuzzyNames} is.
    */
   private loweredNodePaths(): string {
-    const read = (): string => {
-      const rows = this.db.prepare('SELECT DISTINCT file_path FROM nodes').all() as Array<{ file_path: string }>;
-      return rows.map((row) => row.file_path.toLowerCase()).join('\n') + '\n';
-    };
+    const read = (): string => this.readLoweredNodePaths();
     return this.memoizedRead('loweredNodePaths', read) ?? read();
+  }
+
+  /** loweredNodePaths' read of the whole node population, made when its memo is stale. */
+  private readLoweredNodePaths(): string {
+    countWholeScan('readLoweredNodePaths');
+    const rows = this.db.prepare('SELECT DISTINCT file_path FROM nodes').all() as Array<{ file_path: string }>;
+    return rows.map((row) => row.file_path.toLowerCase()).join('\n') + '\n';
   }
 
   /**
@@ -5422,6 +5451,7 @@ export class QueryBuilder {
    * qualified name has to be.
    */
   private readQualifiedNameRuns(): string {
+    countWholeScan('readQualifiedNameRuns');
     const runs = new Set<string>();
     const rows = this.db.prepare('SELECT DISTINCT qualified_name AS name FROM nodes').all() as Array<{ name: string }>;
     for (const row of rows) {
@@ -5434,6 +5464,7 @@ export class QueryBuilder {
 
   /** The names of a language's nodes of the given kinds (repeats included), decoding nothing else. */
   getNodeNamesOfKinds(language: Language, kinds: readonly NodeKind[]): string[] {
+    countWholeScan('getNodeNamesOfKinds');
     // `+language`: the kind index narrows further than the language one.
     const rows = this.db
       .prepare(`SELECT name FROM nodes WHERE kind IN (${kinds.map(() => '?').join(', ')}) AND +language = ?`)
@@ -5447,6 +5478,7 @@ export class QueryBuilder {
    * decoding every import node of a large C++ project costs several times more.
    */
   getCppIncludeNodes(): Array<Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'startLine' | 'startColumn'>> {
+    countWholeScan('getCppIncludeNodes');
     if (!this.stmts.getCppIncludeNodes) {
       this.stmts.getCppIncludeNodes = this.db.prepare(
         `SELECT id, name, file_path AS filePath, language, start_line AS startLine, start_column AS startColumn
@@ -5845,6 +5877,7 @@ export class QueryBuilder {
    * package can map to a project file that a sync adds.
    */
   getFailedScopedImports(): Array<{ name: string; filePath: string; language: Language }> {
+    countWholeScan('getFailedScopedImports');
     return (this.db
       .prepare(
         `SELECT reference_name AS name, MIN(file_path) AS file_path, language
@@ -5863,6 +5896,7 @@ export class QueryBuilder {
    * through where they are written, so no added file's keys find them.
    */
   getFailedFolderImports(): UnresolvedReference[] {
+    countWholeScan('getFailedFolderImports');
     const placeholders = FOLDER_SPECIFIERS.map(() => '?').join(',');
     return (this.db
       .prepare(
@@ -5917,6 +5951,7 @@ export class QueryBuilder {
    * a sync re-resolves after a route appeared or went away.
    */
   getResolvedNavigations(): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    countWholeScan('getResolvedNavigations');
     const rows = this.db
       .prepare(
         `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
@@ -5940,6 +5975,7 @@ export class QueryBuilder {
    * idx_unresolved_failed_module_name.
    */
   getFailedModuleKeys(): string[] {
+    countWholeScan('getFailedModuleKeys');
     return (this.db
       .prepare(`SELECT DISTINCT name_tail AS key FROM unresolved_refs WHERE status = 'failed' AND name_tail GLOB 'module:*'`)
       .all() as Array<{ key: string }>).map((row) => row.key);
@@ -6073,6 +6109,7 @@ export class QueryBuilder {
     sourceFilePath: string;
     sourceLanguage: Language;
   }> {
+    countWholeScan('getRouteEdgesMovedBy');
     if (filePaths.length === 0) return [];
     const position = replayEdgePosition(this.db);
     const files = JSON.stringify(filePaths);
@@ -6139,6 +6176,7 @@ export class QueryBuilder {
   getResolutionEdgesBySourceLanguage(
     language: Language
   ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    countWholeScan('getResolutionEdgesBySourceLanguage');
     const rows = this.db
       .prepare(
         `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
@@ -6359,6 +6397,7 @@ export class QueryBuilder {
    * resurrection needs. One scan; only python attribute calls carry the key.
    */
   getEdgesWithTypeFrom(): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    countWholeScan('getEdgesWithTypeFrom');
     const rows = this.db
       .prepare(
         `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
@@ -6423,6 +6462,7 @@ export class QueryBuilder {
    * as just the columns a sync needs to choose among them.
    */
   getFailedPythonAttrRefKeys(filePaths: string[]): Array<{ id: number; fromNodeId: string; referenceName: string; filePath: string }> {
+    countWholeScan('getFailedPythonAttrRefKeys');
     // One scan, filtered here: a closure is often most of the project, and a
     // `file_path IN (...)` per chunk re-runs the GLOB filters over every row.
     const wanted = new Set(filePaths);
@@ -6584,6 +6624,7 @@ export class QueryBuilder {
    * the edge count (resolution + synthesizer edges were invisible).
    */
   getNodeAndEdgeCount(): { nodes: number; edges: number } {
+    countWholeScan('getNodeAndEdgeCount');
     return this.db
       .prepare('SELECT (SELECT COUNT(*) FROM nodes) AS nodes, (SELECT COUNT(*) FROM edges) AS edges')
       .get() as { nodes: number; edges: number };
@@ -6598,6 +6639,7 @@ export class QueryBuilder {
    * getStats() either way, because every explore runs that.
    */
   getParsedFileCounts(): Array<{ language: Language; files: number; parsed: number }> {
+    countWholeScan('getParsedFileCounts');
     // SQLite does not push the correlated path predicate through the compound
     // node view. Seek each physical shard instead of scanning it per small file.
     const hasSymbol = this.shared
@@ -6624,6 +6666,7 @@ export class QueryBuilder {
    * Get graph statistics
    */
   getStats(): GraphStats {
+    countWholeScan('getStats');
     type Table = 'nodes' | 'edges' | 'files';
     const countBy = (table: Table, key: 'kind' | 'language', hidden: string) => {
       const grouped = (from: string) => `SELECT ${key} AS key, COUNT(*) AS count FROM ${from} GROUP BY ${key}`;

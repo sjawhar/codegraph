@@ -38,7 +38,36 @@ export type SyncWorkCounter =
   | 'wholeGraphSynthesisCalls'
   | 'wholeProjectPythonFingerprints';
 
-export type WholeScan = 'getAllFilePaths' | 'getAllNodeNames' | 'iterateNodeNames' | 'getAllNodes' | 'getAllFiles';
+/**
+ * The store reads ruling 191a counts while resolution runs: each QueryBuilder
+ * method that reads a whole table, or a whole kind, language or status
+ * population, with no key (F3's census, PR b1). Each counts at its entry
+ * point, under its own name. The first five are the plan 4.2 scans. Not
+ * here: keyed reads, reads of at most one row, and the resolve work list
+ * (`getUnresolvedReferencesBatch`, `getUnresolvedReferencesBatchAfter`,
+ * `getUnresolvedReferencesCount`). The timed-run gate
+ * (scripts/shared-graph/timed-run-gate.mjs) judges the same list.
+ */
+export const WHOLE_SCANS = [
+  'getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles', 'getNodesByKind',
+  'iterateNodesByKind', 'iterateNodesByKindIn', 'iterateNodesByLanguageWithDecorator',
+  'getFilePathsOfLanguage', 'getDistinctFileLanguages', 'getNodeNamesOfKinds', 'getCppIncludeNodes',
+  'getCppIncludeEdges', 'getTopLevelSignaturesMentioning', 'getNodeAndEdgeCount', 'getResolvedNavigations',
+  'getRouteEdgesMovedBy', 'getFailedModuleKeys', 'getFailedPythonAttrRefKeys',
+  'getResolutionEdgesBySourceLanguage', 'getEdgesWithTypeFrom', 'readLoweredNodePaths', 'readQualifiedNameRuns',
+  'readNameSubstringIndex', 'searchAllByFilters', 'getUnresolvedReferences', 'getFailedScopedImports',
+  'getFailedFolderImports', 'getStats', 'getTopDependedOn', 'getTopCallingFiles',
+  'getCrossFileDependencyPairs', 'getFileImportPairs', 'aggregateModuleGraph', 'computeDominantFile',
+  'getRoutingManifest', 'getUnreferencedNodes', 'getLanguagesWithExports', 'getTopRouteFile',
+  'getLastIndexedAt', 'getIndexRevision', 'getParsedFileCounts', 'countGeneratedFiles',
+  'getFilesWithoutNodesOrWithErrors',
+] as const;
+
+export type WholeScan = (typeof WHOLE_SCANS)[number];
+
+function zeroWholeScans(): Record<WholeScan, number> {
+  return Object.fromEntries(WHOLE_SCANS.map(scan => [scan, 0])) as Record<WholeScan, number>;
+}
 
 export type SyncWorkCounters = Record<SyncWorkCounter, number> & {
   wholeScansDuringResolve: Record<WholeScan, number>;
@@ -70,7 +99,7 @@ function emptyCounters(): SyncWorkCounters {
     exactReplays: 0,
     wholeGraphSynthesisCalls: 0,
     wholeProjectPythonFingerprints: 0,
-    wholeScansDuringResolve: { getAllFilePaths: 0, getAllNodeNames: 0, iterateNodeNames: 0, getAllNodes: 0, getAllFiles: 0 },
+    wholeScansDuringResolve: zeroWholeScans(),
   };
 }
 
@@ -257,7 +286,7 @@ export function addSyncWork(work: SyncWorkCounters | undefined): void {
   const counters = open.counters;
   for (const key of Object.keys(counters) as Array<keyof SyncWorkCounters>) {
     if (key === 'wholeScansDuringResolve') {
-      for (const scan of Object.keys(counters.wholeScansDuringResolve) as WholeScan[]) {
+      for (const scan of WHOLE_SCANS) {
         counters.wholeScansDuringResolve[scan] += work.wholeScansDuringResolve?.[scan] ?? 0;
       }
     } else {

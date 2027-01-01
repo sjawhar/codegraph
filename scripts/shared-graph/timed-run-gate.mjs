@@ -42,7 +42,23 @@ export const SYNC_RECORD_ID_ENV = 'CODEGRAPH_SYNC_RECORD_ID';
 // The record's counters (`brief-common.md`, "Record JSON").
 const WORK_COUNTERS = ['replayRuns', 'exactAttempts', 'resolveOneCalls', 'exactReplays', 'wholeGraphSynthesisCalls',
   'wholeProjectPythonFingerprints'];
-const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'];
+// The whole-population store reads the record counts while resolution runs
+// (src/shared/sync-record.ts WHOLE_SCANS, F3's census); nonzero fails a timed
+// sync. shared-timed-run-gate.test.ts requires the two lists to be equal.
+export const WHOLE_SCANS = [
+  'getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles', 'getNodesByKind',
+  'iterateNodesByKind', 'iterateNodesByKindIn', 'iterateNodesByLanguageWithDecorator',
+  'getFilePathsOfLanguage', 'getDistinctFileLanguages', 'getNodeNamesOfKinds', 'getCppIncludeNodes',
+  'getCppIncludeEdges', 'getTopLevelSignaturesMentioning', 'getNodeAndEdgeCount', 'getResolvedNavigations',
+  'getRouteEdgesMovedBy', 'getFailedModuleKeys', 'getFailedPythonAttrRefKeys',
+  'getResolutionEdgesBySourceLanguage', 'getEdgesWithTypeFrom', 'readLoweredNodePaths',
+  'readQualifiedNameRuns', 'readNameSubstringIndex', 'searchAllByFilters', 'getUnresolvedReferences',
+  'getFailedScopedImports', 'getFailedFolderImports', 'getStats', 'getTopDependedOn', 'getTopCallingFiles',
+  'getCrossFileDependencyPairs', 'getFileImportPairs', 'aggregateModuleGraph', 'computeDominantFile',
+  'getRoutingManifest', 'getUnreferencedNodes', 'getLanguagesWithExports', 'getTopRouteFile',
+  'getLastIndexedAt', 'getIndexRevision', 'getParsedFileCounts', 'countGeneratedFiles',
+  'getFilesWithoutNodesOrWithErrors',
+];
 // Work over the whole population: nonzero fails any timed sync (ruling 191 item 3; ruling 136 section 5).
 const WHOLE_POPULATION = ['exactReplays', 'wholeGraphSynthesisCalls', 'wholeProjectPythonFingerprints'];
 // Work an unchanged sync must not do.

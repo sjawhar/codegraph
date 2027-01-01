@@ -27,8 +27,8 @@ const directories: string[] = [];
 
 // The record's fields, in order, as brief-common.md fixes them for the scorer.
 const RECORD_FIELDS = ['version', 'invocation', 'pid', 'launcherPid', 'route', 'reason', 'counters', 'visited', 'population', 'complete'];
-// The five QueryBuilder scans that ruling 191a counts while resolution runs (plan 4.2).
-const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'] as const;
+// The QueryBuilder scans that ruling 191a counts while resolution runs (plan 4.2 and F3's census), from the engine's list.
+const WHOLE_SCANS = record.WHOLE_SCANS;
 
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
 // file, the pull request that turns it green, and the failure it shows until then.
@@ -39,8 +39,12 @@ const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', '
 // (src/resolution/index.ts:5692) and once in the ambient-module declaration scan
 // (src/resolution/dependency-reads.ts:16 -> src/resolution/index.ts:1421). Those reads
 // are c2's (D4). The pattern matches that one count, `getAllFilePaths` at 2 with every
-// other whole-population count at 0; any other count or failure stays red.
-const KEYED_GO_WHOLE_SCANS = /^keyed whole-population work \{"exactReplays":0,"wholeGraphSynthesisCalls":0,"wholeProjectPythonFingerprints":0,"getAllFilePaths":2,"getAllNodeNames":0,"iterateNodeNames":0,"getAllNodes":0,"getAllFiles":0\}: expected /;
+// other whole-population count at 0; any other count or failure stays red. The
+// counts are in the record's order (the engine's list).
+const KEYED_GO_WORK = { exactReplays: 0, wholeGraphSynthesisCalls: 0, wholeProjectPythonFingerprints: 0,
+  ...Object.fromEntries(WHOLE_SCANS.map(scan => [scan, scan === 'getAllFilePaths' ? 2 : 0])) };
+const KEYED_GO_WHOLE_SCANS = new RegExp(
+  `^keyed whole-population work ${JSON.stringify(KEYED_GO_WORK).replace(/[{}]/g, brace => `\\${brace}`)}: expected `);
 const EXPECTED_RED: ExpectedRedTable = {
   'a keyed sync records the keyed route and no whole-population work': { pr: 'c2', reason: KEYED_GO_WHOLE_SCANS },
 };
@@ -240,14 +244,61 @@ test.runIf(process.platform === 'linux')('each whole scan counts while resolutio
   const connection = DatabaseConnection.initialize(path.join(directory, 'scans.db'));
   try {
     const queries = new QueryBuilder(connection.getDb());
+    // The private reads are the ones their memos call when stale.
+    const inner = queries as unknown as Record<'readLoweredNodePaths' | 'readQualifiedNameRuns' | 'computeDominantFile', () => unknown> & {
+      readNameSubstringIndex(table: 'nodes'): unknown;
+      searchAllByFilters(options: { limit: number; offset: number }): unknown;
+    };
     const scans: Record<(typeof WHOLE_SCANS)[number], () => unknown> = {
       getAllFilePaths: () => queries.getAllFilePaths(),
       getAllNodeNames: () => queries.getAllNodeNames(),
       iterateNodeNames: () => [...queries.iterateNodeNames()],
       getAllNodes: () => queries.getAllNodes(),
       getAllFiles: () => queries.getAllFiles(),
+      getNodesByKind: () => queries.getNodesByKind('function'),
+      iterateNodesByKind: () => [...queries.iterateNodesByKind('function')],
+      iterateNodesByKindIn: () => [...queries.iterateNodesByKindIn('function', ['go'])],
+      iterateNodesByLanguageWithDecorator: () => [...queries.iterateNodesByLanguageWithDecorator('python', 'route')],
+      getFilePathsOfLanguage: () => queries.getFilePathsOfLanguage('go'),
+      getDistinctFileLanguages: () => queries.getDistinctFileLanguages(),
+      getNodeNamesOfKinds: () => queries.getNodeNamesOfKinds('go', ['function']),
+      getCppIncludeNodes: () => queries.getCppIncludeNodes(),
+      getCppIncludeEdges: () => queries.getCppIncludeEdges(),
+      getTopLevelSignaturesMentioning: () => queries.getTopLevelSignaturesMentioning(['function'], ['go'], ['Hook']),
+      getNodeAndEdgeCount: () => queries.getNodeAndEdgeCount(),
+      getResolvedNavigations: () => queries.getResolvedNavigations(),
+      getRouteEdgesMovedBy: () => queries.getRouteEdgesMovedBy(['hook.go']),
+      getFailedModuleKeys: () => queries.getFailedModuleKeys(),
+      getFailedPythonAttrRefKeys: () => queries.getFailedPythonAttrRefKeys(['reader.py']),
+      getResolutionEdgesBySourceLanguage: () => queries.getResolutionEdgesBySourceLanguage('go'),
+      getEdgesWithTypeFrom: () => queries.getEdgesWithTypeFrom(),
+      readLoweredNodePaths: () => inner.readLoweredNodePaths(),
+      readQualifiedNameRuns: () => inner.readQualifiedNameRuns(),
+      readNameSubstringIndex: () => inner.readNameSubstringIndex('nodes'),
+      searchAllByFilters: () => inner.searchAllByFilters({ limit: 1, offset: 0 }),
+      getUnresolvedReferences: () => queries.getUnresolvedReferences(),
+      getFailedScopedImports: () => queries.getFailedScopedImports(),
+      getFailedFolderImports: () => queries.getFailedFolderImports(),
+      getStats: () => queries.getStats(),
+      getTopDependedOn: () => queries.getTopDependedOn(1),
+      getTopCallingFiles: () => queries.getTopCallingFiles(1),
+      getCrossFileDependencyPairs: () => queries.getCrossFileDependencyPairs(0.5),
+      getFileImportPairs: () => queries.getFileImportPairs(),
+      aggregateModuleGraph: () => queries.aggregateModuleGraph([{ filePath: 'hook.go', module: 'hooks' }],
+        { kinds: ['calls'], minConfidence: 0, topPairsPerLink: 1, pairKinds: ['calls'] }),
+      computeDominantFile: () => inner.computeDominantFile(),
+      getRoutingManifest: () => queries.getRoutingManifest(),
+      getUnreferencedNodes: () => queries.getUnreferencedNodes(['function'], 1),
+      getLanguagesWithExports: () => queries.getLanguagesWithExports(['go']),
+      getTopRouteFile: () => queries.getTopRouteFile(),
+      getLastIndexedAt: () => queries.getLastIndexedAt(),
+      getIndexRevision: () => queries.getIndexRevision(),
+      getParsedFileCounts: () => queries.getParsedFileCounts(),
+      countGeneratedFiles: () => queries.countGeneratedFiles(),
+      getFilesWithoutNodesOrWithErrors: () => queries.getFilesWithoutNodesOrWithErrors(),
     };
-    expect(Object.keys(scans)).toHaveLength(WHOLE_SCANS.length);
+    // One entry point for each scan the engine counts, and none other.
+    expect(Object.keys(scans).sort()).toEqual([...WHOLE_SCANS].sort());
     // Inside the sync, scan i runs i + 1 times in the resolve window and once on each side of it,
     // so a hook that counts under another scan's name, or outside the window, fails.
     vi.spyOn(replay, 'replayOverlay').mockImplementation(async () => {
