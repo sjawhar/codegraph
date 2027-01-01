@@ -461,6 +461,16 @@ case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
   `CODEGRAPH_SHARED_CONFIG` unset, a mode-000 XDG `shared.json` must not change
   a standalone read (`CONFIG_ACCESS`).
 
+The class B row parity, after a retry and in each census, compares the shared
+graph with a fresh index of the same tree. It compares the search tables too:
+the postings, the member lists and the name vocabulary of each shard, and the
+logical edge and reference order. Its self-tests need a release CLI and plant
+faults the check must report:
+
+```sh
+CODEGRAPH_TEST_CLI="$bundle/bin/codegraph" node --test scripts/shared-graph/sync-controls.test.mjs
+```
+
 ### Read audit: `audit-reads.mjs`
 
 ```sh

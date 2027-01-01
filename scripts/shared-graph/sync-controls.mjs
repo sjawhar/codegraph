@@ -100,7 +100,7 @@ function captures(file) {
 }
 const outcome = ({ status, signal }) => signal ?? status;
 
-function locatePair(fixture) {
+export function locatePair(fixture) {
   const local = join(fixture.checkout, '.codegraph');
   const overlays = readdirSync(local).filter((entry) => /^overlay-.+\.db$/.test(entry));
   if (overlays.length !== 1) throw new Unknown(`expected one attached overlay in ${local}, saw ${overlays.length}`, fixture);
@@ -349,13 +349,18 @@ function assertSibling(read, sibling, expected, when, detail) {
 
 const sameStreams = (a, b) => a.status === b.status && a.stdout === b.stdout && a.stderr === b.stderr;
 
-function assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, label) {
+export function assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, label) {
   const current = openReader(DatabaseConnection, pair);
   try {
     const oracle = new DatabaseSync(join(fixture.fresh, '.codegraph', 'codegraph.db'), { readOnly: true });
     try {
+      // published compares the search tables (postings, member lists and the
+      // name vocabulary of each shard) and the logical edge and reference
+      // order, with JSON payloads as written. Neither fixture indexes an object
+      // member, so no shard population is required: the member tables may be
+      // empty on both sides, and the counts written below show each shard's rows.
       const counts = compareRows(oracle, current.getDb(), 'temp', fixture.caseName, {
-        zero: spec.warm ? ['unresolved_refs'] : [],
+        zero: spec.warm ? ['unresolved_refs'] : [], published: true,
       });
       writeFileSync(join(fixture.root, `${label}-rows.json`), JSON.stringify(counts));
     } catch (error) {
