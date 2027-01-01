@@ -26,6 +26,7 @@ import { compareRows } from '../scripts/shared-graph/rows.mjs';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { FIELD_CHANNEL_PASS } from '../src/resolution/field-channel-synthesizer';
+import { IFACE_OVERRIDE_PASS } from '../src/resolution/interface-override-synthesis';
 import { REACT_RENDER_PASS } from '../src/resolution/react-render-synthesizer';
 import * as evaluatorRegistry from '../src/resolution/synthesis-pass-evaluators';
 import { RECEIPT_PARTITION, synthPassEvaluators, type SynthPassEvaluator } from '../src/resolution/synthesis-pass-evaluators';
@@ -128,6 +129,38 @@ const SETTLERS: readonly Settler[] = [
     growth: {
       title: 'a deleted render',
       edit: { 'src/Counter.tsx': "import React from 'react';\nexport class Counter extends React.Component {\n  increment() { this.setState({ n: 1 }); }\n}\n" },
+      evaluated: 1,
+    },
+  },
+  {
+    // Partitions are owner (class) node IDs: the cases name how many.
+    pass: IFACE_OVERRIDE_PASS,
+    shape: 'settler',
+    settlerKinds: [],
+    cases: [
+      {
+        title: 'a deleted override is met through its owner partition',
+        edit: { 'src/pdf-exporter.ts': "import type { Exporter } from './exporter';\nexport class PdfExporter implements Exporter {\n}\n" },
+        evaluated: 1,
+      },
+      {
+        title: 'an override that moves to a new class re-runs the old owner and the new one',
+        edit: {
+          'src/pdf-exporter.ts': "import type { Exporter } from './exporter';\nexport class PdfExporter implements Exporter {\n}\n",
+          'src/csv-exporter.ts': "import type { Exporter } from './exporter';\nexport class CsvExporter implements Exporter {\n  exportReport(data: string): string {\n    return data;\n  }\n}\n",
+        },
+        evaluated: 2,
+      },
+      {
+        title: 'a settler that skips a met partition takes the typed exit',
+        edit: C3_PASS_FIXTURES[IFACE_OVERRIDE_PASS]!.meetingEdit,
+        evaluated: 1,
+        skipsMet: true,
+      },
+    ],
+    growth: {
+      title: 'a deleted override',
+      edit: { 'src/pdf-exporter.ts': "import type { Exporter } from './exporter';\nexport class PdfExporter implements Exporter {\n}\n" },
       evaluated: 1,
     },
   },
