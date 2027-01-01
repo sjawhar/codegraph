@@ -15,6 +15,7 @@ import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
+import { stockParameterFlowRecords } from '../resolution/parameter-flow';
 import type { Language } from '../types';
 import { pythonRootsDigest } from '../resolution/import-resolver';
 import type { PythonRoots } from '../resolution/types';
@@ -499,6 +500,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     let synthesisInputUpdates: ReadonlyMap<string, boolean> | undefined;
     let flowWrites: ReplayFlowWrites | undefined;
     let flowOrder: ReturnType<typeof openReplayFlowOutputOrder> | undefined;
+    /** The stock parameter-flow records planned before this sync's flow outputs show; set only when a Ruby file changed. */
+    let flowRecords: ReadonlyMap<Language, string> | undefined;
     let postExtract: ScopedPostExtractResult | undefined;
     function installRanks(ranks: BundleReferenceOrderPlan) {
       initializeReplayDerivedReferenceOrder(db);
@@ -643,6 +646,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           return result.writes;
         },
         async settleParameterFlow(context) {
+          // A fresh index stamps the record its stock pass plans on the graph before any flow write. A changed
+          // Ruby file can move it, so plan it here, before this sync's flow outputs show.
+          if (rubyFlowFiles(db, changed).length) flowRecords = await stockParameterFlowRecords(queries, context);
           stage.showParameterFlowOutputs();
           if (!queries.hasFilesOfLanguage('ruby') && !rubyFlowFiles(db, changed).length) return;
           const output = openReplayFlowWrites(db, stage);
@@ -767,6 +773,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
       pythonFiles, scan.paths, pythonFingerprint);
     if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
+    stampParameterFlowRecords(db, queries, flowRecords);
     // The metadata stamp reads resolver inputs too: flush their postings after it.
     capture.flush();
     const owners = new Map(bundle.edgeOwners);
@@ -833,4 +840,28 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     throw error;
   } finally { connection.close(); }
+}
+
+const FLOW_RECORD_PREFIX = 'parameter_flow_record_';
+
+/**
+ * Each `parameter_flow_record_<language>` as a fresh index of the tree writes it
+ * (c-r2 parity): a keyed overlay holds only the metadata its replay stamps. A
+ * language's record reads only that language's files, so with none of them
+ * changed the predecessor's record stands. With one changed, `planned` holds
+ * what a stock pass planned on the graph before any flow write, and a language
+ * it lacks (no file left, or a failed pass) gets none, as in a fresh index.
+ */
+function stampParameterFlowRecords(db: SqliteDatabase, queries: QueryBuilder, planned: ReadonlyMap<Language, string> | undefined): void {
+  const previous = new Map<string, string>();
+  for (const schema of ['base', 'prior_overlay']) {
+    const rows = db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key >= ? AND key < ?`)
+      .all(FLOW_RECORD_PREFIX, `${FLOW_RECORD_PREFIX}\u{10FFFF}`) as Array<{ key: string; value: string }>;
+    for (const { key, value } of rows) previous.set(key, value);
+  }
+  const planning = new Set([...(planned?.keys() ?? [])].map(language => `${FLOW_RECORD_PREFIX}${language}`));
+  // Planned only for Ruby, the one language with a flow pass; its key is replaced or left out, never carried.
+  if (planned) planning.add(`${FLOW_RECORD_PREFIX}ruby`);
+  for (const [key, value] of previous) if (!planning.has(key)) queries.setMetadata(key, value);
+  for (const [language, record] of planned ?? []) queries.setMetadata(`${FLOW_RECORD_PREFIX}${language}`, record);
 }

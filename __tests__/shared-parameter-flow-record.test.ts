@@ -32,10 +32,16 @@ const GUESS = 'class Table\n  def column(name)\n    name\n  end\n\n  def index(n
 const FILES = {
   'lib/reference.rb': REFERENCE, 'lib/tables.rb': TABLES, 'lib/guess.rb': GUESS, 'tools/helper.py': 'def helper():\n    return 1\n',
 };
-/** Edits that leave every flow as it was: a Ruby file, and a file of another language. */
+/**
+ * Edits: a Ruby file and a file of another language that leave the record as it
+ * was, and a second `add_to(self)` call, which moves the record (lib/tables.rb
+ * now writes `add_to` twice), so a keyed sync that kept its predecessor's record
+ * would be stale.
+ */
 const EDITS = {
   ruby: { 'lib/guess.rb': `# a note\n${GUESS}` },
   python: { 'tools/helper.py': 'def helper():\n    return 2\n' },
+  moved: { 'lib/tables.rb': TABLES.replace('  def column(name)', '  def more(name)\n    Reference.new.add_to(self)\n  end\n\n  def column(name)') },
 } as const;
 
 const directories: string[] = [];
@@ -74,7 +80,8 @@ async function records(id: string, route: Route | null, edit: keyof typeof EDITS
 
 describe.runIf(process.platform === 'linux')('the published parameter-flow record equals a fresh index', () => {
   const cells = [['clean overlay', null, 'ruby'], ['exact replay of a Ruby edit', 'exact', 'ruby'],
-    ['keyed sync of a Ruby edit', 'keyed', 'ruby'], ['keyed sync of a Python edit', 'keyed', 'python']] as const;
+    ['keyed sync of a Ruby edit', 'keyed', 'ruby'], ['keyed sync of a Python edit', 'keyed', 'python'],
+    ['keyed sync of a Ruby edit that moves the record', 'keyed', 'moved']] as const;
   for (const [name, route, edit] of cells) {
     test(`${name}: ${KEY} reads what a fresh index writes`, async () => {
       const { published, fresh } = await records(name.replaceAll(' ', '-'), route, edit);
@@ -83,6 +90,10 @@ describe.runIf(process.platform === 'linux')('the published parameter-flow recor
       const parsed: unknown = JSON.parse(fresh!);
       const flows = parsed !== null && typeof parsed === 'object' && 'flows' in parsed && Array.isArray(parsed.flows) ? parsed.flows : [];
       expect(flows.length, 'UNKNOWN: the fresh record holds no flow').toBeGreaterThan(0);
+      if (edit === 'moved') {
+        // Control: the edit moved the record, so the predecessor's cannot match it.
+        expect(fresh, 'UNKNOWN: the fresh record does not count the second add_to').toContain('["lib/tables.rb",2]');
+      }
       expect(published, `${name}: published ${KEY}`).toBe(fresh);
     }, 300_000);
   }

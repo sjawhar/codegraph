@@ -72,7 +72,7 @@ import { loadWebRoot, PROJECT_CONFIG_FILENAME, webRootFromText } from '../projec
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
-import { FlowChange, planParameterFlows } from './parameter-flow';
+import { FlowChange, planParameterFlows, stockParameterFlowRecords } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
@@ -4377,6 +4377,11 @@ export class ReferenceResolver {
       const sharedDb = this.baseDerivedDb ?? this.sharedFlowCapture?.db;
       const basePlan = sharedDb && await planSharedParameterFlows(this.queries, this.context, sharedDb);
       const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
+      // The shared planner keeps its flow state in receipts and leaves no record. The record is what a
+      // stock pass leaves for a stock sync, and a fresh index of the tree writes it (c-r2 parity): plan it
+      // here, on the graph before any flow write, as the fresh index does. A stock plan that fails writes
+      // no record in a fresh index, so it changes nothing here either.
+      const stockRecords = basePlan ? await stockParameterFlowRecords(this.queries, this.context) : undefined;
       for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
           // Keyed replay cannot rewrite references a resolved parameter flow moves.
@@ -4398,7 +4403,7 @@ export class ReferenceResolver {
           const files = new Set(restore.flatMap((r) => (r.reference.filePath === undefined ? [] : [r.reference.filePath])));
           await this.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles([...files]));
         }
-        flows.setRecord(language, record);
+        flows.setRecord(language, stockRecords?.get(language) ?? record);
         changed += retarget.length + drop.length + restore.length;
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] parameter-flow: ${Date.now() - t0}ms ${JSON.stringify(stats)}`);
       }
