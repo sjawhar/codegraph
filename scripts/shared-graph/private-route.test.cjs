@@ -1305,13 +1305,18 @@ test('run creates no Job when the server dry-run does not answer kueue.x-k8s.io/
 test('run writes no canary bytes in any form to the session dir, while the private dir holds the plaintext', () => withStorage(async (storage) => {
   const { world, data, session, record } = await runCase(storage);
   assert.equal(record.status, 'PASS');
-  const forms = [data.canaryValue, data.canaryValue.toUpperCase(), Buffer.from(data.canaryValue).toString('base64').slice(0, 40),
-    Buffer.from(data.canaryValue).toString('hex'), Buffer.from(` ${data.canaryValue}`).toString('base64').slice(4, 40)];
-  for (const [file, bytes] of treeBytes(session)) {
-    for (const form of forms) assert.equal(bytes.includes(form), false, `${file} holds ${form === data.canaryValue ? 'the canary' : 'a canary form'}`);
-  }
-  // Control: the same scan sees the canary in the private dir (results and the pod log).
-  assert.ok(treeBytes(world.privateDir).some(([, bytes]) => bytes.includes(data.canaryValue)));
+  // The canary check's own forms (route-canary needleForms: raw, case, base64 and base64url at three offsets,
+  // hex, URL-encoded), so this scan is as wide as the check the contract names.
+  const { needleForms } = require(path.join(path.dirname(modulePath), 'route-canary.cjs'));
+  const forms = needleForms(data.canaryValue);
+  assert.equal(forms.flatMap((f) => f.forms).length, 13);
+  const scan = (dir) => treeBytes(dir).flatMap(([file, bytes]) => forms.filter((f) => bytes.includes(f.bytes)).map((f) => `${path.relative(dir, file)}:${f.forms.join(',')}`));
+  assert.deepEqual(scan(session), []);
+  // Controls: the same scan sees the canary in the private dir (results and the pod log), and each form planted alone.
+  assert.ok(scan(world.privateDir).length > 0);
+  const planted = plainDir('planted');
+  forms.forEach((f, index) => fs.writeFileSync(path.join(planted, `form-${index}`), Buffer.concat([Buffer.from('x '), f.bytes, Buffer.from(' y')])));
+  assert.equal(new Set(scan(planted).map((hit) => hit.split(':')[0])).size, forms.length);
 }));
 
 test('run deletes each Job only with its UID as a precondition, and only when asked', () => withStorage(async (storage) => {
