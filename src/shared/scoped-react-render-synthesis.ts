@@ -1,29 +1,16 @@
 import type { QueryBuilder } from '../db/queries';
-import type { MaybeYield } from '../resolution/cooperative-yield';
 import {
-  canScopeReactRenderClass, compareReactRenderClasses, createReactRenderEvaluator, reactRenderReceipt,
+  canScopeReactRenderClass, compareReactRenderClasses, createReactRenderEvaluator,
   REACT_RENDER_BOUNDARY, REACT_RENDER_OWNER, REACT_RENDER_PAIR, REACT_RENDER_PASS,
-  type ReactRenderClass, type ReactRenderPartition, type ReactRenderQueries,
+  type ReactRenderClass, type ReactRenderPartition,
 } from '../resolution/react-render-synthesizer';
-import type { ResolutionContext } from '../resolution/types';
-import type { Node } from '../types';
+import type {
+  SynthesisChange, SynthesisSettlement, SynthesisSettlerInput, SynthPassSettler,
+} from '../resolution/synthesis-pass-evaluators';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { requirePatch } from './replay-patch-proof';
 import type { DerivedRead } from './resolution-dependencies';
-import type { ScopedSynthesisInput } from './scoped-synthesis';
 import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
-
-interface ScopedReactRenderInput {
-  queries: ReactRenderQueries & Pick<QueryBuilder, 'getFileByPath'>;
-  context: Pick<ResolutionContext, 'readFile'>;
-  priorReads: ScopedSynthesisInput['prior'];
-  changedFiles: Iterable<string>;
-  changedNodes: Iterable<Node>;
-  changedLookups: ScopedSynthesisInput['changedLookups'];
-  activePasses: ReadonlySet<string>;
-  onYield: MaybeYield;
-  maxPerChannel: number;
-}
 
 interface RegistryUpdate {
   source: string;
@@ -32,28 +19,52 @@ interface RegistryUpdate {
   proposals: SynthesisProposal[];
 }
 
-interface ScopedReactRenderSynthesis {
-  settledPasses: string[];
-  derivedPartitions: DerivedPartitionUpdate[];
-  proposalReplacements: SynthesisProposalReplacement[];
-  registryUpdates: RegistryUpdate[];
+/**
+ * The classes a change can give a first render that no stored read meets: a
+ * changed class, a class that contains a changed method named render, and a class
+ * whose contains edges the edit touches. The full name lookup is exact and
+ * untruncated for methods, so only these can admit a previously absent partition.
+ */
+function reactRenderCandidates(change: SynthesisChange, queries: Pick<QueryBuilder, 'getIncomingEdges'>): Set<string> {
+  const classes = new Set<string>();
+  for (const { kind, key } of change.touched) {
+    if (kind !== 'outgoing') continue;
+    const address: unknown = JSON.parse(key);
+    requirePatch(Array.isArray(address) && address.length === 2 && typeof address[0] === 'string' && typeof address[1] === 'string',
+      'invalid-react-render-outgoing-address');
+    if (address[1] === 'contains') classes.add(address[0]);
+  }
+  for (const node of change.changedNodes) {
+    if (node.kind === 'class') classes.add(node.id);
+    if (node.kind === 'method' && node.name === 'render') {
+      for (const { source } of queries.getIncomingEdges(node.id, ['contains'])) classes.add(source);
+    }
+  }
+  return classes;
 }
 
-/** Re-evaluate the classes with changed inputs and the classes that share their first render method. */
-export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInput): Promise<ScopedReactRenderSynthesis> {
-  const { queries, priorReads, onYield } = input;
+/**
+ * The reactRenderEdges settler adapter (C3Lead4's decision): re-evaluate the met
+ * class partitions and the candidates, and close the selection over the classes
+ * that share a first render method (REACT_RENDER_OWNER): the full pass has one
+ * seen-pair set and one cap across those classes. The base capture stays the
+ * pass's own (`reactRenderEdges` with capture).
+ */
+export function reactRenderSettler(maxPerChannel: number): SynthPassSettler {
+  return {
+    candidates: (change, queries) => reactRenderCandidates(change, queries),
+    settle: input => settleReactRender(input, maxPerChannel),
+  };
+}
+
+async function settleReactRender(input: SynthesisSettlerInput, maxPerChannel: number): Promise<SynthesisSettlement> {
+  const { queries, prior: priorReads, onYield } = input;
   const boundary = REACT_RENDER_BOUNDARY;
   const pass = REACT_RENDER_PASS;
-  const result: ScopedReactRenderSynthesis = {
-    settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [],
-  };
-  if (!input.activePasses.has(pass)) return result;
-  const receipt = reactRenderReceipt(input.maxPerChannel);
-  const [format, extra] = priorReads.byPartition(boundary, pass, receipt.partition);
-  requirePatch(format && !extra && format.lookupKind === receipt.lookupKind && format.lookupKey === receipt.lookupKey && !format.empty,
-    'unproved-react-render-membership');
+  const derivedPartitions: DerivedPartitionUpdate[] = [];
+  const proposalReplacements: SynthesisProposalReplacement[] = [];
 
-  const selected = new Set<string>();
+  const selected = new Set<string>([...input.met.get(boundary) ?? [], ...input.candidates]);
   const lookedUp = new Set<string>();
   function select(kind: string, key: string) {
     const address = JSON.stringify([kind, key]);
@@ -64,40 +75,11 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
       selected.add(read.partition);
     }
   }
-  for (const file of input.changedFiles) {
-    select('source', file);
-    const pause = onYield();
-    if (pause) await pause;
-  }
-  for (const { kind, key } of input.changedLookups) {
-    if (kind === 'source' || kind === 'node') select(kind, key);
-    if (kind === 'outgoing') {
-      const address: unknown = JSON.parse(key);
-      requirePatch(Array.isArray(address) && address.length === 2 && typeof address[0] === 'string' && typeof address[1] === 'string',
-        'invalid-react-render-outgoing-address');
-      if (address[1] === 'contains') selected.add(address[0]);
-    }
-    const pause = onYield();
-    if (pause) await pause;
-  }
 
-  // A first render can appear in a previously absent class partition. The
-  // full name lookup is exact and untruncated for methods, so only a new
-  // class, a changed contains answer, or a newly named render can admit one.
-  const renderIds = new Set<string>();
-  for (const node of input.changedNodes) {
-    if (node.kind === 'class') selected.add(node.id);
-    if (node.kind === 'method' && node.name === 'render') renderIds.add(node.id);
-  }
-  for (const id of renderIds) {
-    for (const { source } of queries.getIncomingEdges(id, ['contains'])) selected.add(source);
-    const pause = onYield();
-    if (pause) await pause;
-  }
-
-  const evaluator = createReactRenderEvaluator(queries, input.context, input.maxPerChannel, true);
+  const evaluator = createReactRenderEvaluator(queries, input.context, maxPerChannel, true);
   const current = new Map<string, ReactRenderClass>();
   const previous = new Map<string, DerivedRead[]>();
+  // Set iteration visits the classes a shared render owner adds.
   for (const id of selected) {
     const pause = onYield();
     if (pause) await pause;
@@ -141,6 +123,10 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
     }
   }
 
+  function replace(partition: ReactRenderPartition) {
+    derivedPartitions.push(partition);
+    proposalReplacements.push({ pass, partition: partition.partition, proposals: partition.proposals });
+  }
   for (const candidate of [...current.values()].sort((a, b) => compareReactRenderClasses(a.owner, b.owner))) {
     const pause = onYield();
     if (pause) await pause;
@@ -154,16 +140,10 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
     replace(partition);
     for (const proposal of partition.proposals) touch(proposal.edge.source, proposal.edge.target).proposals.push(proposal);
   }
+  // A selected class with no first render now, and with stored reads, is emptied;
+  // a met one always has stored reads, so every met partition is replaced.
   for (const id of previous.keys()) {
     if (!current.has(id)) replace({ boundary, pass, partition: id, reads: [], proposals: [] });
   }
-
-  function replace(partition: ReactRenderPartition) {
-    result.derivedPartitions.push(partition);
-    result.proposalReplacements.push({ pass, partition: partition.partition, proposals: partition.proposals });
-  }
-
-  result.registryUpdates = [...touched.values()];
-  result.settledPasses.push(pass);
-  return result;
+  return { derivedPartitions, proposalReplacements, registryUpdates: [...touched.values()] };
 }

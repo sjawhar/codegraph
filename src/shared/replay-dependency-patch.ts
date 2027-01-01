@@ -60,7 +60,6 @@ import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
 import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis';
 import { planScopedInterfaceOverride } from './scoped-interface-override';
 import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
-import { planScopedReactRenderSynthesis } from './scoped-react-render-synthesis';
 import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
 import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
 import { planScopedSynthesisAdmission } from './scoped-synthesis-admission';
@@ -393,14 +392,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 previousVuexActive: inputs.previousLanguages.has('vue') || hasJsFamily(inputs.previousLanguages),
                 vuexActive: inputs.nextLanguages.has('vue') || jsxActive,
               });
-              const render = await planScopedReactRenderSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
               const cFnPtr = await planScopedCFnPtrSynthesis({
                 ...provider, cFnPtrActive: inputs.nextLanguages.has('c') || inputs.nextLanguages.has('cpp'),
                 changedFilesFromBase: [...options.added, ...options.changed, ...options.deleted],
                 changedSourcePaths: changed,
               });
               work.cFnPtr = cFnPtr.work;
-              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, vuex, render, cFnPtr];
+              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, vuex, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
                   await canRetainReactRouterSynthesis(provider)) {
