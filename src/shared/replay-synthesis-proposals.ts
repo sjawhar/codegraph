@@ -7,7 +7,7 @@ import {
   synthesisProposalKey, type SynthesisProposal, type SynthesisProposalReceipt, type SynthesisProposalReplacement,
 } from './synthesis-proposals';
 
-export const REPLACEMENTS = 'synthesis_proposal_replacements';
+const REPLACEMENTS = 'synthesis_proposal_replacements';
 const REPLACEMENT_PAIRS = 'synthesis_proposal_replacement_pairs';
 const REPLACEMENT_FORMAT = 'shared_synthesis_proposal_replacements';
 const REPLACEMENT_VERSION = '1';

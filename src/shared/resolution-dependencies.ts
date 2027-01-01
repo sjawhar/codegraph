@@ -39,7 +39,7 @@ export function dependencyReceipt(db: SqliteDatabase, schema: DependencySchema):
   return db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_SEAL} WHERE version = 1`).get() ? 'sealed' : 'damaged';
 }
 
-export const SEAL_OPERATIONS = ['INSERT', 'UPDATE', 'DELETE'] as const;
+const SEAL_OPERATIONS = ['INSERT', 'UPDATE', 'DELETE'] as const;
 
 export interface DependencySealTrigger {
   name: string;
@@ -53,18 +53,8 @@ export interface DependencySealTrigger {
  * after the seal cannot go unrecorded while all of them are in place.
  */
 export function dependencySealTriggers(tables: readonly string[]): DependencySealTrigger[] {
-  return [DEPENDENCY_POSTINGS, ...tables].flatMap(table => dependencyTableSealTriggers(table));
-}
-
-/** The three seal triggers on one table. */
-export function dependencyTableSealTriggers(table: string): DependencySealTrigger[] {
-  return SEAL_OPERATIONS.map(operation => ({ name: `dependency_${table}_${operation.toLowerCase()}`, table, operation }));
-}
-
-/** The statement that creates one seal trigger. */
-export function dependencySealGuardStatement({ name, table, operation }: DependencySealTrigger, ifNotExists = false): string {
-  return `CREATE TRIGGER ${ifNotExists ? 'IF NOT EXISTS ' : ''}main.${name}
-          AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SEAL}; END;`;
+  return [DEPENDENCY_POSTINGS, ...tables].flatMap(table => SEAL_OPERATIONS.map(operation =>
+    ({ name: `dependency_${table}_${operation.toLowerCase()}`, table, operation })));
 }
 
 /** Add witnesses recorded outside the resolver before publishing the private base. */
@@ -400,7 +390,10 @@ export class ResolutionDependencyCapture {
     INSERT INTO main.${DEPENDENCY_SEAL} VALUES (1);`];
     // A missing posting is otherwise indistinguishable from a lookup with
     // no consumers. Validate integrity without scanning unrelated postings.
-    for (const trigger of dependencySealTriggers(tables)) statements.push(dependencySealGuardStatement(trigger));
+    for (const { name, table, operation } of dependencySealTriggers(tables)) {
+      statements.push(`CREATE TRIGGER main.${name}
+          AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SEAL}; END;`);
+    }
     if (write) return write(statements);
     this.db.transaction(() => {
       for (const sql of statements) this.db.exec(sql);

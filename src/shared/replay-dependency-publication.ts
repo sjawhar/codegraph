@@ -14,7 +14,6 @@ import { initializeReplayDerivedReferenceOrder, initializeReplayEdgeOrder,
   REPLAY_DERIVED_REFERENCE_ORDER, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT,
   REPLAY_EDGE_ORDER_WINNERS, sealReplayEdgeOrder } from './replay-logical-order';
 import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
-import { createFlowOrderGuards, createSealGuards } from './replay-predecessor-proof';
 import { writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { OVERLAY_POST_EXTRACT_NODES } from './replay-storage-names';
 import { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
@@ -338,13 +337,24 @@ export function dependencyPublication(
           graphReceipts.push(REPLAY_EDGE_ORDER_RECEIPT);
         }
       }
-      createSealGuards(db, [...BUNDLE_REFERENCE_ORDER_TABLES, ...graphReceipts]);
+      for (const table of [...BUNDLE_REFERENCE_ORDER_TABLES, ...graphReceipts]) {
+        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+          db.exec(`CREATE TRIGGER IF NOT EXISTS main.dependency_${table}_${operation.toLowerCase()}
+            AFTER ${operation} ON ${table} BEGIN DELETE FROM resolution_dependency_seal; END`);
+        }
+      }
       publishDerivedPartitions(db, replacements.derivedPartitions);
       if (replacements.synthesisProposals) publishSynthesisProposalReplacements(db, replacements.synthesisProposals);
       if (replacements.derivedFlowEdges) {
         rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
           REPLAY_FLOW_ORDER_KEY, '1', Date.now());
-        createFlowOrderGuards(db);
+        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+          const matched = (side: 'OLD' | 'NEW') => `${side}.key = '${REPLAY_FLOW_ORDER_KEY}'`;
+          const when = operation === 'UPDATE' ? `${matched('OLD')} OR ${matched('NEW')}` :
+            matched(operation === 'DELETE' ? 'OLD' : 'NEW');
+          db.exec(`CREATE TRIGGER IF NOT EXISTS main.dependency_flow_order_${operation.toLowerCase()}
+            AFTER ${operation} ON project_metadata WHEN ${when} BEGIN DELETE FROM resolution_dependency_seal; END`);
+        }
       }
     }
     if (db.prepare('SELECT 1 FROM main.sqlite_schema WHERE name = ?').get(GO_BATCH)) {

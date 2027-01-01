@@ -14,7 +14,7 @@ import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
-import { readProvenBaseSchedule, readProvenPriorCoverage, requireIntactPriorSeal, requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { IncompatibleOrDamaged } from './replay-refusals';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
@@ -482,13 +482,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(META.generation);
     } finally { db.close(); }
   }
-  let opened: ReturnType<typeof openSharedIndex>;
-  try { opened = openSharedIndex(checkout, 'verify'); } catch (error) {
-    const damaged = damagedOverlay(overlay, error);
-    if (!damaged) throw error;
-    return rebuildDamagedOverlay(checkout, overlay, damaged);
-  }
-  const { status, connection } = opened;
+  const { status, connection } = openSharedIndex(checkout, 'verify');
   if (!connection) throw readFailure(status);
   const { generation } = status;
   if (generation === null) {
@@ -526,48 +520,6 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   reportVerificationWindow('initial-verification', null, 'end');
   if (storedRefusal) writeRefusal(overlay, null);
   endVerification(overlay);
-  return generation;
-}
-
-/**
- * The overlay could not be opened. When the predecessor proof refuses its seal
- * (a guard dropped, or a write the seal recorded), the failure is verified
- * corruption (ruling 136 §5), and the sync rebuilds from the base. Returns the
- * refusal and the overlay's generation; returns undefined when the proof finds
- * no damage, so the open's own error stands.
- */
-function damagedOverlay(overlay: string, failure: unknown): { damage: IncompatibleOrDamaged; generation: string } | undefined {
-  let db: SqliteDatabase;
-  try { db = createDatabase(overlay, { readOnly: true }).db; } catch { throw failure; }
-  try {
-    try {
-      requireIntactPriorSeal(db, 'main');
-      return undefined;
-    } catch (error) {
-      if (!(error instanceof IncompatibleOrDamaged)) throw failure;
-      const generation = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(META.generation)?.value;
-      return typeof generation === 'string' ? { damage: error, generation } : undefined;
-    }
-  } finally { db.close(); }
-}
-
-/** Rebuild an overlay that the proof refused before it could be opened: an exact replay from its base. */
-async function rebuildDamagedOverlay(
-  checkout: SharedCheckout, overlay: string, { damage, generation }: { damage: IncompatibleOrDamaged; generation: string },
-): Promise<string> {
-  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
-  const release = holdLock(path.join(path.dirname(base), 'lease'), 'shared');
-  try {
-    beginVerification(overlay, generation);
-    const prepared = prepareOverlay(checkout, generation, base);
-    // The damaged overlay is only the publication target: no row of it is read.
-    const { db } = createDatabase(overlay);
-    try {
-      const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
-        ? db.pragma('main.page_size', { simple: true }) as number : undefined;
-      await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta: false, walPageSize }, damage.reason);
-    } finally { db.close(); }
-  } finally { release(); }
   return generation;
 }
 
