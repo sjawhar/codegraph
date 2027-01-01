@@ -1,14 +1,15 @@
 /**
  * What framework detection read and concluded, kept with a shared base or
- * overlay so a keyed sync can reuse it (INFRA-6812 R9 c2, ruling 200).
+ * overlay so a keyed sync can reuse it (INFRA-6812 R9 c2, rulings 200 and 214).
  *
  * Detection runs twice per index: extraction's, over the scanned file list,
  * and the resolver's, over the indexed one. Each reads the whole file list,
  * so on a keyed sync it cost work that grew with the project however small
  * the edit. The record lists every read, by the key a later sync can test
  * against what it changed: the paths whose content or existence detection
- * checked (absent ones too), the directories it listed, whether it read the
- * file list, the node kinds it read, the content classes it asked the members
+ * checked (absent ones too), the directories it listed, the test of each
+ * file-list read that stated one (a path suffix or pattern) and whether it read
+ * the whole list, the node kinds it read, the content classes it asked the members
  * of, and whether it made a read none of these can key. Only shared builds
  * write it: the base build and each replay stage.
  *
@@ -21,14 +22,68 @@ import type { ResolutionContext } from '../resolution/types';
 /** project_metadata key of the {@link SharedDetectionRecord}. */
 export const SHARED_FRAMEWORK_DETECTION_KEY = 'shared_framework_detection';
 
+/**
+ * The test a detector applies to the file list (ruling 214): a path suffix, or
+ * a path pattern (a RegExp source, no flags). The detector passes it with the
+ * read ({@link filesPassing}), the detection context applies it and keeps the
+ * same value in the record, so the test that chose the files and the test a
+ * keyed sync matches entered or left paths against are one value.
+ */
+export type FileTest = { readonly suffix: string } | { readonly pattern: string };
+
+const compiledPatterns = new Map<string, RegExp>();
+
+/** Whether `file` passes `test`. */
+export function passesFileTest(test: FileTest, file: string): boolean {
+  if ('suffix' in test) return file.endsWith(test.suffix);
+  let pattern = compiledPatterns.get(test.pattern);
+  if (!pattern) compiledPatterns.set(test.pattern, (pattern = new RegExp(test.pattern)));
+  return pattern.test(file);
+}
+
+/** Whether `value` is a {@link FileTest}: one nonempty suffix, or one pattern that compiles. */
+function isFileTest(value: unknown): value is FileTest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length !== 1) return false;
+  const [key, text] = entries[0]!;
+  if (typeof text !== 'string' || text === '') return false;
+  if (key === 'suffix') return true;
+  if (key !== 'pattern') return false;
+  try { new RegExp(text); return true; } catch { return false; }
+}
+
+/**
+ * The member a detection context ({@link recordDetection}) adds to the
+ * resolution context: the files of getAllFiles that pass `test`, in the same
+ * order, with the test recorded. No other context has it.
+ */
+const FILES_PASSING = 'getFilesPassing';
+type FileTestingContext = { [FILES_PASSING]?: (test: FileTest) => string[] };
+
+/**
+ * The files of `context`'s list that pass `test`, in list order. A detection
+ * context applies the test itself and records it; another context filters its
+ * whole list with the same test.
+ */
+export function filesPassing(context: ResolutionContext, test: FileTest): string[] {
+  const own = (context as ResolutionContext & FileTestingContext)[FILES_PASSING];
+  return own ? own(test) : context.getAllFiles().filter(file => passesFileTest(test, file));
+}
+
 /** One detection's conclusion and reads. */
 export interface DetectionPart {
   /** The detected framework names, in registry order. */
   frameworks: string[];
   /** Extraction only: each gated framework and the packages that mark one of its apps. */
   gated?: Record<string, string[]>;
-  /** Detection read the file list: a path added, removed or moved detects again. */
+  /** Detection read the whole file list: a path added, removed or moved detects again. */
   files: boolean;
+  /**
+   * The tests of the file-list reads that stated one ({@link filesPassing}):
+   * a path added, removed or moved detects again only when it passes one.
+   */
+  fileTests: FileTest[];
   /** Project-relative paths whose content or existence detection checked, absent ones included. */
   sources: string[];
   /** Directories detection listed (`.` is the root): a path added or removed under one detects again. */
@@ -70,6 +125,8 @@ export class DetectionReads {
   private readonly dirs = new Set<string>();
   private readonly kinds = new Set<string>();
   private readonly classes = new Set<string>();
+  /** Each stated file test, by its JSON text: the first object stated, kept as the record's value. */
+  private readonly fileTests = new Map<string, FileTest>();
 
   path(file: unknown): void {
     const key = typeof file === 'string' ? projectKey(file) : null;
@@ -105,11 +162,23 @@ export class DetectionReads {
     else this.opaque = true;
   }
 
+  /** A file-list read that stated `test`: the record keeps that same value. */
+  fileTest(test: unknown): test is FileTest {
+    if (!isFileTest(test)) {
+      this.opaque = true;
+      return false;
+    }
+    const key = JSON.stringify(test);
+    if (!this.fileTests.has(key)) this.fileTests.set(key, test);
+    return true;
+  }
+
   part(frameworks: readonly string[], gated?: ReadonlyMap<string, readonly string[]>): DetectionPart {
     return {
       frameworks: [...frameworks],
       ...(gated ? { gated: Object.fromEntries([...gated].map(([name, deps]) => [name, [...deps]])) } : {}),
       files: this.files,
+      fileTests: [...this.fileTests].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, test]) => test),
       sources: [...this.sources].sort(),
       dirs: [...this.dirs].sort(),
       kinds: [...this.kinds].sort(),
@@ -159,6 +228,14 @@ export function recordDetection(context: ResolutionContext, reads: DetectionRead
       let answer: unknown = value;
       if (property === 'input') {
         answer = recordInput(value as InputReader, reads);
+      } else if (property === FILES_PASSING) {
+        // The context applies the stated test itself, over its whole list, and records the same value.
+        answer = (test: unknown) => {
+          // A value that is no test leaves the record unable to key the read: the next sync detects again.
+          if (!reads.fileTest(test)) throw new TypeError(`Not a file test: ${JSON.stringify(test)}`);
+          const files = Reflect.apply(target.getAllFiles, target, []) as string[];
+          return files.filter(file => passesFileTest(test, file));
+        };
       } else if (typeof value === 'function') {
         const method = property as keyof ResolutionContext;
         answer = (...args: unknown[]) => {
@@ -205,7 +282,8 @@ function sortedList(value: unknown): value is string[] {
 function detectionPart(value: unknown): DetectionPart | null {
   if (!value || typeof value !== 'object') return null;
   const part = value as Record<string, unknown>;
-  if (!stringList(part.frameworks) || typeof part.files !== 'boolean' || !sortedList(part.sources) ||
+  if (!stringList(part.frameworks) || typeof part.files !== 'boolean' ||
+      !Array.isArray(part.fileTests) || !part.fileTests.every(isFileTest) || !sortedList(part.sources) ||
       !stringList(part.dirs) || !stringList(part.kinds) || !sortedList(part.classes) ||
       typeof part.opaque !== 'boolean') return null;
   const gated = part.gated;
@@ -224,8 +302,8 @@ export interface DetectionChanges {
    * inputs outside it.
    */
   listed: readonly string[];
-  /** The indexed list changed: a source entered, left or moved. */
-  fileList: boolean;
+  /** Sources that entered, left or moved in the indexed list: each one changes the list a read returns. */
+  fileList: readonly string[];
   /** The content classes a touched path is in now: none for a path that is not indexed now. */
   classesOf(file: string): readonly string[];
 }
@@ -252,7 +330,9 @@ export function detectionStale(part: DetectionPart | null, changes: DetectionCha
   if (!part) return 'missing';
   if (part.opaque) return 'opaque';
   if (part.frameworks.some(name => !registered.has(name))) return 'unregistered';
-  if (part.files && changes.fileList) return 'files';
+  if (part.files && changes.fileList.length) return 'files';
+  if (part.fileTests.length && changes.fileList.some(file =>
+    part.fileTests.some(test => passesFileTest(test, file)))) return 'fileTests';
   if (part.dirs.length && changes.listed.some(file => part.dirs.some(dir =>
     dir === '.' || file.startsWith(`${dir}/`)))) return 'dirs';
   if (changes.touched.some(file => sortedHas(part.sources, file))) return 'sources';

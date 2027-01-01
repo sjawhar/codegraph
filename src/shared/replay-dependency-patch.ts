@@ -188,7 +188,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const detection = reusableDetection(db, fromBase, {
       touched: [...candidates],
       listed: [...enteredOrLeft, ...inputPaths.filter(file => !offsets.has(file) && !previousSources.has(file))],
-      fileList: enteredOrLeft.length > 0 || moved.size > 0,
+      fileList: [...enteredOrLeft, ...moved],
       // Only a source indexed now is a member; one that left was a source detection read, or unused.
       classesOf: file => offsets.has(file) ? touchedClasses(file) : [],
     });
