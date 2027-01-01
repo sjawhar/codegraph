@@ -321,7 +321,11 @@ export async function runPublicControls(ctx) {
   run('git', ['clone', '--no-local', '--', root, nested], builder);
   run('git', ['remote', 'set-url', 'origin', `https://${repo}.git`], { ...builder, cwd: nested });
   const absent = run(cli, queries('newMarker'), { ...shared, cwd: nested }, { permitFailure: true });
-  assert(!hit(absent, 'newMarker'), 'unindexed nested clone borrowed parent overlay');
+  // The unindexed nested clone must refuse as not initialized. A crash or any
+  // other failure finds no newMarker either, and proves nothing.
+  assert(absent.status === 1 && absent.stdout.length === 0 && absent.stderr.toString().includes(': not-initialized: '),
+    `unindexed nested clone did not refuse as not initialized (exit ${absent.status ?? absent.signal}): ${absent.stdout}${absent.stderr}`);
+  rmSync(nested, { recursive: true });
   console.log('c-r2 public discovery, same-stat, config, competitor, synthesis and root-isolation controls passed');
   if (fixture === 'full') {
     const generationDir = dirname(baseDb);
