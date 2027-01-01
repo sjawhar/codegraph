@@ -75,8 +75,8 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
 import {
-  captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
-  isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
+  captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, frameworkDetectionReads,
+  inputStat, isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
 import { harnessWholeGraphSynthesis, type SharedPhaseObserver } from '../shared/phases';
@@ -800,7 +800,7 @@ export class ReferenceResolver {
     this.clearCaches();
     this.frameworks = frameworks
       ? getAllFrameworkResolvers().filter((f) => frameworks.includes(f.name))
-      : detectFrameworks(this.context);
+      : frameworkDetectionReads(this.input, () => detectFrameworks(this.context));
     this.frameworksByLanguage.clear();
   }
 

@@ -20,7 +20,7 @@ export const engine = {
   extraction: EXTRACTION_VERSION,
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
-  resolutionInputs: 6,
+  resolutionInputs: 7,
   overlay: 3,
   baseFormat: 2,
   // These knobs can change indexed records even when source bytes match.

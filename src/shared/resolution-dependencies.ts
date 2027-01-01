@@ -18,6 +18,14 @@ export type DerivedRead = {
 export const DEPENDENCY_POSTINGS = 'resolution_dependency_posting';
 export const INPUT_OPERATION_POSTING_KIND = 'input-operation';
 export const INPUT_OPERATION_OWNERSHIP_KEY = 'resolution_input_operation_ownership_v1';
+/**
+ * The producer of the resolver's framework-detection reads (`frameworkDetectionReads`): the
+ * resolver's own detection and post-extract's detector partitions. No reference occurrence owns
+ * them, and the keyed route proves them itself: its resolver detects again, the selection touches
+ * `('framework-set', language)` for each language whose resolving frameworks differ, and each
+ * detector partition re-runs on its own recorded reads. Producer 0 stays an unowned read.
+ */
+export const FRAMEWORK_DETECTION_PRODUCER = -1;
 export const DERIVED_LOOKUP_POSTING_KIND = 'derived-lookup';
 export const DERIVED_PARTITION_POSTING_KIND = 'derived-partition';
 export const HIERARCHY_VISIBILITY_KIND = 'hierarchy-visibility';
@@ -264,6 +272,8 @@ export class ResolutionDependencyCapture {
   private inputMemo?: { keys: Set<string>; complete: boolean };
   private unownedInputDepth = 0;
   private readonly unownedInputOperations = new Set<string>();
+  private frameworkDetectionDepth = 0;
+  private readonly frameworkDetectionOperations = new Set<string>();
   private pending: Array<NonNullable<ResolutionDependencyCapture['active']>> = [];
 
   constructor(private readonly db: SqliteDatabase, private readonly compareBase?: () => boolean) {
@@ -297,8 +307,11 @@ export class ResolutionDependencyCapture {
   }
 
   private readInputKey(key: string, unowned = false): void {
-    if (unowned || this.unownedInputDepth || !this.active ||
-        !Number.isSafeInteger(this.active.producer) || this.active.producer <= 0) {
+    if (unowned || this.unownedInputDepth) {
+      this.unownedInputOperations.add(key);
+    } else if (this.frameworkDetectionDepth) {
+      this.frameworkDetectionOperations.add(key);
+    } else if (!this.active || !Number.isSafeInteger(this.active.producer) || this.active.producer <= 0) {
       this.unownedInputOperations.add(key);
     } else {
       this.read(INPUT_OPERATION_POSTING_KIND, key);
@@ -311,6 +324,16 @@ export class ResolutionDependencyCapture {
       return read();
     } finally {
       this.unownedInputDepth--;
+    }
+  }
+
+  /** Post the input reads of framework detection under FRAMEWORK_DETECTION_PRODUCER. An unowned read stays unowned. */
+  frameworkDetectionReads<T>(read: () => T): T {
+    this.frameworkDetectionDepth++;
+    try {
+      return read();
+    } finally {
+      this.frameworkDetectionDepth--;
     }
   }
 
@@ -387,7 +410,7 @@ export class ResolutionDependencyCapture {
   }
 
   flush(): void {
-    if (this.pending.length === 0 && this.unownedInputOperations.size === 0) return;
+    if (this.pending.length === 0 && this.unownedInputOperations.size === 0 && this.frameworkDetectionOperations.size === 0) return;
     const put = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)`);
     const extend = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)
       ON CONFLICT (kind, key, producer) DO UPDATE SET empty = 1 WHERE excluded.empty = 1`);
@@ -396,6 +419,9 @@ export class ResolutionDependencyCapture {
       AND NOT (kind = '${HIERARCHY_VISIBILITY_KIND}' AND substr(key, -2) = char(31) || 'd')`);
     this.db.transaction(() => {
       for (const key of this.unownedInputOperations) extend.run(INPUT_OPERATION_POSTING_KIND, key, 0, 0);
+      for (const key of this.frameworkDetectionOperations) {
+        extend.run(INPUT_OPERATION_POSTING_KIND, key, FRAMEWORK_DETECTION_PRODUCER, 0);
+      }
       for (const { producer, deferred, dependencies } of this.pending) {
         // A memo may have recorded the same read in a different phase. Bind
         // the role to the occurrence doing the read or replaying the memo.
@@ -416,6 +442,7 @@ export class ResolutionDependencyCapture {
     })();
     this.pending = [];
     this.unownedInputOperations.clear();
+    this.frameworkDetectionOperations.clear();
   }
 
   seal(tables: readonly string[] = [], write?: DependencySealTransaction): void | Promise<void> {
