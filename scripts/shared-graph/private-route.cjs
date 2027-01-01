@@ -1115,6 +1115,25 @@ function resultRecord(ended, route, podUid) {
   return { ...fields, resultObject };
 }
 
+// Review 3 (D4): the signals of a harness run, each read from its own source, and the words of those that do not
+// pass, in this order. RUN PASS needs the manager Job Complete, the worker Job (when read) Complete, the pod's
+// exit (when read) 0, `Harness exit: 0` with no PRIVATE_STEP_FAILED in the stream, an authenticated readback
+// whose receipt has the stream's exit and no failed step, and summary PASS. A worker Job condition or a pod
+// exit that was not read is not a signal against PASS; a manager Job with no terminal condition is.
+function runOutcome({ manager, worker, podExit, streamExit, stepFailed, readback, receiptExit, receiptStep, summary }) {
+  return [
+    ['manager', manager === 'Complete'],
+    ['worker', worker === null || worker === 'Complete'],
+    ['pod-exit', podExit === null || podExit === 0],
+    ['stream-exit', streamExit === 0],
+    ['step-failed', stepFailed === 0],
+    ['readback', readback === 'OK'],
+    ['receipt-exit', Number.isInteger(receiptExit) && receiptExit === streamExit],
+    ['receipt-step', receiptStep === null],
+    ['summary', summary === 'PASS'],
+  ].filter(([, pass]) => !pass).map(([word]) => word);
+}
+
 const eventsArgs = (name) => ['get', 'events', '--field-selector', `involvedObject.name=${name}`, '-o', 'json'];
 
 // D9: each route pod's log is a `kubectl logs -f` stream into the private dir, from the moment the pod is found.
@@ -1399,6 +1418,8 @@ async function run({
     }
   };
   let outcome = null;
+  // The collect step's return (collect.json), kept also when a later check of that step fails (review 3).
+  let collected = null;
   try {
     await step('keygen', () => keygen({ privateDir: dir, run: runId }));
     const harnessFile = path.join(session, 'harness-job.json');
@@ -1483,6 +1504,7 @@ async function run({
           continue;
         }
         receipt('collect.json', value);
+        collected = value;
         absent.output = value.output.status === 'ABSENT';
         // D9: after /stop the collect pod prints COLLECT_EXIT and ends; its stream and its objects are read
         // to the end before MultiKueue removes them.
@@ -1521,8 +1543,33 @@ async function run({
   // results/ exists only after an authenticated readback with every receipt check passed.
   if (fs.existsSync(path.join(dir, 'results'))) {
     await step('summary', () => {
-      const answer = exec(process.execPath, [routeCanary, 'summary', '--mode', mode, '--results', path.join(dir, 'results'), '--out', path.join(session, 'summary.json')]);
+      // Review 7: the candidate summary is written into the private dir and released to the session dir only
+      // after a canary check of it (the run's canary, as the run's own canary check reads it) is PASS.
+      const candidate = path.join(dir, 'summary.json');
+      const answer = exec(process.execPath, [routeCanary, 'summary', '--mode', mode, '--results', path.join(dir, 'results'), '--out', candidate]);
       need(answer.status === 0, 'summary', 'route-canary.cjs summary did not write the summary');
+      record.summary = /^SUMMARY (PASS|FAIL|UNKNOWN|ERROR) /.exec(answer.stdout ?? '')?.[1] ?? null;
+      const checkDir = path.join(dir, 'summary-check');
+      fs.mkdirSync(checkDir, { mode: 0o700 });
+      const manifest = path.join(checkDir, 'summary-sources.json');
+      writeJson(manifest, { sources: [{ id: 'summary', kind: 'receipt', file: candidate }] }, 'wx');
+      const check = exec(process.execPath, [routeCanary, 'canary-check', '--canary-file', canary, '--sources', manifest, '--out', path.join(checkDir, 'verdict.json')]);
+      record.summaryCheck = canaryLines(check);
+      need(record.summaryCheck.verdict === 'PASS', 'summary', `the canary check of the candidate summary is ${record.summaryCheck.verdict}`);
+      fs.copyFileSync(candidate, path.join(session, 'summary.json'), fs.constants.COPYFILE_EXCL);
+    }).catch(() => {});
+    await step('outcome', () => {
+      // Review 3 (D4): a harness run that failed is never RUN PASS; D4 then keeps its Jobs.
+      const kept = (name) => parsedJson({ status: 0, stdout: pods.harness?.kept(name) ?? '' });
+      const terminated = (kept('pod')?.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state?.terminated;
+      const signals = {
+        manager: outcome.job, worker: jobEnd(kept('worker-job')), podExit: Number.isInteger(terminated?.exitCode) ? terminated.exitCode : null,
+        streamExit: outcome.harnessExit, stepFailed: outcome.privateStepFailed.length + outcome.otherStepFailed,
+        readback: collected?.readback ?? null, receiptExit: collected?.harnessExit ?? null, receiptStep: collected ? collected.failedStep : null,
+        summary: record.summary ?? null,
+      };
+      record.outcome = { ...signals, failed: runOutcome(signals) };
+      need(record.outcome.failed.length === 0, 'outcome', `the harness run did not pass: ${record.outcome.failed.join(' ')}`);
     }).catch(() => {});
   }
   if (Object.keys(jobs).length > 0) {
@@ -1709,7 +1756,7 @@ module.exports = {
   ROUTE, AUTH_ENVELOPED_OID, STEPS, RouteError,
   profileRoute, checkPrivateDir, keygen, authEnveloped, encrypt, decrypt, tarEntries,
   createStorage, stage, collect, parseResultLine, deleteObjects, routeTarget, privateRepositoryId,
-  collectJob, findWorkerPod, podCert, portForward, followLog, run, runLines, canaryLines, main,
+  collectJob, findWorkerPod, podCert, portForward, followLog, run, runOutcome, runLines, canaryLines, main,
 };
 
 if (require.main === module) {

@@ -1393,6 +1393,24 @@ function cloudLogging(args, logs) {
   return { status: 0, stdout: `${JSON.stringify(entries, null, 2)}\n`, stderr: '' };
 }
 
+// observations.tgz as a `--part seal --fixture full` run leaves it: the seal part's stage ledger, written by the
+// harness's own stages.mjs stageLedger for the stages it declares, every one entered and the ledger completed (so
+// route-canary's summary can be PASS). Made with the real tar, as the pod's route_package makes the archive.
+let sealObservationsBytes;
+async function sealObservations() {
+  if (sealObservationsBytes) return sealObservationsBytes;
+  const { pathToFileURL } = require('node:url');
+  const { declaredStages, stageLedger } = await import(pathToFileURL(path.join(__dirname, 'stages.mjs')).href);
+  const names = declaredStages('seal', { full: true });
+  const dir = plainDir('observations');
+  const ledger = stageLedger('seal', names, { file: path.join(dir, 'seal-stages.json'), log: () => {} });
+  for (const name of names) ledger.enter(name);
+  ledger.complete();
+  execFileSync('tar', ['-czf', path.join(dir, 'observations.tgz'), '-C', dir, 'seal-stages.json']);
+  sealObservationsBytes = fs.readFileSync(path.join(dir, 'observations.tgz'));
+  return sealObservationsBytes;
+}
+
 // A fake cluster for `run`, every call recorded: MultiKueue (server dry-run, create),
 // the harness pod (its INPUT_CERT line, then the pod's end of the route with real
 // openssl and tar on what stage uploaded), and the real collect Job script running
@@ -1415,10 +1433,17 @@ function cloudLogging(args, logs) {
 // more polls the harness manager Job takes to turn Complete after its pod ended.
 // harnessPrints: 'result', 'failed' (no output object), 'no-exit' (above) or 'foreign' (the output object is made,
 // but the pod's RESULT_OBJECT line names another object, with the canary in its name).
+// Review 3: managerCondition and workerCondition are the terminal conditions of the harness manager and worker Jobs,
+// podExit the pod's terminated exit code, streamExit the pod's `Harness exit:` number and streamStepFailed a
+// PRIVATE_STEP_FAILED word before it (harnessReceipt changes the authenticated receipt); observations: false packs
+// random bytes in place of the seal ledger the harness's own stages.mjs writes; summaryAnswer replaces the status on
+// the summary's stdout line. Review 7: summaryPlant puts the canary into the candidate summary file.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
   lag = false, streamCut = false, harnessRunsOnPoll = 1, removeAtRun = false, collectPod: makeCollectPod = true, stranger = false, completeDelay = 0,
+  managerCondition = 'Complete', workerCondition = 'Complete', podExit = null, streamExit = 0, streamStepFailed = null,
+  observations = true, summaryAnswer = null, summaryPlant = false,
 } = {}) {
   const port = await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
@@ -1427,6 +1452,7 @@ async function runWorld(storage, {
   const world = {
     calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null,
     streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0,
+    observations: observations ? await sealObservations() : randomBytes(3000),
   };
   const terminate = (pod, exitCode) => {
     pod.status = {
@@ -1435,9 +1461,9 @@ async function runWorld(storage, {
     };
   };
   const podLog = (name) => (world.removed.includes(name) ? undefined : name === podName ? west.logs[podName] : name === collectPodName ? world.server?.run.stdout : undefined);
-  // MultiKueue: the manager Job turns Complete; the worker Job, its pod and the pod's log go away.
-  const complete = (managerJob, workerJobUid, name) => {
-    managerJob.status = { conditions: [{ type: 'Complete', status: 'True' }] };
+  // MultiKueue: the manager Job turns Complete (or the condition given); the worker Job, its pod and the pod's log go away.
+  const complete = (managerJob, workerJobUid, name, condition = 'Complete') => {
+    managerJob.status = { conditions: [{ type: condition, status: 'True' }] };
     world.finalLogs[name] = podLog(name) ?? '';
     west.jobs = west.jobs.filter((job) => job.metadata.uid !== workerJobUid);
     west.pods = west.pods.filter((pod) => pod.metadata.name !== name);
@@ -1489,7 +1515,8 @@ async function runWorld(storage, {
       input: { object: record.object, generation: record.generation, sha256: record.sha256, plainSha256: world.podPlainSha256 },
       harnessExit: 0, failedStep: null, ...harnessReceipt,
     };
-    const { bytes } = podResults({ receipt, runLog: `harness printed ${world.canaryValue}\n`, cert: path.join(world.privateDir, 'collector.pem') });
+    const members = { 'route.log': Buffer.from('route\n'), 'run.log': Buffer.from(`harness printed ${world.canaryValue}\n`), 'observations.tgz': world.observations };
+    const { bytes } = podResults({ receipt, members, cert: path.join(world.privateDir, 'collector.pem') });
     const pod = west.pods.find((p) => p.metadata.name === podName);
     if (workerLeak) west.jobs.find((job) => job.metadata.uid === workerUid).metadata.annotations = { 'example.invalid/note': world.canaryValue };
     // A pod whose upload failed (PRIVATE_STEP_FAILED upload) made no output object.
@@ -1503,11 +1530,14 @@ async function runWorld(storage, {
       ? `RESULT_OBJECT theorem-build-io out/infra/run-1/${world.canaryValue}/results.p7m ${generation} ${bytes.length} ${sha256(bytes)}`
       : resultLineOf('theorem-build-io', outputName, generation, bytes);
     // 'no-exit': the container was killed after RESULT_OBJECT, before its Harness exit line.
-    west.logs[podName] += harnessPrints === 'no-exit' ? `${world.resultLine}\n` : `${world.resultLine}\nHarness exit: 0\n`;
-    terminate(pod, harnessPrints === 'no-exit' ? 137 : 0);
+    const ending = `${streamStepFailed ? `PRIVATE_STEP_FAILED ${streamStepFailed}\n` : ''}Harness exit: ${streamExit}\n`;
+    west.logs[podName] += harnessPrints === 'no-exit' ? `${world.resultLine}\n` : `${world.resultLine}\n${ending}`;
+    const workerJob = west.jobs.find((job) => job.metadata.uid === workerUid);
+    if (workerJob) workerJob.status = { conditions: [{ type: workerCondition, status: 'True' }] };
+    terminate(pod, harnessPrints === 'no-exit' ? 137 : podExit ?? 0);
   };
   const completeHarness = () => {
-    complete(harnessJob, workerUid, podName);
+    complete(harnessJob, workerUid, podName, managerCondition);
     if (stranger) {
       const strangerJobUid = '99999999-7777-4888-9999-000000000001';
       west.jobs.push({ kind: 'Job', metadata: { name: jobName, namespace: 'builds', uid: strangerJobUid, labels: { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } }, spec: { template: { spec: { containers: [buildContainer] } } } });
@@ -1563,13 +1593,26 @@ async function runWorld(storage, {
     }
     if (command === process.execPath && path.basename(args[0]) === 'route-canary.cjs') {
       call.kind = args[1];
-      if (args[1] === 'canary-check') world.manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--sources') + 1], 'utf8'));
-      if (args[1] === 'canary-check' && canaryAnswer) {
+      // The canary check of the candidate summary (review 7) reads a manifest outside <private>/canary.
+      const sources = args[1] === 'canary-check' ? args[args.indexOf('--sources') + 1] : null;
+      if (sources && path.basename(path.dirname(sources)) !== 'canary') call.kind = 'summary-check';
+      if (call.kind === 'canary-check') world.manifest = JSON.parse(fs.readFileSync(sources, 'utf8'));
+      if (call.kind === 'canary-check' && canaryAnswer) {
         fs.writeFileSync(args[args.indexOf('--out') + 1], '{}\n');
         return canaryAnswer;
       }
       // The real route-canary CLI, as run spawns it.
       const answer = spawnSync(command, args, { encoding: 'utf8' });
+      if (args[1] === 'summary' && answer.status === 0) {
+        world.summaryFile = args[args.indexOf('--out') + 1];
+        if (summaryPlant) {
+          // As review 7 saw it: a basename the pod chose (here the canary) copied into the summary.
+          const value = JSON.parse(fs.readFileSync(world.summaryFile, 'utf8'));
+          value.dropped = [...(value.dropped ?? []), { file: `${world.canaryValue}-stages.json`, key: 'part' }];
+          fs.writeFileSync(world.summaryFile, `${JSON.stringify(value, null, 2)}\n`);
+        }
+        if (summaryAnswer) answer.stdout = answer.stdout.replace(/^SUMMARY [A-Z]+ /, `SUMMARY ${summaryAnswer} `);
+      }
       call.stdout = answer.stdout;
       return { status: answer.status, stdout: answer.stdout, stderr: answer.stderr };
     }
@@ -1733,19 +1776,19 @@ test('run refuses agent-infra cases without agent-infra.cases.json among its inp
   assert.deepEqual(calls, [process.execPath]);
 }));
 
-test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect-job, collect, delete, summary, canary-check, in that order', () => withStorage(async (storage) => {
+test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect-job, collect, delete, summary, outcome, canary-check, in that order', () => withStorage(async (storage) => {
   const { world, record, session } = await runCase(storage);
   assert.deepEqual(record.steps.map((s) => [s.step, s.status]), [
-    'keygen', 'generate', 'dry-run', 'create', 'pod-cert', 'stage', 'wait', 'collect-job', 'collect', 'delete', 'summary', 'canary-check',
+    'keygen', 'generate', 'dry-run', 'create', 'pod-cert', 'stage', 'wait', 'collect-job', 'collect', 'delete', 'summary', 'outcome', 'canary-check',
   ].map((step) => [step, 'ok']));
   assert.equal(record.status, 'PASS');
   // The real canary check read every source and found no canary form.
   assert.deepEqual([record.canaryCheck.verdict, record.canaryCheck.found, record.canaryCheck.unknown], ['PASS', [], []]);
   assert.equal(record.canaryCheck.sources, world.manifest.sources.length);
-  const acts = world.calls.filter((c) => ['generate', 'dry-run', 'create', 'summary', 'canary-check', 'delete-job'].includes(c.kind)).map((c) => [c.kind, c.job ?? null]);
+  const acts = world.calls.filter((c) => ['generate', 'dry-run', 'create', 'summary', 'summary-check', 'canary-check', 'delete-job'].includes(c.kind)).map((c) => [c.kind, c.job ?? null]);
   assert.deepEqual(acts, [
     ['generate', null], ['dry-run', 'infra-6812-t2b-codegraph-seal-'], ['create', 'infra-6812-t2b-codegraph-seal-'],
-    ['dry-run', 'infra-6812-t2b-collect-'], ['create', 'infra-6812-t2b-collect-'], ['summary', null], ['canary-check', null],
+    ['dry-run', 'infra-6812-t2b-collect-'], ['create', 'infra-6812-t2b-collect-'], ['summary', null], ['summary-check', null], ['canary-check', null],
   ]);
   // The pod opened what stage uploaded; the Job route flags are the contract's rehearsal prefixes.
   assert.equal(world.podPlainSha256, JSON.parse(fs.readFileSync(path.join(world.privateDir, 'input-record.json'), 'utf8')).plainSha256);
@@ -1997,6 +2040,69 @@ test('run deletes each Job only with its UID as a precondition, and only when as
       ['--context', 'theorem-multikueue', 'delete', '--raw', `/apis/batch/v1/namespaces/builds/jobs/${name}`],
       { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Foreground', preconditions: { uid } },
     ]));
+}));
+
+// Review 3 (D4): a harness that failed is never RUN PASS. Here it exits 1 in its log and in its authenticated receipt,
+// its Jobs end Failed and its pod exits 1. The collect, the ciphertext cleanup and the canary check still run, the
+// summary says FAIL, the outcome step fails, and --delete-jobs keeps the Jobs.
+test('a harness that failed (exit 1 in its log and its authenticated receipt) is RUN FAIL, is still cleaned up, and its Jobs are kept (review 3, D4)', () => withStorage(async (storage) => {
+  const { world, record, session } = await runCase(storage, { deleteJobs: true, world: {
+    managerCondition: 'Failed', workerCondition: 'Failed', podExit: 1, streamExit: 1, harnessReceipt: { harnessExit: 1 } } });
+  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6), [
+    ['wait', 'ok'], ['collect-job', 'ok'], ['collect', 'ok'], ['delete', 'ok'], ['summary', 'ok'], ['outcome', 'failed'], ['canary-check', 'ok']]);
+  assert.deepEqual([record.status, record.summary], ['FAIL', 'FAIL']);
+  assert.deepEqual(record.outcome.failed, ['manager', 'worker', 'pod-exit', 'stream-exit', 'summary']);
+  assert.equal(record.jobsKept, true);
+  assert.equal(world.calls.some((c) => c.kind === 'delete-job'), false);
+  assert.equal(storage.objects.size, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8')).objects.map((o) => o.status), ['ABSENT', 'ABSENT']);
+  assert.deepEqual(lib().runLines(record).slice(-2), ['JOBS KEPT', 'RUN FAIL']);
+}));
+
+// Review 3: each signal alone makes the run FAIL; the healthy run shows every signal and passes. summaryAnswer
+// 'PASS' keeps the summary's own verdict out of the cases that change the receipt, so each case fails one signal.
+test('RUN PASS needs every outcome signal: manager and worker Job Complete, pod exit 0, Harness exit 0 with no PRIVATE_STEP_FAILED, the receipt\'s exit equal to it with no failed step, and summary PASS (review 3)', () => withStorage(async (storage) => {
+  const healthy = await runCase(storage);
+  assert.equal(healthy.record.status, 'PASS', stepsOf(healthy.record));
+  assert.deepEqual(healthy.record.outcome, { manager: 'Complete', worker: 'Complete', podExit: 0, streamExit: 0, stepFailed: 0,
+    readback: 'OK', receiptExit: 0, receiptStep: null, summary: 'PASS', failed: [] });
+  for (const [signal, options] of [
+    ['manager', { managerCondition: 'Failed' }],
+    ['worker', { workerCondition: 'Failed' }],
+    ['pod-exit', { podExit: 2 }],
+    ['stream-exit', { streamExit: 1, harnessReceipt: { harnessExit: 1 }, summaryAnswer: 'PASS' }],
+    ['step-failed', { streamStepFailed: 'harness' }],
+    ['receipt-exit', { harnessReceipt: { harnessExit: 1 }, summaryAnswer: 'PASS' }],
+    ['receipt-step', { harnessReceipt: { failedStep: 'harness' }, summaryAnswer: 'PASS' }],
+    ['summary', { observations: false }],
+  ]) {
+    const { record } = await runCase(storage, { world: options });
+    assert.deepEqual([record.status, record.outcome?.failed, record.steps.find((s) => s.step === 'outcome')?.status], ['FAIL', [signal], 'failed'], `${signal}: ${stepsOf(record)}`);
+  }
+  // The rule itself, for what a run cannot reach past its collect step (a readback that is not OK) and for what
+  // was not read: no worker Job condition and no terminated pod are not signals against PASS; no manager condition is.
+  const { failed, ...signals } = healthy.record.outcome;
+  assert.deepEqual(failed, []);
+  assert.deepEqual(lib().runOutcome({ ...signals, readback: 'REFUSED' }), ['readback']);
+  assert.deepEqual(lib().runOutcome({ ...signals, worker: null, podExit: null }), []);
+  assert.deepEqual(lib().runOutcome({ ...signals, manager: null }), ['manager']);
+}));
+
+// Review 7 (session part): run writes the candidate summary into the private dir, runs the canary check on it, and
+// copies it to the session dir only when that check is PASS.
+test('run releases the summary only after the canary check of the candidate in the private dir passes (review 7)', () => withStorage(async (storage) => {
+  const clean = await runCase(storage);
+  assert.equal(clean.record.status, 'PASS', stepsOf(clean.record));
+  assert.equal(path.dirname(clean.world.summaryFile), clean.world.privateDir);
+  assert.deepEqual(fs.readFileSync(path.join(clean.session, 'summary.json')), fs.readFileSync(clean.world.summaryFile));
+  const planted = await runCase(storage, { world: { summaryPlant: true } });
+  // Control: the canary is in the candidate.
+  assert.equal(fs.readFileSync(planted.world.summaryFile, 'utf8').includes(planted.world.canaryValue), true);
+  assert.equal(fs.existsSync(path.join(planted.session, 'summary.json')), false);
+  const summary = planted.record.steps.find((s) => s.step === 'summary');
+  assert.deepEqual([summary?.status, planted.record.status], ['failed', 'FAIL'], stepsOf(planted.record));
+  assert.match(summary.detail, /canary check of the candidate summary is FAIL/);
+  for (const [file, bytes] of treeBytes(planted.session)) assert.equal(bytes.includes(planted.world.canaryValue), false, file);
 }));
 
 test('run still deletes the input copy and runs the canary check when the harness pod gives no result', () => withStorage(async (storage) => {
