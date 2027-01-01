@@ -4,10 +4,16 @@ const { readFileSync } = require('node:fs');
 const { parseArgs } = require('node:util');
 
 const [target, mode, head, archiveSha256, scratchGiB, ...routeArgs] = process.argv.slice(2);
+// Ruling 212: public source holds no Agent Infrastructure commit. Its pair comes from the JSON
+// file that CODEGRAPH_PRIVATE_PINS names (the session's pins file; fixtures.mjs describes its
+// form), read as {"github.com/theorem-labs/agent-infra": {"from": SHA, "to": SHA, ...}}.
+// Without it the Job is not generated: UNKNOWN, agent-infra pins are a private input.
 const pins = {
-  'agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
   legion: ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
 };
+const privateTarget = 'agent-infra';
+const privatePinsVariable = 'CODEGRAPH_PRIVATE_PINS';
+const privateRepository = 'github.com/theorem-labs/agent-infra';
 // One Job per acceptance check (ruling 166; ruling 184 item 5). Each deadline is
 // above the longest run of that check measured at bae8a709, or above an estimate
 // where none was measured: c-r1 15,647 s; c-r6 8,966 s; seal about 5,600 s;
@@ -26,7 +32,7 @@ const perCheckDeadlines = {
 // 30-difference init, and the upload of the log and observations.
 const cR3CollectionMargin = 1_800;
 const perCheck = Object.hasOwn(perCheckDeadlines, mode);
-assert(Object.hasOwn(pins, target));
+assert(Object.hasOwn(pins, target) || target === privateTarget);
 assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
 assert(!perCheck || target === 'legion',
   'per-check modes run the public Legion target only until the Agent Infrastructure route is live for them');
@@ -55,7 +61,7 @@ if (perCheck) {
   job.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
   pod.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
 }
-const [a, b] = pins[target];
+const [a, b] = target === privateTarget ? privatePair() : pins[target];
 const legacy = target === 'agent-infra' && mode === 'graph';
 const privateSample = target === 'agent-infra' && mode === 'performance';
 const harnessOutput = target === 'agent-infra'
@@ -162,6 +168,22 @@ function artifactRoute(target, mode, head, args) {
   const output = `gs://theorem-codegraph-bases-test/harness/v1/github.com/${repo}/repositories/${repoId}/${run}`;
   assert(values.output === `${output}/`, `--output must be ${output}/`);
   return { input: values.input.slice(0, -1), output, serviceAccount };
+}
+
+// The Agent Infrastructure [from, to] pair from the private pins file. Refusals name the
+// variable, keys and the repository, never a value.
+function privatePair() {
+  const file = process.env[privatePinsVariable];
+  assert(file, `UNKNOWN: agent-infra pins are a private input; set ${privatePinsVariable} to the session's pins file`);
+  let entry;
+  try {
+    entry = JSON.parse(readFileSync(file, 'utf8'))?.[privateRepository];
+  } catch {
+    assert.fail(`UNKNOWN: ${privatePinsVariable} does not name a readable JSON file`);
+  }
+  assert(entry && [entry.from, entry.to].every(value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)),
+    `UNKNOWN: the file ${privatePinsVariable} names holds no 40-hex "from" and "to" for ${privateRepository}`);
+  return [entry.from, entry.to];
 }
 
 function privateRepositoryId(repo) {

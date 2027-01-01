@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { randomBytes } = require('node:crypto');
 const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -31,6 +32,12 @@ const input = 'gs://theorem-codegraph-source/acceptance/run-1/';
 const output = 'gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/123456789/run-1/';
 const account = 'codegraph-bases-acceptance';
 const route = ['--service-account', account, '--input', input, '--output', output];
+// Ruling 212: public source holds no Agent Infrastructure commit. The generator reads the pair
+// from the JSON file that CODEGRAPH_PRIVATE_PINS names; this file's pair is generated.
+const privateRepository = 'github.com/theorem-labs/agent-infra';
+const privateFrom = randomBytes(20).toString('hex');
+const privateTo = randomBytes(20).toString('hex');
+let privatePins;
 
 let fakeBin;
 before(() => {
@@ -58,14 +65,18 @@ case "$3" in
   *) exit 92 ;;
 esac
 `, { mode: 0o700 });
+  privatePins = join(fakeBin, 'private-pins.json');
+  writeFileSync(privatePins, JSON.stringify({ [privateRepository]: { from: privateFrom, to: privateTo } }), { mode: 0o600 });
 });
 after(() => rmSync(fakeBin, { recursive: true, force: true }));
 
-function generate(target, mode, args = [], metadata = repository) {
+// pins: the file CODEGRAPH_PRIVATE_PINS names; null leaves the variable unset.
+function generate(target, mode, args = [], metadata = repository, pins = privatePins) {
   const result = spawnSync(process.execPath, [generator, target, mode, head, 'a'.repeat(64), '16', ...args], {
     input: JSON.stringify(template),
     encoding: 'utf8',
-    env: { PATH: fakeBin, FIXTURE_REPOSITORY: metadata ? JSON.stringify(metadata) : '' },
+    env: { PATH: fakeBin, FIXTURE_REPOSITORY: metadata ? JSON.stringify(metadata) : '',
+      ...(pins === null ? {} : { CODEGRAPH_PRIVATE_PINS: pins }) },
   });
   assert.ifError(result.error);
   return result;
@@ -78,8 +89,8 @@ function reject(mode, args, message, metadata = repository) {
   assert.match(result.stderr, message);
 }
 
-function manifest(target, mode, args, metadata) {
-  const result = generate(target, mode, args, metadata);
+function manifest(target, mode, args, metadata, pins = privatePins) {
+  const result = generate(target, mode, args, metadata, pins);
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout).spec.template.spec;
 }
@@ -130,6 +141,47 @@ test('Legion refuses private route flags', () => {
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /only for agent-infra/);
+});
+
+test('an Agent Infrastructure Job takes its pair from CODEGRAPH_PRIVATE_PINS', () => {
+  for (const mode of ['graph', 'performance', 'measure-first']) {
+    const script = manifest('agent-infra', mode, route, repository).containers[0].args[0];
+    const froms = [...script.matchAll(/--from '([^']*)'/g)].map(match => match[1]);
+    const tos = [...script.matchAll(/--to '([^']*)'/g)].map(match => match[1]);
+    assert(froms.length > 0 && tos.length > 0, `${mode}: no fixture pair in the Job`);
+    assert(froms.every(from => from === privateFrom) && tos.every(to => to === privateTo), `${mode}: the Job does not take the private pair`);
+    assert(script.includes(`--fixture full --repo 'agent-infra.git' --from '${privateFrom}' --to '${privateTo}'`), mode);
+    assert(script.includes(`'agent-infra' '${privateFrom}' '${privateTo}'`), `${mode}: the Job's first line names another pair`);
+  }
+});
+
+test('without its private pins an Agent Infrastructure Job is UNKNOWN and Legion is unchanged', () => {
+  const refused = (pins, message) => {
+    const result = generate('agent-infra', 'graph', route, repository, pins);
+    assert.equal(result.status, 1, 'an Agent Infrastructure Job was emitted without its private pins');
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, message);
+    return result.stderr;
+  };
+  refused(null, /UNKNOWN: agent-infra pins are a private input; set CODEGRAPH_PRIVATE_PINS/);
+  const dir = mkdtempSync(join(tmpdir(), 'codegraph-cluster-job-pins-'));
+  try {
+    const file = (name, content) => {
+      writeFileSync(join(dir, name), content, { mode: 0o600 });
+      return join(dir, name);
+    };
+    refused(join(dir, 'missing.json'), /UNKNOWN: CODEGRAPH_PRIVATE_PINS does not name a readable JSON file/);
+    refused(file('other.json', JSON.stringify({ 'github.com/cybermonklabs/legion': { from: privateFrom, to: privateTo } })),
+      /UNKNOWN: the file CODEGRAPH_PRIVATE_PINS names holds no 40-hex "from" and "to" for github\.com\/theorem-labs\/agent-infra/);
+    const short = privateFrom.slice(0, 39);
+    const stderr = refused(file('short.json', JSON.stringify({ [privateRepository]: { from: short, to: privateTo } })), /UNKNOWN: the file/);
+    assert(!stderr.includes(short.slice(0, 8)) && !stderr.includes(privateTo.slice(0, 8)), 'the refusal repeats a value');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const script = manifest('legion', 'graph', [], null, null).containers[0].args[0];
+  assert(script.includes("--fixture full --repo 'legion.git' --from '629b2dfbb7c3309774e30eceecefb4d4df1e81eb' --to '854c264ee3aa8477c7c4077acd9e76796c06094d'"),
+    'Legion keeps its public pair without CODEGRAPH_PRIVATE_PINS');
 });
 
 test('private route requires the exact account, run, and repository-scoped output prefix', () => {

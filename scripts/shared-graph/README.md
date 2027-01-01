@@ -47,8 +47,11 @@ c-r9 sample entry from that file. It refuses a file of another shape and a
 repository that public source already pins. Without the variable, an Agent
 Infrastructure fixture or sample stops as UNKNOWN (`PrivatePinsUnknown`); it is
 never skipped. The session's source for the file is the Dispatch artifact
-`r9-agent-infra-pins.json` on INFRA-6812. Stage it with the other private
-inputs, not in the harness archive.
+`r9-agent-infra-pins-json` on INFRA-6812. Stage it with the other private
+inputs, not in the harness archive. `cluster-job.cjs` reads the Agent
+Infrastructure `from` and `to` from the same file. `public-pins.test.mjs` fails
+when a tracked `scripts/` file puts a 40- or 64-hex value on a line that names
+agent-infra, or inside a JSON entry keyed by agent-infra.
 
 A scenario JSON has `pullRequests` (five distinct real merged pull requests
 with numeric `number`, full `merge` commit, and `parent` equal to `merge^1`),
@@ -314,7 +317,9 @@ Stage public Legion inputs at `gs://theorem-build-io/in/infra/6812-t2b-HEAD8/`.
 For Agent Infrastructure, use a unique lowercase run ID and stage all inputs
 under `gs://theorem-codegraph-source/acceptance/RUN_ID/`. Set `route` to an
 empty shell array for Legion. For Agent Infrastructure, set it using the
-repository ID returned by GitHub and the same run ID used for staging.
+repository ID returned by GitHub and the same run ID used for staging, and set
+`CODEGRAPH_PRIVATE_PINS` as above: without it `cluster-job.cjs` emits no Job
+and stops as UNKNOWN (agent-infra pins are a private input).
 
 ```sh
 repo_id=$(gh api repos/theorem-labs/agent-infra --jq '.id')
