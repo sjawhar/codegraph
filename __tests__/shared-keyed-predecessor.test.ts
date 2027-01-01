@@ -555,9 +555,9 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
 // proof accepted the prior overlay, takes exact replay once and is recorded once. The sync does not drop the prior
 // overlay for it: a keyed rebuild from the base would retry the whole delta and meet the same exit again. The exit is
 // raised at its real site (`missing-touched-dependency-reads`: the keyed selection returns no touched reads), and the
-// test first checks that the injection fired. The checkout has no synthesis output, so the exact replay seeds the
-// keyed receipts: the next edit is keyed and an unchanged sync keeps the overlay. (An exact replay with synthesis
-// output cannot seed them yet; L4Seal's seal work records that cause and the next edit rebuilds from the base.)
+// test first checks that the injection fired. The exact replay seeds the keyed receipts, so the next edit is keyed
+// and an unchanged sync keeps the overlay. It seeds them over synthesis output too (shared-exact-rebuild-seal.test.ts,
+// rows 'a const-alias edge in the base' and 'a rebuild that adds a const-alias edge').
 test.runIf(process.platform === 'linux')('D2: an edit-shape exit takes exact replay once', async () => {
   const reason = 'missing-touched-dependency-reads';
   const { checkout, generation, directory } = await fixture(4);

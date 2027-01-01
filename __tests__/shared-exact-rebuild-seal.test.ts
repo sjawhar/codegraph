@@ -276,7 +276,10 @@ const nextjsSite = {
   'other.ts': 'export function other(): number { return 1; }\n',
 };
 const otherTs = (value: number): Edit => ['other.ts', `export function other(): number { return ${value}; }\n`];
-const webPage: Edit = ['web/index.ts', 'export const web = 1;\nexport function page(): number { return 1; }\n'];
+// The rebuilt page calls other(), so the exact rebuild resolves a reference (its live-route control counts
+// resolver attempts) and the next edit's file holds that reference's target.
+const webPage: Edit = ['web/index.ts',
+  "import { other } from '../other';\nexport const web = 1;\nexport function page(): number { return other(); }\n"];
 // The fixture of shared-const-alias-synthesis.test.ts: `bridge` aliases `handler`, so const-alias synthesis adds
 // bridge -> handler when target.ts exports handler.
 const constAlias = (target: string) => ({ 'target.ts': target,
@@ -578,6 +581,48 @@ test.runIf(process.platform === 'linux')('an exact rebuild over a base proposal 
   expect(published?.recordedReason, `the exact rebuild over a damaged base proposal payload recorded another cause: ${evidence}`)
     .toBe('damaged-synthesis-proposal-receipt');
   await expectFreshParity(checkout, generation, directory, 'damaged base proposals: exact rebuild');
+}, 180_000);
+
+// Foreign ICU (L7Engines, /work/b2lead7.5m5t6h/engines-report.md line 15): the base was built on a runtime with
+// another ICU than the client's. The base's synthesis receipts record the builder's `process.versions.icu`, and
+// their readers refuse another one. The test rewrites only the ICU those receipts record, and checks that it
+// changed the rows. The first sync may rebuild with a recorded cause; the rebuilt overlay then carries receipts
+// recorded with the client's ICU, so the next edit is keyed and matches a fresh index, and an unchanged sync
+// keeps the overlay. Census mode, as production.
+test.runIf(process.platform === 'linux')('a base built on another ICU: the edit after its rebuild is keyed', async () => {
+  const { checkout, generation, directory } = await fixture({ ...nextjsSite, ...constAlias(handlerTs) });
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const client = process.versions.icu ?? '';
+  const foreign = `${client}-other`;
+  const rewritten: Record<string, number> = {};
+  const mode = fs.statSync(base).mode & 0o777;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const db = createDatabase(base).db;
+    try {
+      for (const table of ['synthesis_proposal_receipt', 'synthesis_go_dependency_receipt']) {
+        if (!db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(table)) continue;
+        rewritten[table] = Number(db.prepare(`UPDATE main.${table} SET icu = ? WHERE icu = ?`).run(foreign, client).changes);
+      }
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
+  apply(checkout.root, otherTs(2));
+  const first = await observeSync(checkout);
+  const rebuilt = first.outcome.kind === 'ready' ? publishedReceipts(checkout, generation) : null;
+  apply(checkout.root, otherTs(3));
+  const next = await observeSync(checkout);
+  const unchanged = await observeSync(checkout);
+  const evidence = JSON.stringify({ client, rewritten, first, rebuilt, next, unchanged });
+  console.log(`R9_B2_FOREIGN_ICU ${evidence}`);
+  expect(rewritten.synthesis_proposal_receipt, `the base's synthesis proposal receipt was not rewritten to another ICU: ${evidence}`).toBe(1);
+  expect(first.outcome, `the first sync over a base built on another ICU did not publish: ${evidence}`).toMatchObject({ kind: 'ready' });
+  expect(next.runs.map(run => run.route), `the next edit after the rebuild over a base built on another ICU is not keyed: ${evidence}`)
+    .toMatchObject([{ route: 'keyed', donorBytes: 0 }]);
+  expect({ runs: unchanged.runs.length, attempts: unchanged.attempts },
+    `the unchanged sync over a base built on another ICU did not keep the overlay: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
+  await expectFreshParity(checkout, generation, directory, 'foreign ICU: next edit');
 }, 180_000);
 
 /** The fields of a derived posting key: each is a code-unit count, a colon, UTF-16LE hex and a colon. */
