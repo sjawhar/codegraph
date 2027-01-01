@@ -190,7 +190,58 @@ const deferredReader = "import { Subject0 } from './subject0';\nexport function 
 const extraTs: Edit = ['extra.ts', 'export function extra(): number { return 1; }\n'];
 const extraPy: Edit = ['extra.py', 'def extra():\n    return 1\n'];
 
+// R9 PROBE rows (scratch, never pushed).
+const goMod = 'module example.com/p\n\ngo 1.22\n';
+const otherGo = (n: number): Edit => ['other.go', `package p\n\nfunc other() int { return ${n} }\n`];
+const extraGo: Edit = ['extra.go', 'package p\n\nfunc extra() int { return 1 }\n'];
+const goOwn = { 'go.mod': goMod, 't.go': 'package p\n\ntype T struct{}\n', 'm.go': 'package p\n\nfunc (T) M() {}\n',
+  'other.go': otherGo(1)[1] };
+const goImpl = { 'go.mod': goMod, 'i.go': 'package p\n\ntype Reader interface { Read() }\n',
+  't.go': 'package p\n\ntype First struct{}\nfunc (First) Read() {}\n', 'use.go': 'package p\n\nfunc use(r Reader) { r.Read() }\n',
+  'other.go': otherGo(1)[1] };
+const goField = (shift: string) => `package p\n${shift}\ntype S struct { f func() }\n\nfunc h() {}\n\nfunc use() { s := S{f: h}; s.f() }\n`;
+const rubyA = (n: number) => `class A\n  def m(x)\n    x.n\n  end\n\n  def k\n    ${n}\n  end\nend\n`;
+const rubyB = 'class B\n  def n\n  end\n\n  def run\n    A.new.m(B.new)\n  end\nend\n';
+const jsxFiles = { 'package.json': JSON.stringify({ dependencies: { react: '18.0.0' } }),
+  'app.tsx': "import React from 'react';\nimport { Child } from './child';\nexport function App() { return <Child />; }\n",
+  'child.tsx': "import React from 'react';\nexport function Child() { return null; }\n",
+  'other.ts': 'export function other(): number { return 1; }\n' };
+const otherTs = (n: number): Edit => ['other.ts', `export function other(): number { return ${n}; }\n`];
+const hierarchy = { 'a.ts': 'export class A { m(): void {} }\n', 'b.ts': "import { A } from './a';\nexport class B extends A {}\n",
+  'c.ts': "import { B } from './b';\nexport function c() { new B().m(); }\n", 'other.ts': otherTs(1)[1] };
+const javaFiles = { 'p/I.java': 'package p;\npublic interface I { void m(); }\n',
+  'p/C.java': 'package p;\npublic class C implements I { public void m() {} }\n',
+  'p/U.java': 'package p;\npublic class U { void run(I i) { i.m(); } }\n', 'p/O.java': 'package p;\npublic class O { int o() { return 1; } }\n' };
+const pyClass = { 'base.py': 'class Base:\n    def m(self):\n        return 1\n',
+  'sub.py': 'from base import Base\n\nclass Sub(Base):\n    pass\n\ndef run():\n    return Sub().m()\n', 'other.py': 'def other():\n    return 1\n' };
+
 const ROWS: Record<string, Row> = {
+  'probe go ownership added': { files: goOwn, keyed: otherGo(2), rebuilt: ['m2.go', 'package p\n\nfunc (T) N() {}\n'], next: extraGo },
+  'probe go ownership shifted': { files: goOwn, keyed: otherGo(2), rebuilt: ['m.go', 'package p\n\n// shifted\nfunc (T) M() {}\n'], next: extraGo },
+  'probe go ownership unchanged': { files: goOwn, keyed: otherGo(2), rebuilt: otherGo(3), next: extraGo },
+  'probe go implements added': { files: goImpl, keyed: otherGo(2),
+    rebuilt: ['u.go', 'package p\n\ntype Second struct{}\nfunc (Second) Read() {}\n'], next: extraGo },
+  'probe go implements withdrawn': { files: goImpl, keyed: otherGo(2), rebuilt: ['t.go', 'package p\n\ntype First struct{}\n'], next: extraGo },
+  'probe go implements shifted': { files: goImpl, keyed: otherGo(2),
+    rebuilt: ['t.go', 'package p\n\n// shifted\ntype First struct{}\nfunc (First) Read() {}\n'], next: extraGo },
+  'probe go func field': { files: { 'go.mod': goMod, 's.go': goField(''), 'other.go': otherGo(1)[1] }, keyed: otherGo(2),
+    rebuilt: ['s.go', goField('// shifted\n')], next: extraGo },
+  'probe ruby parameter flow': { files: { 'a.rb': rubyA(1), 'b.rb': rubyB }, keyed: ['a.rb', rubyA(2)], rebuilt: ['a.rb', rubyA(3)],
+    next: ['extra.rb', 'class Extra\nend\n'] },
+  'probe emit registration removed': {
+    files: { 'listeners.ts': listeners, 'publish.ts': publish("export function publish() { notifications.emit('draft-created'); }\n") },
+    keyed: ['publish.ts', publish("export function publish() { notifications.emit('draft-updated'); }\n")],
+    rebuilt: ['listeners.ts', listeners.replace("notifications.on('draft-created', onDraftCreated);\n", '')], next: extraTs },
+  'probe jsx child emptied': { files: jsxFiles, keyed: otherTs(2), rebuilt: ['child.tsx', 'export const unrelated = 1;\n'], next: extraTs },
+  'probe jsx source shifted': { files: jsxFiles, keyed: otherTs(2),
+    rebuilt: ['app.tsx', "// shifted\nimport React from 'react';\nimport { Child } from './child';\nexport function App() { return <Child />; }\n"], next: extraTs },
+  'probe ts hierarchy changed': { files: hierarchy, keyed: otherTs(2),
+    rebuilt: ['b.ts', "import { A } from './a';\nexport interface I {}\nexport class B extends A implements I {}\n"], next: extraTs },
+  'probe java implements shifted': { files: javaFiles, keyed: ['p/O.java', 'package p;\npublic class O { int o() { return 2; } }\n'],
+    rebuilt: ['p/C.java', 'package p;\n// shifted\npublic class C implements I { public void m() {} }\n'],
+    next: ['p/E.java', 'package p;\npublic class E {}\n'] },
+  'probe python class shifted': { files: pyClass, keyed: ['other.py', 'def other():\n    return 2\n'],
+    rebuilt: ['base.py', '# shifted\nclass Base:\n    def m(self):\n        return 1\n'], next: extraPy },
   'python and go': { files: pyGo, keyed: ['provider.py', 'def action():\n    return 2\n'],
     rebuilt: ['provider.py', 'def action():\n    return 3\n\ndef other():\n    return 4\n'], next: extraPy },
   'callback synthesis (EventEmitter)': {

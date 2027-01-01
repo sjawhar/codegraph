@@ -121,6 +121,36 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
     UNION ALL SELECT 1 FROM main.mask_edge m
       CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
       WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get();
+  // R9 PROBE (scratch, never pushed): which zero-closure arm fired.
+  const probeRows = (sql: string, params?: Record<string, unknown>) => {
+    try { return params ? db.prepare(sql).all(params) : db.prepare(sql).all(); } catch (error) { return String(error); }
+  };
+  const sameBase = `b.source = e.source AND b.target = e.target AND b.kind = e.kind
+    AND ifnull(b.line, -1) = ifnull(e.line, -1) AND ifnull(b.col, -1) = ifnull(e.col, -1)`;
+  console.log(`R9_PROBE_ARMS ${JSON.stringify({
+    closure: Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred),
+    span: synthesis ?? null, seeded: seededSynthesis ?? null,
+    baseSpanRows: probeRows(`SELECT * FROM base.synthesis_edge_span`),
+    baseScheduleSpan: probeRows(`SELECT version, synthesis_span FROM base.${DEPENDENCY_SCHEDULE}`),
+    maskEdge: synthesis ? probeRows(`SELECT b.id, b.source, b.target, b.kind, b.metadata, b.provenance FROM main.mask_edge m
+      JOIN base.edges b ON b.id = m.base_id WHERE m.base_id > @after AND m.base_id <= @through ${unexplained('m.base_id')} LIMIT 4`, { ...synthesis }) : null,
+    maskNodeSource: synthesis ? probeRows(`SELECT e.id, e.source, e.target, e.kind, e.metadata FROM main.mask_node m
+      CROSS JOIN base.edges e ON e.source = m.node_id WHERE e.id > @after AND e.id <= @through ${unexplained('e.id')} LIMIT 4`, { ...synthesis }) : null,
+    maskNodeTarget: synthesis ? probeRows(`SELECT e.id, e.source, e.target, e.kind, e.metadata FROM main.mask_node m
+      CROSS JOIN base.edges e ON e.target = m.node_id WHERE e.id > @after AND e.id <= @through ${unexplained('e.id')} LIMIT 4`, { ...synthesis }) : null,
+    repeated: synthesis ? probeRows(`SELECT b.id, b.source, b.target, b.kind, b.metadata FROM main.edges e CROSS JOIN base.edges b
+      ON ${sameBase} WHERE b.id > @after AND b.id <= @through ${unexplained('b.id')} LIMIT 4`, { ...synthesis }) : null,
+    noSpan: synthesis ? null : probeRows(`SELECT e.id, e.source, e.target, e.kind, e.metadata, e.provenance FROM base.raw_edge_other_final f
+      JOIN base.edges e ON e.id = f.id WHERE NOT EXISTS (SELECT 1 FROM base.resolution_edge_admission a
+        WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 4`),
+    extraOverlay: probeRows(`SELECT e.id, e.source, e.target, e.kind, e.line, e.col, e.metadata, e.provenance FROM main.edges e
+      WHERE NOT EXISTS (SELECT 1 FROM main.raw_edges r WHERE ${same('r')})
+        AND NOT EXISTS (SELECT 1 FROM main.resolution_edge_attempts a WHERE ${same('a')})
+        AND NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${same('b')})
+        ${seededSynthesis ? `AND NOT EXISTS (SELECT 1 FROM main.${REPLAY_EDGE_ORDER_WINNERS} w
+          WHERE w.edge_id = e.id AND w.phase = 'synthesis')` : ''} LIMIT 4`),
+    hiddenDeferred: !!hiddenDeferred,
+  })}`);
   const shifted = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
   db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE}
     (version, source_order, edge_closure, edge_order, source_paths, synthesis_after, synthesis_through, raw_node_closure)

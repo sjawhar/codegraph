@@ -220,6 +220,7 @@ export function prepareInitialReferenceOrder(
           return [...BUNDLE_REFERENCE_ORDER_TABLES, ...seeded?.tables ?? []];
         })();
       } catch (error) {
+        console.log(`R9_PROBE_PUBLISH ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`);
         // The seed runs only in exact replay from a sealed version 1 base. Each check compares a
         // sealed receipt with the facts this replay has just read, so a refusal is verified damage.
         if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder) {
