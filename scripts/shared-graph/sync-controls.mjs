@@ -163,17 +163,24 @@ function markerIsPending(pair) {
 
 // Task 0's inventory follows the real marker API. Intercept only the requested
 // overlay's atomic temporary-file write, before the first verification receipt.
+// The writer may name the overlay directory through a descriptor it holds
+// (/proc/self/fd/N/<name>), so compare real directories.
 function storagePreload(fixture, pair, ready, release) {
   const file = join(fixture.root, 'fail-pending-write.cjs');
+  const marker = join(realpathSync(dirname(pair.marker)), basename(pair.marker));
   writeFileSync(file, `const { isMainThread } = require('node:worker_threads');
 if (isMainThread) {
   const fs = require('node:fs');
+  const { basename, dirname, join } = require('node:path');
   const write = fs.writeFileSync;
-  const marker = ${JSON.stringify(pair.marker)};
+  const marker = ${JSON.stringify(marker)};
   const ready = ${JSON.stringify(ready)};
   const release = ${JSON.stringify(release)};
+  const real = (path) => {
+    try { return join(fs.realpathSync(dirname(path)), basename(path)); } catch { return path; }
+  };
   fs.writeFileSync = function (path, data, ...args) {
-    if (typeof path === 'string' && path.startsWith(marker + '.') && path.endsWith('.tmp') &&
+    if (typeof path === 'string' && path.endsWith('.tmp') && real(path).startsWith(marker + '.') &&
         JSON.parse(data).pending === true) {
       write(ready, JSON.stringify({ pid: process.pid, path, attempted: JSON.parse(data) }), { flag: 'wx' });
       const gate = new Int32Array(new SharedArrayBuffer(4));
