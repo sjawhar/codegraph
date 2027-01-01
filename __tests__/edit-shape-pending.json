@@ -360,6 +360,12 @@
     "closedBy": "b2"
   },
   {
+    "reason": "unproved-go-unread-file-change",
+    "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
+    "testName": "schedules the unchanged reader from the retargeted prerequisite edge",
+    "closedBy": "c2"
+  },
+  {
     "reason": "unproved-prior-overlay",
     "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
     "testName": "schedules the unchanged reader from the retargeted prerequisite edge",

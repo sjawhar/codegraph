@@ -5,6 +5,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { ReferenceResolver } from '../src/resolution';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
@@ -27,7 +28,7 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-async function fixture(background: number, { middle = false, legacy = false, additionDamage = '' } = {}) {
+async function fixture(background: number, { middle = false, legacy = false, additionDamage = '', oversize = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-transitive-'));
   directories.push(directory);
   const root = path.join(directory, 'checkout');
@@ -94,9 +95,17 @@ async function fixture(background: number, { middle = false, legacy = false, add
       } finally { db.close(); }
     } finally { fs.chmodSync(base, mode); }
   }
+  // The old builder's own work: a first edit that stores a Go file over the
+  // source limit leaves the keyed route ('unproved-go-unread-file-change'),
+  // so the old builder publishes it from engine-written state.
+  if (oversize) write(root, 'oversize.go', `package transitive\n// ${'x'.repeat(MAX_SOURCE_FILE_SIZE_BYTES + 16)}\n`);
   write(root, 'established.ts', 'export function established() {}\n');
+  const record = path.join(directory, 'first-sync.json');
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
   expect(await syncShared(checkout)).toBe(generation);
-  return { checkout, generation, base };
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+  const firstSync: unknown = JSON.parse(fs.readFileSync(record, 'utf8'));
+  return { checkout, generation, base, firstSync };
 }
 
 function openPublished(checkout: SharedCheckout) {
@@ -265,7 +274,7 @@ function transitiveWork({ replayWork }: replay.OverlayReplay) {
 test.runIf(process.platform === 'linux')('schedules the unchanged reader from the retargeted prerequisite edge', async () => {
   const samples = [];
   for (const background of [4, 128]) {
-    const { checkout, generation } = await fixture(background, { legacy: true });
+    const { checkout, generation } = await fixture(background, { oversize: true });
     const prior = openPublished(checkout);
     try {
       const db = prior.getDb();
@@ -372,13 +381,20 @@ test.runIf(process.platform === 'linux').each([
   } finally { prior.close(); }
 }, 120_000);
 
-test.runIf(process.platform === 'linux').each([
-  { proof: 'extends', reason: 'missing-phase-proof', stages: 1 },
-  { proof: 'calls', reason: 'missing-phase-producer', stages: 2 },
-  { proof: 'posting index', reason: 'unreadable-phase-proof', stages: 1 },
-  { proof: 'edge payload', reason: 'missing-phase-proof', stages: 1 },
-])('settles the fresh graph without the sealed $proof proof', async ({ proof, reason, stages }) => {
-  const { checkout, generation, base } = await fixture(4, { legacy: true });
+const sealedProofs = [
+  { proof: 'extends', reason: 'missing-phase-proof' },
+  { proof: 'calls', reason: 'missing-prior-phase-proof' },
+  { proof: 'posting index', reason: 'missing-prior-phase-proof' },
+  { proof: 'edge payload', reason: 'missing-phase-proof' },
+];
+
+test.runIf(process.platform === 'linux').each(sealedProofs)('settles the fresh graph without the sealed $proof proof', async ({ proof, reason }) => {
+  expect(sealedProofs).toHaveLength(4);
+  const { checkout, generation, base, firstSync } = await fixture(4, { legacy: true });
+  // The legacy base is rebuilt from the base (ruling 136 §5), so the prior overlay holds no phase proof.
+  expect(firstSync).toMatchObject({
+    route: 'rebuild:missing-base-dependency-schedule', reason: 'missing-base-dependency-schedule',
+  });
   const mode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, mode | 0o200);
   try {
@@ -394,9 +410,9 @@ test.runIf(process.platform === 'linux').each([
             AND a.uses_final_edge = 1)`).run();
         expect(removed.changes).toBe(1);
       } else {
-        if (stages === 2) {
-          // Keep the marker to simulate a missing indexed producer detected
-          // only after admission opens the dependent phase.
+        if (proof === 'calls') {
+          // Keep the marker, so the base still claims a phase proof for the
+          // producer it no longer holds.
           db.exec('DROP TRIGGER phase_proof_resolution_reference_producers_delete');
         }
         const removed = db.prepare(`DELETE FROM resolution_reference_producers WHERE raw_id IN (
@@ -417,7 +433,7 @@ test.runIf(process.platform === 'linux').each([
     write(checkout.root, 'barrel.ts', barrel('Right'));
     const snapshots = fs.mkdtempSync(path.join(path.dirname(checkout.root), 'snapshots-'));
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', snapshots);
-    const { result, scheduledAllFiles } = await measureSync(checkout, generation, prior.getDb(), stages)
+    const { result, scheduledAllFiles } = await measureSync(checkout, generation, prior.getDb())
       .finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
     expect(fs.readdirSync(snapshots).sort()).toEqual([
       '0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db',
