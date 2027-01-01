@@ -490,6 +490,15 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
     damage: db => expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toMatchObject({ journal_mode: 'delete' }),
     reason: 'prior-overlay-not-wal', condition: 'engine-format', refusedByKeyedReplay: true,
   },
+  // Review RF-M1 (repair plan 1.3 D1): before the Ruby lift, exact replay in a checkout with a Ruby file published its
+  // overlay without keyed receipts and recorded this marker in project_metadata. No writer of this engine records it,
+  // so the marker is an older receipt format, not an edit shape. project_metadata has no seal trigger, so the fixture
+  // writes the marker on an established overlay as that engine left it, in that engine's key and value.
+  "an older engine's unordered Ruby marker": {
+    damage: db => expect(db.prepare('INSERT INTO project_metadata VALUES (?, ?, ?)')
+      .run('overlay_unordered_reason', 'unsupported-ruby-reference-order', Date.now()).changes).toBe(1),
+    reason: 'unsupported-ruby-reference-order', condition: 'receipt-format', refusedByKeyedReplay: true,
+  },
   // HIGH-2 of the b2 review, the publication half (publishOverlay's catch): damage that refuses the keyed patch's
   // publication over the prior overlay. No real check at the publication's validate raises a typed refusal (the
   // dependency patch's own validate throws a plain Error), so the arm injects a damaged dependency receipt there, once.
@@ -593,45 +602,6 @@ test.runIf(process.platform === 'linux')('D2: an edit-shape exit takes exact rep
   expect(next.lines, `the next edit left the keyed route: ${evidence}`).toEqual([]);
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
     `the unchanged sync after the exact replay replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
-}, 300_000);
-
-// Repair plan D2 (B2Lead4's routing input): an exact rebuild that could not seal the keyed receipts records its cause
-// on the overlay (`overlay_unordered_reason`, L4Seal). The predecessor proof names that cause on the next edit. The
-// cause is the predecessor's, not the edit's, so the sync drops the overlay and rebuilds from the base on the keyed
-// route, which seals a keyed predecessor: one replay from the prior overlay that refuses, one keyed replay from the base
-// that reports the cause, and no exact replay. Then the next edit is keyed and an unchanged sync keeps the overlay.
-// The fixture writes the cause on an established overlay as such an exact rebuild leaves it (project_metadata is not a
-// sealed table). The value is the one every engine of this line names (a checkout with a Ruby file).
-test.runIf(process.platform === 'linux')('D2: a recorded unsealed cause rebuilds from the base', async () => {
-  const cause = predecessorProof.UNSUPPORTED_RUBY_REFERENCE_ORDER;
-  const { checkout, generation, directory } = await fixture(4, listener);
-  changeOverlay(checkout, db => expect(db.prepare('INSERT OR REPLACE INTO project_metadata VALUES (?, ?, ?)')
-    .run(predecessorProof.UNORDERED_PREDECESSOR_KEY, cause, Date.now()).changes).toBe(1));
-  write(checkout.root, providerPath, addAction(2));
-  const rebuilt = await censusSync(checkout, directory);
-  ready(rebuilt.step);
-  const rebuiltStep = stepRecord(checkout, generation, rebuilt.step);
-  await expectFreshParity(checkout, generation, directory, 'recorded cause: rebuild');
-  write(checkout.root, 'extra.py', unrelatedEdits[0]!);
-  const next = await censusSync(checkout, directory);
-  const nextStep = stepRecord(checkout, generation, ready(next.step));
-  await expectFreshParity(checkout, generation, directory, 'recorded cause: next edit');
-  const unchanged = ready(await observeSync(checkout));
-  const evidence = JSON.stringify({ rebuild: { calls: rebuilt.step.calls, lines: rebuilt.lines, record: rebuilt.record,
-    ...rebuiltStep }, next: { ...nextStep, lines: next.lines },
-  unchanged: { runs: unchanged.runs.length, attempts: unchanged.attempts.length } });
-  console.log(`R9_B2_RECORDED_CAUSE ${evidence}`);
-  expect(rebuilt.step.calls, `the recorded cause did not rebuild from the base on the keyed route: ${evidence}`).toEqual([
-    { from: 'prior', forced: false, rebuildReason: undefined },
-    { from: 'base', forced: false, rebuildReason: cause },
-  ]);
-  expect(rebuilt.record.counters.exactReplays, `the rebuild ran exact replay: ${evidence}`).toBe(0);
-  expect(rebuilt.lines, `the rebuild's census: ${evidence}`).toEqual([{ class: 'edit-shape', reason: cause, condition: null }]);
-  expect(rebuiltStep.route, evidence).toMatchObject({ route: 'fallback', reason: cause });
-  expect(nextStep.route, `the next edit after the rebuild is not keyed: ${evidence}`).toMatchObject({ route: 'keyed' });
-  expect(next.lines, `the next edit left the keyed route: ${evidence}`).toEqual([]);
-  expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
-    `the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
 }, 300_000);
 
 // Review MEDIUM-4: exact replay seeds the keyed receipts through the initial reference order, whose publish() wrapped
