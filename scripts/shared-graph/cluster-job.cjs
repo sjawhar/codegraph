@@ -70,10 +70,6 @@ function main(argv) {
   assert(Object.hasOwn(pins, target) || target === privatePinsTarget || target === rehearsalTarget);
   assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
   assert(target !== rehearsalTarget || mode === 'seal', 'the codegraph rehearsal target runs mode seal only');
-  // The envelope does not stage a case list yet: Agent Infrastructure cases is refused before any Job (the
-  // harness's per-check refusal, kept for this mode only).
-  assert(mode !== 'cases' || target === 'legion',
-    'cases runs the public Legion target only until the private route carries its case list');
   assert.match(head, /^[a-f0-9]{40}$/);
   assert.match(archiveSha256, /^[a-f0-9]{64}$/);
   assert.match(scratchGiB, /^[1-9][0-9]*$/, 'size the private volume for source objects, phase snapshots, oracle indexes and peak staging');
@@ -103,6 +99,10 @@ function main(argv) {
   // Agent Infrastructure's pair is not in this Job: the envelope reads it from the decrypted pins file into
   // route_from and route_to, so the commands name those shell variables instead of commits.
   const privatePins = target === privatePinsTarget;
+  // The cases Job reads each case's commits from its case list (cases.mjs), not from a fixture pair. On the private
+  // route the case list is one more encrypted input, in place of the pins file, and the pod moves it to ./cases.json.
+  const caseList = mode === 'cases' ? `${target}.cases.json` : null;
+  const pinsInput = privatePins && !caseList;
   const [a, b] = privatePins ? [] : route.from ? [route.from] : pins[target];
   const fromArgument = privatePins ? '"$route_from"' : `'${a}'`;
   const toArgument = privatePins ? '"$route_to"' : `'${b}'`;
@@ -181,12 +181,12 @@ python3 -V`;
     // D7: the private account has no Build I/O read, so the c-r3 Job's pinned tracer travels as one more
     // encrypted input file; the pod checks it against the pinned sha256 before it extracts anything.
     const tracerInput = mode === 'c-r3' ? tracer : null;
-    const files = [...archives, ...(scenario ? [`${target}.scenario.json`] : []),
+    const files = [...archives, ...(scenario ? [`${target}.scenario.json`] : []), ...(caseList ? [caseList] : []),
       ...(privateSample ? ['agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json'] : []),
-      ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), ...(privatePins ? [privatePinsFile] : []), 'canary.txt'];
+      ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), ...(pinsInput ? [privatePinsFile] : []), 'canary.txt'];
     build.args = [envelopeScript({
       target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer: tracerInput,
-      pinsFile: privatePins ? privatePinsFile : null,
+      pinsFile: pinsInput ? privatePinsFile : null, caseList,
     })];
   } else {
     build.args = [`set -euo pipefail
@@ -224,7 +224,8 @@ exit "$status"
 // and stderr go only to /scratch/private/route.log; the pod prints only INPUT_CERT, PRIVATE_STEP_FAILED <step>,
 // RESULT_OBJECT and Harness exit. No plaintext object is written to any bucket.
 // Agent Infrastructure (pinsFile): the fixture pair comes only from the decrypted pins file (decision O1, ruling 212).
-function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile }) {
+// Its cases Job (caseList) takes no pair: the harness reads each case from the decrypted case list.
+function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile, caseList }) {
   const quoted = names => names.map(name => `'${name}'`).join(' ');
   return `set -euo pipefail
 # The pod's clock at script start, before keygen and the input wait (the c-r3 init deadline counts from it).
@@ -377,7 +378,7 @@ route_extract() {
     if [[ $name != canary.txt${pinsFile ? ` && $name != '${pinsFile}'` : ''} ]]; then mv "/scratch/private/inputs/$name" "/scratch/work/$name"; fi
   done
   for archive in "\${route_archives[@]}"; do tar -xzf "$archive"; done
-${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}${tracer ? `  # c-r3 mapping tracer: the pinned archive, checked in route_manifest
+${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}${caseList ? `  mv '${caseList}' ./cases.json\n` : ''}${tracer ? `  # c-r3 mapping tracer: the pinned archive, checked in route_manifest
   mkdir tracer
   tar --no-same-owner -xzf strace-debian-amd64.tar.gz -C tracer
   ./tracer/bin/strace -V
@@ -465,7 +466,9 @@ route_upload() {
   export TMPDIR=/scratch/tmp HOME=/scratch/work
   ${pinsFile
     ? `printf 'Candidate %s; fixture %s: pins in %s; mode %s\\n' '${head}' '${target}' '${pinsFile}' '${mode}'`
-    : `printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b ?? '-'}' '${mode}'`}
+    : caseList
+      ? `printf 'Candidate %s; fixture %s: case list in %s; mode %s\\n' '${head}' '${target}' '${caseList}' '${mode}'`
+      : `printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b ?? '-'}' '${mode}'`}
   route_input input-key route_keygen
 } >> /scratch/private/route.log 2>&1
 if [ -z "$route_input_failed" ]; then

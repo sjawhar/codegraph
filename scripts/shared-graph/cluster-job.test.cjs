@@ -402,6 +402,12 @@ const pinValues = [generatedPins.from, generatedPins.to, generatedPins.manifest.
   generatedPins.manifest.sha256, generatedPins.manifest.old.base, generatedPins.manifest.old.sha256];
 const pinsJson = `${JSON.stringify({ 'github.com/theorem-labs/agent-infra': generatedPins }, null, 2)}\n`;
 const heldPins = text => pinValues.filter(value => text.includes(value)).length;
+// A generated Agent Infrastructure case list (never a real case), in the form cases.mjs readCaseList reads: a label,
+// and the base and merge commits of each case.
+const generatedCases = { version: 1, repo: 'github.com/theorem-labs/agent-infra',
+  cases: [{ label: `case-${hex(8)}`, base: hex(20), merge: hex(20) }] };
+const caseValues = generatedCases.cases.flatMap(({ label, base, merge }) => [label, base, merge]);
+const casesJson = `${JSON.stringify(generatedCases, null, 2)}\n`;
 
 test('agent-infra Jobs name no fixture commit, from source or from a pins file in the generator environment', t => {
   const dir = mkdtempSync(join(tmpdir(), 'codegraph-generator-pins-'));
@@ -672,7 +678,7 @@ let tracerFixtureSha;
 // The input files the base Job downloaded for each mode (contract, Pod side 4), plus the canary.
 function inputNames(target, mode) {
   const names = ['codegraph-linux-x64.tar.gz', 'harness.tgz', `${target}.git.tgz`];
-  if (['graph', 'performance', 'measure-first', 'c-r2'].includes(mode)) names.push('stock-1.6.7.tgz');
+  if (['graph', 'performance', 'measure-first', 'c-r2', 'cases'].includes(mode)) names.push('stock-1.6.7.tgz');
   if (target === 'agent-infra' && mode === 'graph') names.push('stock-1.6.4.tgz');
   if (['graph', 'c-r2', 'allocation', 'read-timing'].includes(mode)) names.push(`${target}.scenario.json`);
   if (target === 'agent-infra' && mode === 'performance') {
@@ -680,8 +686,10 @@ function inputNames(target, mode) {
   }
   // D7: the private c-r3 Job gets the pinned strace archive as one more encrypted input file.
   if (target === 'agent-infra' && mode === 'c-r3') names.push('strace-debian-amd64.tar.gz');
-  // O1: every agent-infra Job takes its fixture pins from one more encrypted input file.
-  if (target === 'agent-infra') names.push('agent-infra.pins.json');
+  // The cases Job reads its case list, which names each case's commits, in place of a pins file.
+  if (mode === 'cases') names.push(`${target}.cases.json`);
+  // O1: every other agent-infra Job takes its fixture pins from one more encrypted input file.
+  else if (target === 'agent-infra') names.push('agent-infra.pins.json');
   return [...names, 'canary.txt'];
 }
 
@@ -803,11 +811,13 @@ respond(200, {
 
 // The fake harness checks that extraction happened, writes observations and a phase database, prints the
 // canary and a private path on both streams, and leaves a marker that it ran. Into run.log it also prints the pins
-// file CODEGRAPH_PRIVATE_PINS names (which must exist) and the --from and --to it got.
+// file CODEGRAPH_PRIVATE_PINS names (which must exist) and the --from and --to it got. With --part cases it needs
+// the case list at ./cases.json, prints its SHA-256, copies it where cases.mjs writes its case values (cases.json,
+// case-1.json and the private case-1/ folder) and prints it on both streams.
 const fakeHarness = `#!/bin/sh
 [ "$1" = scripts/test-shared-graph.mjs ] && [ -f harness-marker ] || exit 90
 shift
-scratch= repo= part=performance scenario= edits= old= strace= from= to=
+scratch= repo= part=performance scenario= edits= old= strace= from= to= cases=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --scratch) scratch=$2; shift ;;
@@ -821,6 +831,7 @@ while [ "$#" -gt 0 ]; do
     --cli|--stock-cli|--legacy-cli) [ -f "$2" ] || exit 91; shift ;;
     --strace) [ -x "$2" ] || exit 94; strace=$2; shift ;;
     --init-deadline) deadline=$2; shift ;;
+    --cases) cases=$2; shift ;;
   esac
   shift
 done
@@ -830,6 +841,15 @@ for file in "$scenario" "$edits" "$old"; do [ -z "$file" ] || [ -f "$file" ] || 
 printf 'harness pins %s %s %s\\n' "\${CODEGRAPH_PRIVATE_PINS:--}" "\${from:--}" "\${to:--}"
 [ -z "\${deadline:-}" ] || printf 'harness init-deadline %s\\n' "$deadline"
 : > harness-ran
+if [ "$part" = cases ]; then
+  [ "$cases" = ./cases.json ] && [ -f ./cases.json ] || exit 97
+  sum=$(sha256sum < ./cases.json)
+  printf 'harness cases %s %s\\n' "$cases" "\${sum%% *}"
+  mkdir -p "$scratch/codegraph-shared-x/case-1/checkout"
+  for file in cases.json case-1.json case-1/checkout/case-list.json; do cp ./cases.json "$scratch/codegraph-shared-x/$file"; done
+  cat ./cases.json
+  cat ./cases.json >&2
+fi
 mkdir -p "$scratch/a-phases"
 printf '{"part":"%s"}\\n' "$part" > "$scratch/observation-$part.json"
 printf 'phase database\\n' > "$scratch/a-phases/$part.db"
@@ -901,6 +921,7 @@ before(() => {
   writeFileSync(join(fixtures, 'agent-infra.old-edits-v1.json'), '[]\n');
   writeFileSync(join(fixtures, 'canary.txt'), `${canary}\n`);
   writeFileSync(join(fixtures, 'agent-infra.pins.json'), pinsJson);
+  writeFileSync(join(fixtures, 'agent-infra.cases.json'), casesJson);
   archiveSha = sha256(readFileSync(join(fixtures, 'codegraph-linux-x64.tar.gz')));
 });
 after(() => {
@@ -1408,8 +1429,8 @@ test('the agent-infra observation archive keeps observations and no private scra
 });
 
 // The cases Job (ruling 136 (a) and (e)): run.mjs --part cases on the case list
-// staged as `${target}.cases.json`, with paired stock, on public Legion only until
-// the private route carries the case list.
+// staged as `${target}.cases.json`, with paired stock. Agent Infrastructure's
+// cases Job takes its case list through the envelope (the tests at the end).
 const casesOutput = 'gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-cases';
 
 test('cases runs the staged case list in one Legion Job with paired stock and a deadline on the Job and its pod', () => {
@@ -1448,13 +1469,6 @@ test('cases runs the staged case list in one Legion Job with paired stock and a 
   assert.deepEqual(artifactUrls(pod), [
     publicInput, `${publicInput}legion.cases.json`, `${casesOutput}/run.log`, `${casesOutput}/observations.tgz`,
   ]);
-});
-
-test('cases refuses Agent Infrastructure until the private route carries its case list', () => {
-  const result = generate('agent-infra', 'cases', route, repository);
-  assert.equal(result.status, 1, 'a private cases Job was emitted');
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /public Legion target only/);
 });
 
 // What a collector of the cases Job reads: `cases.json` at the top of the part's
@@ -1503,4 +1517,102 @@ exit 1
   assert.deepEqual(lost, [], `files a collector reads are missing from the archive: ${lost.join(', ')}`);
   const leaked = members.filter(member => /^case-\d+\//.test(member));
   assert.deepEqual(leaked, [], `case folders in the observation archive: ${leaked.join(', ')}`);
+});
+
+// The agent-infra cases Job. cases.mjs reads each case's base and merge from the case list, so the Job takes no
+// pair and no pins file: the case list is one more encrypted input, which the pod moves to ./cases.json in its
+// scratch. The expected inputs, command and deadline come from the Legion cases Job, which the harness tests above.
+test('an agent-infra cases Job takes its case list only as an encrypted input and names no case value', () => {
+  const result = generate('agent-infra', 'cases', route, repository);
+  assert.equal(result.status, 0, result.stderr);
+  const job = JSON.parse(result.stdout);
+  const pod = job.spec.template.spec;
+  assert.equal(job.spec.backoffLimit, 0);
+  assert.equal(job.metadata.labels['theorem.dev/private-route'], 'private');
+  assert.equal(pod.serviceAccountName, account);
+  const build = pod.containers[0];
+  assertRouteEnvironment(build, input, output, 'run-1');
+  const script = build.args[0];
+  // No plaintext input path: the only bucket paths are the two route prefixes, and every copy lands in
+  // /scratch/private (the ciphertext); the Legion Job's copy of its case list has no counterpart here.
+  assertRouteScriptStorage(script, input, output);
+  assert(!/gcloud storage cp \S*cases\.json/.test(script), 'the Job copies a case list object');
+  assert.doesNotMatch(script, /\btee\b/, 'ruling 112 finding 1: no tee in private mode');
+  const legion = JSON.parse(generate('legion', 'cases', [], null).stdout);
+  assert.equal(job.spec.activeDeadlineSeconds, legion.spec.activeDeadlineSeconds);
+  assert.equal(pod.activeDeadlineSeconds, job.spec.activeDeadlineSeconds);
+  // The encrypted inputs: the Legion Job's archives for this target, its case list and the canary; no pins file.
+  const legionScript = legion.spec.template.spec.containers[0].args[0];
+  const names = list => list.split(' ').filter(Boolean).map(name => name.replaceAll("'", ''));
+  const legionArchives = names(/^archives=\(([^)]*)\)$/m.exec(legionScript)[1]).map(name => name.replace(/^legion\./, 'agent-infra.'));
+  assert.deepEqual(names(/^route_archives=\(([^)]*)\)$/m.exec(script)[1]), legionArchives);
+  assert.deepEqual(names(/^route_files=\(([^)]*)\)$/m.exec(script)[1]).sort(),
+    [...legionArchives, 'agent-infra.cases.json', 'canary.txt'].sort());
+  assert.doesNotMatch(script, /CODEGRAPH_PRIVATE_PINS|route_pins|\$route_from|\$route_to/, 'the cases Job reads a pins file');
+  // The Legion command on the private clone, its output only in run.log; it reads the case list at ./cases.json.
+  const upToStatus = command => command.slice(0, command.indexOf(' || status=$?'));
+  const [legionCommand] = joinedHarnessCommands(legionScript).map(upToStatus);
+  const commands = joinedHarnessCommands(script).map(upToStatus);
+  assert.equal(commands.length, 1);
+  assert(legionCommand.includes('--part cases'), 'control: the Legion command is the cases command');
+  assert.equal(commands[0].replace("--repo 'agent-infra.git'", "--repo 'legion.git'")
+    .replace('> /scratch/results/run.log 2>&1', '2>&1 | tee /scratch/results/run.log'), legionCommand);
+  assert(script.includes("\n  mv 'agent-infra.cases.json' ./cases.json\n"), 'the pod does not put the case list at ./cases.json');
+  // No case value: the Job's only 40-hex word is its head, and no value of a case list is in it.
+  const commits = result.stdout.match(/(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g) ?? [];
+  assert(commits.includes(head), 'control: the 40-hex search did not find the head');
+  assert.deepEqual(commits.filter(commit => commit !== head), [], 'the Job names a commit other than its head');
+  assert(caseValues.every(value => casesJson.includes(value)), 'control: the case values are in the generated case list');
+  assert.equal(caseValues.filter(value => result.stdout.includes(value)).length, 0, 'the Job holds a case value');
+});
+
+// Files under `dir` (relative paths) whose bytes hold any of `values`.
+function filesHolding(dir, values, at = '') {
+  const found = [];
+  for (const entry of require('node:fs').readdirSync(join(dir, at), { withFileTypes: true })) {
+    const path = at ? `${at}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) found.push(...filesHolding(dir, values, path));
+    else if (entry.isFile() && values.some(value => readFileSync(join(dir, path)).includes(value))) found.push(path);
+  }
+  return found;
+}
+
+test('the agent-infra cases pod reads its case list in its scratch, and case values leave only in the encrypted results', async t => {
+  const pod = await runPod(t, { mode: 'cases' });
+  assert.equal(pod.stderr, '');
+  assertNoLeak(pod.stdout);
+  assert.equal(pod.status, 0, pod.stdout);
+  const results = collect(pod);
+  assert.deepEqual(pod.lines.slice(1), [
+    `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+    'Harness exit: 0',
+  ]);
+  // Every object the pod wrote is AuthEnvelopedData; the staged input is the session's ciphertext.
+  assert.deepEqual(storedObjects(pod), [inputObjectKey(pod), `${pod.sink.bucket}/${results.object}`].sort());
+  assert.deepEqual(results.members, ['receipt.json', 'route.log', 'run.log', 'observations.tgz']);
+  assert.deepEqual(results.receipt, expectedReceipt(pod, results, 0, null));
+  // The harness read the staged case list at ./cases.json, with no pins file (run.log is inside the ciphertext).
+  const runLog = results.read('run.log').split('\n');
+  assert(runLog.includes(`harness cases ./cases.json ${sha256(casesJson)}`), 'the harness did not read the staged case list');
+  assert(runLog.includes('harness pins - - -'), 'the cases harness got a pins file or a pair');
+  // Case values: in run.log (the control: the search finds them), never on the pod streams or in route.log.
+  assert(caseValues.every(value => results.read('run.log').includes(value)), 'control: run.log holds the case values');
+  for (const [where, text] of [['the pod streams', pod.stdout + pod.stderr], ['route.log', results.read('route.log')]]) {
+    assert.equal(caseValues.filter(value => text.includes(value)).length, 0, `${where} hold a case value`);
+  }
+  // Plaintext case values are only in the pod's scratch, the test's staging (session/) and the collector's
+  // decrypted results: never in storage.
+  const holders = filesHolding(pod.work, caseValues);
+  assert(holders.includes('scratch/work/cases.json'), `control: the walk did not find the pod's case list: ${holders.join(', ')}`);
+  const outside = holders.filter(path => !/^(scratch|session|collected)\//.test(path) && path !== 'results.tar');
+  assert.deepEqual(outside, [], 'case values outside the pod scratch and the session');
+  assert(!existsSync(join(pod.work, 'scratch', 'private', 'inputs', 'agent-infra.cases.json')), 'the case list stayed beside the canary');
+  // The observation archive takes cases.json and the case records, and no case folder.
+  const root = `${join(pod.work, 'scratch', 'results').slice(1)}/`;
+  const members = run('tar', ['-tzf', join(pod.work, 'collected', 'observations.tgz')]).split('\n').filter(Boolean)
+    .map(member => (member.startsWith(root) ? member.slice(root.length) : member));
+  for (const file of ['codegraph-shared-x/cases.json', 'codegraph-shared-x/case-1.json']) {
+    assert(members.includes(file), `${file} is missing from the observation archive`);
+  }
+  assert.deepEqual(members.filter(member => /(^|\/)case-\d+\//.test(member)), [], 'a case folder is in the observation archive');
 });

@@ -309,11 +309,13 @@ Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
 `TARGET.git`), and `stock-1.6.7.tgz`. Include the pinned trees, merge history
 and first-parent blobs so the harness can materialize edits offline. Verify
 stock archives against their release checksums before staging. Use
-`TARGET.scenario.json` for `graph`, `c-r2`, `allocation` and `read-timing`.
+`TARGET.scenario.json` for `graph`, `c-r2`, `allocation` and `read-timing`,
+and the case list `TARGET.cases.json` (the form `cases.mjs` reads) for `cases`.
 Agent Infrastructure also needs `stock-1.6.4.tgz` for `graph`,
 `agent-infra.edits-v1.json` plus `agent-infra.old-edits-v1.json` for
 `performance`, `strace-debian-amd64.tar.gz` for `c-r3`, and its pins file
-`agent-infra.pins.json` for every mode. Stock archives must contain the
+`agent-infra.pins.json` for every mode except `cases`, whose case list names
+its commits. Stock archives must contain the
 matching `stock-1.6.7` or `stock-1.6.4` directory.
 
 Legion keeps the public path: stage its inputs at
@@ -370,8 +372,12 @@ keep it in a private file.
 
 Public source holds no Agent Infrastructure pin (decision O1, ruling 212). The
 Job carries no `--from` or `--to` value. The pins file `agent-infra.pins.json`
-is one more encrypted input of every agent-infra Job. Inside the private block
-the pod keeps it in its private directory, sets `CODEGRAPH_PRIVATE_PINS` to
+is one more encrypted input of every agent-infra Job except `cases`. The
+`cases` Job takes the case list `agent-infra.cases.json` as an encrypted input
+instead: the pod moves it to `./cases.json` in its scratch for `--cases`, and
+`cases.json` and the `case-N.json` records leave the pod only inside
+`observations.tgz` in the encrypted results. Inside the private block
+the pod keeps the pins file in its private directory, sets `CODEGRAPH_PRIVATE_PINS` to
 it, reads exactly one 40-hex `from` and `to`, and passes them to the harness,
 which checks them against the same file. The session's pins source is the
 Dispatch artifact `r9-agent-infra-pins-json` on INFRA-6812: read it with
