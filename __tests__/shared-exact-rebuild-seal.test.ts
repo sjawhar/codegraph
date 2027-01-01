@@ -388,3 +388,159 @@ test.runIf(process.platform === 'linux')('S-e: the exact rebuild refuses a base 
   expect(step.outcome, `the sync published on a base without the raw reference bundle index: ${evidence}`)
     .toMatchObject({ kind: 'refused', error: expect.stringMatching(/missing-base-reference-bundle-index/) });
 }, 120_000);
+
+// ---------------------------------------------------------------------------
+// C3Lead4 measurement for L5SealFix (INFRA-6812 t2b, c3 item (b); scratch on the c3 trial, not for landing).
+// For every synthesis pass fixture (C3_PASS_FIXTURES and c4's TAIL_PASS_FIXTURES, enumerated at run time):
+// (1) does the base build's span seal (sealBaseSynthesisEdgeSpan) decline the span, and (2) does an exact
+// rebuild with the seed close, or stop at unproved-initial-derived-outputs?
+import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
+import * as spanSchedule from '../src/shared/replay-dependency-schedule';
+import * as initialSynthesis from '../src/shared/replay-initial-synthesis';
+import { C3_PASS_FIXTURES } from './shared-synthesis-pass-fixtures';
+import { TAIL_PASS_FIXTURES } from './shared-synthesis-pass-fixtures-tail';
+
+const PROBE_FIXTURES = { ...TAIL_PASS_FIXTURES, ...C3_PASS_FIXTURES };
+const PROBE_UNRELATED = 'zz_unrelated/other.py';
+const DERIVED_CAUSE = 'unproved-initial-derived-outputs';
+
+function applyEdit(root: string, edit: Record<string, string | null>): void {
+  for (const [file, source] of Object.entries(edit)) {
+    if (source === null) fs.rmSync(path.join(root, file), { force: true });
+    else write(root, file, source);
+  }
+}
+
+/** The base's span state, read with the seal's own predicate (replay-dependency-schedule.ts sealBaseSynthesisEdgeSpan). */
+function probeBaseSpan(checkout: SharedCheckout, generation: string) {
+  const database = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const db = createDatabase(database, { readOnly: true }).db;
+  try {
+    const has = (name: string) => Boolean(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(name));
+    const spanRows = has('synthesis_edge_span') ? db.prepare('SELECT version, after_id, through_id, closed FROM main.synthesis_edge_span').all() : null;
+    const scheduleRows = has('resolution_dependency_schedule')
+      ? db.prepare('SELECT version, synthesis_span FROM main.resolution_dependency_schedule').all() : null;
+    const span = spanRows?.length === 1 ? spanRows[0]! : undefined;
+    const otherFinal = has('raw_edge_other_final') ? (db.prepare('SELECT count(*) AS n FROM main.raw_edge_other_final').get()!.n as number) : null;
+    const inSpan = (column: string) => span ? `(${column} > ${Number(span.after_id)} AND ${column} <= ${Number(span.through_id)})` : '0';
+    const outside = span && otherFinal !== null
+      ? (db.prepare(`SELECT count(*) AS n FROM main.raw_edge_other_final f WHERE NOT ${inSpan('f.id')}`).get()!.n as number) : null;
+    const offenders = span && otherFinal !== null ? db.prepare(`SELECT e.id, e.kind, json_extract(e.metadata, '$.synthesizedBy') AS synthesizedBy,
+        s.name AS source, t.name AS target, e.provenance
+      FROM main.raw_edge_other_final f JOIN main.edges e ON e.id = f.id
+        LEFT JOIN main.nodes s ON s.id = e.source LEFT JOIN main.nodes t ON t.id = e.target
+      WHERE NOT ${inSpan('f.id')}
+        AND NOT coalesce(e.kind = 'calls' AND json_type(e.metadata, '$.parameterFlow') = 'text', 0)
+        AND NOT EXISTS (SELECT 1 FROM main.resolution_edge_admission a
+          WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted')`).all() : null;
+    const synthesized = span ? (db.prepare(`SELECT count(*) AS n FROM main.edges e WHERE ${inSpan('e.id')}`).get()!.n as number) : null;
+    const state = !spanRows ? 'no-span-table' : !span ? 'no-span-row' : scheduleRows === null ? 'no-schedule'
+      : span.closed === 1 && scheduleRows.every(row => row.synthesis_span !== null) ? 'sealed' : 'declined';
+    return { state, span: spanRows, schedule: scheduleRows, otherFinal, outsideSpan: outside, synthesizedInSpan: synthesized, offenders };
+  } finally { db.close(); }
+}
+
+/** One sync's outcome with the refusal's cause chain (a seed refusal wraps its cause). */
+async function probeSync(checkout: SharedCheckout, exact: boolean) {
+  const runs: (DependencyExecution | null)[] = [];
+  const replayOverlay = replay.replayOverlay;
+  const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await replayOverlay({ ...options, measureReplayWork: true,
+      ...(exact ? { forceExactReplay: true, sparsePublicationFallback: 'edit-shape-exit' } : {}) });
+    const work: typeof result.replayWork & { dependencyExecution?: DependencyExecution } = result.replayWork;
+    runs.push(work.dependencyExecution ?? null);
+    return result;
+  });
+  try {
+    const generation = await syncShared(checkout);
+    return { kind: 'ready' as const, generation, runs, chain: [] as string[] };
+  } catch (error) {
+    const chain: string[] = [];
+    for (let cause: unknown = error; cause !== undefined && chain.length < 6; cause = (cause as { cause?: unknown })?.cause) {
+      chain.push(cause instanceof Error ? `${cause.constructor.name}: ${cause.message}` : String(cause));
+      if (!(cause instanceof Error)) break;
+    }
+    return { kind: 'refused' as const, runs, chain };
+  } finally { observed.mockRestore(); }
+}
+
+const fixture_ = fixture;
+async function probeFixture(pass: string) {
+  const fixture = PROBE_FIXTURES[pass]!;
+  const files = { ...fixture.files };
+  if (!Object.hasOwn(files, PROBE_UNRELATED)) files[PROBE_UNRELATED] = 'def other():\n    return 1\n';
+  const { checkout, generation } = await fixture_(files);
+  const base = probeBaseSpan(checkout, generation);
+  applyEdit(checkout.root, fixture.unrelatedEdit ?? { [PROBE_UNRELATED]: 'def other():\n    return 2\n' });
+  const keyed = await probeSync(checkout, false);
+  applyEdit(checkout.root, fixture.meetingEdit);
+  const rebuilt = await probeSync(checkout, true);
+  const published = rebuilt.kind === 'ready' ? publishedReceipts(checkout, generation) : null;
+  const derivedOutputs = published?.recordedReason === DERIVED_CAUSE || rebuilt.chain.some(line => line.includes(DERIVED_CAUSE));
+  return { pass, base, keyed, rebuilt, published, derivedOutputs };
+}
+
+test.runIf(process.platform === 'linux')('c3 span probe population: every registry pass has a fixture', () => {
+  const registry = SYNTH_PASSES.map(pass => pass.name);
+  const record = { registry: registry.length, fixtures: Object.keys(PROBE_FIXTURES).length,
+    c3: Object.keys(C3_PASS_FIXTURES).length, tail: Object.keys(TAIL_PASS_FIXTURES).length,
+    missing: registry.filter(pass => !Object.hasOwn(PROBE_FIXTURES, pass)),
+    extra: Object.keys(PROBE_FIXTURES).filter(pass => !registry.includes(pass)) };
+  console.log(`R9_C3_SPAN_PROBE_POPULATION ${JSON.stringify(record)}`);
+  expect(record.missing, JSON.stringify(record)).toEqual([]);
+  expect(record.fixtures, JSON.stringify(record)).toBeGreaterThan(0);
+});
+
+test.runIf(process.platform === 'linux').each(Object.keys(PROBE_FIXTURES))('c3 span probe: %s', async pass => {
+  const record = await probeFixture(pass);
+  const evidence = JSON.stringify(record);
+  console.log(`R9_C3_SPAN_PROBE ${evidence}`);
+  // The live-route control: the rebuild took exact replay.
+  expect(record.rebuilt.runs, evidence).toMatchObject([{ route: 'fallback', reason: 'edit-shape-exit' }]);
+  expect(record.base.state, `the span seal did not seal this base: ${evidence}`).toBe('sealed');
+  expect(record.derivedOutputs, `the exact rebuild stopped at ${DERIVED_CAUSE}: ${evidence}`).toBe(false);
+}, 180_000);
+
+// Control (1): a planted raw_edge_other_final edge outside the span, with no admission row, during the base
+// build. The probe must read the seal's decline.
+test.runIf(process.platform === 'linux')('c3 span probe control: a planted unadmitted edge outside the span declines the seal', async () => {
+  const seal = spanSchedule.sealBaseSynthesisEdgeSpan;
+  let planted: number | undefined;
+  vi.spyOn(spanSchedule, 'sealBaseSynthesisEdgeSpan').mockImplementation(db => {
+    db.prepare(`INSERT INTO main.edges (source, target, kind, line, col)
+      SELECT source, target, 'references', 999999, 999999 FROM main.edges ORDER BY id LIMIT 1`).run();
+    planted = db.prepare('SELECT max(id) AS id FROM main.edges').get()!.id as number;
+    db.prepare('INSERT INTO main.raw_edge_other_final VALUES (?)').run(planted);
+    seal(db);
+  });
+  const record = await probeFixture(Object.keys(PROBE_FIXTURES)[0]!);
+  const evidence = JSON.stringify({ planted, ...record });
+  console.log(`R9_C3_SPAN_PROBE_CONTROL_DECLINE ${evidence}`);
+  expect(planted, evidence).toBeDefined();
+  expect(record.base.state, evidence).toBe('declined');
+  expect(record.base.offenders?.map(row => row.id), evidence).toContain(planted);
+}, 180_000);
+
+// Control (2): the seed's explained base edges emptied. A meeting edit that hides a base synthesized edge
+// then leaves it unexplained, and the probe must read unproved-initial-derived-outputs.
+test.runIf(process.platform === 'linux')('c3 span probe control: an unexplained hidden base edge reaches unproved-initial-derived-outputs', async () => {
+  const capture = initialSynthesis.captureInitialSynthesis;
+  let emptied = 0;
+  vi.spyOn(initialSynthesis, 'captureInitialSynthesis').mockImplementation(db => {
+    const real = capture(db);
+    return { ...real, prepare() {
+      const seed = real.prepare();
+      if (!('publish' in seed)) return seed;
+      return { publish() {
+        const out = seed.publish();
+        emptied += Number(db.prepare(`DELETE FROM temp.${out.explainedBaseEdges}`).run().changes);
+        return out;
+      } };
+    } };
+  });
+  const record = await probeFixture('fieldEdges');
+  const evidence = JSON.stringify({ emptied, ...record });
+  console.log(`R9_C3_SPAN_PROBE_CONTROL_DERIVED ${evidence}`);
+  expect(emptied, evidence).toBeGreaterThan(0);
+  expect(record.derivedOutputs, evidence).toBe(true);
+}, 180_000);
