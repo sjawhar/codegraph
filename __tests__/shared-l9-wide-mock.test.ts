@@ -210,6 +210,19 @@ const MOCK_ARMS: Record<string, Arm> = {
       'function other() { return 1; }\nfunction helper() { return 2; }\n'),
     reached: ['app/a_first.js:calls:helper', 'app/b_second.js:calls:helper'],
   },
+  // The same through byLowerName. PHP function names ignore case, so a PHP call reads the
+  // case-folded lookup; the mock-free view memoizes it for a name a mock declares. A nearer
+  // declaration in other case changes both answers, and only the folded lookup reaches them.
+  'ruling 190: a nearer PHP declaration in other case; both production readers through the mock-free lower-name memo are reached': {
+    before: {
+      'lib/__mocks__/helper.js': 'function helper() { return 0; }\n',
+      'lib/a.php': '<?php\nfunction Helper() { return 1; }\n',
+      'app/b.php': '<?php\nfunction caller() { return helper(); }\n',
+      'app/d.php': '<?php\nfunction second() { return helper(); }\n',
+    },
+    apply: root => write(root, 'app/c.php', '<?php\nfunction HELPER() { return 2; }\n'),
+    reached: ['app/b.php:calls:helper', 'app/d.php:calls:helper'],
+  },
   // An in-place mock edit changes what test code (the whole graph) resolves to. Production
   // code reads the graph without mocks, so its answers stay, and it is not resolved again.
   'an in-place mock edit reaches the test reader and no production reader': {
@@ -242,6 +255,13 @@ const MOCK_ARMS: Record<string, Arm> = {
   'the last manual mock deleted publishes a fresh index': {
     before: mockless,
     apply: root => fs.rmSync(path.join(root, 'lib/__mocks__/helper.js')),
+  },
+  // The first mock file comes: production code now reads the mock-free view. The mock
+  // declares the name both production calls read, so a fresh index must match.
+  'the first manual mock added publishes a fresh index': {
+    before: Object.fromEntries(Object.entries(mockless).filter(([file]) => !file.includes('__mocks__'))),
+    apply: root => write(root, 'lib/__mocks__/helper.js', 'function helper() { return 0; }\n'),
+    reached: ['app/a_first.js:calls:helper', 'app/b_second.js:calls:helper'],
   },
 };
 
