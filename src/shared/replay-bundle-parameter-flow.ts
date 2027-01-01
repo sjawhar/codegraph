@@ -224,6 +224,9 @@ function openOrdinaryEdgeOwners(db: SqliteDatabase, scope: ReplayParameterFlowSc
       requireIntact(old.rawId !== null, 'damaged-ruby-flow-ordinary-winner');
       return old as SharedFlowOrdinaryEdgeOwner;
     }
+    // A prior overlay published from a predecessor without the edge order receipt stores no winners (it keeps the
+    // physical edge order), so its own call edge has no recorded owner: an older receipt format, not damage.
+    requireIntact(prior || id < 0, 'unrecorded-prior-edge-order-winners');
     const admitted = id < 0 ? base.all(-id) : [];
     const winner = admitted[0];
     requireIntact(admitted.length === 1 && winner.rawId !== null, 'damaged-ruby-flow-ordinary-winner');

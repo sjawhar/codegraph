@@ -15,7 +15,7 @@ import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as scopedParameterFlow from '../src/shared/scoped-parameter-flow';
 import * as initialReferenceOrder from '../src/shared/replay-initial-reference-order';
-import { REPLAY_EDGE_ORDER_WINNERS } from '../src/shared/replay-logical-order';
+import { REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS } from '../src/shared/replay-logical-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
@@ -1956,10 +1956,12 @@ async function censusSync(checkout: SharedCheckout, directory: string, edit: () 
 
 /** The damaged sync takes one IncompatibleOrDamaged exit at `site`, rebuilds, and publishes a graph with parity. */
 async function expectRubyFlowRebuild(checkout: SharedCheckout, generation: string, directory: string, edit: () => void,
-  reason: string, site: string, phases = false): Promise<void> {
+  reason: string, site: string, phases = false, condition = 'verified-corruption'): Promise<void> {
   const { outcome, lines, route, observed } = await censusSync(checkout, directory, edit, phases);
+  expect(lines.map(line => ({ class: line.class, condition: line.condition })), `census class; observed ${observed}`)
+    .toEqual([{ class: 'IncompatibleOrDamaged', condition }]);
   expect(lines, `census lines; observed ${observed}`)
-    .toEqual([{ class: 'IncompatibleOrDamaged', reason, condition: 'verified-corruption', site }]);
+    .toEqual([{ class: 'IncompatibleOrDamaged', reason, condition, site }]);
   expect(route, `route; observed ${observed}`).toBe(`rebuild:${reason}`);
   if ('error' in outcome) throw outcome.error;
   expect(outcome.value).toBe(generation);
@@ -1974,6 +1976,7 @@ async function publishReferenceTouch(checkout: SharedCheckout, generation: strin
 }
 
 const WINNER = 'damaged-ruby-flow-ordinary-winner';
+const UNRECORDED_WINNERS = 'unrecorded-prior-edge-order-winners';
 const UNPROVED_ORDER = 'unproved-ruby-flow-output-order';
 
 // scoped-parameter-flow.ts retainedOrdinaryCalls: the prior overlay's attempt row that a flow input receipt names
@@ -2018,6 +2021,25 @@ test.runIf(process.platform === 'linux')('L1: a base edge without its single adm
     AND edge_id IN (SELECT id FROM edges WHERE kind = 'calls' AND source = ${ADD_TO})`, true);
   await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n"),
     WINNER, sourceSite(BUNDLE_FLOW, 'requireIntact(admitted.length === 1'));
+}, 300_000);
+
+// The same owners from a prior overlay as an engine left it when its predecessor had no edge order receipt: that
+// publication keeps the physical edge order and stores no winners, anchors or receipt (openPublishedReplayLogicalOrder
+// reads such an overlay as a legacy one). A prior overlay call edge then has no recorded winner: an older receipt
+// format, not damage.
+test.runIf(process.platform === 'linux')('L1: a prior overlay with no edge order winners rebuilds as an older receipt format', async () => {
+  const { checkout, generation, directory } = await fixture(4, false, { ...FLOW_HELD, 'lib/reference.rb': TWO_CALLS });
+  await publishReferenceTouch(checkout, generation);
+  const { db } = createDatabase(overlayPath(checkout));
+  try {
+    // DROP fires no trigger; each table is there first, so the overlay lost what its seal wrote.
+    for (const table of [REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT]) {
+      expect(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(table), table).toBeTruthy();
+      db.exec(`DROP TABLE main.${table}`);
+    }
+  } finally { db.close(); }
+  await expectRubyFlowRebuild(checkout, generation, directory, () => write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n"),
+    UNRECORDED_WINNERS, sourceSite(BUNDLE_FLOW, `'${UNRECORDED_WINNERS}'`), false, 'receipt-format');
 }, 300_000);
 
 // replay-flow-output-order.ts: a published flow edge (the prior overlay's) that no stored output order names. The

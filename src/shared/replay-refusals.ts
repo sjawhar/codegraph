@@ -89,6 +89,11 @@ const INTACT_REASONS = {
    * order; the flow pass stores each output with its order.
    */
   'unproved-ruby-flow-output-order': 'verified-corruption',
+  /**
+   * The prior overlay has no edge order winners table, as a publication from a predecessor without the edge order
+   * receipt leaves it (it keeps the physical edge order), so a Ruby flow cannot name the owner of its own call edge.
+   */
+  'unrecorded-prior-edge-order-winners': 'receipt-format',
   /** A stored hierarchy visibility posting is not one a writer stores: a contribution (producer 0) whose key starts with a producer raw ID, or a reader (producer > 0). */
   'damaged-hierarchy-visibility-receipt': 'verified-corruption',
   /** The Go patch donor kept its proof or batch row after a write that its guard triggers clear them on. */
