@@ -72,12 +72,6 @@
     "closedBy": "b2"
   },
   {
-    "reason": "unproved-dependency-inputs",
-    "testFile": "__tests__/shared-checkout.test.ts",
-    "testName": "a configured checkout cannot use or create a standalone index",
-    "closedBy": "b2"
-  },
-  {
     "reason": "unproved-prior-overlay",
     "testFile": "__tests__/shared-checkout.test.ts",
     "testName": "a configured checkout cannot use or create a standalone index",
@@ -186,12 +180,6 @@
     "closedBy": "b2"
   },
   {
-    "reason": "unproved-dependency-inputs",
-    "testFile": "__tests__/shared-predecessor-proof.test.ts",
-    "testName": "M8: unchanged sync keeps a covered non-WAL overlay",
-    "closedBy": "b2"
-  },
-  {
     "reason": "unproved-prior-overlay",
     "testFile": "__tests__/shared-predecessor-proof.test.ts",
     "testName": "M8: unchanged sync keeps a covered non-WAL overlay",
@@ -199,12 +187,6 @@
   },
   {
     "reason": "missing-donor-proof",
-    "testFile": "__tests__/shared-predecessor-proof.test.ts",
-    "testName": "predecessor proof: Go patch route",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-dependency-inputs",
     "testFile": "__tests__/shared-predecessor-proof.test.ts",
     "testName": "predecessor proof: Go patch route",
     "closedBy": "b2"

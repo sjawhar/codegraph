@@ -25,7 +25,7 @@ import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
 import { stageGoReferenceReceipts, type StagedGoReferenceReceipts } from './replay-dependency-go-receipts';
-import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
+import { DEPENDENCY_COVERAGE, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
@@ -158,6 +158,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
     if (!previousPaths) {
       // A prior overlay without dependency coverage, or one an in-place patch cannot use (not WAL).
+      // A covered prior is proven but cannot be patched in place: replayOverlay rebuilds it from the
+      // base. The old builder cannot extend its dependency postings (finding F10).
+      requirePatch(!db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
+        .get(DEPENDENCY_COVERAGE), 'unproved-prior-overlay');
       noteEditShapeExit('unproved-prior-overlay');
       return undefined;
     }
