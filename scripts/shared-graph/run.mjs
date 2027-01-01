@@ -18,6 +18,7 @@ import { declaredStages, stageLedger } from './stages.mjs';
 import { syncMemory } from './sync-memory.mjs';
 import { processIoMeter } from './write-meter.mjs';
 import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
+import { runCases } from './cases.mjs';
 
 const require = createRequire(import.meta.url);
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -74,6 +75,7 @@ async function runPart(deps, ledger) {
     'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
     'edit-sample-history-sha': { type: 'string' },
     'old-edit-sample': { type: 'string' },
+    cases: { type: 'string' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
@@ -93,11 +95,15 @@ async function runPart(deps, ledger) {
       + '    --edit-sample-history MERGED_PRS_JSON --prepare-edit-sample OUTPUT [--sync-generation old-pinned]\n'
       + '    --edit-sample-history-sha SHA256\n'
       + '    --sealed-store DIR --sealed-release-sha SHA256\n'
+      + '  --part cases --repo LOCAL_CLONE --cases CASES_JSON [--stock-cli PATH]\n'
       + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
       + '  Performance acceptance can reuse the 24-hour-old base with --sealed-old-store DIR.');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
+  // Ruling 136 (a) and (e) on listed merges; cases.mjs reads the commits from the case list.
+  if (options.part === 'cases') return runCases(deps, options);
+  assert(!options.cases, '--cases requires --part cases');
   const sampleOutput = options['prepare-edit-sample'];
   const sampleHistory = options['edit-sample-history'];
   const historySha = options['edit-sample-history-sha'];

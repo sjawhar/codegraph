@@ -1,0 +1,552 @@
+// `run.mjs --part cases --repo LOCAL_CLONE --cases FILE [--stock-cli PATH]`:
+// ruling 136 (a) and (e) on real merges (runbook rows C14 and C18).
+//
+// The case list is an input file, never part of this source (ruling 212):
+// { "version": 1, "repo": "<normalized origin>", "cases": [{ "label", "base", "merge" }] }.
+// Each case checks out `base` and stages the bytes `merge` has for every path
+// that differs between them, so a shared `sync` indexes exactly that merge.
+// `base` must be an ancestor of `merge` (for a pull request: its first parent).
+//
+// Per case, against a base built from `base` in the case's own store:
+// - timing: trialsPerEdit (5) interleaved pairs of shared and stock `sync`, each
+//   from the same seeded state, with no trace, snapshot or preload in the
+//   environment. Ruling 136 (a) needs each shared time under 1.5 times its paired
+//   stock time (UNKNOWN without a stock CLI); the medians and their ratio are
+//   reported beside it, and the ruling 136 (e) estimate is the shared median
+//   against 20 s;
+// - work: one traced companion `sync` with CODEGRAPH_TRACE_REPLAY_WORK=1 and the
+//   case-work.cjs preload. Positive incremental work on the keyed route passes;
+//   a fallback (its reason named) or a whole-population pass fails; no replay
+//   attempt recorded is UNKNOWN;
+// - parity: one companion `sync` and one fresh `init` with phase snapshots, then
+//   rows at raw, post-extract, resolve-and-link and final, the reopened
+//   publication (the overlay attached to its base), and CLI bytes. A mismatch is
+//   FAIL and names its boundary;
+// - the ruling 191a record of each timed sync: UNKNOWN (never PASS) while this
+//   part neither binds nor scores one.
+// Every candidate and stock `sync` and `init` runs under sync-memory.mjs: a shared
+// one that ends by a signal or with V8 heap text is FAIL SYNC_ABORTED (C26), and
+// the case stops there. No run sets --max-old-space-size.
+//
+// Outputs at the top of the harness scratch, where the Job's observation archive
+// takes them: `cases.json` (the overall verdict and one line per case) and
+// `case-<n>.json` (case n's full record). The checkout, stores, seeds, phase
+// snapshots, traces and command streams stay in the private `case-<n>/` folder.
+// The process exits 0 for PASS, 1 for FAIL and 2 for UNKNOWN.
+import assert from 'node:assert/strict';
+import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
+  writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { isCheckFailure } from './check-failure.mjs';
+import { applyMergeEdit, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
+import { fileDifferences, sourcePath } from './fixtures.mjs';
+import { checkOrigins, compareRows, compareStreams } from './rows.mjs';
+import { syncMemory } from './sync-memory.mjs';
+
+const require = createRequire(import.meta.url);
+export const CASE_WORK_PRELOAD = fileURLToPath(new URL('./case-work.cjs', import.meta.url));
+export const BOUNDARIES = ['raw', 'post-extract', 'resolve-and-link', 'final', 'reopened', 'cli'];
+const PHASES = BOUNDARIES.slice(0, 4);
+// Ruling 136 (a): "each shared time under 1.5x its paired stock", judged per pair.
+export const RATIO_LIMIT = 1.5;
+// Ruling 136 (e): "A valid paired median above 20 s misses it."
+export const ESTIMATE_SECONDS = 20;
+const commitId = /^[0-9a-f]{40}$/;
+const caseLabel = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const init = ['init', '--yes', '--local-only'];
+const firstLine = value => String(value ?? '').split('\n')[0];
+
+export function combine(states) {
+  if (states.includes('FAIL')) return 'FAIL';
+  return states.length > 0 && states.every(state => state === 'PASS') ? 'PASS' : 'UNKNOWN';
+}
+
+export function readCaseList(file, repo) {
+  const list = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(list?.version, 1, 'UNKNOWN: the case list is not version 1');
+  assert.equal(list.repo, repo, `UNKNOWN: the case list names ${list.repo}, not the clone's repository ${repo}`);
+  assert(Array.isArray(list.cases), 'UNKNOWN: the case list has no cases array');
+  for (const entry of list.cases) {
+    assert(caseLabel.test(entry?.label ?? ''), 'UNKNOWN: a case label is 1 to 64 letters, digits, dots, underscores or hyphens');
+    assert(commitId.test(entry.base ?? '') && commitId.test(entry.merge ?? '') && entry.base !== entry.merge,
+      `UNKNOWN: case ${entry.label} needs distinct full base and merge commit IDs`);
+  }
+  assert.equal(new Set(list.cases.map(entry => entry.label)).size, list.cases.length, 'UNKNOWN: duplicate case label');
+  return list.cases;
+}
+
+// Judges the companion's replay counters (records written by case-work.cjs).
+export function judgeWork(records, exit) {
+  const attempts = records.filter(row => row.type === 'replayOverlay');
+  const synthesis = records.filter(row => row.type === 'settleBundleSynthesis' || row.type === 'synthesizeCallbackEdges');
+  const fallback = [];
+  const wholePopulation = [];
+  let keyedWork = 0;
+  for (const [i, { work }] of attempts.entries()) {
+    if (!work) continue;
+    const at = `attempt ${i + 1}`;
+    const dependency = work.dependencyExecution;
+    if (dependency?.route === 'fallback') fallback.push(`${at}: dependencyExecution fallback (${dependency.reason ?? 'no reason'})`);
+    if (work.sparsePublicationFallback !== undefined) fallback.push(`${at}: sparsePublicationFallback (${work.sparsePublicationFallback})`);
+    if (work.transitiveExecution?.result === 'fallback') {
+      fallback.push(`${at}: transitiveExecution fallback (${work.transitiveExecution.reason ?? 'no reason'})`);
+    }
+    if (work.affectedExecution?.result === 'fallback') {
+      fallback.push(`${at}: affectedExecution fallback (${work.affectedExecution.reason ?? 'no reason'})`);
+    }
+    const visited = Math.max(work.rawReferencesVisited ?? 0, work.sealReferencesVisited ?? 0);
+    if (work.rawReferencePopulation > 0 && visited >= work.rawReferencePopulation) {
+      wholePopulation.push(`${at}: visited ${visited} of ${work.rawReferencePopulation} raw references`);
+    }
+    if (dependency?.route === 'keyed') keyedWork += (dependency.producerVisits ?? 0) + (dependency.postingReads ?? 0) + (dependency.exactAttempts ?? 0);
+  }
+  for (const row of synthesis) {
+    if (row.type === 'synthesizeCallbackEdges') wholePopulation.push('the whole-graph callback synthesis ran');
+    else if (row.globalPasses?.length) wholePopulation.push(`bundle synthesis ran global passes ${JSON.stringify(row.globalPasses)}`);
+  }
+  const counters = attempts.map(({ work }) => work && {
+    dependencyExecution: work.dependencyExecution ?? null, sparsePublicationFallback: work.sparsePublicationFallback ?? null,
+    transitiveExecution: work.transitiveExecution ?? null, affectedExecution: work.affectedExecution ?? null,
+    rawReferencePopulation: work.rawReferencePopulation, rawReferencesVisited: work.rawReferencesVisited,
+    sealReferencesVisited: work.sealReferencesVisited,
+  });
+  const verdict = (state, reason) => ({ state, reason, attempts: attempts.length, keyedWork, fallback, wholePopulation, counters });
+  if (exit !== 0) return verdict('UNKNOWN', `the traced companion sync exited ${exit}`);
+  if (!records.some(row => row.type === 'preload')) return verdict('UNKNOWN', 'the replay preload did not run');
+  const missing = records.filter(row => row.type === 'missing-export').map(row => `${row.module} ${row.key}`);
+  if (missing.length) return verdict('UNKNOWN', `the bundle lacks ${missing.join(', ')}`);
+  const errors = records.filter(row => row.type.endsWith('-error')).map(row => `${row.type}: ${row.message}`);
+  if (errors.length) return verdict('UNKNOWN', errors.join('; '));
+  if (!attempts.length) return verdict('UNKNOWN', 'no replay attempt recorded');
+  if (attempts.some(({ work }) => !work)) return verdict('UNKNOWN', 'a replay attempt recorded no counters');
+  if (fallback.length || wholePopulation.length) return verdict('FAIL', [...fallback, ...wholePopulation].join('; '));
+  if (keyedWork > 0) return verdict('PASS', `keyed incremental work ${keyedWork}`);
+  return verdict('FAIL', 'no positive incremental work on the keyed route');
+}
+
+// Judges the timed pairs (samples of the timing stage). The (e) estimate compares
+// the shared median with 20 s; the (a) clause needs each pair's shared time under
+// 1.5 times that pair's stock time, and reports the ratio of the medians beside it.
+// A missing pair, or one that did not finish and index the merge on every arm,
+// leaves all three UNKNOWN; without a stock arm the clause is UNKNOWN.
+export function judgeTiming(samples, stock) {
+  const unknown = reason => ({
+    timing: { state: 'UNKNOWN', samples, reason },
+    ratio: { state: 'UNKNOWN', limit: RATIO_LIMIT, reason },
+    estimate: { state: 'UNKNOWN', limitSeconds: ESTIMATE_SECONDS, reason },
+  });
+  if (samples.length !== trialsPerEdit || !samples.every(({ checked }) => checked)) {
+    return unknown(`not every one of ${trialsPerEdit} timed pairs finished and indexed the merge`);
+  }
+  const median = name => samples.map(({ arms }) => arms[name].seconds).sort((a, b) => a - b)[Math.floor(trialsPerEdit / 2)];
+  const sharedMedianSeconds = median('shared');
+  const timing = { state: 'MEASURED', samples, sharedMedianSeconds };
+  const estimate = { state: sharedMedianSeconds <= ESTIMATE_SECONDS ? 'MET' : 'MISSED', sharedMedianSeconds, limitSeconds: ESTIMATE_SECONDS };
+  if (!stock) return { timing, estimate, ratio: { state: 'UNKNOWN', limit: RATIO_LIMIT, reason: 'no stock CLI was given (--stock-cli)' } };
+  timing.stockMedianSeconds = median('stock');
+  const pairs = samples.map(({ trial, arms }) => ({ trial, value: arms.shared.seconds / arms.stock.seconds }));
+  const over = pairs.filter(({ value }) => !(value < RATIO_LIMIT));
+  const value = sharedMedianSeconds / timing.stockMedianSeconds;
+  const medians = `shared median ${sharedMedianSeconds.toFixed(3)} s is ${value.toFixed(3)} times stock ${timing.stockMedianSeconds.toFixed(3)} s`;
+  return { timing, estimate, ratio: { state: over.length ? 'FAIL' : 'PASS', value, pairs, limit: RATIO_LIMIT,
+    reason: over.length
+      ? `${over.map(({ trial, value }) => `trial ${trial} shared is ${value.toFixed(3)} times its paired stock`).join(', ')}; ${medians}`
+      : `every shared time is under ${RATIO_LIMIT} times its paired stock; ${medians}` } };
+}
+
+// Ruling 191a asks for a record of each timed shared sync. The engine names that
+// record's file with CODEGRAPH_SYNC_RECORD; a bundle without the name writes none.
+function syncRecordState(dist) {
+  const files = readdirSync(dist, { recursive: true }).filter(file => file.endsWith('.js'));
+  const named = files.some(file => readFileSync(join(dist, file), 'utf8').includes('CODEGRAPH_SYNC_RECORD'));
+  return { state: 'UNKNOWN', reason: named
+    ? 'the engine can write a CODEGRAPH_SYNC_RECORD record; this part neither binds nor scores it'
+    : 'the engine writes no ruling 191a record (its bundle has no CODEGRAPH_SYNC_RECORD)' };
+}
+
+function executable(file) {
+  const path = realpathSync(file);
+  accessSync(path, constants.X_OK);
+  return path;
+}
+
+export async function runCases({ run, isolatedEnv, configure, branch }, options) {
+  assert(options.repo && options.cases, 'UNKNOWN: --part cases requires --repo LOCAL_CLONE and --cases FILE');
+  assert(!options.from && !options.to && !options.scenario && !options.performance,
+    '--part cases reads its commits from --cases; --from, --to, --scenario and --performance do not apply');
+  const cli = executable(options.cli);
+  const dist = options.dist ? realpathSync(options.dist) : join(dirname(dirname(cli)), 'lib', 'dist');
+  const stockCli = options['stock-cli'] ? executable(options['stock-cli']) : null;
+  if (stockCli) assert(stockCli !== cli, 'stock and candidate CLI must be distinct');
+  const { DatabaseConnection } = require(join(dist, 'db', 'index.js'));
+  const { normalizeOrigin } = require(join(dist, 'shared', 'config.js'));
+  const { compareSnapshot } = require(join(dist, 'shared', 'snapshot.js'));
+  assert.equal(typeof DatabaseConnection.openShared, 'function', 'bundle does not contain the shared database attachment');
+
+  const scratch = mkdtempSync(join(realpathSync(options.scratch ?? tmpdir()), 'codegraph-shared-'));
+  console.log(`Private scratch retained at ${scratch}`);
+  process.env.SQLITE_TMPDIR = scratch;
+  const write = (name, value) => writeFileSync(join(scratch, name), `${JSON.stringify(value, null, 2)}\n`);
+  const summary = { version: 1, state: 'UNKNOWN', startedAt: new Date().toISOString(), cli, stockCli, cases: [] };
+  let stage = null;
+  const memory = syncMemory({ run, cli, stockCli, stage: () => stage });
+  const ctx = { run, memory, isolatedEnv, configure, branch, cli, dist, stockCli, DatabaseConnection, compareSnapshot,
+    scratch, write, setStage: name => { stage = name; } };
+  try {
+    ctx.supplied = realpathSync(options.repo);
+    const env = isolatedEnv(scratch, 'git');
+    ctx.origin = run('git', ['-c', 'core.hooksPath=/dev/null', 'config', '--local', '--get', 'remote.origin.url'],
+      { cwd: ctx.supplied, env }).stdout.toString().trim();
+    ctx.repo = summary.repo = normalizeOrigin(ctx.origin);
+    assert(ctx.repo, 'UNKNOWN: the clone origin names no canonical forge repository');
+    const cases = readCaseList(options.cases, ctx.repo);
+    ctx.syncRecord = summary.syncRecord = syncRecordState(dist);
+    if (!cases.length) summary.reason = 'UNKNOWN: the case list holds no cases';
+    for (const [i, entry] of cases.entries()) {
+      const record = runCase(ctx, entry, i + 1);
+      summary.cases.push({ index: record.index, label: record.label, state: record.state, reasons: record.reasons,
+        file: `case-${record.index}.json`, ratio: record.ratio, estimate: record.estimate });
+      console.log(`Case ${record.index} (${record.label}): ${record.state}${record.reasons.length ? `; ${record.reasons.join('; ')}` : ''}`);
+      write('cases.json', summary);
+    }
+    summary.state = combine(summary.cases.map(({ state }) => state));
+  } catch (error) {
+    summary.state = 'UNKNOWN';
+    summary.reason = firstLine(error.message);
+    console.error(error.stack);
+  }
+  summary.finishedAt = new Date().toISOString();
+  write('cases.json', summary);
+  console.log(`Cases verdict: ${summary.state}${summary.reason ? ` (${summary.reason})` : ''}`);
+  process.exitCode = { PASS: 0, FAIL: 1 }[summary.state] ?? 2;
+  return summary;
+}
+
+function runCase(ctx, entry, index) {
+  const { run, memory, isolatedEnv, configure, branch, cli, dist, stockCli, DatabaseConnection, compareSnapshot,
+    repo, supplied, origin, scratch, write, setStage } = ctx;
+  const record = {
+    index, label: entry.label, base: entry.base, merge: entry.merge, state: 'UNKNOWN', reasons: [], stage: null,
+    boundaries: Object.fromEntries(BOUNDARIES.map(name => [name, { state: 'NOT_RUN' }])),
+    work: { state: 'NOT_RUN' }, timing: { state: 'NOT_RUN' },
+    ratio: { state: 'NOT_RUN', limit: RATIO_LIMIT }, estimate: { state: 'NOT_RUN', limitSeconds: ESTIMATE_SECONDS },
+    syncRecord: ctx.syncRecord,
+  };
+  const save = () => write(`case-${index}.json`, record);
+  const stage = name => {
+    record.stage = name;
+    setStage(`case ${index} ${name}`);
+    console.log(`Case ${index} stage ${name}`);
+    save();
+  };
+  const dir = join(scratch, `case-${index}`);
+  mkdirSync(dir);
+  try {
+    stage('fixture');
+    const env = isolatedEnv(dir, 'builder');
+    env.SQLITE_TMPDIR = dir;
+    const gitRun = (cwd, ...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env });
+    const gitAt = (cwd, ...args) => gitRun(cwd, ...args).stdout.toString().replace(/\r?\n$/, '');
+    for (const commit of [entry.base, entry.merge]) {
+      assert.equal(gitAt(supplied, 'rev-parse', '--verify', `${commit}^{commit}`), commit, `UNKNOWN: case ${entry.label} names a commit the clone lacks`);
+    }
+    const ancestry = run('git', ['merge-base', '--is-ancestor', entry.base, entry.merge], { cwd: supplied, env }, { permitFailure: true });
+    assert.equal(ancestry.status, 0, `UNKNOWN: case ${entry.label}: base is not an ancestor of merge`);
+    const source = join(dir, 'source');
+    gitAt(dir, 'clone', '--shared', '--no-checkout', '--', supplied, source);
+    gitAt(source, 'remote', 'set-url', 'origin', origin);
+    gitAt(source, 'update-ref', `refs/heads/${branch}`, entry.base);
+    gitAt(source, 'update-ref', `refs/remotes/origin/${branch}`, entry.base);
+    gitAt(source, '-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', join(dir, 'checkout'), entry.base);
+    const checkout = realpathSync(join(dir, 'checkout'));
+    const git = (...args) => gitAt(checkout, ...args);
+    const blob = oid => gitRun(checkout, 'cat-file', 'blob', oid).stdout;
+    assert(!git('ls-files', '-t', '-z').split('\0').some(row => row.startsWith('S ')), 'UNKNOWN: the case checkout is sparse');
+    const info = join(git('rev-parse', '--path-format=absolute', '--git-common-dir'), 'info');
+    mkdirSync(info, { recursive: true });
+    writeFileSync(join(info, 'exclude'), '/.codegraph-*/\n');
+    const porcelain = () => git('status', '--porcelain=v1', '-z', '--untracked-files=all');
+    assert.equal(porcelain(), '', 'UNKNOWN: the case checkout has changes before indexing');
+    const changed = git('diff', '--no-renames', '--name-only', '-z', entry.base, entry.merge).split('\0');
+    assert.equal(changed.pop(), '', 'UNKNOWN: invalid Git changed path list');
+    const edit = { number: entry.label, parent: entry.merge, pullRequestPaths: changed.map(sourcePath).sort() };
+    assert(edit.pullRequestPaths.length > 0, `UNKNOWN: case ${entry.label}: the merge changes no path from its base`);
+
+    const store = join(dir, 'store');
+    const decoy = join(dir, 'config-store-decoy');
+    configure(env, decoy, repo, source);
+    const arm = (label, shared) => {
+      const environment = isolatedEnv(dir, label);
+      environment.SQLITE_TMPDIR = dir;
+      if (shared) configure(environment, store, repo, source);
+      return { cwd: checkout, env: environment };
+    };
+    const shared = arm('shared', true);
+    const stock = arm('stock', false);
+    const fresh = arm('fresh', false);
+    const seeded = stockCli ? [shared, stock] : [shared];
+    const indexDir = target => join(checkout, target.env.CODEGRAPH_DIR);
+    const seed = target => join(dir, `seed${target.env.CODEGRAPH_DIR}`);
+    const status = (target, program = cli) => JSON.parse(run(program, ['status', '--json'], target).stdout.toString());
+
+    stage('base-build');
+    const build = run(cli, ['base', 'build', '--repo', repo], { cwd: checkout, env: { ...env, CODEGRAPH_SHARED_DIR: store } },
+      { permitFailure: true });
+    writeFileSync(join(dir, 'base-build.stderr'), build.stderr);
+    assert.equal(build.status, 0, `UNKNOWN: base build exited ${build.status ?? build.signal}: ${build.stderr.toString().trim().split('\n').at(-1)}`);
+    assert(!existsSync(decoy), 'UNKNOWN: the base build used the configured store despite CODEGRAPH_SHARED_DIR');
+    const repoDir = join(store, repo);
+    const generation = readFileSync(join(repoDir, 'newest'), 'utf8').trim();
+    const manifest = JSON.parse(readFileSync(join(repoDir, 'bases', generation, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.commit, entry.base, 'UNKNOWN: the base was built from another commit');
+    assert(manifest.files.length > 0, 'UNKNOWN: the base enumerated no files');
+    const baseDb = join(repoDir, 'bases', generation, 'codegraph.db');
+    record.baseBuildSeconds = build.seconds;
+    record.baseFiles = manifest.files.length;
+    const expectShared = live => {
+      assert.equal(live.mode, 'shared', 'UNKNOWN: the shared arm is not in shared mode');
+      assert.equal(live.state, 'ready', 'UNKNOWN: the shared arm is not ready');
+      assert.equal(live.generation, generation, 'UNKNOWN: the shared arm uses another base');
+      return live;
+    };
+    const sharedOverlay = () => {
+      const live = expectShared(status(shared));
+      const overlays = readdirSync(live.indexPath).filter(file => /^overlay-.+\.db$/.test(file));
+      assert.equal(overlays.length, 1, 'UNKNOWN: the shared publication did not leave exactly one overlay');
+      return join(live.indexPath, overlays[0]);
+    };
+
+    stage('initialize');
+    memory.run(cli, init, shared, { where: `case ${index} shared init` });
+    assert.equal(expectShared(status(shared)).differences, 0, 'UNKNOWN: the clean shared checkout has differences');
+    if (stockCli) {
+      record.stockVersion = run(stockCli, ['--version'], stock).stdout.toString().trim();
+      memory.run(stockCli, init, stock, { where: `case ${index} stock init` });
+      const live = status(stock, stockCli);
+      assert(live.initialized === true && live.fileCount > 0, 'UNKNOWN: the stock arm did not index the checkout');
+    }
+    for (const target of seeded) cpSync(indexDir(target), seed(target), { recursive: true });
+    const reset = (...targets) => {
+      for (const path of git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean)) {
+        rmSync(join(checkout, sourcePath(path)));
+      }
+      git('restore', '--staged', '--worktree', '--source=HEAD', '--', '.');
+      assert.equal(porcelain(), '', 'UNKNOWN: the checkout did not return to the case base');
+      for (const target of targets) {
+        rmSync(indexDir(target), { recursive: true, force: true });
+        cpSync(seed(target), indexDir(target), { recursive: true });
+      }
+    };
+    const apply = () => {
+      applyMergeEdit({ checkout, git, blob }, edit, entry.base);
+      return porcelain();
+    };
+    apply();
+    const differences = JSON.stringify([...indexedEdit(compareSnapshot, checkout, manifest)]);
+    record.paths = edit.pullRequestPaths.length;
+    record.indexedDifferences = JSON.parse(differences).length;
+    assert(record.indexedDifferences > 0, `UNKNOWN: case ${entry.label}: the merge changes no indexed file of its base`);
+    const indexed = (db, schema) => JSON.stringify([...fileDifferences(manifest.files, db, schema)]
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    const checkIndexed = () => {
+      const overlay = DatabaseConnection.openShared(sharedOverlay(), baseDb);
+      try { assert.equal(indexed(overlay.getDb(), 'temp'), differences, 'the shared sync indexed other files than the merge changes'); }
+      finally { overlay.close(); }
+      if (!stockCli) return;
+      const db = new DatabaseSync(join(indexDir(stock), 'codegraph.db'), { readOnly: true });
+      try { assert.equal(indexed(db, 'main'), differences, 'the stock sync indexed other files than the merge changes'); }
+      finally { db.close(); }
+    };
+
+    stage('timing');
+    const samples = [];
+    record.timing = { state: 'UNKNOWN', samples };
+    for (let trial = 1; trial <= trialsPerEdit; trial++) {
+      reset(...seeded);
+      const input = apply();
+      const order = !stockCli ? ['shared'] : trial % 2 ? ['shared', 'stock'] : ['stock', 'shared'];
+      const pair = { trial, order, arms: {} };
+      samples.push(pair);
+      for (const name of order) {
+        const [program, target] = name === 'shared' ? [cli, shared] : [stockCli, stock];
+        assert(!Object.keys(target.env).some(key => key.includes('TRACE') || key.includes('SNAPSHOT') || key === 'NODE_OPTIONS'),
+          'timed runs export no trace, snapshot or preload');
+        const result = memory.run(program, ['sync'], target, { permitFailure: true, where: `case ${index} timed trial ${trial}` });
+        pair.arms[name] = { seconds: result.seconds, exit: result.status, signal: result.signal, maxRssBytes: result.peakRss.maxRssBytes };
+        save();
+        assert.equal(porcelain(), input, `UNKNOWN: the ${name} sync changed the case edit`);
+      }
+      try {
+        assert(Object.values(pair.arms).every(({ exit }) => exit === 0), 'a timed sync did not exit 0');
+        checkIndexed();
+        pair.checked = true;
+      } catch (error) {
+        pair.checked = false;
+        pair.error = firstLine(error.message);
+      }
+      save();
+    }
+    Object.assign(record, judgeTiming(samples, stockCli));
+    save();
+
+    stage('companion-trace');
+    reset(shared);
+    let input = apply();
+    const receipts = join(dir, 'replay-work.jsonl');
+    const traced = memory.run(cli, ['sync'], { ...shared, env: {
+      ...shared.env, CODEGRAPH_TRACE_REPLAY_WORK: '1', CODEGRAPH_TRACE_SHARED_PHASES: join(dir, 'phases.jsonl'),
+      NODE_OPTIONS: `--require ${JSON.stringify(CASE_WORK_PRELOAD)}`, CODEGRAPH_CASE_WORK: receipts, CODEGRAPH_CASE_WORK_DIST: dist,
+    } }, { permitFailure: true, where: `case ${index} traced companion sync` });
+    writeFileSync(join(dir, 'traced-sync.stderr'), traced.stderr);
+    assert.equal(porcelain(), input, 'UNKNOWN: the traced sync changed the case edit');
+    const rows = existsSync(receipts) ? readFileSync(receipts, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+    record.work = { seconds: traced.seconds, ...judgeWork(rows, traced.status) };
+    save();
+
+    stage('companion-parity');
+    reset(shared);
+    input = apply();
+    const sharedPhases = join(dir, 'shared-phases');
+    const freshPhases = join(dir, 'fresh-phases');
+    mkdirSync(sharedPhases);
+    mkdirSync(freshPhases);
+    const snapshotSync = memory.run(cli, ['sync'], { ...shared, env: { ...shared.env, CODEGRAPH_SHARED_PHASE_SNAPSHOTS: sharedPhases } },
+      { permitFailure: true, where: `case ${index} snapshot companion sync` });
+    assert.equal(porcelain(), input, 'UNKNOWN: the snapshot sync changed the case edit');
+    const freshInit = memory.run(cli, init, { ...fresh, env: { ...fresh.env, CODEGRAPH_SHARED_PHASE_SNAPSHOTS: freshPhases } },
+      { permitFailure: true, where: `case ${index} fresh oracle` });
+    record.companion = { snapshotSync: { exit: snapshotSync.status, seconds: snapshotSync.seconds },
+      freshInit: { exit: freshInit.status, seconds: freshInit.seconds } };
+    const ready = () => {
+      assert.equal(snapshotSync.status, 0, `UNKNOWN: the snapshot companion sync exited ${snapshotSync.status}`);
+      assert.equal(freshInit.status, 0, `UNKNOWN: the fresh oracle init exited ${freshInit.status}`);
+    };
+    const verdict = (name, check) => {
+      try {
+        record.boundaries[name] = { state: 'PASS', ...check() };
+      } catch (error) {
+        record.boundaries[name] = { state: isCheckFailure(error) ? 'FAIL' : 'UNKNOWN', code: error.code ?? null,
+          check: error.check ?? null, reason: firstLine(error.message) };
+      }
+      save();
+    };
+    const compare = (expected, actual, schema, label) => {
+      const rows = compareRows(expected, actual, schema, label, { published: true, requireSearchPopulation: 'verify-empty' });
+      checkOrigins(expected, 'main', `${label} fresh`);
+      checkOrigins(actual, schema, `${label} shared`);
+      return rows;
+    };
+    // The row comparator must reject one changed node before its pass counts.
+    const comparatorControl = path => {
+      const expected = new DatabaseSync(path, { readOnly: true });
+      const mutant = new DatabaseSync(path);
+      try {
+        mutant.exec('BEGIN');
+        assert.equal(mutant.prepare("UPDATE nodes SET signature = 'cases comparator control' WHERE rowid = (SELECT min(rowid) FROM nodes)")
+          .run().changes, 1, 'UNKNOWN: the comparator control found no node to change');
+        assert.throws(() => compareRows(expected, mutant, 'main', 'comparator control', { only: ['nodes'] }),
+          error => isCheckFailure(error, 'ROW_MISMATCH') && error.detail?.table === 'nodes', 'UNKNOWN: the row comparator accepted a changed node');
+      } finally {
+        mutant.exec('ROLLBACK');
+        mutant.close();
+        expected.close();
+      }
+    };
+    for (const [i, phase] of PHASES.entries()) {
+      verdict(phase, () => {
+        ready();
+        const file = `${i}-${phase}.db`;
+        const expectedPath = join(freshPhases, file);
+        const actualPath = join(sharedPhases, file);
+        assert(existsSync(expectedPath) && existsSync(actualPath), `UNKNOWN: phase snapshot ${file} is missing`);
+        comparatorControl(expectedPath);
+        const expected = new DatabaseSync(expectedPath, { readOnly: true });
+        const actual = new DatabaseSync(actualPath, { readOnly: true });
+        try { return { rows: compare(expected, actual, 'main', phase) }; }
+        finally { actual.close(); expected.close(); }
+      });
+    }
+    const freshDb = join(indexDir(fresh), 'codegraph.db');
+    verdict('reopened', () => {
+      ready();
+      const overlay = sharedOverlay();
+      comparatorControl(freshDb);
+      const expected = new DatabaseSync(freshDb, { readOnly: true });
+      const attached = DatabaseConnection.openShared(overlay, baseDb);
+      try { return { rows: compare(expected, attached.getDb(), 'temp', 'reopened') }; }
+      finally { attached.close(); expected.close(); }
+    });
+    verdict('cli', () => {
+      ready();
+      const expected = new DatabaseSync(freshDb, { readOnly: true });
+      let symbol;
+      try {
+        const named = expected.prepare(`SELECT name, file_path AS file FROM nodes WHERE kind IN ('function', 'method')
+          AND name GLOB '[A-Za-z]*' AND file_path = ? ORDER BY start_line, id LIMIT 1`);
+        symbol = edit.pullRequestPaths.map(path => named.get(path)).find(Boolean);
+      } finally { expected.close(); }
+      assert(symbol, 'UNKNOWN: no function or method in the changed files to read through the CLI');
+      const { name, file } = symbol;
+      const commands = [['files', '--format', 'flat'], ['cycles', '--json'], ['query', name], ['query', name, '--json'],
+        ['explore', name], ['context', name], ['node', name, '--file', file], ['node', '--file', file, '--limit', '20'],
+        ...['callers', 'callees', 'impact', 'implementations'].map(action => [action, name, '--file', file]), ['affected', file, '--json']];
+      const streams = join(dir, 'cli');
+      mkdirSync(streams);
+      let mismatches = 0;
+      let firstMismatch = null;
+      for (const [i, args] of commands.entries()) {
+        const a = run(cli, args, fresh, { permitFailure: true });
+        const b = run(cli, args, shared, { permitFailure: true });
+        for (const [side, result] of [['fresh', a], ['shared', b]]) {
+          writeFileSync(join(streams, `${i}-${side}.stdout`), result.stdout);
+          writeFileSync(join(streams, `${i}-${side}.stderr`), result.stderr);
+        }
+        if (i === 0) {
+          assert.equal(a.status, 0, 'UNKNOWN: the fresh files command failed');
+          assert(a.stdout.includes(file), 'UNKNOWN: the fresh files command did not list the changed file');
+          // The byte comparator must reject a changed stdout, stderr and exit.
+          for (const field of ['stdout', 'stderr', 'status']) {
+            const value = field === 'status' ? 1 : Buffer.concat([a[field], Buffer.from('\n')]);
+            assert.throws(() => compareStreams(a, { ...a, [field]: value }, 'CLI byte control'),
+              error => isCheckFailure(error, 'BYTE_MISMATCH'), 'UNKNOWN: the CLI byte comparator accepted a change');
+          }
+        }
+        try {
+          compareStreams(a, b, `cli: ${args[0]} (command ${i})`);
+        } catch (error) {
+          if (!isCheckFailure(error)) throw error;
+          mismatches++;
+          firstMismatch ??= error;
+        }
+      }
+      if (firstMismatch) throw firstMismatch;
+      return { commands: commands.length, mismatches };
+    });
+  } catch (error) {
+    if (isCheckFailure(error, 'SYNC_ABORTED')) {
+      record.aborted = { stage: record.stage, reason: error.message };
+    } else {
+      record.error = { stage: record.stage, reason: firstLine(error.message) };
+      console.error(error.stack);
+    }
+  }
+  const reasons = [];
+  if (record.aborted) reasons.push(`SYNC_ABORTED at ${record.aborted.stage}: ${firstLine(record.aborted.reason)}`);
+  if (record.error) reasons.push(`UNKNOWN at ${record.error.stage}: ${record.error.reason}`);
+  const parts = [
+    ...BOUNDARIES.map(name => [name, record.boundaries[name]]),
+    ['work', record.work], ['ratio', record.ratio], ['syncRecord', record.syncRecord],
+  ];
+  for (const [name, part] of parts) {
+    if (part.state === 'FAIL' || (part.state === 'UNKNOWN' && part.reason)) reasons.push(`${name}: ${part.state} ${part.reason ?? ''}`.trim());
+  }
+  const states = parts.map(([, part]) => part.state === 'NOT_RUN' ? 'UNKNOWN' : part.state);
+  record.state = record.aborted ? 'FAIL' : combine(states);
+  record.reasons = reasons;
+  save();
+  return record;
+}
