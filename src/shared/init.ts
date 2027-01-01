@@ -133,11 +133,7 @@ interface PriorOverlay {
   rebuild?: string;
 }
 
-/**
- * A published delta's effective resolver inputs: the base's witnesses less the
- * operations it superseded, and its own. `supersedesBase`: the delta replaced
- * a base answer, so the base graph alone no longer matches its inputs.
- */
+/** A published delta's effective resolver inputs: the base's witnesses less the operations it superseded, and its own. */
 function readReplayInputWitnesses(db: SqliteDatabase, base: readonly InputWitness[]) {
   const row = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(REPLAY_INPUT_WITNESSES);
   if (!row) return undefined;
@@ -153,7 +149,7 @@ function readReplayInputWitnesses(db: SqliteDatabase, base: readonly InputWitnes
     const retained = base.filter(({ op }) => !superseded.has(inputOperationKey(op)));
     const effective = [...retained, ...value.local];
     if (new Set(effective.map(({ op }) => inputOperationKey(op))).size !== effective.length) return undefined;
-    return { effective, supersedesBase: superseded.size > 0 };
+    return { effective };
   } catch {
     // An unreadable receipt cannot prove that inherited resolution still holds.
   }
