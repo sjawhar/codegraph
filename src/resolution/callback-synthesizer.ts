@@ -3189,7 +3189,7 @@ async function expoCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield
 }
 
 /** The `<module>.<method>` an Expo method node stands for (its qualified name is `<file>::<module>.<method>`). */
-function expoModuleMethodKey(m: Node): string | undefined {
+export function expoModuleMethodKey(m: Node): string | undefined {
   return m.qualifiedName.split('::').pop() || undefined;
 }
 
