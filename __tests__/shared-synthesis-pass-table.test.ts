@@ -104,9 +104,9 @@ function c3Entries(): ExpectedRedTable {
     // The meeting edit (the helper's file) refuses with unselected-incident-edge although the call site's
     // partition is met: not yet diagnosed (C3PartG1, Jobs c3-g1-greena1 and c3-g1-green4).
     [ROWS.armII('expoRouterReturnEdges')]: c3(/^unselected-incident-edge; arm \(ii\) routes /),
-    // The JSX settler throws on the edited Home.jsx, which has no import: its capture reads an empty import
-    // list as an unreadable source (C3PartG1, Job c3-g1-diag2), before vueRouterLinkEdges settles.
-    [ROWS.armII('vueRouterLinkEdges')]: c3(/^failed-derived-edge-synthesis; arm \(ii\) routes /),
+    // With the JSX settler fixed, the meeting edit of Home.jsx refuses with unselected-incident-edge, as
+    // expoRouterReturnEdges does: not yet diagnosed (C3PartG1, Jobs c3-g1-jsx1 and c3-g1-jsx2).
+    [ROWS.armII('vueRouterLinkEdges')]: c3(/^unselected-incident-edge; arm \(ii\) routes /),
   };
 }
 
