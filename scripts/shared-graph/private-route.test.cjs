@@ -2948,9 +2948,11 @@ const fakeGh = String.raw`#!/bin/sh
 printf '%s\n' '{"id":123456789,"full_name":"theorem-labs/agent-infra","private":true}'
 `;
 
-// A stand-in harness: it checks its arguments and the extracted archives, writes an observation, and prints the
-// staged canary it finds in the pod's decrypted inputs, so run.log (inside the results ciphertext) holds it. It also
-// prints the pins file CODEGRAPH_PRIVATE_PINS names (which must exist) and the --from it got.
+// A stand-in harness, for the agent-infra seal test below only: it checks its arguments and the extracted archives,
+// writes an observation, and prints the staged canary it finds in the pod's decrypted inputs, so run.log (inside the
+// results ciphertext) holds it. It also prints the pins file CODEGRAPH_PRIVATE_PINS names (which must exist) and the
+// --from it got. Agent Infrastructure's clone and pins here are generated, so the real harness would refuse them; the
+// rehearsal tests at the end of this file run the real harness (review 13).
 const fakeHarness = String.raw`#!/bin/sh
 [ "$1" = scripts/test-shared-graph.mjs ] && [ -f harness-marker ] || exit 90
 shift
@@ -3152,4 +3154,180 @@ test('end to end: the generated Job\'s pod, stage, collect and route-canary meet
     await pod.stop();
     await server?.stop();
   }
+}));
+
+// Review 13 (round 1): the end-to-end test above runs a stand-in harness. The tests below run the production
+// harness that the generated rehearsal Jobs call, in the same pod and session world: cluster-job.cjs emits the
+// rehearsal Job (seal or cases); its pod script runs here with real openssl, tar, git and python3; podCert, stage,
+// collectJob and collect meet it; the decrypted run.log is read. The harness is real: harness.tgz holds this tree's
+// scripts/test-shared-graph.mjs and scripts/shared-graph/ (the paths the staged harness archive holds), and the
+// release archive's node is a link to process.execPath. What is faked: gh, gcloud, curl and kubectl (as above); the
+// candidate and stock CLIs (codegraph-linux-x64/bin/codegraph and stock-1.6.7/bin/codegraph exit 3); the bundle
+// modules the harness loads before its first CLI call (lib/dist db/index.js, db/queries.js, shared/config.js whose
+// normalizeOrigin strips https:// and .git, and shared/snapshot.js for cases); and the clone, a generated repository
+// of two commits whose origin is exactly the admitted https://github.com/sjawhar/codegraph.git. So each harness runs
+// its own argument, fixture, pin and case-list checks, then stops at its first CLI call.
+const rehearsalRepository = 'github.com/sjawhar/codegraph';
+let rehearsalWorldCache;
+function rehearsalWorld() {
+  if (rehearsalWorldCache) return rehearsalWorldCache;
+  const tree = plainDir('rehearsal-tree');
+  const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args],
+    { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
+  const source = path.join(tree, 'source');
+  fs.mkdirSync(source);
+  git(source, 'init', '-q', '--initial-branch=main');
+  const commit = (file, body) => {
+    fs.writeFileSync(path.join(source, file), body);
+    git(source, 'add', '-A');
+    git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', file);
+    return git(source, 'rev-parse', 'HEAD');
+  };
+  const from = commit('core.ts', 'export const core = 1;\n');
+  const merge = commit('caller.ts', 'import { core } from "./core";\nexport const caller = core + 1;\n');
+  git(tree, 'clone', '-q', '--bare', '--', source, 'codegraph.git');
+  git(path.join(tree, 'codegraph.git'), 'config', 'remote.origin.url', `https://${rehearsalRepository}.git`);
+  const standIn = '#!/bin/sh\nexit 3\n';
+  const files = {
+    'codegraph-linux-x64/bin/codegraph': standIn,
+    'codegraph-linux-x64/lib/dist/package.json': '{"type":"commonjs"}\n',
+    'codegraph-linux-x64/lib/dist/db/index.js': 'exports.DatabaseConnection = { openShared() { throw new Error("stand-in"); } };\n',
+    'codegraph-linux-x64/lib/dist/db/queries.js': 'exports.QueryBuilder = class QueryBuilder {};\n',
+    'codegraph-linux-x64/lib/dist/shared/config.js': String.raw`exports.normalizeOrigin = (url) => url.replace(/^https:\/\//, '').replace(/\.git$/, '');` + '\n',
+    'codegraph-linux-x64/lib/dist/shared/snapshot.js': 'exports.compareSnapshot = () => { throw new Error("stand-in"); };\n',
+    'stock-1.6.7/bin/codegraph': standIn,
+  };
+  for (const [name, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(tree, name)), { recursive: true });
+    fs.writeFileSync(path.join(tree, name), content, { mode: name.endsWith('/bin/codegraph') ? 0o755 : 0o644 });
+  }
+  fs.symlinkSync(process.execPath, path.join(tree, 'codegraph-linux-x64', 'node'));
+  const archives = plainDir('rehearsal-archives');
+  const inputFiles = {};
+  for (const [archive, cwd, members] of [
+    ['codegraph-linux-x64.tar.gz', tree, ['codegraph-linux-x64']],
+    ['harness.tgz', path.resolve(__dirname, '..', '..'), ['scripts/test-shared-graph.mjs', 'scripts/shared-graph']],
+    ['codegraph.git.tgz', tree, ['codegraph.git']],
+    ['stock-1.6.7.tgz', tree, ['stock-1.6.7']],
+  ]) {
+    inputFiles[archive] = path.join(archives, archive);
+    execFileSync('tar', ['-czf', inputFiles[archive], '-C', cwd, ...members]);
+  }
+  // D8: the session's pins file, as run() writes it for the rehearsal seal: "from" = "to" = --rehearsal-from.
+  inputFiles['codegraph.pins.json'] = path.join(archives, 'codegraph.pins.json');
+  fs.writeFileSync(inputFiles['codegraph.pins.json'], `${JSON.stringify({ [rehearsalRepository]: { from, to: from } }, null, 2)}\n`, { mode: 0o600 });
+  rehearsalWorldCache = { from, merge, inputFiles };
+  return rehearsalWorldCache;
+}
+
+// A rehearsal case list (cases.mjs readCaseList's form) naming `repo`, with the clone's two commits as its one case.
+function rehearsalCaseList(repo) {
+  const { from, merge } = rehearsalWorld();
+  const file = path.join(plainDir('case-list'), 'codegraph.cases.json');
+  fs.writeFileSync(file, `${JSON.stringify({ version: 1, repo, cases: [{ label: 'rehearsal-1', base: from, merge }] }, null, 2)}\n`);
+  return file;
+}
+
+// One rehearsal run, generate to collect. The session stages the files the Job's pod takes, its route_files (the pod's
+// route_manifest refuses any other set; canary.txt is stage's own member). `plant` edits the generated pod script.
+// Returns the pod, its exit, collect's result and the decrypted run.log.
+async function rehearsalEndToEnd(storage, { mode, inputs: given = {}, plant = (script) => script }) {
+  const world = rehearsalWorld();
+  const dir = privateDir();
+  lib().keygen({ privateDir: dir, run: RUN });
+  const canary = path.join(plainDir('canary'), 'canary.txt');
+  fs.writeFileSync(canary, `cgcanary-${randomBytes(16).toString('hex')}\n`);
+  const generated = spawnSync(process.execPath, [clusterJobPath, 'codegraph', mode, HEAD, sha256(fs.readFileSync(world.inputFiles['codegraph-linux-x64.tar.gz'])), '16',
+    '--rehearsal', '--input', `gs://theorem-build-io/in/infra/${RUN}/`, '--output', `gs://theorem-build-io/out/infra/${RUN}/`,
+    '--collector-cert', path.join(dir, 'collector.pem'), '--rehearsal-from', world.from],
+  { input: JSON.stringify(jobTemplate), encoding: 'utf8', env: { PATH: plainDir('no-tools') } });
+  assert.equal(generated.status, 0, generated.stderr);
+  const job = JSON.parse(generated.stdout);
+  const build = job.spec.template.spec.containers[0];
+  build.args = [plant(build.args[0])];
+  const listed = /^route_files=\(([^)]*)\)$/m.exec(build.args[0]);
+  assert.ok(listed, 'the Job names no route_files');
+  const available = { ...world.inputFiles, ...given };
+  const files = listed[1].split(' ').map((quoted) => quoted.slice(1, -1)).filter((name) => name !== 'canary.txt').map((name) => {
+    assert.ok(available[name], `the Job takes ${name}, which this test does not make`);
+    return available[name];
+  });
+  const pod = startPod(job, storage);
+  let server;
+  try {
+    assert.equal(await pod.waitFor(/^INPUT_CERT /m), true, pod.stdout);
+    const certFile = path.join(plainDir('session'), 'input.pem');
+    const found = lib().podCert({ job: { name: jobName, uid: managerUid }, exec: execOf(clusterState({ log: pod.stdout })), certFile });
+    assert.deepEqual([found.ready, found.pod, found.podUid], [true, podName, podUid]);
+    await lib().stage({ privateDir: dir, profile: 'rehearsal', run: RUN, podUid, podCert: certFile, files, canary, storage: storage.client() });
+    const status = await pod.exitWithin(120_000);
+    const output = storage.objects.get(`theorem-build-io/${outputName}`);
+    assert.ok(output, `no results object: ${pod.stdout}`);
+    const resultLine = resultLineOf('theorem-build-io', outputName, output.generation, output.data);
+    assert.equal(pod.stdout.split('\n').filter((line) => line.startsWith('RESULT_OBJECT ')).join('\n'), resultLine);
+    const scratchRoot = plainDir('scratch');
+    const collectJob = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine, port: 0, storageUrl: storage.baseUrl, scratch: scratchRoot });
+    server = startScript(collectJob, storage);
+    assert.equal(await server.waitFor(/^SERVING /m), true, server.stdout);
+    const port = boundPort(scratchRoot);
+    const state = clusterState({ pods: [workerPod({ uid: collectPodUid })] });
+    const collected = await lib().collect({
+      privateDir: dir, profile: 'rehearsal', run: RUN, resultLine, collectJob: { name: jobName, uid: managerUid },
+      expected: { head: HEAD, target: 'codegraph', mode, pod: podName, podUid },
+      exec: (command, args) => (command === 'kubectl' && args.slice(4).join(' ') === `logs ${podName} -c build`
+        ? { status: 0, stdout: server.stdout, stderr: '' } : execOf(state)(command, args)),
+      forward: async () => ({ url: `http://127.0.0.1:${port}`, stop: () => {} }),
+      pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
+    });
+    assert.equal(collected.readback, 'OK', JSON.stringify(collected));
+    const runLogFile = path.join(dir, 'results', 'run.log');
+    return { pod, status, collected, runLog: fs.existsSync(runLogFile) ? fs.readFileSync(runLogFile, 'utf8') : '' };
+  } finally {
+    await pod.stop();
+    await server?.stop();
+  }
+}
+
+test('end to end (review 13): the rehearsal seal Job\'s pod runs the real harness, which takes the staged pins and reaches its Fixture line', () => withStorage(async (storage) => {
+  const { from } = rehearsalWorld();
+  const run = await rehearsalEndToEnd(storage, { mode: 'seal' });
+  // The harness passed its argument checks, fixture() on the clone and its pin check against the staged pins file.
+  const fixtureLine = `Fixture: full; repo=${rehearsalRepository}; from=${from}; to=${from}; `;
+  assert.equal(logLinesOf(run.runLog).filter((line) => line.startsWith(fixtureLine)).length, 1, run.runLog);
+  // Then it stopped at its first call of the stand-in CLI: the harness step failed, and its exit is the pod's.
+  assert.notEqual(run.collected.harnessExit, 0);
+  assert.deepEqual([run.status, run.collected.failedStep], [run.collected.harnessExit, 'harness']);
+  // Ruling 112: the harness output stays inside the ciphertext.
+  assert.equal(run.pod.stdout.includes('Fixture:'), false, run.pod.stdout);
+}));
+
+test('end to end (review 13): the real harness refuses a planted wrong --from in the rehearsal seal command at its pin check', () => withStorage(async (storage) => {
+  const { merge } = rehearsalWorld();
+  // The clone's other commit: fixture() resolves it, so the refusal is the harness's check of --from against the pins.
+  const run = await rehearsalEndToEnd(storage, { mode: 'seal', plant: (script) => {
+    assert.equal(script.split('--from "$route_from"').length, 2, 'the seal command takes --from "$route_from" once');
+    return script.replace('--from "$route_from"', `--from '${merge}'`);
+  } });
+  const lines = logLinesOf(run.runLog);
+  assert.equal(lines.some((line) => line.includes('UNKNOWN: checkout is not one of the full pinned repository pairs')), true, run.runLog);
+  assert.equal(lines.some((line) => line.startsWith('Fixture:')), false, run.runLog);
+  assert.deepEqual([run.collected.failedStep, run.collected.harnessExit === 0], ['harness', false]);
+}));
+
+test('end to end (review 13): the rehearsal cases Job\'s pod runs the real harness past its case-list check', () => withStorage(async (storage) => {
+  const run = await rehearsalEndToEnd(storage, { mode: 'cases', inputs: { 'codegraph.cases.json': rehearsalCaseList(rehearsalRepository) } });
+  const lines = logLinesOf(run.runLog);
+  // readCaseList took the list: the harness checked the case's commits in the clone and reached the stand-in CLI.
+  assert.deepEqual(['Case 1 stage fixture', 'Case 1 stage base-build'].map((line) => lines.includes(line)), [true, true], run.runLog);
+  assert.equal(lines.some((line) => line.includes('the case list')), false, run.runLog);
+  assert.deepEqual([run.collected.failedStep, run.collected.harnessExit === 0], ['harness', false]);
+}));
+
+test('end to end (review 13): the real harness refuses a rehearsal case list for another repository at readCaseList', () => withStorage(async (storage) => {
+  const other = 'github.com/theorem-labs/agent-infra';
+  const run = await rehearsalEndToEnd(storage, { mode: 'cases', inputs: { 'codegraph.cases.json': rehearsalCaseList(other) } });
+  const lines = logLinesOf(run.runLog);
+  assert.equal(lines.some((line) => line.includes('UNKNOWN: ') && line.includes(other) && line.includes(rehearsalRepository)), true, run.runLog);
+  assert.equal(lines.some((line) => line.startsWith('Case 1 stage')), false, run.runLog);
+  assert.deepEqual([run.collected.failedStep, run.collected.harnessExit === 0], ['harness', false]);
 }));
