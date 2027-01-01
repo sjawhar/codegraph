@@ -482,10 +482,12 @@ export default router;
 // Review H1 (reviewer probe E, review-report.md "Port 1"): an edit that adds a detected framework
 // stays keyed, and the keyed publication equals a fresh index. Arm E: a new routes/api.ts makes
 // Express detected, and the unchanged server.ts holds an Express-shaped route that only Express's
-// `extract` reads. E0 is a control: Express is detected at base and the same edit changes no
-// framework set. (No arm isolates the ('framework-set', <language>) touch: a Svelte reader of
-// `$lib/...` also posts keys a package.json edit touches, a new .svelte file leaves the keyed route at
-// the SvelteKit synthesis passes (c3), and a rune such as `$state` resolves to no edge.)
+// `extract` reads. Arm G isolates the ('framework-set', 'typescript') touch: a new src/App.svelte makes
+// Svelte detected, and the unchanged src/store.ts imports `$lib/util`, which only Svelte's `resolve`
+// answers (its `resolveLanguages` hold TypeScript; its `extract` reads .svelte files only, so no file
+// is re-extracted for it). The arm turns off the SvelteKit synthesis passes, whose exit for a new
+// .svelte file is c3's, in both the sync and the fresh index. E0 and G0 are controls: the framework
+// is detected at base and the same kind of edit changes no framework set.
 const frameworkSetServer = `const app = { get(path: string, handler: unknown) { return handler; } };
 function authenticate() { return true; }
 function health() { return authenticate(); }
@@ -498,7 +500,14 @@ function list(req, res) { res.send('list'); }
 router.get('/list', list);
 export default router;
 `;
+const frameworkSetStore = {
+  'src/store.ts': "import { helper } from '$lib/util';\n\nexport function counter() {\n  return helper(1);\n}\n",
+  'src/lib/util.ts': 'export function helper(value: number) {\n  return value;\n}\n',
+};
+const frameworkSetSvelte = '<script>\n  let label = "app";\n</script>\n\n<p>{label}</p>\n';
+const SVELTEKIT_PASSES = ['svelteKitEdges', 'svelteKitPageEdges', 'svelteKitLinkEdges'] as const;
 const fileFacts = (db: SqliteDatabase, file: string) => ({
+
   nodes: db.prepare('SELECT kind, name, qualified_name FROM nodes WHERE file_path = ? ORDER BY id').all(file),
   edges: db.prepare(`SELECT s.name AS source, t.name AS target, e.kind AS kind FROM edges e JOIN nodes s ON s.id = e.source
     JOIN nodes t ON t.id = e.target WHERE s.file_path = ? ORDER BY s.name, t.name, e.kind`).all(file),
@@ -507,6 +516,7 @@ const fileFacts = (db: SqliteDatabase, file: string) => ({
 });
 test.runIf(process.platform === 'linux').each<{
   arm: string; files: Record<string, string>; edit: Record<string, string>; probe: string; setChanges: boolean;
+  disabledPasses?: readonly string[];
 }>([
   { arm: 'E: an edit makes Express detected', probe: 'server.ts', setChanges: true,
     files: { 'package.json': '{"name":"fixture"}', 'server.ts': frameworkSetServer },
@@ -514,8 +524,22 @@ test.runIf(process.platform === 'linux').each<{
   { arm: 'E0: Express is detected at base', probe: 'server.ts', setChanges: false,
     files: { 'package.json': '{"name":"fixture","dependencies":{"express":"^4.0.0"}}', 'server.ts': frameworkSetServer },
     edit: { 'routes/api.ts': frameworkSetRoutes } },
-])('H1: $arm stays keyed and equals a fresh index', async ({ files, edit, probe, setChanges }) => {
+  { arm: 'G: a new .svelte file makes Svelte detected', probe: 'src/store.ts', setChanges: true,
+    disabledPasses: SVELTEKIT_PASSES, files: { 'package.json': '{"name":"fixture"}', ...frameworkSetStore },
+    edit: { 'src/App.svelte': frameworkSetSvelte } },
+  { arm: 'G0: Svelte is detected at base', probe: 'src/store.ts', setChanges: false,
+    disabledPasses: SVELTEKIT_PASSES,
+    files: { 'package.json': '{"name":"fixture"}', ...frameworkSetStore, 'src/App.svelte': frameworkSetSvelte },
+    edit: { 'src/Other.svelte': frameworkSetSvelte } },
+])('H1: $arm stays keyed and equals a fresh index', async ({ files, edit, probe, setChanges, disabledPasses }) => {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  for (const name of disabledPasses ?? []) {
+    const pass = callbackSynthesis.SYNTH_PASSES.find(candidate => candidate.name === name);
+    if (!pass) throw new Error(`No synthesis pass named ${name}`);
+    const gate = pass.gate;
+    pass.gate = () => false;
+    onTestFinished(() => { pass.gate = gate; });
+  }
   const { root, checkout, generation } = await sharedFixture(files);
   const initial = openSharedIndex(checkout).connection!;
   let base: unknown;
