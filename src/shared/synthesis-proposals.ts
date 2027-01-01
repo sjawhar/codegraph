@@ -2,6 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { GoFuncFieldProof } from '../resolution/go-func-field-inputs';
 import { EDGE_KINDS, type Edge } from '../types';
 import type { GoImplementsPartition } from '../resolution/go-implements-synthesis';
+import type { OwnershipPartition } from '../resolution/go-method-contains-synthesizer';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { asUnreadableInput } from './edit-shape-exit';
 import { startSharedPhase } from './phases';
@@ -34,7 +35,8 @@ export interface SynthesisRun {
   goFuncFieldProof?: GoFuncFieldProof;
   emitterPartitions?: readonly EventEmitterPartition[];
   tier?: TierSynthesisSeal;
-  goOwnershipReads?: readonly (readonly DerivedRead[])[];
+  /** goMethodContains partitions: their reads, and each proposal with its ownership order. */
+  goOwnership?: readonly OwnershipPartition[];
   goImplementsPartitions?: readonly GoImplementsPartition[];
   admissionReads?: readonly DerivedRead[];
   inputMembershipReads?: readonly DerivedRead[];
@@ -96,7 +98,7 @@ export async function sealSynthesisProposals(
   function* memberships(): IterableIterator<DerivedRead> {
     for (const partition of emitterPartitions ?? []) yield* partition.reads;
     for (const partition of run.tier?.derivedPartitions ?? []) yield* partition.reads;
-    for (const reads of run.goOwnershipReads ?? []) yield* reads;
+    for (const partition of run.goOwnership ?? []) yield* partition.reads;
     for (const partition of run.goImplementsPartitions ?? []) yield* partition.reads;
     for (const ordered of run.orderedPasses?.values() ?? []) {
       for (const partition of ordered.derivedPartitions) yield* partition.reads;
@@ -131,10 +133,19 @@ export async function sealSynthesisProposals(
       for (const edge of pass.edges) yield { edge };
     }
   }
+  // Keyed replay keys a Go ownership proposal by its partition, file and line (withStructuralOrder), and
+  // the exact-replay seed replaces a changed partition only with that order: store it with each row.
+  function* goMethodContainsCandidates(): IterableIterator<StoredProposal> {
+    const orders = new Map<string, SynthesisProposalOrder>();
+    for (const partition of run.goOwnership ?? []) {
+      for (const { edge, order } of partition.proposals) orders.set(synthesisProposalKey(edge.source, edge.target), order);
+    }
+    for (const edge of run.goMethodContains) yield { edge, order: orders.get(synthesisProposalKey(edge.source, edge.target)) };
+  }
   for (const [table, passes] of [
     ['synthesis_proposals', run.passes.map(candidates)],
     ['synthesis_go_structural', [
-      candidates({ name: GO_STRUCTURAL_PASSES[0], edges: run.goMethodContains }),
+      goMethodContainsCandidates(),
       candidates({ name: GO_STRUCTURAL_PASSES[1], edges: run.goImplements }),
     ]],
   ] as const) {

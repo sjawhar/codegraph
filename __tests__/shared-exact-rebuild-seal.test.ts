@@ -31,10 +31,6 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
-  // Keyed replay orders Go ownership proposals by partition (withStructuralOrder); the seed can replace a
-  // changed partition only when the capture stores that order with each proposal (c3, t2b lead decision a).
-  '4.3 exact rebuild seals keyed receipts: a cross-file Go method the exact rebuild adds (goMethodContains)': { pr: 'c3', reason: /^the exact rebuild published no keyed receipts: [^\n]*"recordedReason":"unproved-initial-go-ownership-order"/ },
-  '4.3 exact rebuild seals keyed receipts: a Go receiver type redeclared beside a seeded method (goMethodContains)': { pr: 'c3', reason: /^the exact rebuild published no keyed receipts: [^\n]*"recordedReason":"unproved-initial-go-ownership-order"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
