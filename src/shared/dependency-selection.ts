@@ -445,12 +445,11 @@ function retainChangedCandidateAnswers(
       next.return?.();
     }
   };
-  // The lower-name read has no ORDER BY (QueryBuilder.getNodesByLowerName), so its order is
-  // the physical order of the side read: the stage and a published overlay list the replaced
-  // bundles first, while a fresh index of T lists the same rows in P's file order. A reader that
-  // is not re-run keeps P's answer, which a fresh index then gives too, so an order-only
-  // difference changes no answer: compare the rows as a multiset. Skip the TypeScript and
-  // JavaScript object data members the resolver filters after reading.
+  // QueryBuilder.getNodesByLowerName orders its rows by (file_path, start_line, id), all among
+  // the compared fields, so two sides that hold the same rows give every reader the same ordered
+  // list. This read stays unordered (the stage and a published overlay list the replaced bundles
+  // first), so compare its rows as a multiset. Skip the TypeScript and JavaScript object data
+  // members the resolver filters after reading.
   const sameRows = (lookup: CandidateLookup): boolean => {
     const rows = (view: SelectionView) => {
       const list: string[] = [];
@@ -611,7 +610,8 @@ export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fie
         case 'qualified':
           return rows(nodes('qualified', projection, `qualified_name = @key AND NOT ${OBJECT_DATA_MEMBER_SQL}`, ACROSS_FILES),
             { key: lookup.key });
-        // Unordered, as QueryBuilder.getNodesByLowerName reads it: the derivation compares its rows as a multiset.
+        // Unordered: the derivation compares these rows as a multiset, which
+        // QueryBuilder.getNodesByLowerName's total order makes exact.
         case 'lower-name':
           return rows(nodes('lower-name', '*', 'lower(name) = lower(@key)'), { key: lookup.key });
         case 'folded-name':
