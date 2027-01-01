@@ -31,6 +31,10 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  // Keyed replay orders Go ownership proposals by partition (withStructuralOrder); the seed can replace a
+  // changed partition only when the capture stores that order with each proposal (c3, t2b lead decision a).
+  '4.3 exact rebuild seals keyed receipts: a cross-file Go method the exact rebuild adds (goMethodContains)': { pr: 'c3', reason: /^the exact rebuild published no keyed receipts: [^\n]*"recordedReason":"unproved-initial-go-ownership-order"/ },
+  '4.3 exact rebuild seals keyed receipts: a Go receiver type redeclared beside a seeded method (goMethodContains)': { pr: 'c3', reason: /^the exact rebuild published no keyed receipts: [^\n]*"recordedReason":"unproved-initial-go-ownership-order"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -187,6 +191,14 @@ const subjectFiles = {
 };
 // The conformance pass defers `new Subject0().draw0()`: draw0 is on no supertype of Subject0.
 const deferredReader = "import { Subject0 } from './subject0';\nexport function cold0() { new Subject0().draw0(); }\n";
+// A Go method declared in another file than its receiver type gets a synthesized `contains` edge
+// (goMethodContains), partitioned by the receiver's package directory and type name.
+const goOwner = {
+  'go.mod': 'module example.com/p\n\ngo 1.22\n', 'store.go': 'package p\n\ntype Store struct{}\n',
+  'get.go': 'package p\n\nfunc (s Store) Get() int { return 1 }\n',
+  // A call the exact rebuild resolves again (the row checks that the rebuild ran the resolver).
+  'use.go': 'package p\n\nfunc Use() int { return Store{}.Get() }\n',
+};
 const extraTs: Edit = ['extra.ts', 'export function extra(): number { return 1; }\n'];
 const extraPy: Edit = ['extra.py', 'def extra():\n    return 1\n'];
 
@@ -239,6 +251,22 @@ const ROWS: Record<string, Row> = {
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'],
     next: ['parent0.ts', 'export class Base0 {}\n'] },
+  // The exact rebuild adds a second cross-file method of Store, which changes Store's ownership partition.
+  // The next edit removes it, so keyed replay withdraws Store -> Put only by the seeded partition
+  // replacement: parity after the next edit fails if the seed did not replace that partition.
+  'a cross-file Go method the exact rebuild adds (goMethodContains)': {
+    files: goOwner,
+    keyed: ['get.go', 'package p\n\nfunc (s Store) Get() int { return 2 }\n'],
+    rebuilt: ['put.go', 'package p\n\nfunc (s *Store) Put(v int) {}\n'],
+    next: ['put.go', 'package p\n'] },
+  // The next edit declares Store again in put.go, after Put: the extractor attaches Put to it, and put.go's
+  // Store (first in path order) becomes Get's owner. Keyed replay withdraws store.go's Store -> Get and
+  // Store -> Put while both ends stay, which it finds only by the seeded partition's pair reads.
+  'a Go receiver type redeclared beside a seeded method (goMethodContains)': {
+    files: goOwner,
+    keyed: ['get.go', 'package p\n\nfunc (s Store) Get() int { return 2 }\n'],
+    rebuilt: ['put.go', 'package p\n\nfunc (s *Store) Put(v int) {}\n'],
+    next: ['put.go', 'package p\n\nfunc (s *Store) Put(v int) {}\n\ntype Store struct{}\n'] },
 };
 
 // Repair plan 4.3 through exact replay: the exact rebuild seals the keyed receipts, the next edit is
@@ -294,6 +322,53 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('an unsealed ex
   expect(published.recordedReason, `the exact rebuild published no keyed receipts and recorded no cause: ${evidence}`).not.toBeNull();
   expect(next.runs.map(run => run.route?.reason), `the next edit does not report the recorded cause: ${evidence}`)
     .toEqual([published.recordedReason]);
+}, 180_000);
+
+// R9Lead-7's decision (b): the seed's `unproved-initial-synthesis-span` is a typed cause only for a base
+// older than c3 or a damaged span. A base built at this head certifies its synthesis span, so its exact
+// rebuild never records that cause. The damaged-span base is the control that reaches the seed's span
+// check; the base sealed with an older synthesis receipt version shows the cause an older base reaches.
+const SPAN_CAUSE = 'unproved-initial-synthesis-span';
+test.runIf(process.platform === 'linux').each([
+  { base: 'built at this head', mutation: null },
+  { base: 'with a damaged synthesis span', mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
+  { base: 'sealed with an older synthesis receipt version', mutation: 'UPDATE synthesis_proposal_receipt SET version = version - 1' },
+] as const)('the exact rebuild records unproved-initial-synthesis-span only on a damaged or older base: $base', async ({ base, mutation }) => {
+  const row = ROWS['callback synthesis (EventEmitter)']!;
+  const { checkout, generation, directory } = await fixture(row.files);
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  write(checkout.root, ...row.keyed);
+  const keyed = await observeSync(checkout);
+  if (mutation) {
+    const database = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+    const mode = fs.statSync(database).mode & 0o777;
+    fs.chmodSync(database, mode | 0o200);
+    try {
+      const db = createDatabase(database).db;
+      try {
+        expect(db.prepare(mutation).run().changes, mutation).toBe(1);
+        db.pragma('journal_mode = DELETE');
+      } finally { db.close(); }
+    } finally { fs.chmodSync(database, mode); }
+  }
+  write(checkout.root, ...row.rebuilt);
+  const rebuilt = await observeSync(checkout, true);
+  const published = rebuilt.outcome.kind === 'ready' ? publishedReceipts(checkout, generation) : null;
+  write(checkout.root, ...row.next);
+  const next = await observeSync(checkout);
+  const evidence = JSON.stringify({ base, keyed, rebuilt, published, next });
+  console.log(`R9_C3_SYNTHESIS_SPAN ${evidence}`);
+  expect(keyed.runs.map(run => run.route), evidence).toMatchObject([{ route: 'keyed' }]);
+  expect(rebuilt.outcome.kind, evidence).toBe('ready');
+  expect(published, evidence).not.toBeNull();
+  if (mutation === null) {
+    expect(published!.recordedReason, `a base built at this head recorded ${SPAN_CAUSE}: ${evidence}`).not.toBe(SPAN_CAUSE);
+  } else if (base === 'with a damaged synthesis span') {
+    expect(published!.recordedReason, `a damaged span did not record ${SPAN_CAUSE}: ${evidence}`).toBe(SPAN_CAUSE);
+  } else {
+    expect(published!.recordedReason, `an older synthesis receipt sealed the exact rebuild: ${evidence}`).not.toBeNull();
+    expect(published!.recordedReason, `an older synthesis receipt recorded ${SPAN_CAUSE}: ${evidence}`).not.toBe(SPAN_CAUSE);
+  }
 }, 180_000);
 
 // S-e (repair plan 1.3 D3): a base without the raw reference bundle index has an older format. The
