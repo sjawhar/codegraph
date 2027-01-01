@@ -12,6 +12,7 @@ import {
   type LookupAddress, type UnprovedInputOperation,
 } from '../src/shared/replay-dependency-selection';
 import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
+import { IncompatibleOrDamaged } from '../src/shared/replay-refusals';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 import { inputOperationKey } from '../src/shared/witnesses';
 import { testContextReads } from './resolution-context-input';
@@ -366,7 +367,14 @@ function selectOverPriorFile(receipt: boolean) {
       result: result.route === 'refused' ? {
         route: result.route, kind: result.refusal.name, reason: result.refusal.reason, condition: result.refusal.condition,
       } : { route: result.route },
-      wrapper: seekChangedReferenceDependencies(db, ['stored.ts'], true, { bundles, frameworks: [] }) === undefined ? 'no selection' : 'selection',
+      // The wrapper passes a typed refusal on as that refusal, never as a missing selection (review MEDIUM-5).
+      wrapper: (() => {
+        try {
+          return seekChangedReferenceDependencies(db, ['stored.ts'], true, { bundles, frameworks: [] }) === undefined ? 'no selection' : 'selection';
+        } catch (error) {
+          return error instanceof IncompatibleOrDamaged ? `refused ${error.reason}` : `threw ${String(error)}`;
+        }
+      })(),
     };
   } finally {
     db.close();
@@ -380,6 +388,6 @@ test('control: a prior overlay file with its raw extraction receipt is selected 
 test('a prior overlay file with no raw extraction receipt is a typed receipt-format refusal', () => {
   expect(selectOverPriorFile(false)).toEqual({
     result: { route: 'refused', kind: 'IncompatibleOrDamaged', reason: 'missing-prior-extraction-receipt', condition: 'receipt-format' },
-    wrapper: 'no selection',
+    wrapper: 'refused missing-prior-extraction-receipt',
   });
 });

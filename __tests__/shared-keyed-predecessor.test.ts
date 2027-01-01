@@ -23,6 +23,7 @@ import { initShared, syncShared, uninitShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as dependencySelection from '../src/shared/replay-dependency-selection';
 import * as predecessorProof from '../src/shared/replay-predecessor-proof';
+import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
 import { BUNDLE_REFERENCE_ORDER_TABLES } from '../src/shared/replay-bundle-coordinates';
 import { IncompatibleOrDamaged, type IntactCondition, type IntactReason } from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
@@ -430,6 +431,8 @@ interface ReceiptRebuild {
   condition: IntactCondition;
   /** The keyed route refuses the prior overlay itself (a replay from it throws); otherwise the sync refuses it before any replay. */
   refusedByKeyedReplay: boolean;
+  /** The edit that reaches the refusal: [file, source]. Default: the provider gains new_action. */
+  edit?: readonly [string, string];
 }
 
 // Repair plan D2 and 4.3 (ruling 136 §5): a predecessor whose receipt is damaged or has another format is rebuilt
@@ -465,13 +468,22 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
       SET edge_order = edge_order + 1 WHERE version = 1`).run().changes).toBe(1)),
     reason: 'damaged-predecessor-edge-order', condition: 'verified-corruption', refusedByKeyedReplay: true,
   },
+  // Review MEDIUM-5: the keyed selection reads a changed file's bundle in the prior overlay through its raw extraction
+  // receipt. Every publication of this engine writes one for each file it stores, so a stored file without it has an
+  // older receipt format; the edit changes that file. The seal row stays.
+  'stored file without its receipt': {
+    damage: db => withoutGuards(db, EXTRACTION_RECEIPT, () => expect(db.prepare(
+      `DELETE FROM ${EXTRACTION_RECEIPT} WHERE path = 'established0.go'`).run().changes).toBe(1)),
+    edit: ['established0.go', 'package background\nfunc unrelatedTarget0() {}\nfunc addedTarget0() {}\n'],
+    reason: 'missing-prior-extraction-receipt', condition: 'receipt-format', refusedByKeyedReplay: true,
+  },
 };
 
 test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.3 receipt rebuild: %s', async arm => {
-  const { damage, reason, condition, refusedByKeyedReplay } = RECEIPT_REBUILDS[arm]!;
+  const { damage, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)] } = RECEIPT_REBUILDS[arm]!;
   const { checkout, generation, directory } = await fixture(4, listener);
   changeOverlay(checkout, damage);
-  write(checkout.root, providerPath, addAction(2));
+  write(checkout.root, ...edit);
   const rebuilt = await censusSync(checkout, directory);
   ready(rebuilt.step);
   await expectFreshParity(checkout, generation, directory, `${arm}: rebuild`);
