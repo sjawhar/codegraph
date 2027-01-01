@@ -42,11 +42,87 @@ function recoverSourceCreation(sourceClone: string, source: string, marker: stri
   try { ownedEntry(source, true); }
   catch (error) { if (!missing(error)) throw error; }
   const registeredSource = path.join(fs.realpathSync(path.dirname(source)), path.basename(source));
-  const registered = git(sourceClone, ['worktree', 'list', '--porcelain', '-z']).split('\0')
-    .includes(`worktree ${registeredSource}`);
-  if (registered) git(sourceClone, ['worktree', 'remove', '--force', '--', source]);
-  else if (fs.existsSync(source)) fs.rmdirSync(source);
+  const registered = git(sourceClone, ['worktree', 'list', '--porcelain', '-z']).split('\0\0')
+    .find(entry => entry.startsWith(`worktree ${registeredSource}\0`));
+  if (registered) {
+    const remove = ['worktree', 'remove', '--force'];
+    if (registered.split('\0').includes('locked initializing')) remove.push('--force');
+    git(sourceClone, [...remove, '--', source]);
+  } else if (fs.existsSync(source)) fs.rmdirSync(source);
   return true;
+}
+
+interface SourceUpdate {
+  gitDir: string;
+  from: string;
+  to: string;
+}
+
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const DETACH_SOURCE = ['-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--quiet', '--no-overwrite-ignore'];
+
+function gitFileMatches(source: string, file: string, mode: string, oid: string): boolean {
+  const absolute = path.join(source, file);
+  const stat = fs.lstatSync(absolute);
+  if (mode === '120000') {
+    return stat.isSymbolicLink() &&
+      git(source, ['hash-object', '--stdin'], fs.readlinkSync(absolute, { encoding: 'buffer' })).trimEnd() === oid;
+  }
+  return stat.isFile() && mode === (stat.mode & 0o111 ? '100755' : '100644') &&
+    git(source, ['hash-object', `--path=${file}`, '--', file]).trimEnd() === oid;
+}
+
+function verifyRecoveryUntracked(source: string, commit: string): void {
+  const untracked = git(source, ['ls-files', '--others', '-z']).split('\0').filter(Boolean);
+  if (!untracked.length) return;
+  // Git's forced checkout can overwrite ignored files even with
+  // --no-overwrite-ignore. Allow only already-written target files and ignored
+  // files that the target checkout will not touch.
+  const ignored = new Set(git(source, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']).split('\0'));
+  const targetFiles = new Map<string, [mode: string, oid: string]>();
+  const targetDirectories = new Set(['.']);
+  for (const row of git(source, ['ls-tree', '-r', '-z', commit]).split('\0')) {
+    if (!row) continue;
+    const tab = row.indexOf('\t');
+    const [mode, , oid] = row.slice(0, tab).split(' ');
+    const file = row.slice(tab + 1);
+    if (tab < 0 || !mode || !oid || !file) throw new Error('Malformed Git tree in base source recovery');
+    targetFiles.set(file, [mode, oid]);
+    for (let directory = path.dirname(file); !targetDirectories.has(directory); directory = path.dirname(directory)) {
+      targetDirectories.add(directory);
+    }
+  }
+  for (const entry of untracked) {
+    const file = entry.replace(/\/$/, '');
+    const target = targetFiles.get(file);
+    if (target && gitFileMatches(source, file, ...target)) continue;
+    if (ignored.has(entry) && !target && !targetDirectories.has(file)) {
+      let directory = path.dirname(file);
+      while (directory !== '.' && !targetFiles.has(directory)) directory = path.dirname(directory);
+      if (directory === '.') continue;
+    }
+    throw new Error(`Base source is not a clean, full worktree at ${commit}: ${source} (recovery would overwrite ${file})`);
+  }
+}
+
+function recoverSourceUpdate(source: string, marker: string, gitDir: string, head: string): string {
+  try { ownedEntry(marker); }
+  catch (error) { if (missing(error)) return head; throw error; }
+  const update = JSON.parse(fs.readFileSync(marker, 'utf8')) as Partial<SourceUpdate> | null;
+  if (update?.gitDir !== gitDir || typeof update.from !== 'string' || typeof update.to !== 'string' ||
+      !OBJECT_ID.test(update.from) || !OBJECT_ID.test(update.to) || (head !== update.from && head !== update.to)) {
+    throw new Error(`Interrupted base source update does not belong to this worktree: ${source}`);
+  }
+  verifyRecoveryUntracked(source, update.to);
+  // The store lock excludes another builder. Remove only the Git index lock
+  // from this linked worktree, after reading its durable update record.
+  const indexLock = path.join(gitDir, 'index.lock');
+  try { ownedEntry(indexLock); fs.unlinkSync(indexLock); }
+  catch (error) { if (!missing(error)) throw error; }
+  git(source, [...DETACH_SOURCE, '--force', update.to]);
+  fs.unlinkSync(marker);
+  fsyncPath(path.dirname(marker));
+  return update.to;
 }
 
 export async function buildBase(repo: string): Promise<BaseManifest> {
@@ -100,8 +176,18 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     // with their generated names are eligible for cleanup.
     removeAbandonedBuildDirs(source, BUILD_STATE_NAME);
     const statusArgs = ['status', '--porcelain=v1', '--untracked-files=normal', '-z'];
-    if (git(source, ['rev-parse', 'HEAD']).trim() !== commit && !git(source, statusArgs)) {
-      git(source, ['-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--quiet', '--no-overwrite-ignore', commit]);
+    const updating = path.join(repoDir, 'source.updating');
+    const privateGitDir = git(source, ['rev-parse', '--absolute-git-dir']).trimEnd();
+    if (path.dirname(fs.realpathSync(privateGitDir)) !== path.join(fs.realpathSync(gitDir), 'worktrees')) {
+      throw new Error(`Base source is not a linked private worktree: ${source}`);
+    }
+    const head = recoverSourceUpdate(source, updating, privateGitDir, git(source, ['rev-parse', 'HEAD']).trimEnd());
+    if (head !== commit && !git(source, statusArgs)) {
+      const update: SourceUpdate = { gitDir: privateGitDir, from: head, to: commit };
+      atomicWrite(updating, JSON.stringify(update));
+      git(source, [...DETACH_SOURCE, commit]);
+      fs.unlinkSync(updating);
+      fsyncPath(repoDir);
     }
     if (git(source, ['rev-parse', 'HEAD']).trim() !== commit ||
       git(source, ['ls-files', '-t', '-z']).split('\0').some((row) => row.startsWith('S ')) ||
