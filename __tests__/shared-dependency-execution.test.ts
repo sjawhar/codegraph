@@ -1965,3 +1965,46 @@ test.runIf(process.platform === 'linux')('detinput: a manifest that gates next, 
   expect(ungated.map(({ path }) => path)).toEqual(['apps/web/pages/about.tsx', 'pages/index.tsx']);
 }, 120_000);
 
+// A framework that enters the gate can change another gated framework's answer under a manifest the
+// edit does not touch (review L-e). zz/deep/web/package.json declares elysia, but detection reads at
+// most 24 nested manifests (frameworks/package-deps.ts), here all in packages/, so Elysia is not
+// detected and Nuxt, gated by the root manifest, runs on zz/deep/web's page. Declaring elysia in
+// packages/p00 brings Elysia into the set and the gate; Nuxt's walk from zz/deep/web then stops at the
+// manifest naming elysia, so that page leaves Nuxt's app, although the edit reaches neither its
+// directory nor its language (Elysia's are TypeScript and JavaScript). The Vue synthesis passes are
+// off (c3).
+test.runIf(process.platform === 'linux')('detinput: a framework entering the gate takes a page out of another framework\'s app under an unchanged manifest, keyed (Vue synthesis off)', async () => {
+  const restore = detPassesOff(['vueEdges', 'vueRouterLinkEdges']);
+  onTestFinished(restore);
+  const packages: Record<string, string> = {};
+  for (let i = 0; i < 26; i++) {
+    const name = `p${String(i).padStart(2, '0')}`;
+    packages[`packages/${name}/package.json`] = JSON.stringify({ name });
+    packages[`packages/${name}/index.ts`] = `export const ${name} = ${i};\n`;
+  }
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'package.json': JSON.stringify({ name: 'root', dependencies: { nuxt: '3.0.0' } }),
+    'pages/index.vue': detVuePage,
+    'zz/deep/web/package.json': JSON.stringify({ name: 'web', dependencies: { elysia: '1.0.0' } }),
+    'zz/deep/web/pages/about.vue': detVuePage,
+    ...packages,
+  }, 'clean');
+  const gate = (db: SqliteDatabase) => db.prepare(`SELECT value FROM main.project_metadata WHERE key = 'app_gated_frameworks_at_index'`).get()?.value;
+  const before = openPublished(checkout, generation);
+  try {
+    expect(detRoutes(before.getDb()).map(({ path }) => path), 'Nuxt runs on the page of the unread manifest')
+      .toEqual(['pages/index.vue', 'zz/deep/web/pages/about.vue']);
+  } finally { before.close(); }
+  write(checkout.root, 'packages/p00/package.json', JSON.stringify({ name: 'p00', dependencies: { elysia: '1.0.0' } }));
+  const { measured, summary, error } = await rev2Sync('gate-enters', checkout, generation);
+  if (error) throw new Error(`the sync refused: ${summary}`);
+  expect(measured.runs.length, summary).toBe(1);
+  expect(dependencyExecution(measured.runs[0]!.result), summary).toMatchObject({ route: 'keyed' });
+  const latest = openPublished(checkout, generation);
+  try {
+    expect(gate(latest.getDb()), 'Elysia entered the gate').toEqual(expect.stringContaining('elysia'));
+    expect(detRoutes(latest.getDb()).map(({ path }) => path), 'the page of the unread manifest left Nuxt\'s app')
+      .toEqual(['pages/index.vue']);
+    await detExpectFresh('gate-enters', checkout, directory, latest.getDb());
+  } finally { latest.close(); }
+}, 120_000);
