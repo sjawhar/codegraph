@@ -30,9 +30,6 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
 const EXPECTED_RED: ExpectedRedTable = {
-  'B5: stays keyed on an unrelated edit in a project with a java file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: springEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
-  'B5: stays keyed on an unrelated edit in a project with a cpp file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: cppEdges, cppTemplateEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
-  'B5: stays keyed on an unrelated edit in a project with a vue file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: vueEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

@@ -91,24 +91,29 @@ function c3Entries(): ExpectedRedTable {
   const refusedI = c3(/^arm \(i\) not keyed: routes \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; /);
   const refusedII = c3(/^unproved-synthesis-passes: [^;]+; arm \(ii\) routes /);
   return {
-    ...Object.fromEntries(UNPROVED.flatMap(pass => [[ROWS.armI(pass), refusedI], [ROWS.armII(pass), refusedII]])),
+    ...Object.fromEntries(UNPROVED.map(pass => [ROWS.armII(pass), refusedII])),
+    // Activity by lookup (C3Activity2, Job c3-act2-green2): an unrelated edit meets no
+    // read of the other passes, so their arm (i) stays keyed. celeryEdges' run reads
+    // the Python files (language-kind JSON['python','file'] in its own partition),
+    // which the unrelated Python edit touches, so it is active and, with no
+    // partitioner, refused.
+    [ROWS.armI('celeryEdges')]: refusedI,
     // A scoped writer keeps its base reads and arm (i), but the meeting edit (a new
     // <Link to>) asks for the pass's proof, which has no partitioner yet.
     [ROWS.armII('reactRouterLinkEdges')]: refusedII,
-    // No partitioner: an unrelated edit refuses it by name; the meeting edit fails
-    // in derived-edge synthesis before the refusal.
-    [ROWS.armI('vueRouterLinkEdges')]: refusedI,
+    // No partitioner: the meeting edit fails in derived-edge synthesis before the refusal.
     [ROWS.armII('vueRouterLinkEdges')]: c3(/^failed-derived-edge-synthesis; arm \(ii\) routes /),
   };
 }
 
-/** Every c4 pass (the split's c4 side, at run time) has no partitioner until c4 lands: both arms refuse it. */
+/**
+ * Every c4 pass (the split's c4 side, at run time) has no partitioner until c4
+ * lands: the meeting edit refuses it. Its arm (i) stays keyed: the unrelated edit
+ * meets no read of it (activity by lookup, C3Activity2, Job c3-act2-green2).
+ */
 function c4Entries(): ExpectedRedTable {
   const c4 = (reason: RegExp): ExpectedRed => ({ pr: 'c4', reason });
-  return Object.fromEntries(SPLIT.c4.flatMap(pass => [
-    [ROWS.armI(pass), c4(/^arm \(i\) not keyed: routes \[\{"route":"fallback","reason":"unproved-synthesis-passes: [^"]+"\}\]; /)],
-    [ROWS.armII(pass), c4(/^unproved-synthesis-passes: /)],
-  ]));
+  return Object.fromEntries(SPLIT.c4.map(pass => [ROWS.armII(pass), c4(/^unproved-synthesis-passes: /)]));
 }
 
 interface PassRun {

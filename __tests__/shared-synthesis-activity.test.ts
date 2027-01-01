@@ -10,19 +10,28 @@
  *   pass lacks costs its presence seeks and nothing per address.
  * - `synthesisSelection` refuses a reserved or empty selection and returns a
  *   partition's effective stored reads (base, or the prior overlay's replacement).
+ * - `activeSynthesisPasses`: a pass with no current receipt is active and
+ *   unproved; otherwise it is active when a stored read under its boundaries is
+ *   touched. Only a gate read (`language-kind` JSON[l,'file'] in '' under
+ *   `SYNTH_PASS_BOUNDARY`) is narrowed to a change of its language's presence; a
+ *   `language-kind` read in a pass's own partition, or under its own boundary, is
+ *   met whenever its address is touched.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
-import { DOMAIN_PARTITION, RECEIPT_PARTITION, type SynthesisChange } from '../src/resolution/synthesis-pass-evaluators';
+import {
+  DOMAIN_PARTITION, RECEIPT_PARTITION, SYNTH_PASS_BOUNDARY, SYNTH_PASS_GATE_KIND, SYNTH_PASS_READ_BOUNDARY, SYNTH_PASS_RECEIPT,
+  WHOLE_RUN_PARTITION, type SynthesisChange, type SynthPassEvaluator,
+} from '../src/resolution/synthesis-pass-evaluators';
 import { priorDerivedReads, publishDerivedPartitions } from '../src/shared/replay-derived-dependencies';
 import {
   derivedLookupKindSeek, ResolutionDependencyCapture, writeDerivedReads, type DerivedRead,
 } from '../src/shared/resolution-dependencies';
 import {
-  metSynthesisPartitions, synthesisActivityReads, synthesisSelection, touchedByKind,
+  activeSynthesisPasses, metSynthesisPartitions, synthesisActivityReads, synthesisSelection, touchedByKind,
 } from '../src/shared/scoped-synthesis';
 import { expectedRedTableTest } from './expected-red';
 
@@ -130,4 +139,79 @@ test('the shared selection holds the selected partitions and each partition\'s e
   expect(() => synthesisSelection(prior, of, ['a', DOMAIN_PARTITION], change)).toThrow(/reserved partition/);
   expect(() => synthesisSelection(prior, of, [RECEIPT_PARTITION], change)).toThrow(/reserved partition/);
   expect(() => synthesisSelection(prior, of, [], change)).toThrow(/at least one partition/);
+});
+
+test('a pass is active by lookup: no current receipt, or a touched read under a boundary its receipt lists; only a gate read waits for a presence change', () => {
+  const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-synthesis-activity-receipts-'));
+  const receipt = (pass: string, lookupKind: string, lookupKey: string, empty = false): DerivedRead =>
+    ({ boundary: SYNTH_PASS_BOUNDARY, pass, partition: RECEIPT_PARTITION, lookupKind, lookupKey, empty });
+  const own = (pass: string, partition: string, lookupKind: string, lookupKey: string): DerivedRead =>
+    ({ boundary: 'own-boundary', pass, partition, lookupKind, lookupKey, empty: false });
+  const stale = { ...own('unlisted', 'x', 'source', 'a.ts'), boundary: 'not-listed' };
+  const db2 = createDatabase(':memory:').db;
+  try {
+    for (const schema of ['base', 'prior_overlay'] as const) {
+      const attached = createDatabase(path.join(root2, `${schema}.db`)).db;
+      const seal = new ResolutionDependencyCapture(attached);
+      if (schema === 'base') {
+        writeDerivedReads(attached, [
+          // owned: reads under its own boundary, listed by its receipt; gated on go, present.
+          receipt('owned', SYNTH_PASS_RECEIPT, '1'), receipt('owned', SYNTH_PASS_READ_BOUNDARY, 'own-boundary'),
+          receipt('owned', SYNTH_PASS_GATE_KIND, '["go","file"]'), own('owned', 'a', 'source', 'a.ts'),
+          // gated: gated out (kotlin absent); no other read.
+          receipt('gated', SYNTH_PASS_RECEIPT, '1'), receipt('gated', SYNTH_PASS_GATE_KIND, '["kotlin","file"]', true),
+          // unlisted: its read's boundary is not in its receipt.
+          receipt('unlisted', SYNTH_PASS_RECEIPT, '1'), stale,
+          // old: a receipt of another version. missing: no receipt.
+          receipt('old', SYNTH_PASS_RECEIPT, '0'),
+          // decorated: its run asked hasDecoratedFunction('rust', ...), a language-kind
+          // read of another kind in its own partition; rust stays present.
+          receipt('decorated', SYNTH_PASS_RECEIPT, '1'), receipt('decorated', SYNTH_PASS_GATE_KIND, '["rust","file"]'),
+          { ...receipt('decorated', SYNTH_PASS_GATE_KIND, '["rust","function"]'), partition: WHOLE_RUN_PARTITION },
+          // enumerates: its run read the Go files, JSON[l,'file'] in its own partition.
+          receipt('enumerates', SYNTH_PASS_RECEIPT, '1'),
+          { ...receipt('enumerates', SYNTH_PASS_GATE_KIND, '["go","file"]'), partition: WHOLE_RUN_PARTITION },
+          // ownGate: JSON[l,'file'] in '' under its own boundary, which its receipt lists.
+          receipt('ownGate', SYNTH_PASS_RECEIPT, '1'), receipt('ownGate', SYNTH_PASS_READ_BOUNDARY, 'own-boundary'),
+          own('ownGate', RECEIPT_PARTITION, SYNTH_PASS_GATE_KIND, '["go","file"]'),
+        ]);
+      }
+      seal.seal();
+      attached.close();
+      db2.prepare(`ATTACH DATABASE ? AS ${schema}`).run(path.join(root2, `${schema}.db`));
+    }
+    const evaluators = ['owned', 'gated', 'unlisted', 'old', 'missing', 'decorated', 'enumerates', 'ownGate'].map(pass =>
+      ({ pass, boundary: SYNTH_PASS_BOUNDARY, version: 1, evaluateAll: async () => {} }) satisfies SynthPassEvaluator);
+    const prior = priorDerivedReads(db2);
+    const run = (touched: { kind: string; key: string }[], previous: string[], next: string[]) => Object.fromEntries(
+      [...activeSynthesisPasses(synthesisActivityReads(db2, prior), prior, { ...change, touched },
+        { previous: new Set(previous), next: new Set(next) }, evaluators)]
+        .map(([pass, { active, unproved, met }]) => [pass, { active, unproved, met: [...met].sort() }]));
+    const inactive = { active: false, unproved: false, met: [] };
+    const unproved = { active: true, unproved: true, met: [] };
+    const idle = { owned: inactive, gated: inactive, unlisted: inactive, old: unproved, missing: unproved,
+      decorated: inactive, enumerates: inactive, ownGate: inactive };
+    // A Go file node changed: the gate address is touched, no language appeared or left.
+    // The gate reads in '' stay quiet; the Go-file reads in a pass's own partition, or
+    // under its own boundary, are met.
+    expect(run([{ kind: 'source', key: 'b.ts' }, { kind: SYNTH_PASS_GATE_KIND, key: '["go","file"]' }], ['go'], ['go']))
+      .toEqual({ ...idle, enumerates: { active: true, unproved: false, met: [WHOLE_RUN_PARTITION] },
+        ownGate: { active: true, unproved: false, met: [] } });
+    expect(run([{ kind: 'source', key: 'a.ts' }], ['go'], ['go']))
+      .toEqual({ ...idle, owned: { active: true, unproved: false, met: ['a'] } });
+    // The first Kotlin file: the gated pass's gate read meets the edit, with no partition to select.
+    expect(run([{ kind: SYNTH_PASS_GATE_KIND, key: '["kotlin","file"]' }], ['go'], ['go', 'kotlin']))
+      .toEqual({ ...idle, gated: { active: true, unproved: false, met: [] } });
+    // A Rust function gains a decorator: rust stays present, the in-run read is met.
+    expect(run([{ kind: SYNTH_PASS_GATE_KIND, key: '["rust","function"]' }, { kind: SYNTH_PASS_GATE_KIND, key: '["rust","file"]' }],
+      ['go', 'rust'], ['go', 'rust']))
+      .toEqual({ ...idle, decorated: { active: true, unproved: false, met: [WHOLE_RUN_PARTITION] } });
+    // The last Go file leaves: owned's gate read in '' meets the edit (its language's presence changed).
+    expect(run([{ kind: SYNTH_PASS_GATE_KIND, key: '["go","file"]' }], ['go'], []))
+      .toEqual({ ...idle, owned: { active: true, unproved: false, met: [] },
+        enumerates: { active: true, unproved: false, met: [WHOLE_RUN_PARTITION] }, ownGate: { active: true, unproved: false, met: [] } });
+  } finally {
+    db2.close();
+    fs.rmSync(root2, { recursive: true, force: true });
+  }
 });
