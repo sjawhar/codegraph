@@ -120,15 +120,18 @@ function discoveryOrder() {
   console.log(`Same bytes, changed discovery order refused: ${root}`);
 }
 
-function interruptedBuild() {
-  const { checkout, run, source, git, root } = fixture('interrupted-build');
+function interruptedBuild(lockInitializing = false) {
+  const { checkout, run, source, git, root } = fixture(lockInitializing ? 'interrupted-locked-build' : 'interrupted-build');
   const receipt = join(root, 'partial-checkout');
   const result = run(source, build, { NODE_OPTIONS: `--require=${fault}`,
-    CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipt }) });
+    CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipt, lockInitializing }) });
   assert(result.signal === 'SIGKILL' || result.status === 137, 'Git worktree fault did not kill the builder');
   const partial = readFileSync(receipt, 'utf8');
   assert(existsSync(join(partial, '.git')) && !existsSync(join(partial, 'a.ts')));
-  assert(git(source, 'worktree', 'list', '--porcelain', '-z').split('\0').includes(`worktree ${partial}`));
+  const registration = git(source, 'worktree', 'list', '--porcelain', '-z').split('\0\0')
+    .find(entry => entry.split('\0')[0] === `worktree ${partial}`);
+  assert(registration, 'Git did not retain the interrupted worktree');
+  assert.equal(registration.split('\0').includes('locked initializing'), lockInitializing);
   const retry = run(source, build);
   assert.equal(retry.status, 0, `Build retry after interrupted checkout failed: ${retry.stderr}`);
   const remaining = git(source, 'worktree', 'list', '--porcelain', '-z').split('\0').filter(entry => entry.startsWith('worktree '));
@@ -161,7 +164,7 @@ function repinBase() {
 
 const checks = new Map([
   ['stale', staleRead], ['race', verificationRace], ['order', discoveryOrder],
-  ['interrupted', interruptedBuild], ['repin', repinBase],
+  ['interrupted', interruptedBuild], ['interrupted-locked', () => interruptedBuild(true)], ['repin', repinBase],
 ]);
 if (values.case) {
   assert(checks.has(values.case), `Unknown case ${values.case}`);

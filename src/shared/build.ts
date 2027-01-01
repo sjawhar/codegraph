@@ -35,9 +35,12 @@ function removeBuildSource(sourceClone: string, source: string): void {
     if (!missing(error)) throw error;
     exists = false;
   }
-  const entries = git(sourceClone, ['worktree', 'list', '--porcelain', '-z']).split('\0');
-  if (entries.includes(`worktree ${source}`)) {
-    git(sourceClone, ['worktree', 'remove', '--force', '--', source]);
+  const registration = git(sourceClone, ['worktree', 'list', '--porcelain', '-z']).split('\0\0')
+    .map((entry) => entry.split('\0')).find((entry) => entry[0] === `worktree ${source}`);
+  if (registration) {
+    const remove = ['worktree', 'remove', '--force'];
+    if (registration.includes('locked initializing')) remove.push('--force');
+    git(sourceClone, [...remove, '--', source]);
   } else if (exists) {
     fs.rmSync(source, { recursive: true });
   }

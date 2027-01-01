@@ -14,7 +14,11 @@ if (fault?.edit) {
     const index = args?.indexOf('worktree') ?? -1;
     if (command === 'git' && index >= 0 && args[index + 1] === 'add') {
       original(command, [...args.slice(0, index + 2), '--no-checkout', ...args.slice(index + 2)], options);
-      fs.writeFileSync(fault.receipt, args.at(-2));
+      const source = args.at(-2);
+      if (fault.lockInitializing) {
+        original(command, [...args.slice(0, index), 'worktree', 'lock', '--reason', 'initializing', '--', source], options);
+      }
+      fs.writeFileSync(fault.receipt, source);
       process.kill(process.pid, 'SIGKILL');
     }
     return original(command, args, options);
