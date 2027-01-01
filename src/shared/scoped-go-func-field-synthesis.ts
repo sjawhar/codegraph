@@ -367,7 +367,7 @@ async function settleGoFuncField(input: SynthesisSettlerInput, maxPerChannel: nu
     'unreadable-go-func-field-scope');
   index.packageGeneration = format[2];
 
-  const files = new Set([...input.met.get(FILE) ?? [], ...input.candidates]);
+  const files = new Set([...input.met.get(FILE) ?? []]); // CONTROL: the candidates are dropped
   const owners = new Set<string>(input.met.get(TYPE));
   const literals = new Set<string>(input.met.get(LITERAL));
   const selectors = new Set<string>(input.met.get(SELECTOR));
