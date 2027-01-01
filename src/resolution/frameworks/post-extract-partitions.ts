@@ -3,6 +3,7 @@ import type { DerivedPartitionUpdate } from '../../shared/replay-derived-depende
 import { UnprovedOverlayPatch } from '../../shared/replay-patch-proof';
 import type { DerivedRead } from '../../shared/resolution-dependencies';
 import { NODE_KINDS, type Node } from '../../types';
+import { isDeclarationFile } from '../ambient-modules';
 import { contentClassesOfBytes, contentClassesReadText, mayBeInContentClass } from '../content-classes';
 import { changesPythonRootInput } from '../import-resolver';
 import { observeInputText, type InputReader } from '../input-reader';
@@ -52,7 +53,6 @@ type NodeKeyKind = (typeof NODE_KEY_KINDS)[number];
 const NODE_KEY_KIND = new Set<string>(NODE_KEY_KINDS);
 const READ_KIND = 'read-kind';
 const KNOWN_NODE_KINDS = new Set<string>(NODE_KINDS);
-const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 
 type Recorder = (kind: string, key: string, empty?: boolean) => void;
 
@@ -398,7 +398,8 @@ export class PostExtractPartitions {
       for (const read of this.lookup('module-config', '')) selected.add(read.partition);
     }
     if (this.scope && this.scope.sourceOrderChanged !== false) for (const read of this.lookup('file-order', '')) selected.add(read.partition);
-    if ([...paths].some(file => DECLARATION_FILE.test(file))) {
+    // A declaration file as ambient-modules.ts reads one, in any letter case (C2Review M3).
+    if ([...paths].some(isDeclarationFile)) {
       for (const read of this.lookup('ambient', '')) selected.add(read.partition);
     }
     for (const id of this.changedContentClasses()) {
