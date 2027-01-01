@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { sourcePath, writeRevisionPaths } from './fixtures.mjs';
+import { sampleManifestEntry, sourcePath, writeRevisionPaths } from './fixtures.mjs';
 
 export const editSizes = [1, 10, 30];
 export const editsPerSize = 10;
@@ -107,7 +107,7 @@ export function loadEditSample(repo, base, git, explicitFile) {
   assert(existsSync(manifestFile), 'UNKNOWN: missing c-r9 samples/manifest.json with the pinned sample digests');
   const manifest = readJson(manifestFile);
   assert.equal(manifest.version, 1, 'UNKNOWN: unsupported c-r9 sample manifest');
-  const newest = manifest.repositories?.[repo];
+  const newest = sampleManifestEntry(repo, manifest.repositories);
   const pinned = newest?.base === base ? newest : newest?.old;
   assert(pinned && pinned.base === base, 'UNKNOWN: c-r9 sample digest is not pinned to this repository and base');
   const file = explicitFile ?? (repo === 'github.com/cybermonklabs/legion'

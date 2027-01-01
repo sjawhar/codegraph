@@ -1,15 +1,94 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, lstatSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, lstatSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const censusWorker = fileURLToPath(new URL('./file-difference-census.mjs', import.meta.url));
 
 export const pinned = {
-  'github.com/theorem-labs/agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
   'github.com/cybermonklabs/legion': ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
 };
+
+// Public source names Agent Infrastructure but holds none of its commits or sample digests
+// (decision O1, ruling 212). The session supplies them in the JSON file that
+// CODEGRAPH_PRIVATE_PINS names, keyed by repository:
+//   {"REPO": {"from": SHA, "to": SHA,
+//     "manifest": {"base": SHA, "historySha256": SHA256, "sha256": SHA256, "old": {"base": SHA, "sha256": SHA256}}}}
+// `manifest` is the repository's entry in the form of samples/manifest.json.
+export const privatePinsVariable = 'CODEGRAPH_PRIVATE_PINS';
+const privatelyPinned = new Set(['github.com/theorem-labs/agent-infra']);
+
+// A private pin the run needs is missing or unusable: the result is UNKNOWN, never a skip.
+export class PrivatePinsUnknown extends Error {
+  constructor(message) {
+    super(`UNKNOWN: ${message}`);
+    this.name = 'PrivatePinsUnknown';
+    this.code = 'PRIVATE_PINS_UNKNOWN';
+  }
+}
+
+const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+const hasKeys = (value, keys) => isRecord(value) && Object.keys(value).sort().join() === keys.join();
+const isCommit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+// Reads the private pins file. Refusals name the variable, keys and repositories, never a value.
+export function privatePins(env = process.env) {
+  const file = env[privatePinsVariable];
+  if (!file) return {};
+  let pins;
+  try {
+    pins = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    throw new PrivatePinsUnknown(`${privatePinsVariable} does not name a readable JSON file`);
+  }
+  if (!isRecord(pins) || !Object.keys(pins).length) {
+    throw new PrivatePinsUnknown(`${privatePinsVariable} must name a JSON object keyed by repository`);
+  }
+  for (const [repo, entry] of Object.entries(pins)) {
+    if (Object.hasOwn(pinned, repo)) {
+      throw new PrivatePinsUnknown(`${privatePinsVariable} pins ${repo}, which public source already pins`);
+    }
+    const manifest = entry?.manifest;
+    if (!(hasKeys(entry, ['from', 'manifest', 'to']) && isCommit(entry.from) && isCommit(entry.to) &&
+      hasKeys(manifest, ['base', 'historySha256', 'old', 'sha256']) && isCommit(manifest.base) &&
+      isDigest(manifest.historySha256) && isDigest(manifest.sha256) &&
+      hasKeys(manifest.old, ['base', 'sha256']) && isCommit(manifest.old.base) && isDigest(manifest.old.sha256))) {
+      throw new PrivatePinsUnknown(`${privatePinsVariable}: ${repo} needs only "from" and "to" (40-hex commits) and "manifest" `
+        + '{"base", "historySha256", "sha256", "old": {"base", "sha256"}} (40-hex commits, 64-hex digests)');
+    }
+  }
+  return pins;
+}
+
+function missingPins(repo, env) {
+  return new PrivatePinsUnknown(env[privatePinsVariable]
+    ? `the file ${privatePinsVariable} names holds no pins for ${repo}`
+    : `${repo} is pinned privately; set ${privatePinsVariable} to the session's pins file`);
+}
+
+// The [from, to] pair of a repository: public, or from the private pins file.
+export function pinnedPair(repo, env = process.env) {
+  const pins = privatePins(env);
+  if (Object.hasOwn(pinned, repo)) return pinned[repo];
+  if (Object.hasOwn(pins, repo)) return [pins[repo].from, pins[repo].to];
+  if (privatelyPinned.has(repo)) throw missingPins(repo, env);
+  return undefined;
+}
+
+// The c-r9 sample manifest entry of a repository: public, or from the private pins file.
+export function sampleManifestEntry(repo, publicEntries = {}, env = process.env) {
+  const pins = privatePins(env);
+  const isPublic = Object.hasOwn(publicEntries, repo);
+  if (Object.hasOwn(pins, repo)) {
+    if (isPublic) throw new PrivatePinsUnknown(`${privatePinsVariable} pins ${repo}, which samples/manifest.json already holds`);
+    return pins[repo].manifest;
+  }
+  if (isPublic) return publicEntries[repo];
+  if (privatelyPinned.has(repo)) throw missingPins(repo, env);
+  return undefined;
+}
 
 export function sourcePath(path) {
   assert(typeof path === 'string' && path && !path.startsWith('/') && !path.startsWith('-') &&

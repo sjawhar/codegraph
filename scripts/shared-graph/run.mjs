@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { checkChangedFileEdgeControl, checkOrigins, checkPhysicalIds, checkRowControls, checkSealedReceiptControls,
   comparePhaseSnapshots, comparePhysicalIds, compareRows, compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
-import { fileDifferences, freshFileDifferenceCensus, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
+import { fileDifferences, freshFileDifferenceCensus, fullScenario, performanceRevisions, pinnedPair, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, checkOlderEngineOverlay, expectParses,
   historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
@@ -193,7 +193,8 @@ async function runPart(deps, ledger) {
   const { checkout, repo, source, commit: from, git, blob } = fixture(scratch, options, env, normalizeOrigin);
   const to = options.to ?? from;
   if (full) {
-    assert(fromOnly ? pinned[repo]?.[0] === from : JSON.stringify([from, to]) === JSON.stringify(pinned[repo]),
+    const pair = pinnedPair(repo);
+    assert(fromOnly ? pair?.[0] === from : JSON.stringify([from, to]) === JSON.stringify(pair),
       'UNKNOWN: checkout is not one of the full pinned repository pairs');
     if (!fromOnly) assert.equal(git('rev-parse', '--verify', `${to}^{commit}`), to);
   }
