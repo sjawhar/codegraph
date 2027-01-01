@@ -40,9 +40,13 @@ import { FN_KINDS, enclosingFn, enclosingValue, makeLineAt } from './synth-utils
 import { TIER_CLIENT_TO_SERVER, TIER_SERVER_TO_CLIENT } from './tier-synthesizer';
 import { jsCodeBindsName } from './name-matcher';
 import { maxOf } from '../utils';
-import { nodesNamed } from './nodes-around';
+import { nodesNamed, nodesNamedIn } from './nodes-around';
+import { contentClassMembers, TAURI_OPEN_LISTS } from './content-classes';
+import { compareSynthesisPaths } from './event-emitter-synthesizer';
+import type { ChannelEdge, ChannelSite, ChannelSitesOf } from './callback-synthesizer';
 
 const FRONTEND_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte)$/;
+export const TAURI_FILE = /(?:\.rs|\.(?:[cm]?[jt]sx?|vue|svelte))$/;
 const FRONTEND_GATE = /invoke|listen|once|\bemit|\bcommands\b|\bevents\b|__TAURI/;
 const RUST_GATE = /\btauri|generate_handler|collect_commands|\.\s*(?:emit|listen|once)/;
 
@@ -229,7 +233,7 @@ const PLUGIN_HEAD = /\bBuilder\s*(?:::\s*<[^;()]*>\s*)?::\s*(?:new\s*\(\s*(?:"([
 /** Rust's own attributes and the usual tracing ones: none of them makes a function a command. */
 const PLAIN_ATTRIBUTE = /^(?:cfg|cfg_attr|doc|allow|expect|warn|deny|forbid|inline|cold|must_use|deprecated|track_caller|test|ignore|no_mangle|rustfmt|clippy|instrument|tracing|specta|async_trait)\b/;
 
-function readHandlerList(rust: RustFile, constants: ReadonlyMap<string, string | null>, at: number, open: number): HandlerList | null {
+function readHandlerList(rust: RustFile, constant: ConstantLookup, at: number, open: number): HandlerList | null {
   const close = closeBracket(rust.code, open);
   if (close < 0) return null;
   const entries: ListEntry[] = [];
@@ -247,18 +251,17 @@ function readHandlerList(rust: RustFile, constants: ReadonlyMap<string, string |
     const named = rust.code.indexOf(segments[segments.length - 1]!, end - item.length);
     entries.push({ segments, line: rust.lineAt(named >= start && named < end ? named : start) });
   }
-  return { file: rust.file, line: rust.lineAt(at), entries, opaque, plugin: pluginOf(rust, constants, at) };
+  return { file: rust.file, line: rust.lineAt(at), entries, opaque, plugin: pluginOf(rust, constant, at) };
 }
 
 /** The plugin a handler list sits in: the nearest builder before it, when it names one. */
-function pluginOf(rust: RustFile, constants: ReadonlyMap<string, string | null>, at: number): string | null {
+function pluginOf(rust: RustFile, constant: ConstantLookup, at: number): string | null {
   let plugin: string | null = null;
-  PLUGIN_HEAD.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = PLUGIN_HEAD.exec(rust.text)) !== null && m.index < at) {
+  for (const m of rust.text.matchAll(PLUGIN_HEAD)) {
+    if (m.index! >= at) break;
     const literal = m[1] ?? m[3];
-    const constant = m[2] ?? m[4];
-    plugin = literal ?? (constant ? constants.get(constant) ?? null : null);
+    const name = m[2] ?? m[4];
+    plugin = literal ?? (name ? constant(name) ?? null : null);
   }
   return plugin;
 }
@@ -323,25 +326,20 @@ function pathScore(segments: readonly string[], node: Node): number {
   return segments.slice(0, -1).filter((s) => names.has(s)).length;
 }
 
-/** Where a crate starts: the nearest directory above `file` holding a `Cargo.toml`. */
-function crateRoot(file: string, ctx: ResolutionContext, memo: Map<string, string>): string {
-  const parts = file.split('/').slice(0, -1);
-  const seen: string[] = [];
-  for (let n = parts.length; n >= 0; n--) {
-    const dir = parts.slice(0, n).join('/');
-    const known = memo.get(dir);
-    if (known !== undefined) {
-      for (const d of seen) memo.set(d, known);
-      return known;
-    }
-    seen.push(dir);
-    if (ctx.fileExists(dir ? `${dir}/Cargo.toml` : 'Cargo.toml')) {
-      for (const d of seen) memo.set(d, dir);
-      return dir;
-    }
-  }
-  for (const d of seen) memo.set(d, '');
-  return '';
+/** Where a crate starts: the nearest directory above `file` holding a `Cargo.toml`; '' when none does. */
+function crateRoot(env: TauriEnv, file: string): string {
+  return crateDir(env, parentDir(file));
+}
+
+function crateDir(env: TauriEnv, dir: string): string {
+  return env.memo(env.caches.crates, dir, () =>
+    env.ctx.fileExists(dir ? `${dir}/Cargo.toml` : 'Cargo.toml') ? dir : dir === '' ? '' : crateDir(env, parentDir(dir)));
+}
+
+/** The directory `path` is in: '' for a path at the root. */
+function parentDir(path: string): string {
+  const at = path.lastIndexOf('/');
+  return at < 0 ? '' : path.slice(0, at);
 }
 
 /** The directory above a `src-tauri` folder, the frontend's root by convention; null outside one. */
@@ -371,13 +369,14 @@ function sameNodes(a: readonly Node[], b: readonly Node[]): boolean {
  * every one of them is that command on its platform; a path that tells them
  * apart decides. Too many is a name, not a command.
  */
-function commandsFor(entry: ListEntry, list: HandlerList, crates: Map<string, string>, ctx: ResolutionContext): Node[] {
+function commandsFor(env: TauriEnv, entry: { readonly segments: readonly string[] }, listFile: string): Node[] {
+  const { ctx } = env;
   const name = entry.segments[entry.segments.length - 1]!;
   const named = ctx.getNodesByName(name).filter((n) => n.language === 'rust' && n.kind === 'function' && !isTestPath(n.filePath));
   let candidates = named.filter((n) => isCommandFunction(n, ctx));
   if (candidates.length > 1) {
-    const scope = (file: string): string => conventionalRoot(file) ?? crateRoot(file, ctx, crates);
-    const own = scope(list.file);
+    const scope = (file: string): string => conventionalRoot(file) ?? crateRoot(env, file);
+    const own = scope(listFile);
     const sameScope = candidates.filter((n) => scope(n.filePath) === own);
     if (sameScope.length > 0) candidates = sameScope;
   }
@@ -389,20 +388,91 @@ function commandsFor(entry: ListEntry, list: HandlerList, crates: Map<string, st
   return candidates.length <= MAX_VARIANTS ? candidates : [];
 }
 
-export interface RustSide {
-  apps: TauriApp[];
-  /** `plugin:<name>|<command>` → its command, wherever the plugin's crate sits. */
-  plugins: CommandTable;
-  /** Whole-repository view, for a frontend no app's folder holds. */
-  anyApp: CommandTable;
-  /** Event structs by wire name, by type name, and by the camelCase name of their `events.x`. */
-  byEvent: Map<string, EventStruct[]>;
-  byType: Map<string, EventStruct[]>;
-  byCamel: Map<string, EventStruct[]>;
-  emitters: Endpoint[];
-  listeners: Endpoint[];
-  /** The app folder `file` belongs to by convention; null outside every one, which pairs with any. */
-  scopeOf: (file: string) => string | null;
+type ConstantLookup = (name: string) => string | null | undefined;
+type Memo = <V>(cache: Map<string, V>, key: string, run: () => V) => V;
+
+export function tauriEnv(ctx: ResolutionContext, memo: Memo = memoValue) {
+  return {
+    ctx, memo,
+    caches: {
+      rust: new Map<string, RustFile | null>(),
+      constants: new Map<string, string | null>(),
+      srcTauri: new Map<string, boolean>(),
+      scopes: new Map<string, string | null>(),
+      crates: new Map<string, string>(),
+      lists: new Map<string, HandlerList[]>(),
+      structsOfFile: new Map<string, EventStruct[]>(),
+      structsByType: new Map<string, EventStruct[]>(),
+      structsByCamel: new Map<string, EventStruct[]>(),
+      fronts: new Map<string, TauriFront | null>(),
+      forwarderNames: new Map<string, boolean>(),
+      forwardsIn: new Map<string, boolean>(),
+    },
+  };
+}
+
+export type TauriEnv = ReturnType<typeof tauriEnv>;
+
+function memoValue<V>(cache: Map<string, V>, key: string, run: () => V): V {
+  if (cache.has(key)) return cache.get(key)!;
+  const value = run();
+  cache.set(key, value);
+  return value;
+}
+
+function gatedRust(env: TauriEnv, file: string): RustFile | null {
+  return env.memo(env.caches.rust, file, () => {
+    if (isTestPath(file)) return null;
+    const source = env.ctx.readFile(file);
+    return source && RUST_GATE.test(source) ? readRustFile(file, source, env.ctx) : null;
+  });
+}
+
+function rustNodeFiles(nodes: readonly Node[]): string[] {
+  return [...new Set(nodes.filter((node) => node.language === 'rust' && !isTestPath(node.filePath))
+    .map((node) => node.filePath))].sort(compareSynthesisPaths);
+}
+
+function rustConstant(env: TauriEnv, name: string): string | null {
+  return env.memo(env.caches.constants, name, () => {
+    let value: string | undefined;
+    for (const file of rustNodeFiles(env.ctx.getNodesByName(name))) {
+      const rust = gatedRust(env, file);
+      if (!rust) continue;
+      for (const match of rust.text.matchAll(STR_CONST)) {
+        if (match[1] !== name) continue;
+        if (value !== undefined && value !== match[2]) return null;
+        value = match[2];
+      }
+    }
+    return value ?? null;
+  });
+}
+
+function hasSrcTauri(env: TauriEnv, dir: string): boolean {
+  return env.memo(env.caches.srcTauri, dir, () => env.ctx.fileExists(dir ? `${dir}/src-tauri` : 'src-tauri'));
+}
+
+function scopeOf(env: TauriEnv, file: string): string | null {
+  return scopeOfDir(env, parentDir(file));
+}
+
+function scopeOfDir(env: TauriEnv, dir: string): string | null {
+  return env.memo(env.caches.scopes, dir, () =>
+    hasSrcTauri(env, dir) ? dir : dir === '' ? null : scopeOfDir(env, parentDir(dir)));
+}
+
+function handlerLists(env: TauriEnv, file: string): HandlerList[] {
+  return env.memo(env.caches.lists, file, () => {
+    const rust = gatedRust(env, file);
+    if (!rust) return [];
+    const lists: HandlerList[] = [];
+    for (const m of rust.code.matchAll(HANDLER_LIST)) {
+      const list = readHandlerList(rust, (name) => rustConstant(env, name), m.index!, m.index! + m[0].length - 1);
+      if (list) lists.push(list);
+    }
+    return lists;
+  });
 }
 
 function sameScope(a: string | null, b: string | null): boolean {
@@ -412,12 +482,6 @@ function sameScope(a: string | null, b: string | null): boolean {
 /** The struct of the file's own app, else one no app holds. */
 function structInScope(found: readonly EventStruct[] | undefined, scope: string | null): EventStruct | null {
   return found?.find((s) => s.scope === scope) ?? found?.find((s) => sameScope(s.scope, scope)) ?? null;
-}
-
-function addStruct(index: Map<string, EventStruct[]>, key: string, struct: EventStruct): void {
-  const known = index.get(key);
-  if (known) known.push(struct);
-  else index.set(key, [struct]);
 }
 
 /** `const NAME: &str = "value";` across the Rust files; a name given two values is null. */
@@ -433,13 +497,13 @@ const LISTEN_CALL = /\.\s*(?:listen|once)(?:_any|_global)?\s*(?:::\s*<[^()]*>\s*
 const TYPED_LISTEN_CALL = /\b([A-Z]\w*)\s*::\s*(?:listen|once)(?:_any)?\s*\(/g;
 
 /** The string a Rust argument is: a literal, or a `&str` constant. */
-function rustStringAt(rust: RustFile, span: [number, number] | undefined, constants: ReadonlyMap<string, string | null>): string | null {
+function rustStringAt(rust: RustFile, span: [number, number] | undefined, constant: ConstantLookup): string | null {
   if (!span) return null;
   const raw = rust.text.slice(span[0], span[1]).trim();
   const literal = /^&?"([^"\\]*)"$/.exec(raw);
   if (literal) return literal[1]!;
   const name = /^(?:[a-z_]\w*::)*([A-Z][A-Z0-9_]*)$/.exec(raw)?.[1];
-  return name ? constants.get(name) ?? null : null;
+  return name ? constant(name) ?? null : null;
 }
 
 /** The last segment of the path ending at `end` that names a type: `events::Saved` → `Saved`. */
@@ -525,8 +589,8 @@ function readRustFile(file: string, source: string, ctx: ResolutionContext): Rus
   };
 }
 
-function readEventStructs(rust: RustFile, out: RustSide): void {
-  if (!rust.source.includes('tauri_specta')) return;
+function readEventStructs(rust: RustFile, scope: string | null): EventStruct[] {
+  const structs: EventStruct[] = [];
   EVENT_DERIVE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = EVENT_DERIVE.exec(rust.code)) !== null) {
@@ -538,14 +602,38 @@ function readEventStructs(rust: RustFile, out: RustSide): void {
     if (!node) continue;
     const span = rust.text.slice(Math.max(0, m.index - 400), m.index + m[0].length + item[0].length);
     const event = EVENT_RENAME.exec(span.slice(span.lastIndexOf('}') + 1))?.[1] ?? toKebab(name);
-    const struct: EventStruct = { node, event, scope: out.scopeOf(rust.file) };
-    addStruct(out.byEvent, event, struct);
-    addStruct(out.byType, name, struct);
-    addStruct(out.byCamel, toCamel(name), struct);
+    structs.push({ node, event, scope });
   }
+  return structs;
 }
 
-function readEmitters(rust: RustFile, constants: ReadonlyMap<string, string | null>, out: RustSide): void {
+function structsOfFile(env: TauriEnv, file: string): EventStruct[] {
+  return env.memo(env.caches.structsOfFile, file, () => {
+    const rust = gatedRust(env, file);
+    return rust?.source.includes('tauri_specta') ? readEventStructs(rust, scopeOf(env, file)) : [];
+  });
+}
+
+function eventType(node: Node): boolean {
+  return node.kind === 'struct' || node.kind === 'enum';
+}
+
+function structsByType(env: TauriEnv, name: string): EventStruct[] {
+  return env.memo(env.caches.structsByType, name, () =>
+    rustNodeFiles(env.ctx.getNodesByName(name).filter(eventType))
+      .flatMap((file) => structsOfFile(env, file).filter((item) => item.node.name === name)));
+}
+
+function structsByCamel(env: TauriEnv, camel: string): EventStruct[] {
+  return env.memo(env.caches.structsByCamel, camel, () => {
+    const names = new Set([camel.toLowerCase(), words(camel).join('_').toLowerCase()]);
+    const nodes = [...names].flatMap((name) => env.ctx.getNodesByLowerName(name)).filter(eventType);
+    return rustNodeFiles(nodes).flatMap((file) => structsOfFile(env, file).filter((item) => toCamel(item.node.name) === camel));
+  });
+}
+
+function readEmitters(rust: RustFile, env: TauriEnv, emit: (end: Endpoint) => void): void {
+  const constant = (name: string) => rustConstant(env, name);
   EMIT_CALL.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = EMIT_CALL.exec(rust.code)) !== null) {
@@ -558,137 +646,35 @@ function readEmitters(rust: RustFile, constants: ReadonlyMap<string, string | nu
     // `app.emit_to("main", "saved", payload)` names its target first, and a typed
     // `Saved { … }.emit_to(&app, "main")` has no event among its arguments.
     const targeted = /_to$/.test(m[1]!);
-    let event = targeted && spans.length < 3 ? null : rustStringAt(rust, spans[targeted ? 1 : 0], constants);
+    let event = targeted && spans.length < 3 ? null : rustStringAt(rust, spans[targeted ? 1 : 0], constant);
     if (event === null) {
       const type = receiverType(rust.code, m.index, rust.offsetOfLine(owner.startLine));
-      event = type ? structInScope(out.byType.get(type), out.scopeOf(rust.file))?.event ?? null : null;
+      event = type ? structInScope(structsByType(env, type), scopeOf(env, rust.file))?.event ?? null : null;
     }
-    if (event !== null) out.emitters.push({ node: owner, event, file: rust.file, line, column, rust: true, scope: out.scopeOf(rust.file) });
+    if (event !== null) emit({ node: owner, event, file: rust.file, line, column, rust: true, scope: scopeOf(env, rust.file) });
   }
 }
 
-function readListeners(rust: RustFile, constants: ReadonlyMap<string, string | null>, out: RustSide): void {
+function readListeners(rust: RustFile, env: TauriEnv, listen: (end: Endpoint) => void): void {
+  const constant = (name: string) => rustConstant(env, name);
   LISTEN_CALL.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = LISTEN_CALL.exec(rust.code)) !== null) {
     const open = m.index + m[0].length - 1;
     const spans = argumentSpans(rust.code, open);
-    const event = rustStringAt(rust, spans[0], constants);
+    const event = rustStringAt(rust, spans[0], constant);
     if (event === null) continue;
     const line = rust.lineAt(m.index);
     const owner = enclosingFn(rust.nodes, line);
-    if (owner) out.listeners.push({ node: owner, event, file: rust.file, line, column: columnAt(rust.source, m.index), rust: true, scope: out.scopeOf(rust.file) });
+    if (owner) listen({ node: owner, event, file: rust.file, line, column: columnAt(rust.source, m.index), rust: true, scope: scopeOf(env, rust.file) });
   }
   TYPED_LISTEN_CALL.lastIndex = 0;
   while ((m = TYPED_LISTEN_CALL.exec(rust.code)) !== null) {
-    const event = structInScope(out.byType.get(m[1]!), out.scopeOf(rust.file))?.event;
+    const event = structInScope(structsByType(env, m[1]!), scopeOf(env, rust.file))?.event;
     const line = rust.lineAt(m.index);
     const owner = event ? enclosingFn(rust.nodes, line) : null;
-    if (event && owner) out.listeners.push({ node: owner, event, file: rust.file, line, column: columnAt(rust.source, m.index), rust: true, scope: out.scopeOf(rust.file) });
+    if (event && owner) listen({ node: owner, event, file: rust.file, line, column: columnAt(rust.source, m.index), rust: true, scope: scopeOf(env, rust.file) });
   }
-}
-
-async function readRustSide(ctx: ResolutionContext, onYield: MaybeYield): Promise<RustSide> {
-  const files: RustFile[] = [];
-  const conventional = new Set<string>();
-  const constants = new Map<string, string | null>();
-  let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
-    if (!file.endsWith('.rs')) continue;
-    const root = conventionalRoot(file);
-    if (root !== null) conventional.add(root);
-    if (isTestPath(file)) continue;
-    if ((++scanned & 63) === 0) await onYield();
-    const source = ctx.readFile(file);
-    if (!source || !RUST_GATE.test(source)) continue;
-    const rust = readRustFile(file, source, ctx);
-    files.push(rust);
-    STR_CONST.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = STR_CONST.exec(rust.text)) !== null) {
-      const known = constants.get(m[1]!);
-      constants.set(m[1]!, known === undefined || known === m[2] ? m[2]! : null);
-    }
-  }
-
-  const roots = [...conventional].sort((a, b) => b.length - a.length);
-  const side: RustSide = {
-    apps: [], plugins: new Map(), anyApp: new Map(), byEvent: new Map(), byType: new Map(), byCamel: new Map(), emitters: [], listeners: [],
-    scopeOf: (file) => roots.find((root) => isWithin(file, root)) ?? null,
-  };
-  const apps = new Map<string, TauriApp>();
-  const appAt = (root: string): TauriApp => {
-    let app = apps.get(root);
-    if (!app) {
-      app = { root, commands: new Map(), openList: null };
-      apps.set(root, app);
-    }
-    return app;
-  };
-  for (const root of conventional) appAt(root);
-
-  const crates = new Map<string, string>();
-  for (const rust of files) {
-    await onYield();
-    readEventStructs(rust, side);
-    HANDLER_LIST.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = HANDLER_LIST.exec(rust.code)) !== null) {
-      const list = readHandlerList(rust, constants, m.index, m.index + m[0].length - 1);
-      if (!list) continue;
-      const app = appAt(conventionalRoot(rust.file) ?? crateRoot(rust.file, ctx, crates));
-      if (list.opaque) app.openList = `${list.file}:${list.line}`;
-      for (const entry of list.entries) {
-        const nodes = commandsFor(entry, list, crates, ctx);
-        if (nodes.length === 0) continue;
-        const command: Command = { nodes, registeredAt: `${list.file}:${entry.line}` };
-        const name = entry.segments[entry.segments.length - 1]!;
-        if (list.plugin) addCommand(side.plugins, `plugin:${list.plugin}|${name}`, command);
-        else addCommand(app.commands, name, command);
-      }
-    }
-  }
-
-  // A list a macro builds names nothing here, so what the app declares answers.
-  for (const app of apps.values()) {
-    if (app.openList === null) continue;
-    const declared = new Map<string, Node[]>();
-    for (const rust of files) {
-      if (!isWithin(rust.file, app.root)) continue;
-      for (const n of rust.nodes) {
-        if (n.kind !== 'function' || !isDeclaredCommand(n, ctx)) continue;
-        const same = declared.get(n.name);
-        if (same) same.push(n);
-        else declared.set(n.name, [n]);
-      }
-    }
-    for (const [name, nodes] of declared) {
-      if (nodes.length <= MAX_VARIANTS) addCommand(app.commands, name, { nodes, registeredAt: app.openList });
-    }
-  }
-
-  // Emit sites come after every struct is known: a type can be used before its
-  // file comes up.
-  for (const rust of files) {
-    await onYield();
-    readEmitters(rust, constants, side);
-    readListeners(rust, constants, side);
-  }
-
-  side.apps = [...apps.values()].sort((a, b) => b.root.length - a.root.length);
-  for (const app of side.apps) {
-    for (const [key, command] of app.commands) {
-      if (command === null) side.anyApp.set(key, null);
-      else addCommand(side.anyApp, key, command);
-    }
-  }
-  return side;
-}
-
-/** The deepest app whose folder holds `file`; a frontend beside its crate looks across every app. */
-function tableFor(file: string, side: RustSide): CommandTable {
-  return side.apps.find((app) => isWithin(file, app.root) && (app.root !== '' || side.apps.length === 1 || app.commands.size > 0))?.commands
-    ?? side.anyApp;
 }
 
 // =============================================================================
@@ -711,12 +697,6 @@ export interface FrontScan {
   imports: readonly ImportMapping[];
   language: Language;
   bindings: FrontBindings;
-}
-
-/** A project function that takes a command as its first argument and hands it to `invoke`. */
-export interface Forwarder {
-  name: string;
-  file: string;
 }
 
 interface CallSite {
@@ -907,31 +887,21 @@ function handlerOf(front: FrontFile, span: [number, number] | undefined, imports
   return nodesNamed(ctx, path, imported.exportedName).find((n) => n.name === imported.exportedName && FN_KINDS.has(n.kind)) ?? owner;
 }
 
-/**
- * One place the pass reads a key: a call of a command (key `command:<name>`), or
- * an emit or a listener of an event (key `event:<name>`). A site carries what its
- * edges need, so a key's edges are drawn from its sites alone (`tauriKeyEdges`).
- * `ordinal` is the site's place in the pass's order.
- */
-export type TauriSite =
-  | { kind: 'command'; ordinal: number; file: string; key: string; owner: Node; command: Command; callee: string; line: number; column: number }
-  | { kind: 'emit'; ordinal: number; end: Endpoint }
-  | { kind: 'listen'; ordinal: number; end: Endpoint; subscribed: TauriSubscription | null };
+/** Fixed-width site groups preserve the pass's Rust and frontend order across files. */
+const SITE_GROUP = 2 ** 32;
+const EDGE_PHASE = 2 ** 36;
 
-/** A frontend listener's function → the event struct of its event, in its app. */
-export interface TauriSubscription {
-  owner: Node;
-  struct: EventStruct;
-  line: number;
-  column: number;
-}
+type Position = { owner: Node; line: number; column: number };
 
-/** The partition a site belongs to: its command, or its event. */
-export function tauriSiteKey(site: TauriSite): string {
-  return site.kind === 'command' ? `command:${site.key}` : `event:${site.end.event}`;
-}
+export type TauriSite = ChannelSite & (
+  | (Position & { kind: 'call'; command: string; callee: string })
+  | { kind: 'register'; entry: { segments: readonly string[]; line: number }; plugin: string | null }
+  | { kind: 'struct'; struct: EventStruct }
+  | { kind: 'emit'; end: Endpoint }
+  | { kind: 'listen'; end: Endpoint; subscriber: Position | null }
+);
 
-function commandEdge(site: Extract<TauriSite, { kind: 'command' }>, target: Node): Edge {
+function commandEdge(site: Extract<TauriSite, { kind: 'call' }>, command: Command, target: Node): Edge {
   return {
     source: site.owner.id,
     target: target.id,
@@ -944,8 +914,8 @@ function commandEdge(site: Extract<TauriSite, { kind: 'command' }>, target: Node
       channel: 'ipc',
       tier: TIER_CLIENT_TO_SERVER,
       callee: site.callee,
-      command: site.key,
-      registeredAt: site.command.registeredAt,
+      command: site.command,
+      registeredAt: command.registeredAt,
     },
   };
 }
@@ -962,76 +932,148 @@ function firstParameter(front: FrontFile, node: Node): string | null {
   return /^[^(]*\(\s*([A-Za-z_$][\w$]*)/.exec(head)?.[1] ?? null;
 }
 
-/**
- * The project's own functions around `invoke`, found by what they do: one that
- * hands its first parameter on as the command (`safeInvoke(cmd, args)`,
- * GitButler's `tauriInvoke`), or a field set to one (`invoke = tauriInvoke`).
- * Their callers hold the literal, and they need not mention Tauri at all. A
- * function that only shares `invoke`'s name forwards nothing. The wrapper
- * definitions are a partition of their own (`#forwarders`): a change to one
- * re-selects the commands its callers reach.
- */
-export function tauriForwarders(scans: readonly FrontScan[], ctx: ResolutionContext): Forwarder[] {
-  const found = new Map<string, Forwarder>();
-  const forwardersIn = (scan: FrontScan): Forwarder[] => {
-    const here = new Map<string, Forwarder>();
-    const callees: RegExp[] = [
-      ...[...scan.bindings.invoke].map(bareCallee),
-      ...[...scan.bindings.invokeHolders].map((h) => new RegExp(`(?<![\\w$.])${escapeRe(h)}\\s*\\.\\s*invoke(?![\\w$])`, 'g')),
-      GLOBAL_INVOKE,
-    ];
-    for (const forwarder of found.values()) {
-      const local = localForwarder(forwarder, scan, ctx);
-      if (local) callees.push(bareCallee(local));
-      callees.push(new RegExp(`\\.\\s*${escapeRe(forwarder.name)}(?![\\w$])`, 'g'));
-    }
-    for (const callee of callees) {
-      for (const call of callsOf(scan.front, callee)) {
-        const span = argumentSpans(scan.front.code, call.open)[0];
-        const argument = span ? scan.front.code.slice(span[0], span[1]).trim() : '';
-        if (!/^[A-Za-z_$][\w$]*$/.test(argument)) continue;
-        const line = scan.front.lineAt(call.at);
-        const owner = ownerOf(scan.front.nodes, line, columnAt(scan.front.text, call.at));
-        if (!owner || (owner.kind !== 'function' && owner.kind !== 'method') || owner.name === '<anonymous>') continue;
-        if (firstParameter(scan.front, owner) === argument) here.set(owner.name, { name: owner.name, file: scan.front.file });
+interface TauriFront {
+  scan: FrontScan;
+  gated: boolean;
+  aliases: ReadonlyMap<string, readonly string[]>;
+  stringConstants: ReadonlySet<string>;
+  invokeSites: ReadonlySet<number>;
+}
+
+function invokeHolder(holder: string): RegExp {
+  return new RegExp(`(?<![\\w$.])${escapeRe(holder)}\\s*\\.\\s*invoke(?![\\w$])`, 'g');
+}
+
+function frontScan(env: TauriEnv, file: string): TauriFront | null {
+  return env.memo(env.caches.fronts, file, () => {
+    if (isTestPath(file)) return null;
+    const source = env.ctx.readFile(file);
+    if (!source) return null;
+    const gated = FRONTEND_GATE.test(source);
+    if (!gated && !/\(\s*['"`]|\bconst\s+[\w$]+\s*(?::[^=\n]*)?=\s*['"`]/.test(source)) return null;
+    const text = stripCommentsForRegex(source, 'typescript');
+    const language = languageOf(file);
+    const imports = env.ctx.getImportMappings(file, language);
+    const front = {
+      file, text, code: blankStringContents(text), nodes: env.ctx.getNodesInFile(file),
+      lineAt: makeLineAt(source, 1), offsetOfLine: makeOffsetOfLine(source),
+    };
+    const bindings = readBindings(front, imports, language, env.ctx);
+    const aliases = new Map<string, string[]>();
+    const invokeSites = new Set<number>();
+    if (gated) {
+      for (const m of front.code.matchAll(/(?:^|[\s;{])([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*)?=\s*([A-Za-z_$][\w$]*)\s*(?=[;\n])/g)) {
+        const known = aliases.get(m[1]!);
+        if (known) known.push(m[2]!);
+        else aliases.set(m[1]!, [m[2]!]);
       }
+      const callees = [...[...bindings.invoke].map(bareCallee), ...[...bindings.invokeHolders].map(invokeHolder), GLOBAL_INVOKE];
+      for (const callee of callees) for (const call of callsOf(front, callee)) invokeSites.add(call.open);
     }
-    return [...here.values()];
-  };
-  const aliasesOf = (forwarder: Forwarder, scan: FrontScan): void => {
-    const alias = new RegExp(`(?:^|[\\s;{])(?:(?:public|private|protected|readonly|static)\\s+)*([A-Za-z_$][\\w$]*)\\s*(?::[^=;\\n]*)?=\\s*${escapeRe(forwarder.name)}\\s*[;\\n]`, 'g');
-    for (const m of scan.front.code.matchAll(alias)) {
-      if (!found.has(m[1]!)) found.set(m[1]!, { name: m[1]!, file: forwarder.file });
-    }
-  };
-  // A wrapper of a wrapper: a few rounds, since nobody writes a tall stack.
-  for (let round = 0; round < 3; round++) {
-    const before = found.size;
-    for (const scan of scans) {
-      for (const forwarder of forwardersIn(scan)) if (!found.has(forwarder.name)) found.set(forwarder.name, forwarder);
-      for (const forwarder of [...found.values()]) if (forwarder.file === scan.front.file) aliasesOf(forwarder, scan);
-    }
-    if (found.size === before) break;
+    const stringConstants = new Set([...text.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]*)?=\s*['"`]/g)].map((m) => m[1]!));
+    return { scan: { front, imports, language, bindings }, gated, aliases, stringConstants, invokeSites };
+  });
+}
+
+const FORWARDER_DEPTH = 3;
+
+interface NamedCall extends CallSite {
+  name: string;
+  member: boolean;
+}
+
+function* namedCalls(code: string, start = 0, end = code.length): IterableIterator<NamedCall> {
+  const names = /(\.\s*)?(?<![\w$])([A-Za-z_$][\w$]*)/g;
+  names.lastIndex = start;
+  let m: RegExpExecArray | null;
+  while ((m = names.exec(code)) !== null && m.index < end) {
+    const open = skipTypeArguments(code, skipSpace(code, names.lastIndex));
+    if (code[open] === '(') yield { at: m.index, open, name: m[2]!, member: m[1] !== undefined };
   }
-  return [...found.values()];
 }
 
-/** The name a forwarder has in this file: its own, or the one an import gives it. */
-function localForwarder(forwarder: Forwarder, scan: FrontScan, ctx: ResolutionContext): string | null {
-  if (forwarder.file === scan.front.file) return forwarder.name;
-  const imported = scan.imports.find((m) => m.exportedName === forwarder.name);
-  if (!imported) return null;
-  return resolveImportPath(imported.source, scan.front.file, scan.language, ctx) !== null ? imported.localName : null;
+function isForwarderName(env: TauriEnv, name: string, depth: number): boolean {
+  if (depth === 0) return false;
+  return env.memo(env.caches.forwarderNames, `${depth}:${name}`, () =>
+    env.ctx.getNodesByName(name).some((node) => FRONTEND_FILE.test(node.filePath) && forwardsIn(env, node.filePath, name, depth)));
 }
 
-/**
- * tauriEdges' site scan of one frontend file: each call of a command and each
- * emit and listener of an event it holds, appended to `out` in the pass's order.
- */
-export function tauriFrontendSites(scan: FrontScan, forwarders: readonly Forwarder[], side: RustSide, ctx: ResolutionContext, out: TauriSite[]): void {
+function forwardsIn(env: TauriEnv, file: string, name: string, depth: number): boolean {
+  if (depth === 0) return false;
+  return env.memo(env.caches.forwardsIn, `${depth}:${file}\0${name}`, () => {
+    const front = frontScan(env, file);
+    if (!front?.gated) return false;
+    return nodesNamedIn(front.scan.front.nodes, name).some((node) => node.name === name && name !== '<anonymous>' &&
+      (node.kind === 'function' || node.kind === 'method') && forwarderBody(env, front, node, depth)) ||
+      (front.aliases.get(name)?.some((alias) => forwardsIn(env, file, alias, depth - 1)) ?? false);
+  });
+}
+
+function importedForwarder(env: TauriEnv, scan: FrontScan, name: string, depth: number): ImportMapping | undefined {
+  return scan.imports.find((mapping) => mapping.localName === name && isForwarderName(env, mapping.exportedName, depth) &&
+    resolveImportPath(mapping.source, scan.front.file, scan.language, env.ctx) !== null);
+}
+
+function forwarderBody(env: TauriEnv, prepared: TauriFront, node: Node, depth: number): boolean {
+  const { scan, invokeSites } = prepared;
+  const { front } = scan;
+  const parameter = firstParameter(front, node);
+  if (!parameter) return false;
+  const start = front.offsetOfLine(node.startLine) + node.startColumn;
+  const end = front.offsetOfLine(node.endLine) + node.endColumn;
+  for (const call of namedCalls(front.code, start, end)) {
+    const span = argumentSpans(front.code, call.open)[0];
+    if (!span || front.code.slice(span[0], span[1]).trim() !== parameter || ownerAt(front, call.at) !== node) continue;
+    if (invokeSites.has(call.open)) return true;
+    if (call.member ? isForwarderName(env, call.name, depth - 1) :
+      forwardsIn(env, front.file, call.name, depth - 1) || importedForwarder(env, scan, call.name, depth - 1)) return true;
+  }
+  return false;
+}
+
+/** A wrapper's callers can be in a file with no Tauri imports or bindings. */
+function forwarderCalls(env: TauriEnv, prepared: TauriFront): Array<NamedCall & { command: string }> {
+  const { scan, stringConstants } = prepared;
+  const { front } = scan;
+  type CommandCall = NamedCall & { command: string };
+  const byForwarder = new Map<string, { bare: CommandCall[]; member: CommandCall[] }>();
+  for (const call of namedCalls(front.code)) {
+    const at = skipSpace(front.text, call.open + 1);
+    const first = front.text[at];
+    if (first !== '"' && first !== "'" && first !== '`') {
+      if (stringConstants.size === 0) continue;
+      let end = at;
+      while (end < front.text.length && /[\w$]/.test(front.text[end]!)) end++;
+      if (!stringConstants.has(front.text.slice(at, end))) continue;
+    }
+    const command = jsStringAt(front, argumentSpans(front.code, call.open)[0]);
+    if (command === null) continue;
+    const { name } = call;
+    let forwarder: string;
+    if (call.member) {
+      if (!isForwarderName(env, name, FORWARDER_DEPTH)) continue;
+      forwarder = name;
+    } else if (forwardsIn(env, front.file, name, FORWARDER_DEPTH)) forwarder = name;
+    else {
+      const imported = importedForwarder(env, scan, name, FORWARDER_DEPTH);
+      if (!imported) continue;
+      forwarder = imported.exportedName;
+    }
+    let group = byForwarder.get(forwarder);
+    if (!group) byForwarder.set(forwarder, (group = { bare: [], member: [] }));
+    (call.member ? group.member : group.bare).push({ ...call, command });
+  }
+  return [...byForwarder.values()].flatMap(({ bare, member }) => bare.concat(member));
+}
+
+/** Scan each category of frontend site in the order the pass emits it. */
+function tauriFrontendSites(env: TauriEnv, prepared: TauriFront): TauriSite[] {
+  const { scan, gated } = prepared;
   const { front, imports, language, bindings: b } = scan;
-  const table = tableFor(front.file, side);
-  const scope = side.scopeOf(front.file);
+  const { ctx } = env;
+  const out: TauriSite[] = [];
+  const base = (gated ? 2 : 3) * SITE_GROUP;
+  const position = (key: string): ChannelSite => ({ file: front.file, offset: base + out.length, key });
 
   /** A local or parameter that hides `binding` where the call is. */
   const hidden = (binding: string | null, at: { owner: Node; line: number; column: number }): boolean =>
@@ -1042,49 +1084,38 @@ export function tauriFrontendSites(scan: FrontScan, forwarders: readonly Forward
     const owner = ownerOf(front.nodes, line, column);
     return owner ? { owner, line, column } : null;
   };
-  const command = (key: string): Command | null => {
-    const plugin = key.startsWith('plugin:');
-    return (plugin ? side.plugins.get(key) : table.get(key)) ?? null;
-  };
-
-  const invokeCall = (call: CallSite, binding: string | null, callee: string): void => {
-    const key = jsStringAt(front, argumentSpans(front.code, call.open)[0]);
-    if (key === null) return;
-    const target = command(key);
-    if (!target) return;
+  const invokeCall = (call: CallSite, binding: string | null, callee: string,
+    command = jsStringAt(front, argumentSpans(front.code, call.open)[0])): void => {
+    if (command === null) return;
     const at = site(call);
     if (!at || hidden(binding, at)) return;
-    out.push({ kind: 'command', ordinal: out.length, file: front.file, key, owner: at.owner, command: target, callee, line: at.line, column: at.column });
+    out.push({ ...position(`command:${command}`), kind: 'call', ...at, command, callee });
   };
 
-  for (const name of b.invoke) {
-    for (const call of callsOf(front, bareCallee(name))) invokeCall(call, name, name);
+  if (gated) {
+    for (const name of b.invoke) {
+      for (const call of callsOf(front, bareCallee(name))) invokeCall(call, name, name);
+    }
+    for (const holder of b.invokeHolders) {
+      for (const call of callsOf(front, invokeHolder(holder))) invokeCall(call, holder, `${holder}.invoke`);
+    }
+    for (const call of callsOf(front, GLOBAL_INVOKE)) invokeCall(call, null, 'invoke');
   }
-  for (const holder of b.invokeHolders) {
-    for (const call of callsOf(front, new RegExp(`(?<![\\w$.])${escapeRe(holder)}\\s*\\.\\s*invoke(?![\\w$])`, 'g'))) invokeCall(call, holder, `${holder}.invoke`);
-  }
-  for (const call of callsOf(front, GLOBAL_INVOKE)) invokeCall(call, null, 'invoke');
-  for (const forwarder of forwarders) {
-    const local = localForwarder(forwarder, scan, ctx);
-    if (local) for (const call of callsOf(front, bareCallee(local))) invokeCall(call, local, local);
-    for (const call of callsOf(front, new RegExp(`\\.\\s*${escapeRe(forwarder.name)}(?![\\w$])`, 'g'))) invokeCall(call, null, forwarder.name);
-  }
+  for (const call of forwarderCalls(env, prepared)) invokeCall(call, call.member ? null : call.name, call.name, call.command);
+  if (!gated) return out;
 
   // `commands.saveFile()` with no bindings file to walk through.
   for (const holder of b.typedCommands) {
-    const camel = new Map<string, string>();
-    for (const key of table.keys()) camel.set(toCamel(key), key);
     const pattern = new RegExp(`(?<![\\w$.])${escapeRe(holder)}\\s*\\.\\s*([A-Za-z_$][\\w$]*)`, 'g');
     pattern.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = pattern.exec(front.code)) !== null) {
-      const key = camel.get(m[1]!);
+      const command = words(m[1]!).join('_').toLowerCase();
       const open = skipTypeArguments(front.code, skipSpace(front.code, m.index + m[0].length));
-      if (!key || front.code[open] !== '(') continue;
-      const target = table.get(key);
+      if (!command || front.code[open] !== '(') continue;
       const at = site({ at: m.index, open });
-      if (!target || !at || shadowed(holder, at.owner, front, at.line, at.column, ctx)) continue;
-      out.push({ kind: 'command', ordinal: out.length, file: front.file, key, owner: at.owner, command: target, callee: `${holder}.${m[1]!}`, line: at.line, column: at.column });
+      if (!at || shadowed(holder, at.owner, front, at.line, at.column, ctx)) continue;
+      out.push({ ...position(`command:${command}`), kind: 'call', ...at, command, callee: `${holder}.${m[1]!}` });
     }
   }
 
@@ -1096,17 +1127,19 @@ export function tauriFrontendSites(scan: FrontScan, forwarders: readonly Forward
     if (!at || hidden(binding, at)) return;
     const end: Endpoint = {
       node: handlerOf(front, spans[handlerIndex], imports, language, at.owner, ctx),
-      event: name, file: front.file, line: at.line, column: at.column, rust: false, scope,
+      event: name, file: front.file, line: at.line, column: at.column, rust: false, scope: scopeOf(env, front.file),
     };
-    const struct = structInScope(side.byEvent.get(name), scope);
-    out.push({ kind: 'listen', ordinal: out.length, end, subscribed: struct ? { owner: at.owner, struct, line: at.line, column: at.column } : null });
+    out.push({ ...position(`event:${name}`), kind: 'listen', end, subscriber: at });
   };
   const emitCall = (call: CallSite, binding: string | null, event: string | null, eventIndex: number): void => {
     const name = event ?? jsStringAt(front, argumentSpans(front.code, call.open)[eventIndex]);
     if (name === null) return;
     const at = site(call);
     if (!at || hidden(binding, at)) return;
-    out.push({ kind: 'emit', ordinal: out.length, end: { node: at.owner, event: name, file: front.file, line: at.line, column: at.column, rust: false, scope } });
+    out.push({
+      ...position(`event:${name}`), kind: 'emit',
+      end: { node: at.owner, event: name, file: front.file, line: at.line, column: at.column, rust: false, scope: scopeOf(env, front.file) },
+    });
   };
 
   for (const name of b.listen) {
@@ -1140,47 +1173,19 @@ export function tauriFrontendSites(scan: FrontScan, forwarders: readonly Forward
       if (!member) continue;
       const open = skipSpace(front.code, end + member[0].length);
       if (front.code[open] !== '(') continue;
-      const struct = structInScope(side.byCamel.get(m[1]!), scope);
+      const struct = structInScope(structsByCamel(env, m[1]!), scopeOf(env, front.file));
       if (!struct) continue;
       if (member[1] === 'emit') emitCall({ at: m.index, open }, holder, struct.event, 0);
       else listenCall({ at: m.index, open }, holder, struct.event, 0);
     }
   }
+  return out;
 }
 
 function languageOf(file: string): Language {
   if (file.endsWith('.svelte')) return 'svelte';
   if (file.endsWith('.vue')) return 'vue';
   return 'typescript';
-}
-
-/** An event's emitter → listener calls, when neither side is too wide to read as a flow. */
-function pairEvent(event: string, from: readonly Endpoint[], to: readonly Endpoint[], seen: Set<string>, out: Edge[]): void {
-  if (to.length === 0 || distinctNodes(from) > EVENT_FANOUT_CAP || distinctNodes(to) > EVENT_FANOUT_CAP) return;
-  for (const e of from) {
-    for (const l of to) {
-      if (e.node.id === l.node.id || !sameScope(e.scope, l.scope)) continue;
-      const pair = `${e.node.id}>${l.node.id}`;
-      if (seen.has(pair)) continue;
-      seen.add(pair);
-      const tier = e.rust === l.rust ? undefined : e.rust ? TIER_SERVER_TO_CLIENT : TIER_CLIENT_TO_SERVER;
-      out.push({
-        source: e.node.id,
-        target: l.node.id,
-        kind: 'calls',
-        line: e.line,
-        column: e.column,
-        provenance: 'heuristic',
-        metadata: {
-          synthesizedBy: 'tauri-event',
-          channel: 'event',
-          ...(tier ? { tier } : {}),
-          event,
-          registeredAt: `${l.file}:${l.line}`,
-        },
-      });
-    }
-  }
 }
 
 function distinctNodes(ends: readonly Endpoint[]): number {
@@ -1192,33 +1197,239 @@ function distinctNodes(ends: readonly Endpoint[]): number {
  * Rust `use tauri…` is an import node, and a `#[tauri::command]` is a decorator.
  * A Rust + TypeScript project that has neither pays for nothing else here.
  */
-function hasTauriCore(queries: QueryBuilder, ctx: ResolutionContext): boolean {
+export function hasTauriCore(queries: QueryBuilder, ctx: ResolutionContext): boolean {
   return ['tauri', 'tauri_specta'].some((name) => ctx.getNodesByName(name).some((n) => n.kind === 'import' && n.language === 'rust')) ||
     queries.hasDecoratedFunction('rust', 'tauri::command');
 }
 
+export function tauriDomainFiles(ctx: ResolutionContext): readonly string[] {
+  return ctx.getAllFiles().filter((file) => TAURI_FILE.test(file) && !isTestPath(file));
+}
+
+export function tauriFileSites(env: TauriEnv, file: string): readonly TauriSite[] {
+  if (!file.endsWith('.rs')) {
+    const prepared = frontScan(env, file);
+    return prepared ? tauriFrontendSites(env, prepared) : [];
+  }
+  const rust = gatedRust(env, file);
+  if (!rust) return [];
+  const sites: TauriSite[] = [];
+  const position = (key: string, group: number): ChannelSite => ({ file, key, offset: group * SITE_GROUP + sites.length });
+  readEmitters(rust, env, (end) => sites.push({ ...position(`event:${end.event}`, 0), kind: 'emit', end }));
+  readListeners(rust, env, (end) => sites.push({ ...position(`event:${end.event}`, 1), kind: 'listen', end, subscriber: null }));
+  for (const struct of structsOfFile(env, file)) {
+    sites.push({ ...position(`event:${struct.event}`, 4), kind: 'struct', struct });
+  }
+  for (const { entries, plugin } of handlerLists(env, file)) {
+    for (const entry of entries) {
+      const name = entry.segments[entry.segments.length - 1]!;
+      const key = plugin ? `command:plugin:${plugin}|${name}` : `command:${name}`;
+      sites.push({ ...position(key, 5), kind: 'register', entry, plugin });
+    }
+  }
+  return sites;
+}
+
+export function* tauriConstantCandidates(env: TauriEnv, changedFiles: readonly string[]): IterableIterator<string> {
+  for (const file of changedFiles) {
+    if (!file.endsWith('.rs') || isTestPath(file)) continue;
+    const text = env.ctx.readFile(file);
+    if (!text) continue;
+    for (const m of stripCommentsForRegex(text, 'rust').matchAll(STR_CONST)) yield `event:${m[2]!}`;
+  }
+}
+
+export function tauriOrder(a: Pick<ChannelEdge, 'file' | 'offset'>, b: Pick<ChannelEdge, 'file' | 'offset'>): number {
+  return Math.floor(a.offset / SITE_GROUP) - Math.floor(b.offset / SITE_GROUP) ||
+    compareSynthesisPaths(a.file, b.file) || a.offset - b.offset;
+}
+
+function atSite(edge: Edge, site: TauriSite, phase: number): ChannelEdge {
+  return { edge, file: site.file, offset: phase * EDGE_PHASE + site.offset };
+}
+
+function addOpenCommands(env: TauriEnv, name: string, appAt: (root: string) => TauriApp): void {
+  const roots = new Map<string, TauriApp>();
+  const files = [...contentClassMembers(env.ctx, TAURI_OPEN_LISTS)].sort(compareSynthesisPaths);
+  for (const file of files) {
+    for (const list of handlerLists(env, file)) {
+      if (!list.opaque) continue;
+      const root = conventionalRoot(file) ?? crateRoot(env, file);
+      const app = appAt(root);
+      app.openList = `${list.file}:${list.line}`;
+      roots.set(root, app);
+    }
+  }
+  if (!roots.size) return;
+  const openRoots = [...roots.keys()];
+  const declared = env.ctx.getNodesByName(name).filter((node) => node.language === 'rust' && node.kind === 'function' &&
+    openRoots.some((root) => isWithin(node.filePath, root)) && gatedRust(env, node.filePath) && isDeclaredCommand(node, env.ctx))
+    .sort((a, b) => compareSynthesisPaths(a.filePath, b.filePath) || a.startLine - b.startLine);
+  for (const app of roots.values()) {
+    const nodes = declared.filter((node) => isWithin(node.filePath, app.root));
+    if (nodes.length > 0 && nodes.length <= MAX_VARIANTS) addCommand(app.commands, name, { nodes, registeredAt: app.openList! });
+  }
+}
+
+function commandForFile(env: TauriEnv, name: string, apps: ReadonlyMap<string, TauriApp>, file: string): Command | null {
+  for (let dir = parentDir(file); dir; dir = parentDir(dir)) {
+    const app = apps.get(dir);
+    if (app || hasSrcTauri(env, dir)) return app?.commands.get(name) ?? null;
+  }
+  const root = apps.get('')?.commands.get(name);
+  if (root !== undefined) return root;
+  const merged: CommandTable = new Map();
+  for (const app of [...apps.values()].sort((a, b) => b.root.length - a.root.length || compareSynthesisPaths(a.root, b.root))) {
+    const command = app.commands.get(name);
+    if (command === null) merged.set(name, null);
+    else if (command) addCommand(merged, name, command);
+  }
+  return merged.get(name) ?? null;
+}
+
+function commandEdges(env: TauriEnv, name: string, sites: readonly TauriSite[]): ChannelEdge[] {
+  const calls = sites.filter((site) => site.kind === 'call');
+  if (!calls.length) return [];
+  const plugins: CommandTable = new Map();
+  const apps = new Map<string, TauriApp>();
+  const appAt = (root: string): TauriApp => {
+    let app = apps.get(root);
+    if (!app) apps.set(root, (app = { root, commands: new Map(), openList: null }));
+    return app;
+  };
+  for (const site of sites) {
+    if (site.kind !== 'register') continue;
+    const app = appAt(conventionalRoot(site.file) ?? crateRoot(env, site.file));
+    const nodes = commandsFor(env, site.entry, site.file);
+    if (nodes.length > 0) addCommand(site.plugin ? plugins : app.commands, name, { nodes, registeredAt: `${site.file}:${site.entry.line}` });
+  }
+  const plugin = name.startsWith('plugin:');
+  if (!plugin) addOpenCommands(env, name, appAt);
+
+  const out: ChannelEdge[] = [];
+  const seen = new Set<string>();
+  const commandsByFile = new Map<string, Command | null>();
+  for (const call of calls) {
+    const command = plugin ? plugins.get(name) : memoValue(commandsByFile, call.file, () => commandForFile(env, name, apps, call.file));
+    if (!command) continue;
+    for (const node of command.nodes) {
+      const pair = `${call.owner.id}>${node.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      out.push(atSite(commandEdge(call, command, node), call, 0));
+    }
+  }
+  return out;
+}
+
+function eventEdges(sites: readonly TauriSite[]): ChannelEdge[] {
+  const emitters = sites.filter((site) => site.kind === 'emit');
+  const listeners = sites.filter((site) => site.kind === 'listen');
+  if (!listeners.length) return [];
+  const structs = sites.flatMap((site) => site.kind === 'struct' ? [site.struct] : []);
+  const out: ChannelEdge[] = [];
+  if (distinctNodes(emitters.map((site) => site.end)) <= EVENT_FANOUT_CAP &&
+      distinctNodes(listeners.map((site) => site.end)) <= EVENT_FANOUT_CAP) {
+    const seen = new Set<string>();
+    for (const emitter of emitters) {
+      const e = emitter.end;
+      for (const { end: l } of listeners) {
+        if (e.node.id === l.node.id || !sameScope(e.scope, l.scope)) continue;
+        const pair = `${e.node.id}>${l.node.id}`;
+        if (seen.has(pair)) continue;
+        seen.add(pair);
+        const tier = e.rust === l.rust ? undefined : e.rust ? TIER_SERVER_TO_CLIENT : TIER_CLIENT_TO_SERVER;
+        out.push(atSite({
+          source: e.node.id,
+          target: l.node.id,
+          kind: 'calls',
+          line: e.line,
+          column: e.column,
+          provenance: 'heuristic',
+          metadata: {
+            synthesizedBy: 'tauri-event', channel: 'event', ...(tier ? { tier } : {}),
+            event: e.event, registeredAt: `${l.file}:${l.line}`,
+          },
+        }, emitter, 1));
+      }
+    }
+  }
+  const seen = new Set<string>();
+  for (const listener of listeners) {
+    if (!listener.subscriber) continue;
+    const struct = structInScope(structs, listener.end.scope);
+    if (!struct) continue;
+    const { owner, line, column } = listener.subscriber;
+    const pair = `${owner.id}>${struct.node.id}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    out.push(atSite({
+      source: owner.id,
+      target: struct.node.id,
+      kind: 'references',
+      line,
+      column,
+      provenance: 'heuristic',
+      metadata: {
+        synthesizedBy: 'tauri-event', channel: 'event', event: struct.event,
+        registeredAt: `${struct.node.filePath}:${struct.node.startLine}`,
+      },
+    }, listener, 2));
+  }
+  return out;
+}
+
+export function tauriChannelEdges(key: string, files: readonly string[], env: TauriEnv, sitesOf: ChannelSitesOf<TauriSite>): ChannelEdge[] {
+  const sites = files.flatMap((file) => sitesOf(file, key)).sort(tauriOrder);
+  return key.startsWith('command:') ? commandEdges(env, key.slice('command:'.length), sites) : eventEdges(sites);
+}
+
+export interface TauriDomain {
+  readonly keys: readonly string[];
+  readonly env: TauriEnv;
+  filesOf(key: string): readonly string[];
+  sitesIn(file: string, key: string): readonly TauriSite[];
+}
+
+export async function tauriDomain(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<TauriDomain> {
+  const env = tauriEnv(ctx);
+  const byKey = new Map<string, Map<string, TauriSite[]>>();
+  if (hasTauriCore(queries, ctx)) {
+    let scanned = 0;
+    for (const file of tauriDomainFiles(ctx)) {
+      if ((++scanned & 63) === 0) await onYield();
+      for (const site of tauriFileSites(env, file)) {
+        let files = byKey.get(site.key);
+        if (!files) byKey.set(site.key, (files = new Map()));
+        const sites = files.get(file);
+        if (sites) sites.push(site);
+        else files.set(file, [site]);
+      }
+    }
+  }
+  return {
+    keys: [...byKey.keys()], env,
+    filesOf: (key) => [...(byKey.get(key)?.keys() ?? [])],
+    sitesIn: (file, key) => byKey.get(key)?.get(file) ?? [],
+  };
+}
+
+export function tauriKeyEdges(key: string, files: readonly string[], domain: TauriDomain): ChannelEdge[] {
+  return tauriChannelEdges(key, files, domain.env, domain.sitesIn);
+}
+
 export async function tauriEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   const domain = await tauriDomain(queries, ctx, onYield);
-  const found: TauriKeyEdge[] = [];
+  const found: ChannelEdge[] = [];
   let done = 0;
   for (const key of domain.keys) {
     if ((++done & 63) === 0) await onYield();
-    for (const edge of tauriKeyEdges(key, domain.filesOf(key), domain)) found.push(edge);
+    for (const item of tauriKeyEdges(key, domain.filesOf(key), domain)) found.push(item);
   }
-  return inPassOrder(found);
-}
-
-/**
- * The keys' edges in the pass's order: every command's calls by site, then each
- * event's calls in the order its first emitter comes, then the references to
- * event structs by site. A pair two keys draw is drawn once, by the first.
- */
-function inPassOrder(found: TauriKeyEdge[]): Edge[] {
-  found.sort((a, b) => a.phase - b.phase || a.ordinal - b.ordinal);
   const seen = new Set<string>();
   const edges: Edge[] = [];
-  for (const { edge, phase } of found) {
-    if (phase !== 2) {
+  for (const { edge, offset } of found.sort(tauriOrder)) {
+    if (offset < 2 * EDGE_PHASE) {
       const pair = `${edge.source}>${edge.target}`;
       if (seen.has(pair)) continue;
       seen.add(pair);
@@ -1226,157 +1437,6 @@ function inPassOrder(found: TauriKeyEdge[]): Edge[] {
     edges.push(edge);
   }
   return edges;
-}
-
-/**
- * What tauriEdges reads before any key, and where each key's sites are: the Rust
- * side (the apps, their handler lists and command tables, the event structs, the
- * Rust emitters and listeners), the frontend files and their bindings, and the
- * project's wrappers around `invoke` (`tauriForwarders`). The partitioner
- * (INFRA-6812 R9, D6, PR c4) keeps one partition per key.
- */
-export interface TauriDomain {
-  /** `command:<name>` and `event:<name>`, in the order of each key's first site. */
-  readonly keys: readonly string[];
-  /** The files a key's sites are in. */
-  filesOf(key: string): readonly string[];
-  /** The sites of `key` in `file`, in the pass's order. */
-  sitesIn(file: string, key: string): readonly TauriSite[];
-}
-
-/** One key's edge, with its place in the pass's order: commands (0), event calls (1), struct references (2). */
-export interface TauriKeyEdge {
-  edge: Edge;
-  phase: 0 | 1 | 2;
-  ordinal: number;
-}
-
-/** tauriEdges' domain: each site of the project, scanned once and routed to its key. */
-export async function tauriDomain(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<TauriDomain> {
-  const sites: TauriSite[] = [];
-  if (hasTauriCore(queries, ctx)) {
-    const side = await readRustSide(ctx, onYield);
-    for (const end of side.emitters) sites.push({ kind: 'emit', ordinal: sites.length, end });
-    for (const end of side.listeners) sites.push({ kind: 'listen', ordinal: sites.length, end, subscribed: null });
-
-    const frontendFiles = ctx.getAllFiles().filter((file) => FRONTEND_FILE.test(file) && !isTestPath(file));
-    const scans = new Map<string, FrontScan>();
-    const scanFile = (file: string, source: string): void => {
-      const text = stripCommentsForRegex(source, 'typescript');
-      const language = languageOf(file);
-      const imports = ctx.getImportMappings(file, language);
-      const front: FrontFile = {
-        file, text, code: blankStringContents(text), nodes: ctx.getNodesInFile(file),
-        lineAt: makeLineAt(source, 1), offsetOfLine: makeOffsetOfLine(source),
-      };
-      scans.set(file, { front, imports, language, bindings: readBindings(front, imports, language, ctx) });
-    };
-    let scanned = 0;
-    for (const file of frontendFiles) {
-      if ((++scanned & 63) === 0) await onYield();
-      const source = ctx.readFile(file);
-      if (source && FRONTEND_GATE.test(source)) scanFile(file, source);
-    }
-    const forwarders = tauriForwarders([...scans.values()], ctx);
-    if (forwarders.length > 0) {
-      // A wrapper's callers need not mention Tauri.
-      for (const file of frontendFiles) {
-        if (scans.has(file)) continue;
-        if ((++scanned & 63) === 0) await onYield();
-        const source = ctx.readFile(file);
-        if (source && forwarders.some((f) => source.includes(f.name))) scanFile(file, source);
-      }
-    }
-    for (const scan of scans.values()) {
-      if ((++scanned & 63) === 0) await onYield();
-      tauriFrontendSites(scan, forwarders, side, ctx, sites);
-    }
-  }
-
-  const keys: string[] = [];
-  const files = new Map<string, Set<string>>();
-  const byFile = new Map<string, Map<string, TauriSite[]>>();
-  for (const site of sites) {
-    const key = tauriSiteKey(site);
-    const file = site.kind === 'command' ? site.file : site.end.file;
-    let inKey = files.get(key);
-    if (!inKey) {
-      files.set(key, (inKey = new Set()));
-      keys.push(key);
-    }
-    inKey.add(file);
-    let here = byFile.get(file);
-    if (!here) byFile.set(file, (here = new Map()));
-    const list = here.get(key);
-    if (list) list.push(site);
-    else here.set(key, [site]);
-  }
-  return {
-    keys,
-    filesOf: (key) => [...(files.get(key) ?? [])],
-    sitesIn: (file, key) => byFile.get(file)?.get(key) ?? [],
-  };
-}
-
-/**
- * tauriEdges for one key, from its sites in `files`: a command's calls, or an
- * event's emitter → listener calls (capped per event, as the wire is) and its
- * listeners' references to the event's struct.
- */
-export function tauriKeyEdges(key: string, files: readonly string[], domain: TauriDomain): TauriKeyEdge[] {
-  const sites: TauriSite[] = [];
-  for (const file of files) for (const site of domain.sitesIn(file, key)) sites.push(site);
-  sites.sort((a, b) => a.ordinal - b.ordinal);
-  const out: TauriKeyEdge[] = [];
-  const seen = new Set<string>();
-  const emitters: Endpoint[] = [];
-  const listeners: Endpoint[] = [];
-  let firstEmitter = -1;
-  const subscribed = new Map<string, { ordinal: number; sub: TauriSubscription }>();
-  for (const site of sites) {
-    if (site.kind === 'command') {
-      for (const target of site.command.nodes) {
-        const pair = `${site.owner.id}>${target.id}`;
-        if (seen.has(pair)) continue;
-        seen.add(pair);
-        out.push({ edge: commandEdge(site, target), phase: 0, ordinal: site.ordinal });
-      }
-    } else if (site.kind === 'emit') {
-      if (firstEmitter < 0) firstEmitter = site.ordinal;
-      emitters.push(site.end);
-    } else {
-      listeners.push(site.end);
-      const sub = site.subscribed;
-      const pair = sub ? `${sub.owner.id}>${sub.struct.node.id}` : null;
-      if (sub && pair && !subscribed.has(pair)) subscribed.set(pair, { ordinal: site.ordinal, sub });
-    }
-  }
-  if (emitters.length > 0) {
-    const calls: Edge[] = [];
-    pairEvent(emitters[0]!.event, emitters, listeners, seen, calls);
-    for (const edge of calls) out.push({ edge, phase: 1, ordinal: firstEmitter });
-  }
-  for (const { ordinal, sub: { owner, struct, line, column } } of subscribed.values()) {
-    out.push({
-      edge: {
-        source: owner.id,
-        target: struct.node.id,
-        kind: 'references',
-        line,
-        column,
-        provenance: 'heuristic',
-        metadata: {
-          synthesizedBy: 'tauri-event',
-          channel: 'event',
-          event: struct.event,
-          registeredAt: `${struct.node.filePath}:${struct.node.startLine}`,
-        },
-      },
-      phase: 2,
-      ordinal,
-    });
-  }
-  return out;
 }
 
 /** Files this pass reads as input; a sync that changes one draws the links again. */

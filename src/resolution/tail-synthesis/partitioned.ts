@@ -261,9 +261,9 @@ export interface ChannelPass<S extends ChannelSite, P = undefined> {
    * The emit order: `'merged'` is the legacy channel merge (by the file of the
    * site that orders an edge, in path order, then that site's offset; a channel's
    * own order breaks ties); `'keys'` is each channel's edges in turn, channels in
-   * first-seen order.
+   * first-seen order. A comparator can order proposals by pass-specific sites.
    */
-  readonly order: 'merged' | 'keys';
+  readonly order: 'merged' | 'keys' | ((a: ChannelEdge, b: ChannelEdge) => number);
   /**
    * For a pass whose order decides a (source, target) pair that two channels both
    * propose (design rule 6): the proposal's ordinal, stable within its partition
@@ -372,7 +372,8 @@ function emitChannels<S extends ChannelSite, P>(
   emit: SynthesisEmit,
 ): void {
   const proposals = channels.flatMap(([partition, edges]) => edges.map((edge) => ({ partition, edge })));
-  if (pass.order === 'merged') proposals.sort((a, b) => byOrderingSite(a.edge, b.edge));
+  const compare = pass.order === 'merged' ? byOrderingSite : pass.order;
+  if (typeof compare === 'function') proposals.sort((a, b) => compare(a.edge, b.edge));
   let ordinal = 0;
   for (const { partition, edge } of proposals) {
     emit({
