@@ -1521,10 +1521,34 @@ test.runIf(process.platform === 'linux')('keys the next Ruby flow edit after an 
 // keyed. Strict mode throws for an edit-shape exit, so a sync that finishes took a typed exit. The control (`none`)
 // makes the same edits on the same overlay without the marker and stays keyed. project_metadata has no seal trigger,
 // so the marker is written on an established overlay as that engine left it, in that engine's key and value.
-test.runIf(process.platform === 'linux').each(['none', 'marker'] as const)(
+// Arm `older overlay` (review RF-L3): that engine wrote the marker only on an overlay without keyed receipts. Its exact
+// replay sealed the extraction receipts alone when the order seed published nothing, so the arm publishes the
+// overlay through a forced exact replay whose seed publishes nothing, and then writes the marker. Whichever check
+// refuses it first, the census holds one IncompatibleOrDamaged exit of the receipt-format condition, and the sync
+// record names that exit's reason.
+test.runIf(process.platform === 'linux').each(['none', 'marker', 'older overlay'] as const)(
   'rebuilds an overlay with an older engine\'s unordered Ruby marker from the base (%s)', async arm => {
-    const { checkout, generation, directory } = await fixture(4, false, RUBY_FLOW_FILES, 'established');
-    if (arm === 'marker') {
+    const older = arm === 'older overlay';
+    const original = replay.replayOverlay;
+    let exactRuns = 0;
+    const forced = older ? vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      exactRuns++;
+      return original({ ...options, forceExactReplay: true });
+    }) : undefined;
+    const unseeded = older ? vi.spyOn(initialReferenceOrder, 'prepareInitialReferenceOrder').mockReturnValue(undefined) : undefined;
+    const { checkout, generation, directory } = await fixture(4, false, RUBY_FLOW_FILES, older ? 'clean' : 'established',
+      older ? root => write(root, 'established0.go', 'package background\nfunc unrelatedTarget0() {}\n') : undefined)
+      .finally(() => { forced?.mockRestore(); unseeded?.mockRestore(); });
+    if (older) {
+      expect(exactRuns, 'the initialization ran one forced exact replay').toBe(1);
+      const held = openPublished(checkout, generation);
+      try {
+        expect(held.getDb().prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name IN
+          ('overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage')`).all(),
+        'the older overlay holds no keyed receipts').toEqual([]);
+      } finally { held.close(); }
+    }
+    if (arm !== 'none') {
       const overlay = overlayPath(checkout);
       const mode = fs.statSync(overlay).mode & 0o777;
       fs.chmodSync(overlay, mode | 0o200);
@@ -1544,18 +1568,29 @@ test.runIf(process.platform === 'linux').each(['none', 'marker'] as const)(
       ['next edit', "NOTE = 'add_to'\n", 'Table::column'],
     ] as const) {
       write(checkout.root, 'lib/mention.rb', source);
-      const record = path.join(fs.mkdtempSync(path.join(directory, 'ruby-marker-record-')), 'record.json');
+      const folder = fs.mkdtempSync(path.join(directory, 'ruby-marker-record-'));
+      const record = path.join(folder, 'record.json');
       vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
-      const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined));
+      vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', folder);
+      const measured = await observeSync(checkout).finally(() => {
+        vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+        vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', undefined);
+      });
       if (measured.outcome.kind === 'refused') throw measured.outcome.error;
       expect(measured.outcome.generation).toBe(generation);
       const route = JSON.parse(fs.readFileSync(record, 'utf8')) as { route: string | null; reason: string | null;
         counters: { exactReplays: number } };
-      const evidence = JSON.stringify({ arm, step, route, runs: measured.runs.map(run => dependencyExecution(run.result)) });
+      const exits = path.join(folder, `exits-${process.pid}.jsonl`);
+      const census = (fs.existsSync(exits) ? fs.readFileSync(exits, 'utf8').split('\n').filter(Boolean) : [])
+        .map(line => JSON.parse(line) as RubyFlowExit).map(({ class: kind, reason, condition }) => ({ class: kind, reason, condition }));
+      const evidence = JSON.stringify({ arm, step, route, census, runs: measured.runs.map(run => dependencyExecution(run.result)) });
+      const rebuilds = arm !== 'none' && step === 'edit';
+      const exit = census[0];
+      expect(census, `${arm} ${step}: the sync's census: ${evidence}`).toEqual(
+        rebuilds ? [{ class: 'IncompatibleOrDamaged', reason: exit?.reason, condition: 'receipt-format' }] : []);
+      if (arm === 'marker' && rebuilds) expect(exit?.reason, evidence).toBe('unsupported-ruby-reference-order');
       expect({ route: route.route, reason: route.reason }, `${arm} ${step}: the sync's route: ${evidence}`).toEqual(
-        arm === 'marker' && step === 'edit'
-          ? { route: 'rebuild:unsupported-ruby-reference-order', reason: 'unsupported-ruby-reference-order' }
-          : { route: 'keyed', reason: null });
+        rebuilds ? { route: `rebuild:${exit?.reason}`, reason: exit?.reason } : { route: 'keyed', reason: null });
       expect(route.counters.exactReplays, `${arm} ${step}: exact replays: ${evidence}`).toBe(0);
       const latest = openPublished(checkout, generation);
       try {
