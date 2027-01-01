@@ -29,6 +29,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { isDeclarationFile } from './ambient-modules';
 import { cppMacroTypeNamesIn } from './cpp-macro-type-text';
 import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
+import { kotlinReceiverNamesIn } from './kotlin-receiver-text';
 import type { ResolutionContext } from './types';
 
 export interface ContentClass {
@@ -231,6 +232,15 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     ignoreCase: true,
     needles: ['define'],
     matches: text => cppMacroTypeNamesIn(text).size > 0,
+  },
+  {
+    // name-matcher kotlinReceiverTypes: the Kotlin files that write a receiver type or an extension function, comments aside.
+    id: 'kotlin-receiver-types',
+    extensions: ['.kt', '.kts'],
+    matches: text => {
+      const { receivers, extended } = kotlinReceiverNamesIn(text);
+      return receivers.length > 0 || extended.length > 0;
+    },
   },
 ];
 

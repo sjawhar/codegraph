@@ -33,6 +33,7 @@ import { lineAt, linesOf } from './synth-utils';
 import { readInputMemo, unownedInputReads } from './input-reader';
 import { contentClassMembers, isManualMockPath } from './content-classes';
 import { cppMacroTypeNamesIn } from './cpp-macro-type-text';
+import { kotlinReceiverNamesIn } from './kotlin-receiver-text';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -8019,16 +8020,14 @@ function kotlinReceiverTypes(context: ResolutionContext): Set<string> {
 function kotlinReceiverTypesUncached(context: ResolutionContext): Set<string> {
   const types = new Set<string>();
   const outside = new Set<string>();
-  for (const file of context.getAllFiles()) {
-    if (!/\.kts?$/.test(file)) continue;
-    const source = stripCommentsForRegex(context.readFile(file) ?? '', 'java');
-    for (const m of source.matchAll(/\b([A-Z]\w*)(?:<[^<>()]*(?:<[^<>()]*>[^<>()]*)*>)?\s*\.\s*\(/g)) types.add(m[1]!);
+  // Only the files that write a receiver type or an extension (ruling 199), in path order as before.
+  for (const file of contentClassMembers(context, 'kotlin-receiver-types')) {
+    const { receivers, extended } = kotlinReceiverNamesIn(context.readFile(file) ?? '');
+    for (const name of receivers) types.add(name);
     // An extension on a type from outside the project (`fun
     // MacrobenchmarkScope.waitForContent()`, `fun StringBuilder.padInt(…)`)
     // is written to be called inside that library's lambdas.
-    for (const m of source.matchAll(/\bfun\s+(?:<[^>]*>\s*)?([A-Z]\w*(?:\.[A-Z]\w*)*)(?:<[^<>()]*(?:<[^<>()]*>[^<>()]*)*>)?\??\.[A-Za-z_`][\w`]*\s*\(/g)) {
-      for (const part of m[1]!.split('.')) outside.add(part);
-    }
+    for (const part of extended) outside.add(part);
   }
   for (const name of outside) {
     if (!context.getNodesByName(name).some((n) => MEMBER_CLASS_KINDS.has(n.kind) && (n.language === 'kotlin' || n.language === 'java'))) types.add(name);

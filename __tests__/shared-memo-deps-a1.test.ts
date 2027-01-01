@@ -108,6 +108,9 @@ const cases: Record<string, A1Case> = {
       change: { 'z_lambdas.kt': 'fun holder() {\n    val block: Module.() -> Unit = {}\n}\n' },
     },
     later: 'b_second.kt',
+    // z_lambdas.kt is no member of kotlin-receiver-types at the parent, so the readers see it
+    // through the class (ruling 199, ruling 214 item 6), not through its source.
+    inputKeys: [['content-class', 'kotlin-receiver-types']],
     // memo-a1-red1: the route fell back with these passes gated on by Kotlin.
     options: { disabledPasses: kotlinPasses },
   },
