@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import type { Edge } from '../src/types';
-import { fixtureIndex, legacyRun, type FixtureIndex } from './tail-synthesis-harness';
+import { describeTailPassCapture, fixtureIndex, legacyRun, type FixtureIndex } from './tail-synthesis-harness';
 
 const lines = (...text: string[]): string => `${text.join('\n')}\n`;
 
@@ -66,4 +66,21 @@ describe('arkuiEmitter orders each edge by its own emit site', () => {
       ['fire', 'listen', 'Keys.Y', 4, 'entry/src/main/ets/b/Both.ets:11'],
     ]);
   }, 60_000);
+});
+
+describeTailPassCapture('erlangBehaviourEdges', {
+  // The meeting edit drops worker_a's -behaviour: the callback's key stays. A
+  // new behaviour with its own callback and dispatch creates one.
+  creatingEdit: {
+    'src/pool_behaviour.erl': lines(
+      '-module(pool_behaviour).',
+      '',
+      '-callback start_pool(Size :: integer()) -> ok.',
+      '',
+      '-export([run/1]).',
+      '',
+      'run(Mod) ->',
+      '    Mod:start_pool(1).',
+    ),
+  },
 });
