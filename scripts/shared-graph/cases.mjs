@@ -17,7 +17,8 @@
 // - work: one traced companion `sync` with CODEGRAPH_TRACE_REPLAY_WORK=1 and the
 //   case-work.cjs preload. Positive incremental work on the keyed route passes;
 //   a fallback (its reason named) or a whole-population pass fails; no replay
-//   attempt recorded is UNKNOWN;
+//   attempt recorded, work the engine did not measure, or no raw reference
+//   population (absent, not a count, or 0) is UNKNOWN, never PASS;
 // - parity: one companion `sync` and one fresh `init` with phase snapshots, then
 //   rows at raw, post-extract, resolve-and-link and final, the reopened
 //   publication (the overlay attached to its base), and CLI bytes. A mismatch is
@@ -59,6 +60,9 @@ const commitId = /^[0-9a-f]{40}$/;
 const caseLabel = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const init = ['init', '--yes', '--local-only'];
 const firstLine = value => String(value ?? '').split('\n')[0];
+const isCount = value => Number.isSafeInteger(value) && value >= 0;
+// The counters that tell keyed work from a whole-population pass (H1).
+const POPULATION = ['rawReferencePopulation', 'rawReferencesVisited', 'sealReferencesVisited'];
 
 export function combine(states) {
   if (states.includes('FAIL')) return 'FAIL';
@@ -85,10 +89,15 @@ export function judgeWork(records, exit) {
   const synthesis = records.filter(row => row.type === 'settleBundleSynthesis' || row.type === 'synthesizeCallbackEdges');
   const fallback = [];
   const wholePopulation = [];
+  const unmeasured = [];
   let keyedWork = 0;
   for (const [i, { work }] of attempts.entries()) {
     if (!work) continue;
     const at = `attempt ${i + 1}`;
+    if (work.measured !== true) unmeasured.push(`${at}: replay work not measured (measured ${JSON.stringify(work.measured ?? null)})`);
+    const notCounts = POPULATION.filter(key => !isCount(work[key]));
+    if (notCounts.length) unmeasured.push(`${at}: ${notCounts.map(key => `${key} ${JSON.stringify(work[key] ?? null)}`).join(', ')} is not a count`);
+    else if (work.rawReferencePopulation === 0) unmeasured.push(`${at}: raw reference population 0`);
     const dependency = work.dependencyExecution;
     if (dependency?.route === 'fallback') fallback.push(`${at}: dependencyExecution fallback (${dependency.reason ?? 'no reason'})`);
     if (work.sparsePublicationFallback !== undefined) fallback.push(`${at}: sparsePublicationFallback (${work.sparsePublicationFallback})`);
@@ -114,7 +123,7 @@ export function judgeWork(records, exit) {
     rawReferencePopulation: work.rawReferencePopulation, rawReferencesVisited: work.rawReferencesVisited,
     sealReferencesVisited: work.sealReferencesVisited,
   });
-  const verdict = (state, reason) => ({ state, reason, attempts: attempts.length, keyedWork, fallback, wholePopulation, counters });
+  const verdict = (state, reason) => ({ state, reason, attempts: attempts.length, keyedWork, fallback, wholePopulation, unmeasured, counters });
   if (exit !== 0) return verdict('UNKNOWN', `the traced companion sync exited ${exit}`);
   if (!records.some(row => row.type === 'preload')) return verdict('UNKNOWN', 'the replay preload did not run');
   const missing = records.filter(row => row.type === 'missing-export').map(row => `${row.module} ${row.key}`);
@@ -124,6 +133,7 @@ export function judgeWork(records, exit) {
   if (!attempts.length) return verdict('UNKNOWN', 'no replay attempt recorded');
   if (attempts.some(({ work }) => !work)) return verdict('UNKNOWN', 'a replay attempt recorded no counters');
   if (fallback.length || wholePopulation.length) return verdict('FAIL', [...fallback, ...wholePopulation].join('; '));
+  if (unmeasured.length) return verdict('UNKNOWN', unmeasured.join('; '));
   if (keyedWork > 0) return verdict('PASS', `keyed incremental work ${keyedWork}`);
   return verdict('FAIL', 'no positive incremental work on the keyed route');
 }

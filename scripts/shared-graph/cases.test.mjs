@@ -10,6 +10,7 @@
 // Run: node --test scripts/shared-graph/cases.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -299,14 +300,39 @@ test('replay counters that were never recorded are UNKNOWN, not a pass or a fail
   assert.equal(judgeWork([{ type: 'preload' }], 134).state, 'UNKNOWN');
 });
 
-// One attempt in the shape the clean fixture merge recorded (keyed route, part of
-// the raw references visited); each case changes one counter the way an engine
-// fallback or a whole-population pass would.
+// One attempt in the shape the clean fixture merge recorded (measured, keyed
+// route, part of the raw references visited); each case changes one counter the
+// way an engine fallback or a whole-population pass would.
 const keyedAttempt = {
+  measured: true,
   dependencyExecution: { route: 'keyed', producerVisits: 23, postingReads: 29, exactAttempts: 23, donorBytes: 0 },
   rawReferencePopulation: 35, rawReferencesVisited: 23, sealReferencesVisited: 0,
 };
 const attempt = (change = {}, extra = []) => [{ type: 'preload' }, { type: 'replayOverlay', work: { ...keyedAttempt, ...change } }, ...extra];
+
+// The delta review's probe (H1): without a measured population the check cannot
+// tell keyed work from a whole-population pass, so it must not pass.
+test('replay work that was not measured or has no reference population is UNKNOWN, never PASS', async () => {
+  const { judgeWork } = await cases();
+  const { rawReferencePopulation, rawReferencesVisited, sealReferencesVisited, ...countersAbsent } = keyedAttempt;
+  const { measured, ...measuredAbsent } = keyedAttempt;
+  const zero = { rawReferencePopulation: 0, rawReferencesVisited: 0, sealReferencesVisited: 0 };
+  const probes = [
+    ['population counters absent', countersAbsent, /rawReferencePopulation/],
+    ['not measured, counters zero', { ...keyedAttempt, measured: false, ...zero }, /not measured/],
+    ['not measured', { ...keyedAttempt, measured: false }, /not measured/],
+    ['measured absent', measuredAbsent, /not measured/],
+    ['measured, population zero', { ...keyedAttempt, ...zero }, /population 0/],
+    ['a visited counter that is not a count', { ...keyedAttempt, rawReferencesVisited: '23' }, /rawReferencesVisited/],
+  ].map(([name, work, reason]) => ({ name, reason, verdict: judgeWork([{ type: 'preload' }, { type: 'replayOverlay', work }], 0) }));
+  assert.deepEqual(probes.map(({ name, verdict }) => `${name}: ${verdict.state}`), probes.map(({ name }) => `${name}: UNKNOWN`),
+    JSON.stringify(probes.map(({ name, verdict }) => ({ name, state: verdict.state, reason: verdict.reason }))));
+  for (const { name, reason, verdict } of probes) assert.match(verdict.reason, reason, name);
+  // Control: the measured whole-population attempt of the probe stays FAIL.
+  const every = judgeWork(attempt({ rawReferencesVisited: 35 }), 0);
+  assert.equal(every.state, 'FAIL', JSON.stringify(every));
+  assert.match(every.reason, /visited 35 of 35 raw references/);
+});
 
 test('each fallback route and each whole-population pass the engine records is FAIL naming it', async () => {
   const { judgeWork } = await cases();
