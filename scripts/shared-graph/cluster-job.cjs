@@ -11,15 +11,20 @@ const pins = {
 // One Job per acceptance check (ruling 166; ruling 184 item 5). Each deadline is
 // above the longest run of that check measured at bae8a709, or above an estimate
 // where none was measured: c-r1 15,647 s; c-r6 8,966 s; seal about 5,600 s;
-// c-r3 a cold base (about 5,220 s) and the sealed init (2,964 s); c-r2 a restored
-// run of 9,845 s plus a second cold base build (estimate, not measured).
+// c-r3 a cold base (6,553 s in Job b70530d1) and its measured inits (the sealed
+// init took 2,964 s unmetered, and more than 1,800 s metered in b70530d1);
+// c-r2 a restored run of 9,845 s plus a second cold base build (estimate, not measured).
 const perCheckDeadlines = {
   'c-r2': 21_600,
   allocation: 21_600,
   'read-timing': 14_400,
   seal: 10_800,
-  'c-r3': 14_400,
+  'c-r3': 21_600,
 };
+// The c-r3 init part may use the time left until the Job deadline less this
+// margin: pod start and setup before the clock is read, the checks after the
+// 30-difference init, and the upload of the log and observations.
+const cR3CollectionMargin = 1_800;
 const perCheck = Object.hasOwn(perCheckDeadlines, mode);
 assert(Object.hasOwn(pins, target));
 assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
@@ -83,8 +88,9 @@ const perCheckCommand = {
   allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
   'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
   seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
-  'c-r3': `{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
-  && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path}; \\
+  'c-r3': `c_r3_end=$(( $(date +%s) + ${perCheckDeadlines['c-r3'] - cR3CollectionMargin} ))
+{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
+  && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path} --init-deadline "$(( c_r3_end - $(date +%s) ))"; \\
   } ${harnessOutput} || status=$?`,
 };
 const legacyCommand = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\

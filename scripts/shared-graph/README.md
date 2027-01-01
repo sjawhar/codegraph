@@ -68,7 +68,7 @@ file that A and B hold as the same or as different blobs.
   --cli "$bundle/bin/codegraph" --scratch "$scratch" \
   --fixture full --repo "$local_clone" --from "$a" --to "$b" \
   --stock-cli "$stock_167/bin/codegraph" --scenario "$scenario" \
-  --strace "$strace"
+  --strace "$strace" --init-deadline "$seconds"
 ```
 
 Add `--legacy-cli "$stock_164/bin/codegraph"` for Agent Infrastructure. The
@@ -87,6 +87,9 @@ historical control uses upstream 1.6.4 to reproduce the 24 missing edges and
 - `c-r3` checks actual parser-entry paths and measures unchanged `init` wall
   time and its write bound with the process I/O meter (see "c-r3 write
   meter" below). `--strace` names the absolute path of the strace executable.
+  `--init-deadline` gives the seconds, counted from the start of the run, that
+  the measured inits other than an unchanged one may use; each such init gets
+  the time left of it as its meter deadline.
 - `c-r6` alternates which arm runs first, times five pairs per case, and uses
   the nearest-rank 95th percentile of shared/fresh ratios per command. It
   explains SQL prepared by the released read methods against the attached
@@ -100,7 +103,7 @@ closed A generation and newest pointer into a private store. Then run:
 "$bundle/node" scripts/test-shared-graph.mjs \
   --cli "$bundle/bin/codegraph" --scratch "$scratch" \
   --fixture full --repo "$local_clone" --from "$a" \
-  --part init --sealed-store "$sealed_store" --strace "$strace"
+  --part init --sealed-store "$sealed_store" --strace "$strace" --init-deadline "$seconds"
 ```
 
 ### c-r3 write meter
@@ -122,8 +125,9 @@ parse trace whose bytes disagree with the traced writes to it; a descendant
 alive 60 s after the CLI exits; an adopted descendant that exits nonzero or ends
 by a signal, except one that ends by `SIGTERM` after the CLI exited 0 (the CLI
 stops its liveness watchdog that way and does not wait for it; the subreaper
-still reaps it, so its I/O is counted); the CLI past its 1,800 s deadline; a
-tracer that cannot trace. The cgroup v2 `io.stat` meter is gone: builds pods do not
+still reaps it, so its I/O is counted); an init past its meter deadline (600 s
+for an unchanged init, whose 60 s bound is checked on its measured seconds; the
+time left of `--init-deadline` for the others); a tracer that cannot trace. The cgroup v2 `io.stat` meter is gone: builds pods do not
 delegate the `io` controller, and the bound above already charges each writable
 mapping in full.
 
@@ -295,7 +299,7 @@ common=(--cli "$bundle/bin/codegraph" --scratch "$scratch" --fixture full --repo
 "$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --to "$to" --part read-timing --scenario "$scenario"
 "$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --part seal [--seal-output NEW_DIR --sealed-release-sha "$sha256"]
 "$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --part init --sealed-store "$sealed_store" \
-  [--sealed-release-sha "$sha256"] --strace "$strace"
+  [--sealed-release-sha "$sha256"] --strace "$strace" --init-deadline "$seconds"
 ```
 
 | Part | Check | Stages, in order | Controls that must fire |
@@ -342,11 +346,15 @@ node "$predecessor_job_generator" legion "$session" parity "$head" "$sha256" \
 ```
 
 Each Job and its pod carry an `activeDeadlineSeconds` above the measured run of
-that check: 21,600 s for `c-r2` and `allocation`, 14,400 s for `read-timing`
-and `c-r3`, and 10,800 s for `seal`. The `c-r2` deadline is an estimate. The
+that check: 21,600 s for `c-r2`, `allocation` and `c-r3`, 14,400 s for
+`read-timing`, and 10,800 s for `seal`. The `c-r2` deadline is an estimate. The
 `c-r3` Job runs `--part seal --seal-output` and then, only if that passes,
 `--part init` on that store. It passes the release archive SHA-256 the Job
-verified and `--strace /scratch/work/tracer/bin/strace`. The Job image has
+verified, `--strace /scratch/work/tracer/bin/strace`, and `--init-deadline`: the
+seconds left until the Job deadline less 1,800 s for pod start, setup, the
+checks after the 30-difference init and the upload. The base build took 6,553 s
+in Job `b70530d1-031e-4643-abaf-2d871cebfea3`, whose 30-difference init passed
+the former fixed 1,800 s meter deadline. The Job image has
 python3 but no strace. Before any harness command, the `c-r3` Job copies the
 portable strace that the native c-r3 run used (Debian trixie strace 6.13+ds-1
 with its libraries) from

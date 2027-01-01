@@ -41,7 +41,7 @@ before(() => {
   [ -n "$FIXTURE_REPOSITORY" ] || exit 1
 printf '%s\\n' "$FIXTURE_REPOSITORY"
 `, { mode: 0o700 });
-  for (const tool of ['find', 'gzip', 'tar', 'tee']) {
+  for (const tool of ['date', 'find', 'gzip', 'tar', 'tee']) {
     symlinkSync(`/bin/${tool}`, join(fakeBin, tool));
   }
   writeFileSync(join(fakeBin, 'gcloud'), `#!/bin/sh
@@ -229,7 +229,7 @@ for (const mode of perCheckModes) {
     assert.equal(commands.every(command => command.includes('--scenario ./scenario.json')), !fromOnly);
     if (mode === 'c-r3') {
       assert.match(commands[0], /--seal-output \/scratch\/work\/sealed-store --sealed-release-sha a{64}/);
-      assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --strace \/scratch\/work\/tracer\/bin\/strace(?:\s|;|$)/);
+      assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --strace \/scratch\/work\/tracer\/bin\/strace --init-deadline "\$\(\( c_r3_end - \$\(date \+%s\) \)\)"(?:\s|;|$)/);
       assert.doesNotMatch(script, /cgroup/);
     }
     assert.equal(script.includes('strace-debian-amd64.tar.gz'), mode === 'c-r3', 'only the c-r3 Job installs the mapping tracer');
@@ -260,6 +260,14 @@ test('the per-check Jobs keep each check on its own measured deadline', () => {
   // c-r1 ran 15,647 s and c-r6 8,966 s at bae8a709; each deadline must exceed its measured run.
   assert(deadlines.allocation > 15_647, JSON.stringify(deadlines));
   assert(deadlines['read-timing'] > 8_966, JSON.stringify(deadlines));
+  // c-r3 builds a cold base (6,553 s in Job b70530d1) and then measures its inits;
+  // the sealed init took 2,964 s unmetered and more than 1,800 s metered. The
+  // init part gets the time left until the Job's deadline less a margin for
+  // pod start, setup and the upload, so it must keep three times that init.
+  const script = JSON.parse(generate('legion', 'c-r3', [], null).stdout).spec.template.spec.containers[0].args[0];
+  const budget = Number(/c_r3_end=\$\(\( \$\(date \+%s\) \+ (\d+) \)\)/.exec(script)?.[1]);
+  assert(budget <= deadlines['c-r3'] - 1_800, `c-r3 budget ${budget} of ${deadlines['c-r3']} s`);
+  assert(budget - 6_553 >= 3 * 2_964, `c-r3 budget ${budget} of ${deadlines['c-r3']} s`);
   for (const mode of ['graph', 'performance', 'measure-first']) {
     assert.equal(JSON.parse(generate('legion', mode, [], null).stdout).spec.activeDeadlineSeconds, undefined,
       `${mode} keeps the template's deadline`);
@@ -275,6 +283,8 @@ for (const mode of perCheckModes) {
     writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
 case "$*" in
   *'--part seal'*) printf '%s\\n' 'seal stdout'; printf '%s\\n' 'seal stderr' >&2; exit "\${SEAL_EXIT:-0}" ;;
+  *'--part init'*'--init-deadline '[1-9]*) ;;
+  *'--part init'*) printf '%s\\n' "no positive --init-deadline: $*" >&2; exit 64 ;;
 esac
 /bin/mkdir -p ./results/codegraph-shared-x/c-r3-meter && printf 'trace\\n' > ./results/codegraph-shared-x/c-r3-meter/sealed-unchanged.strace
 printf '%s\\n' 'part stdout'

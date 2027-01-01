@@ -17,6 +17,10 @@ const olderOverlay = defineCheck('acceptance.older-engine-overlay', 'ALLOCATION_
 const writeLimit = defineCheck('acceptance.write-budget', 'WRITE_BUDGET');
 const parseControlScript = fileURLToPath(new URL('./parse-control.mjs', import.meta.url));
 export const WRITE_LIMIT = 64n * BigInt(MiB);
+// The meter deadline of an unchanged init. It only stops a stuck init: the 60 s
+// bound is checked on the measured seconds. A changed init gets the time its
+// run has left (ctx.changedInitDeadline, from --init-deadline).
+export const UNCHANGED_INIT_DEADLINE = 600;
 
 // c-r3: the write bound of an unchanged init (wchar plus the full allowance for
 // each verified writable mapping) is at most 64 MiB.
@@ -91,7 +95,7 @@ export function checkInitWithSealedBase(ctx, base) {
   // Negative control: an extra 65 MiB write inside init must fail the write bound.
   stage('write-limit-control');
   const forced = meter.extraWrite(arm('sealed-write-control', base.store), join(dist, 'bin', 'codegraph.js'));
-  const measured = init(forced.target, 'sealed-write-control', true);
+  const measured = init(forced.target, 'sealed-write-control', UNCHANGED_INIT_DEADLINE);
   const witness = forced.check(measured);
   let rejected = false;
   try {
@@ -106,7 +110,7 @@ export function checkInitWithSealedBase(ctx, base) {
 
   stage('unchanged');
   const unchanged = arm('sealed-unchanged', base.store);
-  const zero = init(unchanged, 'sealed-unchanged', true);
+  const zero = init(unchanged, 'sealed-unchanged', UNCHANGED_INIT_DEADLINE);
   const status = readShared(unchanged);
   assert.equal(status.generation, base.manifest.generation);
   assert.equal(status.differences, 0);
@@ -120,7 +124,7 @@ export function checkInitWithSealedBase(ctx, base) {
   stage('thirty');
   const differences = editThirty(base.manifest, checkout);
   const target = arm('sealed-thirty', base.store);
-  const changed = init(target, 'sealed-thirty', true);
+  const changed = init(target, 'sealed-thirty', ctx.changedInitDeadline());
   assert(changed.writes > 0n, 'UNKNOWN: c-r3 the 30-difference arm measured no writes');
   assert.equal(readShared(target).differences, 30);
   const paths = [...differences].filter(([, type]) => type !== 'D').map(([path]) => path);
@@ -144,12 +148,12 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     allocationBudget(bytes, size, differenceCount);
     console.log(`c-r1 ${label}: differences=${differenceCount} localAllocated=${bytes} baseAllocated=${size}`);
   };
-  const zeroInit = init(zero, 'unchanged', Boolean(meter));
+  const zeroInit = init(zero, 'unchanged', meter ? UNCHANGED_INIT_DEADLINE : false);
   const zeroStatus = readShared(zero);
   assert.equal(zeroStatus.differences, 0);
   if (fixture === 'full') assert.equal(zeroStatus.generation, manifest.generation);
   const planted = arm('allocation-control');
-  const full = init(planted, 'allocation-control', Boolean(meter));
+  const full = init(planted, 'allocation-control', meter ? ctx.changedInitDeadline() : false);
   if (meter) {
     // Positive arm, on every fixture and before the limit: the fresh control
     // writes its whole database with write calls, so a meter that reads less
@@ -207,7 +211,7 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     ctx.stage?.(`fixture-${label}`);
     const candidate = arm(`accept-${label}`, base.store);
     const expected = mutate();
-    const changed = init(candidate, label, label === 'thirty' && Boolean(meter));
+    const changed = init(candidate, label, label === 'thirty' && meter ? ctx.changedInitDeadline() : false);
     const status = readShared(candidate);
     const oracle = arm(`oracle-${label}`);
     const oracleDir = join(checkout, oracle.env.CODEGRAPH_DIR);

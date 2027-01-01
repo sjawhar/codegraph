@@ -48,13 +48,15 @@ export function processIoMeter({ strace, scratch, run, env, python = 'python3', 
       evidence: result.status === 0 ? JSON.parse(readFileSync(output, 'utf8')) : null };
   }
 
-  function measure(label, cli, args, target) {
+  // `deadline` bounds the init in seconds; past it the measurement is UNKNOWN.
+  function measure(label, cli, args, target, { deadline } = {}) {
+    assert(Number.isSafeInteger(deadline) && deadline > 0, `UNKNOWN: c-r3 ${label} has no measurement deadline`);
     qualify();
     const parse = target.env.CODEGRAPH_TRACE_PARSE;
     assert(parse, `UNKNOWN: c-r3 ${label} has no CODEGRAPH_TRACE_PARSE file`);
     const receipt = join(evidence, `${label}.process-io.json`);
     const syscalls = join(evidence, `${label}.strace`);
-    const result = invoke(['trace', strace, receipt, syscalls, cli, ...args], target);
+    const result = invoke(['trace', strace, receipt, syscalls, String(deadline), cli, ...args], target);
     if (result.status !== 0) throw new Error(`UNKNOWN: c-r3 ${label} measurement did not finish: ${lastUnknown(result.stderr)}`);
     const data = JSON.parse(readFileSync(receipt, 'utf8'));
     if (data.status !== 0) throw new Error(`${label} init exited ${data.status}: ${text(result.stderr)}`);

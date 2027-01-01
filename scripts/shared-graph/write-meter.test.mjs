@@ -30,6 +30,9 @@ const tempDir = (t, prefix) => {
   return dir;
 };
 
+// A measured program's deadline in seconds.
+const DEADLINE = 600;
+
 // One qualified meter for the file: qualification writes 3 x 96 MiB and traces its own controls.
 let shared;
 let meter;
@@ -179,6 +182,59 @@ os.kill(pid, getattr(signal, name))
 os._exit(int(status))
 `;
 
+// Model time for the c-r3 deadlines: a strace stand-in runs the traced meter with
+// its monotonic clock SCALE times faster when the measured target asks for it,
+// so a fake init that sleeps 2.5 s takes about 2,500 model seconds.
+const SCALE = 1000;
+function scaledMeter(t) {
+  const dir = tempDir(t, 'c-r3-scaled-');
+  const driver = join(dir, 'scaled-meter.py');
+  writeFileSync(driver, `import importlib.util, subprocess, sys, time
+sys.dont_write_bytecode = True
+helper, scale, *args = sys.argv[1:]
+real = time.monotonic
+origin = real()
+def scaled():
+    return origin + (real() - origin) * float(scale)
+time.monotonic = scaled
+subprocess._time = scaled
+spec = importlib.util.spec_from_file_location('process_io', helper)
+meter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(meter)
+# Only the init deadline is in model time: reaping keeps its real-time allowances.
+meter.DESCENDANT_TIMEOUT *= float(scale)
+meter.CLEANUP_TIMEOUT *= float(scale)
+try:
+    sys.exit(meter.main(*args))
+except (meter.UnknownMeasurement, KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    print(f'UNKNOWN: c-r3 process I/O measurement: {exc}', file=sys.stderr)
+    sys.exit(2)
+`);
+  const strace = join(dir, 'strace');
+  writeFileSync(strace, `#!${python} -I
+import os, sys
+args = sys.argv[1:]
+if os.environ.get('C_R3_TEST_TIME_SCALE'):
+    at = next(i for i in range(len(args) - 1) if args[i] == ${JSON.stringify(helper)} and args[i + 1] == 'traced-meter')
+    args[at:at + 1] = [${JSON.stringify(driver)}, ${JSON.stringify(helper)}, os.environ['C_R3_TEST_TIME_SCALE']]
+os.execv(${JSON.stringify(tracer())}, [${JSON.stringify(tracer())}, *args])
+`, { mode: 0o700 });
+  const scaled = processIoMeter({ strace, scratch: dir, run, env: { PATH: process.env.PATH }, log() {} });
+  return (deadline) => {
+    const { label, target, args } = program(t);
+    args[2] = `import time\ntime.sleep(2.5)\n${args[2]}`;
+    return scaled.measure(label, python, args, { ...target, env: { ...target.env, C_R3_TEST_TIME_SCALE: String(SCALE) } },
+      { deadline });
+  };
+}
+
+test('a measured init gets the deadline it is given: 2,500 model seconds is measured within 5,400 and UNKNOWN past 2,000', t => {
+  const slowInit = scaledMeter(t);
+  const measured = slowInit(5400);
+  assert(measured.seconds > 2000 && measured.seconds < 5400, `model seconds ${measured.seconds}`);
+  assert.throws(() => slowInit(2000), /UNKNOWN: c-r3 program-\d+ measurement did not finish: .*init exceeded the measurement deadline/);
+});
+
 test('after the command exits 0, an adopted descendant ended by SIGTERM is measured; any other end is UNKNOWN', () => {
   const out = meterModule(`stops = ${JSON.stringify(stopsHelper)}
 for mode in ('SIGTERM:0', 'SIGTERM:1', 'SIGKILL:0', 'SIGSEGV:0', 'exit-1', 'adopted-sigterm'):
@@ -215,7 +271,7 @@ except meter.UnknownMeasurement as error:
 test('the write bound is wchar plus 32 KiB for each verified SQLite shared-memory mapping', t => {
   const overlay = `overlay-${'a'.repeat(64)}.db-shm`;
   const { label, target, args } = program(t, { maps: `codegraph.db-shm,${overlay}`, extra: MiB });
-  const measured = meter.measure(label, python, args, target);
+  const measured = meter.measure(label, python, args, target, { deadline: DEADLINE });
   assert.equal(measured.status, 0);
   assert.equal(measured.mappingAllowance, 2 * 32768);
   assert(measured.wchar >= MiB, JSON.stringify(measured.data));
@@ -223,7 +279,7 @@ test('the write bound is wchar plus 32 KiB for each verified SQLite shared-memor
   assert.equal(measured.writes, BigInt(measured.wchar) + 65536n);
   assert.equal(measured.verified.parseWrites, 2);
   const none = program(t, { extra: MiB });
-  const plain = meter.measure(none.label, python, none.args, none.target);
+  const plain = meter.measure(none.label, python, none.args, none.target, { deadline: DEADLINE });
   assert.equal(plain.mappingAllowance, 0);
   assert.equal(plain.writes, BigInt(plain.wchar));
 });
@@ -231,14 +287,14 @@ test('the write bound is wchar plus 32 KiB for each verified SQLite shared-memor
 test('an unclassified writable shared file mapping gives UNKNOWN', t => {
   for (const maps of ['codegraph.db', 'codegraph.db-shm-large']) {
     const { label, target, args } = program(t, { maps });
-    assert.throws(() => meter.measure(label, python, args, target),
+    assert.throws(() => meter.measure(label, python, args, target, { deadline: DEADLINE }),
       /UNKNOWN: c-r3 .*unclassified writable shared file mapping/, maps);
   }
 });
 
 test('a syscall trace that lost a record or ended early is incomplete', t => {
   const { label, target, args } = program(t, { maps: 'codegraph.db-shm' });
-  const measured = meter.measure(label, python, args, target);
+  const measured = meter.measure(label, python, args, target, { deadline: DEADLINE });
   const lines = readFileSync(measured.syscalls, 'utf8').split(/(?<=\n)/);
   const shm = lines.findIndex(line => /mmap\(NULL, 32768, PROT_READ\|PROT_WRITE, MAP_SHARED, \d+<[^>]*codegraph\.db-shm>/.test(line));
   assert(shm >= 0, 'the trace has no shared-memory mapping record');
@@ -258,7 +314,7 @@ test('a syscall trace that lost a record or ended early is incomplete', t => {
 
 test('a parse trace that ended early or disagrees with its syscall writes is incomplete', t => {
   const { label, target, args } = program(t, { records: ['one.go', 'two.go', 'three.go'] });
-  const measured = meter.measure(label, python, args, target);
+  const measured = meter.measure(label, python, args, target, { deadline: DEADLINE });
   const dir = dirname(measured.syscalls);
   const partial = join(dir, `${label}.partial.parse`);
   writeFileSync(partial, 'one.go\ntwo.go\n');
@@ -285,7 +341,7 @@ test('a parse trace that ended early or disagrees with its syscall writes is inc
 
 test('a receipt that lost a counter gives UNKNOWN', t => {
   const { label, target, args } = program(t);
-  const measured = meter.measure(label, python, args, target);
+  const measured = meter.measure(label, python, args, target, { deadline: DEADLINE });
   const report = JSON.parse(readFileSync(measured.receipt, 'utf8'));
   for (const counter of ['wchar', 'write_bytes']) {
     const { [counter]: _, ...rest } = report;
@@ -320,10 +376,10 @@ test('a forced extra 65 MiB write in init fails the 64 MiB write bound; the same
     return { cwd, env: { PATH: process.env.PATH, CODEGRAPH_DIR: `.codegraph-${label}`, CODEGRAPH_TRACE_PARSE: parse } };
   };
   const args = ['init', '--yes', '--local-only'];
-  const plain = meter.measure('release-plain', cli, args, arm('release-plain'));
+  const plain = meter.measure('release-plain', cli, args, arm('release-plain'), { deadline: DEADLINE });
   writeBudget(plain.writes);
   const forced = meter.extraWrite(arm('release-forced'), entry);
-  const measured = meter.measure('release-forced', cli, args, forced.target);
+  const measured = meter.measure('release-forced', cli, args, forced.target, { deadline: DEADLINE });
   const witnessed = forced.check({ ...measured, paths: [] });
   assert.equal(witnessed.payloadBytes, EXTRA_WRITE_BYTES);
   assert(measured.wchar >= EXTRA_WRITE_BYTES, JSON.stringify(measured.data));
@@ -331,7 +387,7 @@ test('a forced extra 65 MiB write in init fails the 64 MiB write bound; the same
   expectCheckFailure(() => writeBudget(measured.writes), 'WRITE_BUDGET', { check: 'acceptance.write-budget' });
   // The control is blind when the forced write never happened: that is UNKNOWN.
   const blind = meter.extraWrite(arm('release-blind'), join(dirname(entry), 'other.js'));
-  const missed = meter.measure('release-blind', cli, args, blind.target);
+  const missed = meter.measure('release-blind', cli, args, blind.target, { deadline: DEADLINE });
   assert.throws(() => blind.check({ ...missed, paths: [] }), /UNKNOWN: c-r3 write-limit control did not write 65 MiB/);
   // A meter that misses a real 65 MiB write is blind too.
   const unseen = meter.extraWrite(arm('release-unseen'), entry);

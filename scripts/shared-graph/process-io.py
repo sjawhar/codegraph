@@ -620,7 +620,7 @@ def tracer_path(path):
     return path
 
 
-def trace_measurement(strace, receipt, trace, command, *, timeout=INIT_TIMEOUT):
+def trace_measurement(strace, receipt, trace, command, *, timeout):
     strace = tracer_path(strace)
     trace.touch(mode=0o600, exist_ok=False)
     diagnostics = trace.with_suffix('.strace.stderr')
@@ -737,7 +737,7 @@ def traced_control(scratch, strace, label, names):
     parse = scratch / f'{label}.parse'
     parse.touch(exist_ok=False)
     receipt, trace = scratch / f'{label}.process-io.json', scratch / f'{label}.strace'
-    result = subprocess.run([sys.executable, '-I', HELPER, 'trace', strace, str(receipt), str(trace),
+    result = subprocess.run([sys.executable, '-I', HELPER, 'trace', strace, str(receipt), str(trace), str(INIT_TIMEOUT),
                              sys.executable, '-I', '-c', INSTRUMENT_PROGRAM, str(state), str(parse), ','.join(names)],
                             env=dict(os.environ, CODEGRAPH_DIR=str(state)), cwd=scratch, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=INIT_TIMEOUT)
@@ -807,8 +807,12 @@ def main(mode, *args):
         marker, gate, kind = args
         run_known_writer(Path(marker), Path(gate), kind == 'detached')
     elif mode == 'trace':
-        strace, receipt, trace, *command = args
-        return trace_measurement(strace, Path(receipt), Path(trace), command)
+        # Each stage gives its own deadline: an unchanged init is short, a changed
+        # one gets the time its run has left.
+        strace, receipt, trace, deadline, *command = args
+        if not deadline.isdecimal() or int(deadline) <= 0:
+            raise UnknownMeasurement('the measurement deadline must be a whole number of seconds above 0')
+        return trace_measurement(strace, Path(receipt), Path(trace), command, timeout=int(deadline))
     elif mode == 'verify':
         trace, receipt, state, recorded, candidate, output = map(Path, args)
         evidence = verify(trace, json.loads(receipt.read_text()), state, recorded, candidate)

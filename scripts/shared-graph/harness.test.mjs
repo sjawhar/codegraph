@@ -559,8 +559,14 @@ test('--part init needs the strace mapping tracer and no longer takes a cgroup d
   assert.match(harnessRefusal([...base, '--cgroup-parent', '/sys/fs/cgroup']), /Unknown option '--cgroup-parent'/);
   assert.match(harnessRefusal(['--fixture', 'full', '--part', 'c-r2', '--strace', '/x']),
     /--strace measures c-r3 writes in --part init or all/);
-  const opened = harnessRefusal([...base, '--strace', '/not-opened-strace']);
-  assert.doesNotMatch(opened, /requires --strace/);
+  // A measured init other than an unchanged one gets the time left of --init-deadline.
+  for (const deadline of [[], ['--init-deadline', '0'], ['--init-deadline', '1.5']]) {
+    assert.match(harnessRefusal([...base, '--strace', '/not-opened-strace', ...deadline]),
+      /UNKNOWN: c-r3 requires --init-deadline SECONDS with --strace/, deadline.join(' '));
+  }
+  assert.match(harnessRefusal([...base, '--init-deadline', '3600']), /--init-deadline bounds the c-r3 measured inits: it needs --strace/);
+  const opened = harnessRefusal([...base, '--strace', '/not-opened-strace', '--init-deadline', '3600']);
+  assert.doesNotMatch(opened, /requires --strace|requires --init-deadline/);
   assert.match(opened, /ENOENT.*not-opened/);
 });
 
@@ -581,9 +587,10 @@ function allocationContext(t, { fixture = 'sparse', meter = true, writes = {} } 
   const bound = { unchanged: BigInt(MiB), 'allocation-control': 4n * BigInt(MiB), ...writes };
   const ctx = {
     checkout, scratch, fixture, meter: meter ? {} : null, scenario: { highFanIn: 'src/hub.ts', pullRequests: [] },
+    changedInitDeadline: () => 7200,
     arm: (label, store) => ({ cwd: checkout, env: { CODEGRAPH_DIR: `.codegraph-${label}` }, store }),
     init(target, label, io) {
-      events.push(`init ${label}${io ? ' measured' : ''}`);
+      events.push(`init ${label}${io ? ` measured within ${io} s` : ''}`);
       const state = join(checkout, target.env.CODEGRAPH_DIR);
       mkdirSync(state);
       writeFileSync(join(state, 'codegraph.db'), Buffer.alloc(databaseBytes[label], 1));
@@ -622,7 +629,7 @@ test('c-r3 checks the fresh control\'s write bound against its database on every
   // A fresh control that wrote at least its database lets the limit decide.
   const { run, events } = allocationContext(t);
   run();
-  assert.deepEqual(events, ['init unchanged measured', 'init allocation-control measured']);
+  assert.deepEqual(events, ['init unchanged measured within 600 s', 'init allocation-control measured within 7200 s']);
   expectCheckFailure(allocationContext(t, { writes: { unchanged: 65n * BigInt(MiB) } }).run, 'WRITE_BUDGET',
     { check: 'acceptance.write-budget' });
   // Without a meter there is no write bound to check.
@@ -653,6 +660,7 @@ function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 
   mkdirSync(join(checkout, 'src'));
   for (const file of files) writeFileSync(join(checkout, file), 'export const x = 1;\n');
   const events = [];
+  const deadlines = {};
   const bound = { 'sealed-write-control': 70n * BigInt(MiB), 'sealed-unchanged': BigInt(MiB), 'sealed-thirty': 2n * BigInt(MiB), ...bounds };
   const fakeMeter = {
     qualify: () => events.push('qualify'),
@@ -669,9 +677,10 @@ function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 
   const ctx = {
     checkout, scratch: scratchDir(t, 'c-r3-flow-scratch-'), dist: '/not-opened-dist', meter: meter ? fakeMeter : null,
     arm: label => ({ cwd: checkout, env: { CODEGRAPH_DIR: `.codegraph-${label}` }, label }),
+    changedInitDeadline: () => 7200,
     init(target, label, io) {
       events.push(`init ${label}${target.forced ? ' forced' : ''}`);
-      assert.equal(io, true, `${label} was not measured`);
+      deadlines[label] = io;
       const paths = label === 'sealed-thirty'
         ? files.filter(file => existsSync(join(checkout, file)) && readFileSync(join(checkout, file), 'utf8').includes('fixture'))
           .map(file => join(checkout, file))
@@ -687,12 +696,12 @@ function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 
     stage: name => events.push(`stage ${name}`),
   };
   const base = { store: '/not-opened-store', manifest: { files: files.map(path => ({ path })), generation: 'g', commit: 'c'.repeat(40) } };
-  return { ctx, events, base };
+  return { ctx, events, base, deadlines };
 }
 
 test('c-r3 qualifies the meter, runs each control and measures both sealed arms', async t => {
   const { declaredStages, stageLedger } = await import('./stages.mjs');
-  const { ctx, events, base } = sealedInitContext(t);
+  const { ctx, events, base, deadlines } = sealedInitContext(t);
   const ledger = stageLedger('init', declaredStages('init'), { log() {} });
   ctx.stage = name => {
     events.push(`stage ${name}`);
@@ -711,6 +720,14 @@ test('c-r3 qualifies the meter, runs each control and measures both sealed arms'
     'restore',
   ]);
   assert.equal(JSON.parse(readFileSync(join(ctx.scratch, 'sealed-thirty.differences.json'), 'utf8')).length, 30);
+  // Each measured init has a meter deadline: a short one for the unchanged
+  // inits (their 60 s bound is checked on their seconds), and the time left of
+  // --init-deadline for the 30-difference init.
+  assert.deepEqual(deadlines, {
+    'sealed-write-control': acceptanceChecks.UNCHANGED_INIT_DEADLINE, 'sealed-unchanged': acceptanceChecks.UNCHANGED_INIT_DEADLINE,
+    'sealed-thirty': 7200,
+  });
+  assert.equal(acceptanceChecks.UNCHANGED_INIT_DEADLINE, 600);
 });
 
 test('c-r3 refuses a blind control and fails an unchanged init over the bound or the time limit', t => {
