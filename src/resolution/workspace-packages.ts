@@ -812,7 +812,9 @@ function exportedTargets(exports: Map<string, string[]>, key: string): string[] 
  * the index was built with to see a package.json edit (#2456, #2502).
  */
 export function workspaceFingerprint(ws: WorkspacePackages | null): string {
-  return ws === null ? 'none' : createHash('sha256').update(workspaceEncoding(ws)).digest('hex');
+  // The prefix marks this form: earlier releases hashed the same JSON with
+  // `exports` and `browser` sorted, which a sorted declaration would match.
+  return ws === null ? 'none' : createHash('sha256').update('declared-order\0').update(workspaceEncoding(ws)).digest('hex');
 }
 
 export function workspaceEncoding(ws: WorkspacePackages | null): string {
