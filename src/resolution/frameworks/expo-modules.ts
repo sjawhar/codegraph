@@ -50,6 +50,7 @@ import { resolveImportPath } from '../import-resolver';
 import { stripCommentsForRegex } from '../strip-comments';
 import { escapeRegExp } from '../../utils';
 import { lineAt } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 /**
  * Match `Function("name")`, `AsyncFunction("name")`, or `Property("name")`
@@ -156,6 +157,9 @@ function extractExpoMethods(filePath: string, source: string, language: 'swift' 
   return nodes;
 }
 
+/** The sources detection reads for module markers (ruling 214: the read states its test, and detection records it). */
+const EXPO_NATIVE_SOURCES: FileTest = { pattern: /\.(?:swift|kt)$/.source };
+
 export const expoModulesResolver: FrameworkResolver = {
   name: 'expo-modules',
   languages: ['swift', 'kotlin'],
@@ -168,14 +172,10 @@ export const expoModulesResolver: FrameworkResolver = {
   detect(context) {
     const pkg = context.readFile('package.json');
     if (pkg && /["']expo-modules-core["']\s*:/.test(pkg)) return true;
-    const files = context.getAllFiles();
-    for (let i = 0; i < Math.min(files.length, 200); i++) {
-      const f = files[i];
-      if (!f) continue;
-      if (f.endsWith('.swift') || f.endsWith('.kt')) {
-        const src = context.readFile(f);
-        if (src && isExpoModuleSource(src)) return true;
-      }
+    // The first 200 Swift and Kotlin sources: a path that is neither cannot move one out of the window.
+    for (const f of filesPassing(context, EXPO_NATIVE_SOURCES).slice(0, 200)) {
+      const src = context.readFile(f);
+      if (src && isExpoModuleSource(src)) return true;
     }
     return false;
   },
