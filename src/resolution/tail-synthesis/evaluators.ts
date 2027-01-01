@@ -1,0 +1,9 @@
+/**
+ * The evaluators of the synthesis passes outside the Legion language set (INFRA-6812
+ * R9, PR c4). The evaluator registry takes each entry here in place of its default
+ * evaluator for that pass; a pass named both here and by the registry's own
+ * evaluators is a load-time error.
+ */
+import type { SynthPassEvaluator } from '../synthesis-pass-evaluators';
+
+export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = {};

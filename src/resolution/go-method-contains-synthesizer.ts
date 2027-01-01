@@ -26,10 +26,17 @@ export function goOwnershipKey(node: Node): string | undefined {
   return undefined;
 }
 
-interface OwnershipPartition {
+/** A synthesized owner edge with the order keyed replay keys it by (replay-synthesis-proposals.ts withStructuralOrder). */
+export interface GoOwnershipProposal {
+  edge: Edge;
+  order: { partition: string; file: string; offset: number; ordinal: 0 };
+}
+
+export interface OwnershipPartition {
   partition: string;
   reads: DerivedRead[];
   edges: Edge[];
+  proposals: GoOwnershipProposal[];
 }
 
 interface OwnershipCapture {
@@ -64,10 +71,10 @@ export async function goCrossFileMethodContainsEdges(
   scope?: ReadonlyMap<string, ReadonlySet<string>>,
 ): Promise<Edge[]> {
   const edges: Edge[] = [];
-  const partitions = new Map<string, { edges: Edge[]; reads: Map<string, DerivedRead> }>();
+  const partitions = new Map<string, { edges: Edge[]; proposals: GoOwnershipProposal[]; reads: Map<string, DerivedRead> }>();
   const get = (key: string) => {
     let value = partitions.get(key);
-    if (!value) partitions.set(key, value = { edges: [], reads: new Map() });
+    if (!value) partitions.set(key, value = { edges: [], proposals: [], reads: new Map() });
     return value;
   };
   const capture: OwnershipCapture | undefined = output && {
@@ -115,10 +122,16 @@ export async function goCrossFileMethodContainsEdges(
     const edge = readOwner(queries, method, partition, owners.get(partition), capture);
     if (!edge) continue;
     edges.push(edge);
-    if (output) get(partition).edges.push(edge);
+    if (output) {
+      const value = get(partition);
+      value.edges.push(edge);
+      value.proposals.push({ edge, order: { partition, file: method.filePath, offset: method.startLine, ordinal: 0 } });
+    }
   }
   if (output) {
-    for (const [partition, { reads, edges }] of partitions) output({ partition, reads: [...reads.values()], edges });
+    for (const [partition, { reads, edges, proposals }] of partitions) {
+      output({ partition, reads: [...reads.values()], edges, proposals });
+    }
   }
   return edges;
 }

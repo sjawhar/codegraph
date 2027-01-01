@@ -12,7 +12,6 @@ import { getAllFrameworkResolvers, getApplicableFrameworks } from '../resolution
 import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
-import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
 import type { Language } from '../types';
@@ -58,16 +57,12 @@ import { dependencyReceipt, INPUT_OPERATION_OWNERSHIP_KEY, ResolutionDependencyC
 import { projectOrdinaryRubyFlowCheckpoint, readSharedFlowOutputOrders } from './scoped-parameter-flow';
 import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
 import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
-import { planScopedFieldChannelSynthesis } from './scoped-field-channel-synthesis';
 import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis';
-import { planScopedInterfaceOverride } from './scoped-interface-override';
 import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
-import { planScopedReactRenderSynthesis } from './scoped-react-render-synthesis';
 import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
 import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
 import { planScopedSynthesisAdmission } from './scoped-synthesis-admission';
 import { planScopedSynthesisMembership } from './scoped-synthesis-membership';
-import { planScopedTierSynthesis } from './scoped-tier-synthesis';
 import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
@@ -573,10 +568,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               const hasJsFamily = (languages: ReadonlySet<string>) =>
                 ['typescript', 'javascript', 'tsx', 'jsx'].some(language => languages.has(language));
               const jsxActive = hasJsFamily(inputs.nextLanguages);
-              const tier = await planScopedTierSynthesis({
-                ...provider,
-                tierActive: jsxActive,
-              });
               const admission = await planScopedSynthesisAdmission({
                 ...provider,
                 // A file over the source size limit reads as null by design, and every pass reads
@@ -593,29 +584,23 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 isIndexedFile: file => queries.getFileByPath(file) !== null,
               });
               const registry = await planScopedObjectRegistrySynthesis(provider);
-              const overrides = await planScopedInterfaceOverride({
-                ...provider,
-                ifaceActive: interfaceOverrideGate((...languages) => languages.some(language => inputs.nextLanguages.has(language))),
-              });
               const goFuncField = await planScopedGoFuncFieldSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
               const jsx = await planScopedJsxSynthesis({
                 ...provider, previousJsxActive: hasJsFamily(inputs.previousLanguages), jsxActive,
               }, reactJsxChildEdges);
               const constAlias = await planScopedConstAliasSynthesis(provider);
-              const fieldChannel = await planScopedFieldChannelSynthesis(provider);
               const vuex = await planScopedVuexDispatchSynthesis({
                 ...provider,
                 previousVuexActive: inputs.previousLanguages.has('vue') || hasJsFamily(inputs.previousLanguages),
                 vuexActive: inputs.nextLanguages.has('vue') || jsxActive,
               });
-              const render = await planScopedReactRenderSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
               const cFnPtr = await planScopedCFnPtrSynthesis({
                 ...provider, cFnPtrActive: inputs.nextLanguages.has('c') || inputs.nextLanguages.has('cpp'),
                 changedFilesFromBase: [...options.added, ...options.changed, ...options.deleted],
                 changedSourcePaths: changed,
               });
               work.cFnPtr = cFnPtr.work;
-              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
+              const writers = [registry, goFuncField, jsx, constAlias, vuex, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
                   await canRetainReactRouterSynthesis(provider)) {
@@ -626,12 +611,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions],
                 proposalReplacements: writers.flatMap(writer => writer.proposalReplacements),
                 registryUpdates: writers.flatMap(writer => [...writer.registryUpdates]),
-                globalPasses: [...tier.globalPasses, ...goFuncField.globalPasses, ...jsx.globalPasses,
+                globalPasses: [...goFuncField.globalPasses, ...jsx.globalPasses,
                   ...constAlias.globalPasses, ...vuex.globalPasses],
                 constAliasWork: constAlias.work,
               };
             },
           });
+          work.synthesis = result.work.synthesis;
           requirePatch(!result.unscopedPasses.length, `unproved-synthesis-passes: ${result.unscopedPasses.join(', ')}`);
           requirePatch(!result.globalPasses.length, `global-synthesis-reads: ${result.globalPasses.join(', ')}`);
           const membership = await planScopedSynthesisMembership({

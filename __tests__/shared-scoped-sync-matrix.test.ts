@@ -71,16 +71,9 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // fails. With the work counters read after `apply` and reference order compared by
 // logical order, 2.5's 20 zero-work cells and 13 ordered-reference cells are green
 // and have no entry.
-const MANIFEST_EVALUATOR = /^unindexed-manifest-edit (clean|overlay) [a-z-]+ route and work: work: the unindexed manifest edit ran the EventEmitter evaluator \d+ time\(s\) sync=\{[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
-const EXPECTED_RED: ExpectedRedTable = {
-  'unindexed-manifest-edit clean first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit clean second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit clean revert-second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay revert-second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-  'unindexed-manifest-edit overlay revert-first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
-};
+// c3 skips the scoped emitter when it selects no channel. On b2's D2 seeds the clean first
+// edit takes the keyed route too, so no matrix cell is an expected failure.
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 

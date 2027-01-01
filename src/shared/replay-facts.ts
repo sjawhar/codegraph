@@ -25,6 +25,24 @@ export interface DependencyExecutionWork {
   reason?: string;
 }
 
+/** One registry pass's work in a scoped synthesis settlement (design section 4). */
+export interface SynthesisPassWork {
+  /** The settlement had to settle the pass: it did not carry the prior unchanged. */
+  active: boolean;
+  /** Partition names chosen for a re-run; never '' or '#domain'. */
+  partitionsSelected: string[];
+  /** Partition names whose reads the settlement re-captured; never '' or '#domain'. */
+  partitionsEvaluated: string[];
+  evaluatorCalls: number;
+}
+
+export interface SynthesisWork {
+  /** Keyed by `SYNTH_PASSES` name. */
+  passes: Record<string, SynthesisPassWork>;
+  /** Prefix seeks and address seeks made to decide activity. */
+  activitySeeks: number;
+}
+
 export interface ReplayWork {
   readonly grouped: boolean;
   readonly measured: boolean;
@@ -37,6 +55,7 @@ export interface ReplayWork {
   dependencyExecution?: DependencyExecutionWork;
   dependencySelection?: DependencySelection;
   cFnPtr?: CFnPtrReplayWork;
+  synthesis?: SynthesisWork;
   rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;
   rawReferencesVisited: number;

@@ -80,7 +80,7 @@ export function captureInitialSynthesis(db: SqliteDatabase): InitialSynthesisCap
       const current = openSynthesisProposalReceipt(db, registry, 'main');
       if (!current) return { unsealed: 'missing-initial-synthesis-receipt' };
       const base = openSynthesisProposalReceipt(db, registry, 'base');
-      if (!base || base.scopedEmitter !== current.scopedEmitter || base.scopedTier !== current.scopedTier) {
+      if (!base || base.scopedEmitter !== current.scopedEmitter) {
         return { unsealed: 'unproved-initial-synthesis-receipt' };
       }
       const order = openSynthesisEdgeOrder(db);
