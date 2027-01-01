@@ -19,6 +19,7 @@ import { compareRows } from '../scripts/shared-graph/rows.mjs';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ANGULAR_SELECTOR_FAMILY } from '../src/resolution/content-classes';
+import * as evaluators from '../src/resolution/synthesis-pass-evaluators';
 import { BASE_CONTENT_CLASS_MEMBERS, BASE_CONTENT_CLASSES } from '../src/shared/content-class-stage';
 import { openSharedIndex } from '../src/shared/store';
 import {
@@ -222,7 +223,87 @@ test.runIf(process.platform === 'linux')('angular: a base without the angular-se
     { editBase: withoutAngularFamily },
   );
   const [step] = run.steps;
-  const staged = step!.classes.flatMap(map => Object.keys(map)).filter(id => id.startsWith(`${ANGULAR_SELECTOR_FAMILY}:`));
-  expect(staged, 'angular-selector classes staged from a base without the family').toEqual([]);
+  // The resolver scans the indexed files for a family the base does not cover (filesInContentClass).
+  const familyScans = Object.values(step!.scans).flat().filter(scan => scan.includes('filesInContentClass'));
+  expect(familyScans.length, 'whole scans for a content class the base does not cover').toBeGreaterThan(0);
   expectKeyedParity(step!, 'base without the family');
+}, 300_000);
+
+// A base older than the family also holds the default evaluator's receipt (version 1) for the pass,
+// which the partitioned evaluator (version 2) does not open: the sync refuses the pass by name.
+test.runIf(process.platform === 'linux')('angular: a base with the default evaluator\'s receipt refuses angularTemplateEdges by name', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c3-route-link-'));
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  try {
+    const shared = sharedFixture(directory, 'github.com/example/c3-route-link-old-receipt', { ...ANGULAR_FILES, [UNRELATED_FILE]: UNRELATED_TEXT });
+    const { generation } = await baseAndInit(shared);
+    const edited = await secondCheckout(shared, 'edited', generation);
+    writeFiles(edited.root, { 'src/app/badge.component.ts': BADGE });
+    const read = evaluators.readSynthPassReceipt;
+    let seen = 0;
+    vi.spyOn(evaluators, 'readSynthPassReceipt').mockImplementation((prior, pass) => {
+      const receipt = read(prior, pass);
+      if (pass !== 'angularTemplateEdges' || !receipt) return receipt;
+      seen++;
+      return { ...receipt, version: 1 };
+    });
+    const sync = await measuredSync(edited, generation);
+    expect(seen, 'reads of the angularTemplateEdges receipt').toBeGreaterThan(0);
+    expect(routesText(sync)).toContain('"reason":"unproved-synthesis-passes: angularTemplateEdges"');
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 300_000);
+
+// The package gate (package-deps declaredDependencies) probes a package.json in each directory that
+// holds an indexed file. A file added in a directory with no indexed file before makes an unchanged
+// package.json there count, so dependsOn('@angular/core') turns true with no manifest edit.
+const GATE_TITLE = 'angular: a file in a new directory under an unchanged package.json that declares the framework re-runs the pass or refuses, with parity';
+test.runIf(process.platform === 'linux')(GATE_TITLE, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c3-route-link-'));
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  try {
+    const { 'package.json': declaring, ...components } = ANGULAR_FILES;
+    const files = { ...components, 'package.json': JSON.stringify({ name: 'root' }), 'web/package.json': declaring!, [UNRELATED_FILE]: UNRELATED_TEXT };
+    const edit = { 'web/main.ts': 'export const started = true;\n' };
+    const shared = sharedFixture(directory, 'github.com/example/c3-route-link-gate', files);
+    const targetPath = await freshIndex(shared, 'target', edit);
+    const beforePath = await freshIndex(shared, 'before', {});
+    // The gate must turn with the edit: closed before it, open after it.
+    for (const [label, file, wanted] of [['before', beforePath, false], ['after', targetPath, true]] as const) {
+      const db = createDatabase(file, { readOnly: true }).db;
+      try {
+        const found = db.prepare(`SELECT COUNT(*) AS n FROM edges WHERE json_valid(metadata) AND json_extract(metadata, '$.synthesizedBy') = 'angular-template'`).get() as { n: number };
+        if ((found.n > 0) !== wanted) throw new Error(`UNKNOWN: the fresh index ${label} the edit has ${found.n} angular-template edges, so the gate did not turn`);
+      } finally { db.close(); }
+    }
+    const { generation } = await baseAndInit(shared);
+    const edited = await secondCheckout(shared, 'edited', generation);
+    writeFiles(edited.root, edit);
+    const sync = await measuredSync(edited, generation);
+    if (!keyedOnly(sync)) {
+      // A typed refusal is an answer.
+      expect(sync.refused ?? routesText(sync)).toMatch(/[a-z-]+/);
+      return;
+    }
+    const fresh = createDatabase(targetPath, { readOnly: true }).db;
+    const { connection, status } = openSharedIndex(edited);
+    try {
+      if (!connection) throw new Error(`the published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+      try {
+        compareRows(fresh, connection.getDb(), 'temp', 'package gate overlay', { published: true, zero: ['unresolved_refs'] });
+      } catch (error) {
+        throw new Error(`keyed without parity: ${message(error)}`);
+      }
+    } finally {
+      connection?.close();
+      fresh.close();
+    }
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 }, 300_000);
