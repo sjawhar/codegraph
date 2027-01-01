@@ -487,3 +487,101 @@ for (const [target, args] of [['agent-infra', route], ['legion', []]]) {
     assert.deepEqual(lost, [], `observation files missing from the archive: ${lost.join(', ')}`);
   });
 }
+
+// The cases Job (ruling 136 (a) and (e)): run.mjs --part cases on the case list
+// staged as `${target}.cases.json`, with paired stock, on public Legion only until
+// the private route carries the case list.
+const casesOutput = 'gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-cases';
+
+test('cases runs the staged case list in one Legion Job with paired stock and a deadline on the Job and its pod', () => {
+  const result = generate('legion', 'cases', [], null);
+  assert.equal(result.status, 0, result.stderr);
+  const job = JSON.parse(result.stdout);
+  const pod = job.spec.template.spec;
+  assert.equal(job.metadata.generateName, 'infra-6812-t2b-legion-cases-');
+  assert.equal(pod.serviceAccountName, template.spec.template.spec.serviceAccountName);
+  // Longest Legion runs measured at 1deeeba5 (jobs-report.md sections 2 and 4): a
+  // base build 8,232.4 s; a shared init from a fresh base 29.4 s; shared syncs up
+  // to 2,123.0 s and stock syncs up to 239.6 s; a fresh init 351.2 s. One case runs
+  // a base build, a shared init, a stock init (taken as a base build), 5 timed
+  // pairs, 2 companion syncs and a fresh init: 8,232.4 * 2 + 29.4 + 5 * (2,123.0
+  // + 239.6) + 2 * 2,123.0 + 351.2 = 32,904.4 s before copies and comparisons.
+  assert(job.spec.activeDeadlineSeconds > 32_904.4, String(job.spec.activeDeadlineSeconds));
+  assert.equal(pod.activeDeadlineSeconds, job.spec.activeDeadlineSeconds);
+  const script = pod.containers[0].args[0];
+  const commands = harnessCommands(script);
+  assert.equal(commands.length, 1, script);
+  const [command] = commands;
+  assert.match(command, /--part cases(?:\s|$)/);
+  assert.match(command, /--repo 'legion\.git'(?:\s|$)/);
+  assert.match(command, /--cases \.\/cases\.json(?:\s|$)/);
+  assert.match(command, /--stock-cli \.\/stock-1\.6\.7\/bin\/codegraph(?:\s|$)/);
+  for (const option of ['--fixture', '--from', '--to', '--scenario', '--performance', '--edit-sample']) {
+    assert(!command.includes(option), `${option} does not apply to cases: ${command}`);
+  }
+  const archives = /archives=\(([^)]*)\)/.exec(script)[1];
+  assert(archives.includes('stock-1.6.7.tgz'), archives);
+  assert(!archives.includes('stock-1.6.4.tgz'), archives);
+  // The case list is the one input beside the archives, copied before the harness runs.
+  const copy = `gcloud storage cp '${publicInput}legion.cases.json' ./cases.json`;
+  assert(script.includes(copy), script);
+  assert(script.indexOf(copy) < script.indexOf('\nstatus=0\n'), 'the case list must be in place before the harness runs');
+  assert.deepEqual(artifactUrls(pod), [
+    publicInput, `${publicInput}legion.cases.json`, `${casesOutput}/run.log`, `${casesOutput}/observations.tgz`,
+  ]);
+});
+
+test('cases refuses Agent Infrastructure until the private route carries its case list', () => {
+  const result = generate('agent-infra', 'cases', route, repository);
+  assert.equal(result.status, 1, 'a private cases Job was emitted');
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /public Legion target only/);
+});
+
+// What a collector of the cases Job reads: `cases.json` at the top of the part's
+// scratch and each case record that summary names in `cases[].file`. The part
+// keeps each case's checkout, store, seeds, phase snapshots, traces and command
+// streams in `case-<n>/`, which must stay out of the archive.
+test('the cases observation archive keeps the summary and every case record it names, and no case folder', t => {
+  const work = mkdtempSync(join(tmpdir(), 'codegraph-cases-observations-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  mkdirSync(join(work, 'results'));
+  mkdirSync(join(work, 'codegraph-linux-x64'));
+  writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
+case "$*" in *'--part cases'*) ;; *) exit 64 ;; esac
+dir=./results/codegraph-shared-x
+/bin/mkdir -p "$dir/case-1/checkout/src" "$dir/case-1/cli" "$dir/case-1/shared-phases" "$dir/case-1/store/a/bases/0" "$dir/case-2"
+printf '%s\\n' '{"state":"FAIL","cases":[{"index":1,"file":"case-1.json"},{"index":2,"file":"case-2.json"}]}' > "$dir/cases.json"
+for n in 1 2; do printf '{"index":%s}\\n' "$n" > "$dir/case-$n.json"; done
+for file in checkout/src/private.ts checkout/package.json cli/0-fresh.stdout cli/0-shared.stderr shared-phases/0-raw.db \\
+  store/a/bases/0/manifest.json replay-work.jsonl phases.jsonl traced-sync.stderr base-build.stderr; do
+  printf 'private\\n' > "$dir/case-1/$file"
+done
+printf 'private\\n' > "$dir/case-2/traced-sync.stderr"
+printf '%s\\n' 'Cases verdict: FAIL'
+exit 1
+`, { mode: 0o700 });
+  const build = manifest('legion', 'cases', [], null).containers[0];
+  const script = build.args[0];
+  const harness = script.indexOf('\nstatus=0\n');
+  assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
+  const command = script.slice(0, script.indexOf('\n') + 1)
+    + script.slice(harness + 1).replaceAll('/scratch/results', './results');
+  const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
+    cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), 'Cases verdict: FAIL\n');
+  assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${casesOutput}/run.log\n`);
+  assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'), `${casesOutput}/observations.tgz\n`);
+  const members = readFileSync(join(work, 'archive-members'), 'utf8').split('\n').filter(Boolean)
+    .map(member => member.replace(/^\.\/results\/codegraph-shared-x\//, ''));
+  const summary = JSON.parse(readFileSync(join(work, 'results', 'codegraph-shared-x', 'cases.json'), 'utf8'));
+  const read = ['cases.json', ...summary.cases.map(({ file }) => file)];
+  assert.equal(read.length, 3);
+  const lost = read.filter(file => !members.includes(file));
+  assert.deepEqual(lost, [], `files a collector reads are missing from the archive: ${lost.join(', ')}`);
+  const leaked = members.filter(member => /^case-\d+\//.test(member));
+  assert.deepEqual(leaked, [], `case folders in the observation archive: ${leaked.join(', ')}`);
+});

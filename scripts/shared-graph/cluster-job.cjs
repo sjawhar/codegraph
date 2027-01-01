@@ -20,12 +20,22 @@ const privateRepository = 'github.com/theorem-labs/agent-infra';
 // c-r3 a cold base (6,553 s in Job b70530d1) and its measured inits (the sealed
 // init took 2,964 s unmetered, and more than 1,800 s metered in b70530d1);
 // c-r2 a restored run of 9,845 s plus a second cold base build (estimate, not measured).
+// cases (ruling 136 (a) and (e), one case per Job), from the longest Legion runs:
+// a base build 8,232.4 s (at 1deeeba5; 4,956.0 s in the 14dd3352 cases Job); a
+// shared init 30.3 s and a stock 1.6.7 init 353.1 s (the 14dd3352 cases Job); 5
+// timed pairs of a shared sync (up to 2,123.0 s) and a stock sync (up to 239.6 s)
+// at 1deeeba5, 11,812.9 s; the traced and the snapshot companion syncs, 2 x
+// 2,123.0 s; the fresh oracle init 351.2 s. Sum 25,025.9 s; 43,200 s leaves
+// 18,174.1 s (42% of the deadline) for the index copies, phase snapshots, row
+// comparisons and CLI reads, none of them measured, and for a shared sync that
+// runs to its end where the measured one aborted.
 const perCheckDeadlines = {
   'c-r2': 21_600,
   allocation: 21_600,
   'read-timing': 14_400,
   seal: 10_800,
   'c-r3': 21_600,
+  cases: 43_200,
 };
 // The c-r3 init part may use the time left until the Job deadline less this
 // margin: pod start and setup before the clock is read, the checks after the
@@ -69,7 +79,7 @@ const harnessOutput = target === 'agent-infra'
   : '2>&1 | tee /scratch/results/run.log';
 const scenario = mode === 'graph' || ['c-r2', 'allocation', 'read-timing'].includes(mode);
 const phaseSnapshots = mode === 'graph' || mode === 'c-r2';
-const stock = !perCheck || mode === 'c-r2';
+const stock = !perCheck || mode === 'c-r2' || mode === 'cases';
 const harness = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results --fixture full --repo '${target}.git' --from '${a}'`;
 const pair = `${harness} --to '${b}'`;
 const sealedStore = '/scratch/work/sealed-store';
@@ -94,6 +104,9 @@ const perCheckCommand = {
   allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
   'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
   seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
+  // The case list arrives as `${target}.cases.json`; it names each case's base and merge.
+  cases: `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results --part cases --repo '${target}.git' --cases ./cases.json --stock-cli ./stock-1.6.7/bin/codegraph \\
+  ${harnessOutput} || status=$?`,
   'c-r3': `c_r3_end=$(( $(date +%s) + ${perCheckDeadlines['c-r3'] - cR3CollectionMargin} ))
 { ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
   && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path} --init-deadline "$(( c_r3_end - $(date +%s) ))"; \\
@@ -118,6 +131,7 @@ for archive in "\${archives[@]}"; do gcloud storage cp '${input}/'"$archive" .; 
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
 ${scenario ? `gcloud storage cp '${input}/${target}.scenario.json' ./scenario.json` : ''}
+${mode === 'cases' ? `gcloud storage cp '${input}/${target}.cases.json' ./cases.json` : ''}
 ${mode === 'c-r3' ? tracerSetup : ''}
 ${privateSample ? `umask 077
 gcloud storage cp '${input}/agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
