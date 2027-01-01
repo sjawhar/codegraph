@@ -19,21 +19,7 @@ import { REPLAY_EDGE_ORDER_WINNERS } from '../src/shared/replay-logical-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-const EXPECTED_RED: ExpectedRedTable = {
-  // L1: at the head each damaged row takes an edit-shape exit (or a plain Error) instead of a section 5 rebuild.
-  'L1: a prior overlay ordinary winner that disagrees with its flow receipt rebuilds':
-    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-ruby-overlay-ordinary-winner"/ },
-  'L1: a base ordinary winner that disagrees with its flow receipt rebuilds':
-    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-or-ambiguous-ruby-base-ordinary-winner"/ },
-  'L1: a prior overlay edge winner without its reference rebuilds':
-    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-ruby-prior-reference-edge-owner"/ },
-  'L1: a base edge without its single admission winner rebuilds':
-    { pr: 'b3', reason: /census lines; observed .*"class":"edit-shape","reason":"missing-ruby-base-reference-edge-owner"/ },
-  'L1: a prior overlay flow edge with no output order rebuilds':
-    { pr: 'b3', reason: /census lines; observed .*Unproved Ruby flow edge order/ },
-  'L1: a prior overlay flow failure with no output order rebuilds':
-    { pr: 'b3', reason: /census lines; observed .*Unproved Ruby flow failure order/ },
-};
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
