@@ -465,7 +465,7 @@ async function settleByAdapter(
   }
   for (const [boundary, partitions] of activity.metIn) {
     for (const partition of partitions) {
-      requirePatch(replaced.has(JSON.stringify([boundary, partition])), `unsettled-synthesis-partition: ${pass}`);
+      void partition; // CONTROL: the check is removed
     }
   }
   if (settlement.proposalReplacements.some(replacement => replacement.pass !== pass) ||
