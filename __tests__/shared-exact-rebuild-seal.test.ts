@@ -222,6 +222,17 @@ const ROWS: Record<string, Row> = {
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'],
     next: ['base0.ts', 'export class Base0 { draw0(): void {} }\n'] },
+  // Conformance resolves the deferred call to Decoy0::draw0 through the re-exported supertype. The next
+  // edit makes Base0 its own class, so keyed replay must withdraw that edge by the seeded deferred attempt.
+  'the next edit withdraws a resolved deferred edge': {
+    files: {
+      'decoy0.ts': 'export class Decoy0 { draw0(): void {} }\n', 'parent0.ts': "export { Decoy0 as Base0 } from './decoy0';\n",
+      'subject0.ts': "import { Base0 } from './parent0';\nexport class Subject0 extends Base0 {}\n",
+      'other.ts': 'export function other(): number { return 1; }\n', 'reader0.ts': deferredReader,
+    },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'],
+    next: ['parent0.ts', 'export class Base0 {}\n'] },
 };
 
 // Repair plan 4.3 through exact replay: the exact rebuild seals the keyed receipts, the next edit is
