@@ -319,8 +319,9 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   // unowned one. Framework detection's read is proved by this sync's own detection
   // (FRAMEWORK_DETECTION_PRODUCER). With bundles, a base posting whose raw reference is
   // gone is unowned; one the prior overlay masks or re-ran is not the predecessor's
-  // reader (the prior overlay's own posting is); a prior overlay posting needs its
-  // producer's record. A withdrawn producer still owned its read.
+  // reader (the prior overlay's own posting is, if it still reads the operation), so it
+  // leaves nothing to re-run. A prior overlay posting needs its producer's record.
+  // A withdrawn producer still owned its read.
   const operationReaders = new Map<string, UnprovedInputOperation | null>();
   for (const operation of changedInputOperations) operationReaders.set(operation, 'missing-input-operation-reader');
   if (operationReaders.size) {
@@ -352,6 +353,9 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
               liveBase.set(producer, live);
             }
             if (live === 'missing') operationReaders.set(operation, 'unowned-input-operation-reader');
+            if (live === 'masked' && operationReaders.get(operation) === 'missing-input-operation-reader') {
+              operationReaders.set(operation, null);
+            }
             if (live !== 'live') continue;
           }
           if (schema === 'prior_overlay' && priorOwner && !priorOwner.get(producer)) {
