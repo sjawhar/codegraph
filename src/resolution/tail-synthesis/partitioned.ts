@@ -286,6 +286,12 @@ export interface ChannelPass<S extends ChannelSite, P = undefined> {
    * through `sitesOf`. Synchronous: it runs inside the channel's partition.
    */
   channel(raw: string, files: readonly string[], view: CapturedView, prepared: P, sitesOf: ChannelSitesOf<S>): readonly ChannelEdge[];
+  /**
+   * More candidate channels (raw names) than the changed files' scans give, for a
+   * pass whose channel names depend on more than one file's text (arkuiEmitter's
+   * scope comes from the workspace manifests). Runs outside every partition.
+   */
+  candidates?(change: SynthesisChange, view: CapturedView, prepared: P): Iterable<string>;
 }
 
 /**
@@ -383,13 +389,14 @@ function emitChannels<S extends ChannelSite, P>(
 /**
  * The evaluator of a channel pass (design rule 5). `evaluateAll` scans the
  * domain's files once and runs each channel on the files that hold its sites;
- * `evaluate` runs each selected channel on the files that hold its sites among its
- * stored files (`priorReads` of the pass's `fileKinds`) and the changed files,
- * each scanned once outside every partition. Both run a channel through the same
+ * `evaluate` runs each selected channel on the files that hold its sites among the
+ * selected channels' stored files (`priorReads` of the pass's `fileKinds`) and the
+ * changed files, each scanned once outside every partition. Both run a channel through the same
  * code, and the channel's partition replays the scans of exactly its files, so a
  * scoped re-run of a channel reads and emits what a fresh index does for it.
  * `candidates` scans each changed file of the pass for the channels its new text
- * names; it never enumerates the domain.
+ * names, plus the pass's own `candidates`; it never enumerates the domain (but
+ * see arkuiEmitter's manifest edit in ./channel.ts).
  */
 export function channelEvaluator<S extends ChannelSite, P = undefined>(pass: ChannelPass<S, P>): PartitionedEvaluator {
   const keys = prefixedKeys(pass.prefix);
@@ -426,25 +433,43 @@ export function channelEvaluator<S extends ChannelSite, P = undefined>(pass: Cha
           if (!pass.fileRe.test(file)) continue;
           for (const site of pass.scan(file, view, prepared)) found.add(keyOf(site.key));
         }
+        for (const raw of pass.candidates?.(change, view, prepared) ?? []) found.add(keyOf(raw));
         return found;
       },
       evaluate: async (selection: SynthesisSelection, view, emit, onYield) => {
         const run = channelRun(pass, view, pass.prepare?.(view) as P);
-        const changed = selection.change.changedFiles.filter((file) => pass.fileRe.test(file));
-        const channels: Array<readonly [string, readonly ChannelEdge[]]> = [];
-        let count = 0;
-        for (const key of [...selection.partitions].sort()) {
+        const selected: Array<readonly [string, string]> = [...selection.partitions].sort().map((key) => {
           assertPartitionKey(pass.pass, key);
           const raw = keys.raw(key);
           if (raw === undefined) throw new Error(`${pass.pass}: ${JSON.stringify(key)} is not one of its channel partitions`);
+          return [key, raw];
+        });
+        // The selected channels' stored files and the changed files, pooled: a
+        // file that held one selected channel's sites can hold another's now
+        // without a change of its own (a manifest edit moves arkuiEmitter's named
+        // buckets to a new scope). Each is scanned once outside every partition;
+        // a channel's partition replays the scans of its own files only.
+        const pool = new Set(selection.change.changedFiles.filter((file) => pass.fileRe.test(file)));
+        for (const [key] of selected) {
+          for (const read of selection.priorReads(key)) {
+            if (fileKinds.has(read.kind) && pass.fileRe.test(read.key)) pool.add(read.key);
+          }
+        }
+        const channelFiles = new Map<string, string[]>();
+        let scanned = 0;
+        for (const file of [...pool].sort(compareSynthesisPaths)) {
+          if (++scanned % FILES_PER_YIELD === 0) await onYield();
+          for (const site of scanOf(run, file)) {
+            const known = channelFiles.get(site.key);
+            if (!known) channelFiles.set(site.key, [file]);
+            else if (known[known.length - 1] !== file) known.push(file);
+          }
+        }
+        const channels: Array<readonly [string, readonly ChannelEdge[]]> = [];
+        let count = 0;
+        for (const [key, raw] of selected) {
           if (++count % KEYS_PER_YIELD === 0) await onYield();
-          const stored = selection.priorReads(key)
-            .filter((read) => fileKinds.has(read.kind) && pass.fileRe.test(read.key))
-            .map((read) => read.key);
-          // Scanned outside every partition; the channel's partition replays the scans of its own files only.
-          const files = [...new Set([...stored, ...changed])]
-            .sort(compareSynthesisPaths)
-            .filter((file) => scanOf(run, file).some((site) => site.key === raw));
+          const files = channelFiles.get(raw) ?? [];
           channels.push([key, view.reads.inPartition(key, () => channelItem(run, raw, files))]);
         }
         emitChannels(pass, channels, emit);
