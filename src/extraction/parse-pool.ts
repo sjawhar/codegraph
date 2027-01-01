@@ -93,16 +93,18 @@ const HARD_KILL_MULTIPLIER = 3;
  * it is still loading its modules can take the whole process down with an
  * access violation (0xC0000005, seen on Windows; see worker-teardown.ts), so a
  * starting worker is terminated only once it has reported ready or gone away,
- * or at this cap. destroy() waits this long on a worker still starting: a pool
- * torn down right after a short index often has a late-spawned worker in
- * exactly that state. During use, a worker that has not started by the cap
- * keeps its place in the pool until it exits, like a terminated worker past
- * WORKER_EXIT_SETTLE_MS, and it counts against the crash budget, so a platform
- * where no worker starts stops respawning. Off Windows the pool terminates it
- * at the cap. On Windows it is terminated only once it reports ready (it has
- * started by then) or at destroy(): until then it runs on. A start finishes
- * in well under a second normally and a few seconds under heavy load; the cap
- * only bounds a start that is wedged.
+ * or at this cap. destroy() waits on a worker still starting until this long
+ * after its spawn: a pool torn down right after a short index often has a
+ * late-spawned worker in exactly that state. Whether a worker has started is
+ * read from a flag it sets just before it reports ready, not from its message,
+ * which a busy main thread reads only later. During use, a worker that has not
+ * started by the cap keeps its place in the pool until it exits, like a
+ * terminated worker past WORKER_EXIT_SETTLE_MS, and it counts against the
+ * crash budget, so a platform where no worker starts stops respawning. Off
+ * Windows the pool terminates it at the cap. On Windows it is terminated only
+ * once it reports ready (it has started by then) or at destroy(): until then
+ * it runs on. A start finishes in well under a second normally and a few
+ * seconds under heavy load; the cap only bounds a start that is wedged.
  */
 const GRAMMAR_LOAD_SETTLE_MS = 15_000;
 /**
@@ -252,8 +254,12 @@ export class ParseWorkerPool {
   // Each worker's grammar load, settled when it reports 'grammars-loaded' or
   // goes away — what destroy() waits on before terminating it — and `cap`,
   // which takes a worker still loading after loadSettleMs out of service (see
-  // GRAMMAR_LOAD_SETTLE_MS).
-  private loads = new Map<ParsePoolWorker, { settled: Promise<void>; settle: () => void; cap: ReturnType<typeof setTimeout> }>();
+  // GRAMMAR_LOAD_SETTLE_MS). `flag` is shared with the worker, which sets it
+  // just before it posts 'grammars-loaded': the pool reads it, not its message
+  // queue, before it treats the worker as not started (see startedNow).
+  private loads = new Map<ParsePoolWorker, { settled: Promise<void>; settle: () => void; cap: ReturnType<typeof setTimeout>; flag: Int32Array }>();
+  // Workers whose start the pool has handled, from their message or their flag.
+  private started = new WeakSet<ParsePoolWorker>();
   // Workers the pool has taken out of service (timed out, recycled, crashed or
   // not started in time) whose 'exit' hasn't fired yet. Each still holds its
   // isolate, so it keeps its place in maxSize until it exits, and its
@@ -400,11 +406,10 @@ export class ParseWorkerPool {
     this.parseCounts.set(w, 0);
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
-    // The check phase follows the poll phase, which reads worker messages, so a
-    // start the worker reported before a main-thread stall is read first.
-    const cap = setTimeout(() => setImmediate(() => this.onStartTimeout(w)), this.loadSettleMs);
+    const cap = setTimeout(() => this.onStartTimeout(w), this.loadSettleMs);
     cap.unref?.();
-    this.loads.set(w, { settled, settle, cap });
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    this.loads.set(w, { settled, settle, cap, flag });
     w.on('message', (m) => this.onMessage(w, (m ?? {}) as ParseWorkerMessage));
     w.on('error', (e) => { this.loadSettled(w); this.onWorkerGone(w, `Worker error: ${e?.message ?? 'unknown'}`); });
     w.on('exit', (code) => {
@@ -416,23 +421,15 @@ export class ParseWorkerPool {
       this.onWorkerGone(w, `Worker exited with code ${code}`);
     });
     // Load grammars; the worker replies 'grammars-loaded' and only then is idle.
-    // Pre-read WASM bytes (when the orchestrator provided them) make this a
-    // memory load instead of a per-spawn disk read.
-    w.postMessage({ type: 'load-grammars', languages: this.languages, grammarBuffers: this.grammarBuffers });
+    // It sets `started` just before it replies (see startedNow). Pre-read WASM
+    // bytes (when the orchestrator provided them) make this a memory load
+    // instead of a per-spawn disk read.
+    w.postMessage({ type: 'load-grammars', languages: this.languages, grammarBuffers: this.grammarBuffers, started: flag });
   }
 
   private onMessage(w: ParsePoolWorker, m: ParseWorkerMessage): void {
     if (m.type === 'grammars-loaded') {
-      this.loadSettled(w);
-      if (!this.workers.has(w)) {
-        // Out of service before it was ready. One left running because it was
-        // still starting at the cap (Windows) has started now: terminate it.
-        this.retiring.get(w)?.stop();
-        return;
-      }
-      this.pending.delete(w);
-      this.idle.push(w);
-      this.drain();
+      this.onStarted(w);
       return;
     }
     if (m.type === 'parse-result') {
@@ -547,6 +544,34 @@ export class ParseWorkerPool {
     if (late !== 'start' || this.terminatesStarting) stop();
   }
 
+  /** The worker has started: its 'grammars-loaded' was read, or its flag says it has been posted. Handled once. */
+  private onStarted(w: ParsePoolWorker): void {
+    if (this.started.has(w)) return;
+    this.started.add(w);
+    this.loadSettled(w);
+    if (!this.workers.has(w)) {
+      // Out of service before it was ready. One left running because it was
+      // still starting at the cap (Windows) has started now: terminate it.
+      this.retiring.get(w)?.stop();
+      return;
+    }
+    this.pending.delete(w);
+    this.idle.push(w);
+    this.drain();
+  }
+
+  /**
+   * Whether the worker has started, read synchronously from the flag it sets
+   * just before it posts 'grammars-loaded'. The main thread reads that message
+   * only in a later poll phase, so a worker that posted it during a stall
+   * would otherwise count as not started. A start read here is handled now.
+   */
+  private startedNow(w: ParsePoolWorker): boolean {
+    const load = this.loads.get(w);
+    if (load && Atomics.load(load.flag, 0) !== 0) this.onStarted(w);
+    return this.started.has(w);
+  }
+
   /** The worker's grammar load is over: it reported ready, errored or exited, or it did not start in time. */
   private loadSettled(w: ParsePoolWorker): void {
     const load = this.loads.get(w);
@@ -563,7 +588,7 @@ export class ParseWorkerPool {
    * parses fail at once instead of waiting for a worker that may never come.
    */
   private onStartTimeout(w: ParsePoolWorker): void {
-    if (!this.loads.has(w)) return; // it reported ready, errored or exited after all
+    if (!this.loads.has(w) || this.startedNow(w)) return; // it started, errored or exited after all
     this.loadSettled(w); // ends the wait of a destroy() already under way, which then terminates it
     if (!this.workers.has(w)) return; // destroy() took it
     this.removeWorker(w);
@@ -579,21 +604,15 @@ export class ParseWorkerPool {
 
   /**
    * Terminate a worker, but not while it is still loading grammars: wait for
-   * the load to finish (or the worker to go away), up to `loadSettleMs`
-   * (GRAMMAR_LOAD_SETTLE_MS — see that constant for the crash this avoids).
-   * Then retire it like any terminated worker and wait for it to exit, up to
-   * `exitSettleMs` (WORKER_EXIT_SETTLE_MS).
+   * the load to finish (or the worker to go away), up to `loadSettleMs` after
+   * the worker was spawned (GRAMMAR_LOAD_SETTLE_MS — see that constant for the
+   * crash this avoids; the start cap settles the load). Then retire it like
+   * any terminated worker and wait for it to exit, up to `exitSettleMs`
+   * (WORKER_EXIT_SETTLE_MS).
    */
   private async terminateSettled(w: ParsePoolWorker): Promise<void> {
     const load = this.loads.get(w);
-    if (load) {
-      let cap: NodeJS.Timeout | undefined;
-      await Promise.race([
-        load.settled,
-        new Promise<void>((resolve) => { cap = setTimeout(resolve, this.loadSettleMs); cap.unref?.(); }),
-      ]);
-      clearTimeout(cap);
-    }
+    if (load && !this.startedNow(w)) await load.settled;
     this.retire(w);
     await this.retiring.get(w)?.settled;
   }
