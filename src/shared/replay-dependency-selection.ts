@@ -345,7 +345,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       for (const operation of operationReaders.keys()) {
         for (const { producer } of read.iterate(INPUT_OPERATION_POSTING_KIND, operation)) {
           // A synthesis pass's read goes to synthesis activity, which re-runs the pass on its captured reads.
-          if (producer === FRAMEWORK_DETECTION_PRODUCER || producer === SYNTHESIS_INPUT_PRODUCER) {
+          if (producer === FRAMEWORK_DETECTION_PRODUCER || producer === SYNTHESIS_INPUT_PRODUCER || producer === 0) {
             if (operationReaders.get(operation) === 'missing-input-operation-reader') operationReaders.set(operation, null);
             continue;
           }
