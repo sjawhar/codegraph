@@ -6,13 +6,21 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCheck, expectCheckFailure } from './check-failure.mjs';
+import { CheckUnknown } from './check-unknown.mjs';
 
 const payload = defineCheck('rows.payload', 'ROW_MISMATCH');
 const schema = defineCheck('rows.schema', 'ROW_MISMATCH');
 const unresolvedOrder = defineCheck('rows.unresolved-order', 'ROW_MISMATCH');
 const edgeOrder = defineCheck('rows.edge-order', 'ROW_MISMATCH');
 const searchIndex = defineCheck('rows.search-index', 'ROW_MISMATCH');
-const sealedReceipts = defineCheck('rows.sealed-receipts', 'ROW_MISMATCH');
+// Each sealed receipt rejection has its own check: the two sides differ, a
+// producer its kind forbids, a posting of no input occurrence, a malformed or
+// repeated manifest entry, signatures that do not cover the indexed paths.
+const sealedPayload = defineCheck('rows.sealed-receipts.payload', 'ROW_MISMATCH');
+const sealedProducer = defineCheck('rows.sealed-receipts.producer', 'ROW_MISMATCH');
+const sealedOccurrence = defineCheck('rows.sealed-receipts.occurrence', 'ROW_MISMATCH');
+const sealedManifestEntry = defineCheck('rows.sealed-receipts.manifest-entry', 'ROW_MISMATCH');
+const sealedCoverage = defineCheck('rows.sealed-receipts.coverage', 'ROW_MISMATCH');
 const physicalIds = defineCheck('rows.physical-ids', 'PHYSICAL_ID_MISMATCH');
 const physicalCorrespondence = defineCheck('rows.physical-correspondence', 'ROW_MISMATCH');
 const cliBytes = defineCheck('rows.cli-bytes', 'BYTE_MISMATCH');
@@ -34,9 +42,11 @@ const tables = {
 
 const quote = (identifier) => `"${identifier.replaceAll('"', '""')}"`;
 
-function columns(db, schema, table) {
-  const result = db.prepare(`PRAGMA ${schema}.table_info(${quote(table)})`).all().map(({ name }) => name);
-  assert(result.length > 0, `UNKNOWN: ${schema}.${table} has no schema`);
+function columns(db, namespace, table) {
+  const result = db.prepare(`PRAGMA ${namespace}.table_info(${quote(table)})`).all().map(({ name }) => name);
+  if (result.length === 0) {
+    throw new CheckUnknown(schema.check, 'no-schema', { table, subject: namespace }, `${namespace}.${table} has no schema`);
+  }
   return result;
 }
 
@@ -69,7 +79,7 @@ function* stableRows(db, source, names, json, { observe, extra = [], jsonValue =
   for (const payload of payloads.sort()) yield [key, payload];
 }
 
-function rowOrder([aKey, aPayload], [bKey, bPayload]) {
+function rowOrder([aKey, aPayload], [bKey, bPayload], check, table) {
   if (aKey !== bKey) {
     const a = JSON.parse(aKey), b = JSON.parse(bKey);
     for (let i = 0; i < a.length; i++) {
@@ -78,7 +88,9 @@ function rowOrder([aKey, aPayload], [bKey, bPayload]) {
       if (left === null || right === null) return left === null ? -1 : 1;
       if (typeof left === 'number' && typeof right === 'number') return left - right;
       if (typeof left === 'number' || typeof right === 'number') return typeof left === 'number' ? -1 : 1;
-      assert(typeof left === 'string' && typeof right === 'string', 'UNKNOWN: non-scalar logical row key');
+      if (typeof left !== 'string' || typeof right !== 'string') {
+        throw new CheckUnknown(check.check, 'non-scalar-key', { table }, 'non-scalar logical row key');
+      }
       const order = Buffer.compare(Buffer.from(left), Buffer.from(right));
       if (order) return order;
     }
@@ -183,8 +195,10 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
       ? () => {
           for (const [shard, count] of Object.entries(populations)) {
             if (count > 0) continue;
-            assert(requireSearchPopulation === 'verify-empty' && schema === 'temp' && shard !== 'fresh' && !sourceHasRows(table, shard),
-              `UNKNOWN: ${label}: ${shard}.${table} enumerated zero visible rows`);
+            if (requireSearchPopulation !== 'verify-empty' || schema !== 'temp' || shard === 'fresh' || sourceHasRows(table, shard)) {
+              throw new CheckUnknown(searchIndex.check, 'empty-shard', { table, subject: shard },
+                `${label}: ${shard}.${table} enumerated zero visible rows`);
+            }
             (emptySources[table] ??= []).push(shard);
           }
         } : undefined);
@@ -265,9 +279,13 @@ function productReaders(readers) {
   try {
     loaded = require(file).QueryBuilder;
   } catch (error) {
-    assert.fail(`UNKNOWN: no reader to compare vocabulary and project_metadata through; build ${file} or pass options.readers: ${error.message}`);
+    throw new CheckUnknown(readerAnswers.check, 'no-reader', { path: file },
+      `no reader to compare vocabulary and project_metadata through; build ${file} or pass options.readers: ${error.message}`,
+      { cause: error });
   }
-  assert.equal(typeof loaded, 'function', `UNKNOWN: ${file} exports no QueryBuilder`);
+  if (typeof loaded !== 'function') {
+    throw new CheckUnknown(readerAnswers.check, 'no-query-builder', { path: file }, `${file} exports no QueryBuilder`);
+  }
   return loaded;
 }
 
@@ -296,8 +314,9 @@ function compareReaderAnswers(expected, actual, schema, label, readers) {
       for (const { segment } of db.prepare(`SELECT DISTINCT segment FROM ${source}`).iterate()) segments.add(segment);
     }
   }
+  // compareSearchIndexes reads name_segment_vocab first and is UNKNOWN when it
+  // enumerates no visible row, so a caller always reaches here with a segment.
   const words = sortedBytes(segments);
-  assert(words.length > 0, `UNKNOWN: ${label} has no vocabulary segment to ask the readers about`);
   const vocabulary = 'name_segment_vocab';
   for (const word of words) same(vocabulary, 'getNamesForSegment', word, reader => reader.getNamesForSegment(word, -1));
   for (let start = 0; start < words.length; start += READER_CHUNK) {
@@ -318,7 +337,10 @@ function compareReaderAnswers(expected, actual, schema, label, readers) {
     const want = fresh.getAllMetadata();
     const got = published.getAllMetadata();
     const keys = sortedBytes(Object.keys(want));
-    assert(keys.length > 0, `UNKNOWN: ${label}: the fresh index has no project_metadata`);
+    if (keys.length === 0) {
+      throw new CheckUnknown(readerAnswers.check, 'no-metadata', { table: 'project_metadata' },
+        `${label}: the fresh index has no project_metadata`);
+    }
     for (const key of keys) {
       readerAnswers.assert(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key]), { table: 'project_metadata', subject: key },
         `${label}: project_metadata ${key} reads ${shown(got[key] ?? null)}; a fresh index reads ${shown(want[key])}`);
@@ -391,11 +413,13 @@ function checkVocabularySources(db, shards, label) {
 const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 function manifestRows(entries, table, split, label) {
-  assert(Array.isArray(entries) && entries.length, `UNKNOWN: ${label} has no ${table} evidence`);
+  if (!Array.isArray(entries) || !entries.length) {
+    throw new CheckUnknown(sealedPayload.check, 'no-evidence', { table }, `${label} has no ${table} evidence`);
+  }
   const rows = new Map();
   for (const entry of entries) {
     const [key, hash] = split(entry);
-    sealedReceipts.assert(typeof key === 'string' && digest(hash) && !rows.has(key), { table },
+    sealedManifestEntry.assert(typeof key === 'string' && digest(hash) && !rows.has(key), { table },
       `${label}: invalid or repeated ${table} entry`);
     rows.set(key, hash);
   }
@@ -477,9 +501,9 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
     }],
   ]) {
     const [a, b] = manifests.map(manifest => manifestRows(manifest[table], table, split, label));
-    sealedReceipts.assert(a.size === b.size, { table }, `${label}: ${table} entries ${a.size}/${b.size}`);
+    sealedPayload.assert(a.size === b.size, { table }, `${label}: ${table} entries ${a.size}/${b.size}`);
     for (const [key, hash] of a) {
-      sealedReceipts.assert(b.get(key) === hash, { table }, `${label}: ${table} differs at ${key}`);
+      sealedPayload.assert(b.get(key) === hash, { table }, `${label}: ${table} differs at ${key}`);
     }
     counts[table] = a.size;
   }
@@ -492,31 +516,33 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
       'resolution_post_extract_removed', 'resolution_dependency_seal']) {
       columns(db, 'main', table);
     }
-    assert(db.prepare('SELECT 1 FROM main.resolution_dependency_seal WHERE version = 1').get(),
-      `UNKNOWN: ${label} has no sealed dependency postings`);
-    sealedReceipts.assert(!db.prepare(`SELECT 1 FROM main.${posting} WHERE ${invalidProducer} LIMIT 1`).get(),
+    if (!db.prepare('SELECT 1 FROM main.resolution_dependency_seal WHERE version = 1').get()) {
+      throw new CheckUnknown(sealedPayload.check, 'not-sealed', { table: 'resolution_dependency_seal' },
+        `${label} has no sealed dependency postings`);
+    }
+    sealedProducer.assert(!db.prepare(`SELECT 1 FROM main.${posting} WHERE ${invalidProducer} LIMIT 1`).get(),
       { table: posting, subject: 'producer' }, `${label}: invalid producer for dependency posting kind`);
-    sealedReceipts.assert(!db.prepare(`SELECT f.path FROM main.files f LEFT JOIN main.${context} c USING (path)
+    sealedCoverage.assert(!db.prepare(`SELECT f.path FROM main.files f LEFT JOIN main.${context} c USING (path)
       WHERE c.signature IS NULL OR c.signature = ''
       UNION ALL SELECT c.path FROM main.${context} c LEFT JOIN main.files f USING (path) WHERE f.path IS NULL
       LIMIT 1`).get(), { table: context }, `${label}: extraction signatures do not cover the indexed paths`);
     mayBeEmpty = !db.prepare(`SELECT 1 FROM (${effectiveDependencyInputs}) WHERE status = 'pending' LIMIT 1`).get() && mayBeEmpty;
   }
-  counts[context] = compareTable(expected, actual, 'main', context, ['path', 'signature'], [], label, sealedReceipts);
+  counts[context] = compareTable(expected, actual, 'main', context, ['path', 'signature'], [], label, sealedPayload);
   const postings = db => stableRows(db, dependencyPostingRows, [...occurrenceNames, 'kind', 'key', 'empty'],
     ['candidates'], { observe(row) {
-      sealedReceipts.assert(row.file_path !== null, { table: posting, subject: 'occurrence' },
+      sealedOccurrence.assert(row.file_path !== null, { table: posting, subject: 'occurrence' },
         `${label}: posting has no input occurrence`);
     } });
-  counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedReceipts, mayBeEmpty);
+  counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedPayload, mayBeEmpty);
   // Every producer-0 posting, whatever its kind, is compared here.
   const producerless = db => stableRows(db, producerlessPostingRows,
     ['kind', 'key', 'contender', 'empty', 'bound', ...occurrenceNames], ['candidates'], { observe(row) {
-      sealedReceipts.assert(!row.bound || row.file_path !== null, { table: posting, subject: 'occurrence' },
+      sealedOccurrence.assert(!row.bound || row.file_path !== null, { table: posting, subject: 'occurrence' },
         `${label}: hierarchy-visibility contender has no input occurrence`);
     } });
   counts[`${posting} (producer 0)`] = compareRowStreams(producerless(expected), producerless(actual), posting, label,
-    sealedReceipts, true);
+    sealedPayload, true);
   return counts;
 }
 
@@ -544,10 +570,15 @@ export function checkSealedReceiptControls(expected, actualPath, manifests, scra
     for (const [label, mutation, subject] of controls) {
       db.exec('BEGIN');
       try {
-        assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${label} control did not change exactly one row`);
+        if (db.prepare(mutation).run().changes !== 1) {
+          throw new CheckUnknown((subject === 'producer' ? sealedProducer : sealedPayload).check, 'control-not-planted',
+            { table: posting, subject: label }, `${label} control did not change exactly one row`);
+        }
         db.exec('INSERT OR IGNORE INTO main.resolution_dependency_seal VALUES (1)');
-        const failure = expectCheckFailure(() => compareSealedReceipts(expected, db, manifests, `${label} control`),
-          'ROW_MISMATCH', { check: 'rows.sealed-receipts' });
+        const run = () => compareSealedReceipts(expected, db, manifests, `${label} control`);
+        const failure = subject === 'producer'
+          ? expectCheckFailure(run, 'ROW_MISMATCH', { check: 'rows.sealed-receipts.producer' })
+          : expectCheckFailure(run, 'ROW_MISMATCH', { check: 'rows.sealed-receipts.payload' });
         // A payload mismatch has no subject; an invalid producer names 'producer'.
         assert.deepEqual([failure.detail.table, failure.detail.subject], [posting, subject],
           `${label} control failed another check`);
@@ -587,7 +618,7 @@ function compareRowStreams(a, b, table, label, check, mayBeEmpty, verifyPopulati
   try {
     let left = a.next(), right = b.next();
     while (!left.done || !right.done) {
-      const order = left.done ? 1 : right.done ? -1 : rowOrder(left.value, right.value);
+      const order = left.done ? 1 : right.done ? -1 : rowOrder(left.value, right.value, check, table);
       if (order < 0) expectedOnly++;
       else if (order > 0) actualOnly++;
       else count++;
@@ -601,7 +632,9 @@ function compareRowStreams(a, b, table, label, check, mayBeEmpty, verifyPopulati
   verifyPopulation?.();
   check.assert(!expectedOnly && !actualOnly, { table },
     `${label}: ${table} payload mismatch: ${expectedOnly} expected-only, ${actualOnly} actual-only`);
-  assert(count > 0 || mayBeEmpty, `UNKNOWN: ${label} enumerated no ${table} rows`);
+  if (count === 0 && !mayBeEmpty) {
+    throw new CheckUnknown(check.check, 'empty-population', { table }, `${label} enumerated no ${table} rows`);
+  }
   return count;
 }
 
@@ -635,7 +668,9 @@ export function checkPhysicalIds(freshDb, baseDb, scratch, symbol) {
     const mutant = new DatabaseSync(file);
     let logicalRows;
     try {
-      assert.equal(mutant.prepare(sql).run(...args).changes, 1, `UNKNOWN: ${table} control did not change one row`);
+      if (mutant.prepare(sql).run(...args).changes !== 1) {
+        throw new CheckUnknown(physicalIds.check, 'control-not-planted', { table }, `${table} control did not change one row`);
+      }
       logicalRows = compareRows(freshDb, mutant, 'main', `${table} ID mutant logical rows`);
     } finally {
       mutant.close();
@@ -668,8 +703,9 @@ export function checkOrigins(db, schema, label) {
 export function comparePhaseSnapshots(expected, actual, { requireSearchPopulation = true } = {}) {
   const phases = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db'];
   for (const dir of [expected, actual]) {
-    assert.deepEqual(readdirSync(dir).filter(file => file.endsWith('.db')).sort(), phases,
-      `UNKNOWN: incomplete phase snapshots in ${dir}`);
+    if (!isDeepStrictEqual(readdirSync(dir).filter(file => file.endsWith('.db')).sort(), phases)) {
+      throw new CheckUnknown('rows.phase-snapshots', 'incomplete-snapshots', { path: dir }, `incomplete phase snapshots in ${dir}`);
+    }
   }
   for (const phase of phases) {
     const a = new DatabaseSync(join(expected, phase), { readOnly: true });
@@ -695,7 +731,10 @@ function checkPhaseSearchPosting(checkpoint, compare) {
   try {
     const deleted = checkpoint.prepare(`INSERT INTO nodes_fts (nodes_fts, rowid, id, name, qualified_name, docstring, signature)
       SELECT 'delete', rowid, id, name, qualified_name, docstring, signature FROM main.nodes ORDER BY rowid LIMIT 1`).run();
-    assert.equal(deleted.changes, 1, 'UNKNOWN: raw-phase posting control selected no document');
+    if (deleted.changes !== 1) {
+      throw new CheckUnknown(searchIndex.check, 'control-not-planted', { table: 'nodes_fts' },
+        'raw-phase posting control selected no document');
+    }
     const error = expectCheckFailure(compare, 'ROW_MISMATCH', { check: 'rows.search-index' });
     assert.equal(error.detail.table, 'nodes_fts');
   } finally { checkpoint.exec('ROLLBACK'); }
@@ -711,7 +750,10 @@ function checkParkedReference(expected, control, rawPath) {
         AND NOT EXISTS (SELECT 1 FROM unresolved_refs p WHERE p.from_node_id=r.from_node_id
           AND p.line=r.line AND p.col=r.col AND p.reference_name=r.reference_name AND p.reference_kind=r.reference_kind)
       LIMIT 1`).get();
-    assert(retained, 'UNKNOWN: no retained edge matched its original resolved reference');
+    if (!retained) {
+      throw new CheckUnknown(payload.check, 'control-not-planted', { table: 'edges' },
+        'no retained edge matched its original resolved reference');
+    }
     assert.equal(control.prepare('DELETE FROM main.edges WHERE rowid=?').run(retained.edge).changes, 1);
     const columns = control.prepare('PRAGMA main.table_info(unresolved_refs)').all()
       .map(({ name }) => name).filter(name => name !== 'id');
@@ -731,7 +773,9 @@ function checkParkedReference(expected, control, rawPath) {
 function checkMutation(expected, db, table, mutation) {
   db.exec('BEGIN');
   try {
-    assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${table} control did not affect exactly one row`);
+    if (db.prepare(mutation).run().changes !== 1) {
+      throw new CheckUnknown(payload.check, 'control-not-planted', { table }, `${table} control did not affect exactly one row`);
+    }
     const failure = expectCheckFailure(() => compareRows(expected, db, 'main', 'control', { only: [table] }),
       'ROW_MISMATCH', { check: 'rows.payload' });
     assert.equal(failure.detail.table, table);
