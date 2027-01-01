@@ -1,10 +1,19 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { UnresolvedReference } from '../types';
+import { BUNDLE_REFERENCE_ORDER_TABLES, FRAMEWORK_REFERENCE_ORDER_PREFIX, type FrameworkReferenceRankDelta } from './replay-bundle-coordinates';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { requirePatch } from './replay-patch-storage';
 import { requireIntact } from './replay-refusals';
+import { FRAMEWORK_REFERENCE_ORDER_POSTING, isFrameworkReferenceCoordinate, openBaseReferenceOrder } from './replay-reference-order';
 import { REFERENCE_FIELDS } from './replay-references';
+import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
+import type { PostExtractReferenceChanges } from './scoped-post-extract';
 
 const REFERENCE_HIGH_WATER_MARK = 'overlay_reference_high_water_mark';
+export const FRAMEWORK_REFERENCES = 'resolution_post_extract_refs';
+export const FRAMEWORK_REFERENCE_EDGE_CLOSURE = 2;
+export const LIVE_FRAMEWORK_REFERENCES = 'dependency_framework_refs';
+export const PRIOR_FRAMEWORK_REFERENCES = 'dependency_prior_framework_refs';
 
 export type RawReference = Record<string, unknown> & {
   id: number;
@@ -23,6 +32,7 @@ export interface ReferenceBundlePatch {
   withdrawn: ReadonlySet<number>;
   inserted: readonly RawReference[];
   highWaterMark: number;
+  framework?: FrameworkReferenceRankDelta;
 }
 
 export function hasBaseReferenceBundleIndex(db: SqliteDatabase): boolean {
@@ -85,6 +95,104 @@ export function replaceReferenceBundles(db: SqliteDatabase, paths: readonly stri
     changes.push({ path, before, after });
   }
   return { changes, withdrawn, inserted, highWaterMark };
+}
+
+export function hasFrameworkReferences(db: SqliteDatabase, schema: 'base' | 'main' | 'prior_overlay'): boolean {
+  return db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`)
+    .get(FRAMEWORK_REFERENCES) !== undefined;
+}
+
+/** The closure separates overlays with suffix payloads from earlier keyed writers. */
+export function frameworkReferenceClosure(db: SqliteDatabase, schema: 'main' | 'prior_overlay'): number {
+  if (!hasFrameworkReferences(db, schema)) return 1;
+  const guards = db.prepare(`SELECT count(*) AS n FROM ${schema}.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?
+    AND name IN (?, ?, ?)`).get(FRAMEWORK_REFERENCES, ...['insert', 'update', 'delete'].map(operation =>
+      `dependency_${FRAMEWORK_REFERENCES}_${operation}`));
+  requirePatch(guards?.n === 3, 'unsealed-framework-reference-receipt');
+  return FRAMEWORK_REFERENCE_EDGE_CLOSURE;
+}
+
+/** The base uses its sealed posting for the coordinate. The overlay owns only its inserted inputs. */
+export function initializeFrameworkReferences(db: SqliteDatabase): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS main.${FRAMEWORK_REFERENCES} AS
+    SELECT *, CAST(NULL AS TEXT) AS coordinate FROM main.unresolved_refs WHERE 0;
+    CREATE UNIQUE INDEX IF NOT EXISTS main.resolution_post_extract_ref_id ON ${FRAMEWORK_REFERENCES}(id);
+    CREATE UNIQUE INDEX IF NOT EXISTS main.resolution_post_extract_ref_coordinate ON ${FRAMEWORK_REFERENCES}(coordinate);`);
+}
+
+export function installFrameworkReferenceStage(db: SqliteDatabase, bundles: ReferenceBundlePatch) {
+  initializeFrameworkReferences(db);
+  const hasPrior = hasFrameworkReferences(db, 'prior_overlay');
+  const hasBase = hasFrameworkReferences(db, 'base');
+  const hasPriorOrder = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
+    .get(BUNDLE_REFERENCE_ORDER_TABLES[1]);
+  const fields = REFERENCE_FIELDS.split(', ');
+  const payload = fields.map(field => `r.${field}`).join(', ');
+  const priorBase = hasBase ? `UNION ALL SELECT r.id, ${payload}, r.status, r.name_tail, p.key AS coordinate, 1 AS basal
+    FROM base.${FRAMEWORK_REFERENCES} r
+    CROSS JOIN base.${DEPENDENCY_POSTINGS} p INDEXED BY resolution_dependency_by_producer
+    ON p.producer = r.id AND p.kind = '${FRAMEWORK_REFERENCE_ORDER_POSTING}'
+    ${hasPriorOrder ? `WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.${BUNDLE_REFERENCE_ORDER_TABLES[1]}
+      WHERE kind = 'withdrawn' AND path = '${FRAMEWORK_REFERENCE_ORDER_PREFIX}' || p.key)` : ''}` : '';
+  db.exec(`CREATE TEMP TABLE dependency_retired_framework_ref (id INTEGER PRIMARY KEY);
+    CREATE TEMP VIEW ${PRIOR_FRAMEWORK_REFERENCES} AS
+      SELECT id, ${REFERENCE_FIELDS}, status, name_tail, coordinate, 0 AS basal
+      FROM ${hasPrior ? 'prior_overlay' : 'main'}.${FRAMEWORK_REFERENCES} ${hasPrior ? '' : 'WHERE 0'}
+      ${priorBase};
+    CREATE TEMP VIEW ${LIVE_FRAMEWORK_REFERENCES} AS
+      SELECT id, ${REFERENCE_FIELDS}, status, name_tail FROM main.${FRAMEWORK_REFERENCES}
+      UNION ALL SELECT id, ${REFERENCE_FIELDS}, status, name_tail FROM ${PRIOR_FRAMEWORK_REFERENCES} r
+      WHERE NOT EXISTS (SELECT 1 FROM dependency_retired_framework_ref w WHERE w.id = r.id);`);
+  const priorByCoordinate = hasPrior ? db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM prior_overlay.${FRAMEWORK_REFERENCES}
+    WHERE coordinate = ?`) : undefined;
+  const priorBaseById = db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM temp.${PRIOR_FRAMEWORK_REFERENCES}
+    WHERE basal = 1 AND id = ?`);
+  const baseLive = db.prepare(`SELECT 1 FROM temp.${PRIOR_FRAMEWORK_REFERENCES} WHERE basal = 1 AND id = ?`);
+  const retire = db.prepare('INSERT INTO temp.dependency_retired_framework_ref VALUES (?)');
+  const insert = db.prepare(`INSERT INTO main.${FRAMEWORK_REFERENCES} (id, ${REFERENCE_FIELDS}, status, name_tail, coordinate)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const payloadFor = (ref: UnresolvedReference) => ({
+    from_node_id: ref.fromNodeId, reference_name: ref.referenceName, reference_kind: ref.referenceKind,
+    line: ref.line, col: ref.column, candidates: ref.candidates ? JSON.stringify(ref.candidates) : null,
+    file_path: ref.filePath ?? '', language: ref.language ?? 'unknown',
+  });
+  return {
+    baseLive: (id: number) => baseLive.get(id) !== undefined,
+    reconcile(changes: PostExtractReferenceChanges, batchSize: number) {
+      if (!changes.appended.length && !changes.removed.length) return;
+      const order = changes.referenceOrder;
+      requirePatch(!bundles.framework && order && order.appended.length === changes.appended.length &&
+        order.removed.length === changes.removed.length, 'unproved-post-extract-reference-delta');
+      const base = hasBase && openBaseReferenceOrder(db, batchSize);
+      const withdrawn = new Set(bundles.withdrawn);
+      const inserted = [...bundles.inserted];
+      const retired = changes.removed.map((ref, index) => {
+        const coordinate = order.removed[index];
+        requirePatch(isFrameworkReferenceCoordinate(coordinate), 'invalid-retired-framework-reference-coordinate');
+        const local = priorByCoordinate?.get(coordinate);
+        const fromBase = !local && base ? base.frameworkAt(ref.fromNodeId, coordinate) : undefined;
+        const before = local ?? (fromBase && priorBaseById.get(fromBase.id));
+        const payload = payloadFor(ref);
+        requirePatch(before && !withdrawn.has(before.id) && fields.every(field => before[field] === payload[field as keyof typeof payload]),
+          'missing-predecessor-framework-reference');
+        retire.run(before.id);
+        withdrawn.add(before.id);
+        return { id: before.id as number, coordinate };
+      });
+      let highWaterMark = bundles.highWaterMark;
+      const added = changes.appended.map((ref, index) => {
+        const coordinate = order.appended[index];
+        requirePatch(isFrameworkReferenceCoordinate(coordinate) && ref.referenceKind === 'references' &&
+          Number.isSafeInteger(++highWaterMark), 'invalid-inserted-framework-reference');
+        const payload = payloadFor(ref);
+        const row: RawReference = { id: highWaterMark, ...payload };
+        insert.run(row.id, ...Object.values(payload), 'pending', '', coordinate);
+        inserted.push(row);
+        return { row, coordinate };
+      });
+      Object.assign(bundles, { withdrawn, inserted, highWaterMark, framework: { withdrawn: retired, inserted: added } });
+    },
+  };
 }
 
 /** Commit the high-water mark even if every new producer resolved. */

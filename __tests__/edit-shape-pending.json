@@ -30,6 +30,12 @@
     "closedBy": "b3"
   },
   {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-framework-replay.test.ts",
+    "testName": "B1 siblings: stays keyed when 'an edit adds a React route table'",
+    "closedBy": "c3"
+  },
+  {
     "reason": "changed-inherited-resolver-input",
     "testFile": "__tests__/shared-input-witness.test.ts",
     "testName": "syncs an in-scope untracked source addition that satisfies a former missing-path read",

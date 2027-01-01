@@ -2,6 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readProvenBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder } from './replay-dependency-schedule';
 import { requirePatch } from './replay-patch-proof';
+import { frameworkReferenceClosure } from './replay-reference-bundles';
 import { requireIntact } from './replay-refusals';
 import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
 import { dependencyReceipt, dependencySealTriggers } from './resolution-dependencies';
@@ -93,21 +94,18 @@ function provenSourcePaths(row: { source_order?: unknown; source_paths?: unknown
 
 /**
  * Read the prior overlay's coverage row after its receipts are proven. The row
- * must close the derived edges over the base's current synthesis span and
- * record the edge order that the overlay stores. Every coverage writer of this
- * engine writes both columns, and the seal writes the edge order from the
- * overlay's own base edge order table, so a missing column or another edge
- * order is a receipt format or damage (repair plan D2), not an edit shape.
+ * must close the derived edges over the base's current synthesis span, with the
+ * closure that its framework suffix references record, and record the edge
+ * order that the overlay stores. Every coverage writer of this engine writes
+ * both columns, and the seal writes the edge order from the overlay's own base
+ * edge order table, so a missing column or another edge order is a receipt
+ * format or damage (repair plan D2), not an edit shape.
  */
 export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) {
   // requireProvenPriorReceipts, which every caller runs first, required a seal trigger on raw_files: a miss is a defect.
   if (!db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'raw_files'`).get()) {
     throw new Error('A proven predecessor has no raw_files table');
   }
-  // A sealed suffix can supply positions, but the staged feed must also
-  // expose and mask those occurrences before it can resolve their readers.
-  requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
-    'unproved-post-extract-reference-delta');
   const columns = new Set(db.prepare(`PRAGMA ${prior}.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
   // Every coverage writer of this engine creates both columns (sealInitialOverlayDependencySchedule).
   requireIntact(columns.has('edge_closure'), 'unrecorded-predecessor-derived-output');
@@ -120,8 +118,9 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   requireIntact((graph?.synthesis_after ?? null) === (synthesis?.after ?? null) &&
     (graph?.synthesis_through ?? null) === (synthesis?.through ?? null), 'damaged-predecessor-synthesis-span');
   // The writer records the base's span on every row, and stores edge_closure 0 when it cannot close
-  // the derived edges over that healthy span: an edit shape.
-  requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
+  // the derived edges over that healthy span, and the closure that its framework suffix references
+  // record otherwise: a different value is an edit shape.
+  requirePatch(graph?.edge_closure === frameworkReferenceClosure(db, prior), 'unproved-predecessor-derived-output');
   // The seal writes the version from the overlay's own base edge order table, which only exact
   // replay creates, before the seal; no later publication changes either.
   const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);

@@ -31,7 +31,6 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // deletes its entry.
 const EXPECTED_RED: ExpectedRedTable = {
   'B3: keeps unrelated framework-language references out of keyed sync as they grow': { pr: 'c2', reason: /^\[\{"django":false,[\s\S]*"django":true,"size":\d+,"route":\{"route":"keyed"[^{}]*\},[^{}]*"backgroundAttempts":[1-9][\s\S]*\]: expected [1-9]\d* to be \+0 \/\/ Object\.is equality/ },
-  'B4: stays keyed on a base whose React route table adds references': { pr: 'b3', reason: /^\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a java file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: springEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a ruby file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: sidekiqEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a cpp file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: cppEdges, cppTemplateEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
@@ -315,9 +314,14 @@ test.runIf(process.platform === 'linux')('B4: stays keyed on a base whose React 
     const result = next.runs.at(-1)!.result;
     steps.push({ route: dependencyExecution(result) ?? null, attempts: next.attempts.length });
   }
-  console.log(`R9_REVIEW_REACT_TABLE ${JSON.stringify({ postExtractRefs, tableRoutes, steps })}`);
+  // Repair plan 2.1 row B4: an unchanged sync on that base keeps the overlay, with no replay and no resolver attempt.
+  const unchanged = await observeSync(checkout);
+  if (unchanged.outcome.kind === 'refused') throw unchanged.outcome.error;
+  const kept = { replays: unchanged.runs.length, attempts: unchanged.attempts.length };
+  console.log(`R9_REVIEW_REACT_TABLE ${JSON.stringify({ postExtractRefs, tableRoutes, steps, kept })}`);
   expect(postExtractRefs).toBeGreaterThan(0);
   for (const step of steps) expect(step.route, JSON.stringify(steps)).toMatchObject({ route: 'keyed' });
+  expect(kept, JSON.stringify({ steps, kept })).toEqual({ replays: 0, attempts: 0 });
 }, 120_000);
 
 // B6, review control review-controls-3.

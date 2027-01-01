@@ -20,7 +20,8 @@ export const BUNDLE_REFERENCE_ORDER_TABLES = [FILES, NODES, OCCURRENCES, RECEIPT
 const LEGACY_FILE_COUNTS = 'overlay_reference_file_counts';
 // Source paths are project-relative. The leading slash reserves these keys
 // for the one-occurrence runs emitted after ordinary source extraction.
-const FRAMEWORK_PREFIX = '/react-reference/';
+export const FRAMEWORK_REFERENCE_ORDER_PREFIX = '/react-reference/';
+const FRAMEWORK_PREFIX = FRAMEWORK_REFERENCE_ORDER_PREFIX;
 const prerequisiteKinds: Record<string, true> = { imports: true, extends: true, implements: true };
 type OrderAlias = 'main' | 'prior_overlay';
 type TreeKind = 'withdrawn' | 'inserted';
@@ -274,7 +275,7 @@ export function openBundleReferenceOrder(db: SqliteDatabase, batchSize: number, 
 export function bundleCoordinates(
   db: SqliteDatabase, bundles: ReferenceBundlePatch, sourcePositions: ReadonlyMap<string, number>, batchSize: number,
   movedPaths: ReadonlySet<string> = new Set(),
-  frameworkDelta?: FrameworkReferenceRankDelta,
+  frameworkDelta: FrameworkReferenceRankDelta | undefined = bundles.framework,
 ): BundleReferenceOrderPlan {
   const base = openBaseReferenceOrder(db, batchSize);
   // Undefined only when the base's schedule receipt is unreadable (the receipt the R2 check reads).
@@ -286,7 +287,7 @@ export function bundleCoordinates(
 export function seedBundleOrder(
   db: SqliteDatabase, bundles: ReferenceBundlePatch, sourcePositions: ReadonlyMap<string, number>, batchSize: number,
   movedPaths: ReadonlySet<string> = new Set(),
-  frameworkDelta?: FrameworkReferenceRankDelta,
+  frameworkDelta: FrameworkReferenceRankDelta | undefined = bundles.framework,
 ): BundleReferenceOrderPatch {
   const base = openBaseReferenceOrder(db, batchSize);
   // The only caller (prepareInitialReferenceOrder) returned before when the schedule receipt is unreadable.
@@ -309,6 +310,9 @@ function planBundleOrder(
   let handledWithdrawals = 0;
   const expectedInsertions = new Set(bundles.inserted.map(ref => ref.id));
   requirePatch(expectedInsertions.size === bundles.inserted.length, 'duplicate-bundle-reference-id');
+  for (const { row } of bundles.framework?.inserted ?? []) {
+    requirePatch(expectedInsertions.delete(row.id), 'untracked-inserted-framework-reference');
+  }
   for (const { path, before, after } of bundles.changes) {
     requirePatch(!touched.has(path), 'duplicate-reference-bundle-change');
     requirePatch(!path.startsWith(FRAMEWORK_PREFIX), 'unexpected-framework-reference-bundle');
@@ -347,8 +351,8 @@ function planBundleOrder(
     const run = { path, raw: after.length, prerequisite, replaced: 1 } as const;
     touched.set(path, run);
   }
-  requirePatch(handledWithdrawals === bundles.withdrawn.size && !expectedInsertions.size,
-    'incomplete-bundle-reference-replacements');
+  requirePatch(handledWithdrawals + (bundles.framework?.withdrawn.length ?? 0) === bundles.withdrawn.size &&
+    !expectedInsertions.size, 'incomplete-bundle-reference-replacements');
   for (const path of movedPaths) {
     requirePatch(!path.startsWith(FRAMEWORK_PREFIX), 'unexpected-framework-reference-move');
     if (touched.has(path)) continue;
@@ -555,7 +559,7 @@ function applyFrameworkReferenceRanks(
   };
   for (const { id, coordinate } of delta.withdrawn) {
     requirePatch(Number.isSafeInteger(id) && id > base.extractionRaw && isFrameworkReferenceCoordinate(coordinate) &&
-      !retired.has(id) && !bundles.withdrawn.has(id), 'invalid-withdrawn-framework-reference');
+      !retired.has(id) && bundles.withdrawn.has(id) === Boolean(bundles.framework), 'invalid-withdrawn-framework-reference');
     retired.add(id);
     const path = FRAMEWORK_PREFIX + coordinate;
     if (id <= base.totals.raw) {
@@ -573,9 +577,10 @@ function applyFrameworkReferenceRanks(
   for (const { row, coordinate } of delta.inserted) {
     const { id } = row;
     const path = FRAMEWORK_PREFIX + coordinate;
-    requirePatch(Number.isSafeInteger(id) && id > base.totals.raw && row.reference_kind === 'references' &&
-      isFrameworkReferenceCoordinate(coordinate) && !occurrences.get(id) && !files.get(path) && !retired.has(id) &&
-      !bundles.withdrawn.has(id), 'invalid-inserted-framework-reference');
+    requirePatch(Number.isSafeInteger(id) && id > base.totals.raw && id <= bundles.highWaterMark &&
+      row.reference_kind === 'references' && isFrameworkReferenceCoordinate(coordinate) &&
+      !occurrences.get(id) && !files.get(path) && !retired.has(id) && !bundles.withdrawn.has(id),
+    'invalid-inserted-framework-reference');
     // The immutable suffix is already in binary coordinate order. It can be
     // searched even through withdrawn IDs, since a cut always uses base IDs.
     let lo = base.extractionRaw + 1;
