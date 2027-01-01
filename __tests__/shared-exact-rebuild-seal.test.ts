@@ -38,6 +38,8 @@ const EXPECTED_RED: ExpectedRedTable = {
   // b2's seed seals an inherited framework suffix only; b3 seals a changed one (B3Lead2, 2027-01-01).
   '4.3 exact rebuild seals keyed receipts: a changed React route table': { pr: 'b3',
     reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
+  '4.3 exact rebuild seals keyed receipts: a React route table that loses a route': { pr: 'b3',
+    reason: /^the exact rebuild published no keyed receipts: \{"keyed"[\s\S]*"recordedReason":"unsealed-exact-appended-references"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -275,6 +277,14 @@ const ROWS: Record<string, Row> = {
       'other.ts': 'export function other(): number { return 1; }\n' },
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
     rebuilt: ['src/routes.tsx', reactRoutes('Home', 'About')], next: extraTs },
+  // The rebuild removes a route from the table, so React removes a node whose references the base appended:
+  // the framework suffix changes by removal. b3 seals a changed suffix (B3Lead2, 2027-01-01).
+  'a React route table that loses a route': {
+    files: { ...reactRouteTable, 'src/routes.tsx': reactRoutes('Home', 'About'),
+      'src/About.tsx': 'export default function About() { return <main>About</main>; }\n',
+      'other.ts': 'export function other(): number { return 1; }\n' },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['src/routes.tsx', reactRoutes('Home')], next: extraTs },
   // The rebuild deletes a mounted router file, so its full evaluation writes no partition for that file;
   // the next edit adds the file back with another route. Ruling 191 item 4: the exact rebuild seals
   // the receipts a base build of its tree has (see the partition test below).

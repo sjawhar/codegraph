@@ -48,6 +48,18 @@
     "closedBy": "b3"
   },
   {
+    "reason": "unproved-post-extract-reference-delta",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: a React route table that loses a route",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unsealed-exact-appended-references",
+    "testFile": "__tests__/shared-exact-rebuild-seal.test.ts",
+    "testName": "4.3 exact rebuild seals keyed receipts: a React route table that loses a route",
+    "closedBy": "b3"
+  },
+  {
     "reason": "changed-inherited-resolver-input",
     "testFile": "__tests__/shared-input-witness.test.ts",
     "testName": "syncs an in-scope untracked source addition that satisfies a former missing-path read",
