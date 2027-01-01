@@ -191,8 +191,10 @@ function resolveScopedModuleRef(
   const targetDir = normalizeRel(joinDirs(dirOf(decl.filePath), source));
 
   if (child === 'file') {
-    const tfFiles = context
-      .getAllFiles()
+    // The module directory's own entries ('' is the root): a file added or deleted in another directory
+    // does not select this reader (ruling 206 `directory-files`, ruling 214 item 6).
+    const listed: readonly string[] = context.getFilesInDirectory?.(targetDir === '.' ? '' : targetDir) ?? context.getAllFiles();
+    const tfFiles = listed
       .filter((f) => dirOf(f) === targetDir && (f.endsWith('.tf') || f.endsWith('.tofu')))
       .sort();
     if (tfFiles.length === 0) return null;
