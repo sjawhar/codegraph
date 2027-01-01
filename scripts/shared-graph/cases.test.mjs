@@ -172,6 +172,9 @@ test('a clean merge is parity at every boundary with positive incremental work, 
   for (const name of boundaries) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
   assert.equal(record.work.state, 'PASS', describe(run));
   assert(record.work.keyedWork > 0 && record.work.fallback.length === 0 && record.work.wholePopulation.length === 0, describe(run));
+  // The real engine's records classify, and the case record keeps them whole (M1).
+  assert.deepEqual(record.work.unclassified, [], describe(run));
+  assert(record.work.replayWork.length === record.work.attempts && record.work.replayWork.every(work => work?.measured === true), describe(run));
   assert.equal(record.timing.state, 'MEASURED', describe(run));
   assert.equal(record.timing.samples.length, 5);
   assert.deepEqual(record.timing.samples.map(({ order }) => order[0]), ['shared', 'stock', 'shared', 'stock', 'shared'], 'pairs interleave');
@@ -186,7 +189,7 @@ test('a clean merge is parity at every boundary with positive incremental work, 
   assert.equal(record.state, record.ratio.state === 'FAIL' ? 'FAIL' : 'UNKNOWN', describe(run));
   assert.equal(summary.state, record.state);
   assert.equal(run.status, record.state === 'FAIL' ? 1 : 2);
-  t.diagnostic(`work ${JSON.stringify({ state: record.work.state, reason: record.work.reason, counters: record.work.counters })}`);
+  t.diagnostic(`work ${JSON.stringify({ state: record.work.state, reason: record.work.reason, replayWork: record.work.replayWork, synthesis: record.work.synthesis })}`);
   t.diagnostic(`timing ${JSON.stringify({ shared: record.timing.sharedMedianSeconds, stock: record.timing.stockMedianSeconds })}`);
   t.diagnostic(`ratio ${record.ratio.state}: ${record.ratio.reason}`);
   t.diagnostic(`estimate ${record.estimate.state}; syncRecord ${record.syncRecord.state}: ${record.syncRecord.reason}`);
@@ -309,6 +312,16 @@ const keyedAttempt = {
   rawReferencePopulation: 35, rawReferencesVisited: 23, sealReferencesVisited: 0,
 };
 const attempt = (change = {}, extra = []) => [{ type: 'preload' }, { type: 'replayOverlay', work: { ...keyedAttempt, ...change } }, ...extra];
+// settleBundleSynthesis's result (src/shared/replay-bundle-synthesis.ts at
+// 14dd3352, its return statement), recorded by case-work.cjs's own function.
+const engineSynthesis = {
+  derivedPartitions: [{ boundary: 'b', pass: 'p', partition: 'x', reads: [] }], proposalReplacements: [], writes: 2,
+  unscopedPasses: [], globalPasses: [],
+  work: { priorProposals: {}, derivedPostings: { postingRowsRead: 1, maskReads: 0 }, goOwnership: {}, emitter: {},
+    goFuncFieldReuse: 'not-checked', constAlias: undefined },
+};
+const settled = (change = {}) => ({ type: 'settleBundleSynthesis',
+  ...createRequire(import.meta.url)('./case-work.cjs').synthesisRecord({ ...engineSynthesis, ...change }) });
 
 // The delta review's probe (H1): without a measured population the check cannot
 // tell keyed work from a whole-population pass, so it must not pass.
@@ -338,7 +351,7 @@ test('each fallback route and each whole-population pass the engine records is F
   const { judgeWork } = await cases();
   assert.equal(judgeWork(attempt(), 0).state, 'PASS');
   assert.equal(judgeWork(attempt({ affectedExecution: { result: 'used', producers: 3 } }), 0).state, 'PASS', 'a used affected route is incremental work');
-  assert.equal(judgeWork(attempt({}, [{ type: 'settleBundleSynthesis', globalPasses: [] }]), 0).state, 'PASS');
+  assert.equal(judgeWork(attempt({}, [settled()]), 0).state, 'PASS');
   for (const [name, records, reason] of [
     ['dependency fallback', attempt({ dependencyExecution: { ...keyedAttempt.dependencyExecution, route: 'fallback', reason: 'changed-dependency-slot-shape' } }),
       /dependencyExecution fallback \(changed-dependency-slot-shape\)/],
@@ -350,7 +363,7 @@ test('each fallback route and each whole-population pass the engine records is F
     ['every raw reference visited', attempt({ rawReferencesVisited: 35 }), /visited 35 of 35 raw references/],
     ['every raw reference sealed', attempt({ sealReferencesVisited: 35 }), /visited 35 of 35 raw references/],
     ['whole-graph callback synthesis', attempt({}, [{ type: 'synthesizeCallbackEdges', wholeGraphEvaluator: true }]), /whole-graph callback synthesis/],
-    ['global synthesis pass', attempt({}, [{ type: 'settleBundleSynthesis', globalPasses: ['callbacks'] }]), /global passes \["callbacks"\]/],
+    ['global synthesis pass', attempt({}, [settled({ globalPasses: ['callbacks'] })]), /global passes \["callbacks"\]/],
     ['no keyed work', attempt({ dependencyExecution: { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 } }),
       /no positive incremental work/],
   ]) {
@@ -358,6 +371,85 @@ test('each fallback route and each whole-population pass the engine records is F
     assert.equal(verdict.state, 'FAIL', `${name}: ${JSON.stringify(verdict)}`);
     assert.match(verdict.reason, reason, name);
   }
+});
+
+// The engine's ReplayWork record (src/shared/replay-facts.ts createReplayWork at
+// composition 14dd3352) with the keyed route the clean fixture merge takes. The
+// check reads every field the engine writes: a field or value it cannot
+// classify is UNKNOWN (M1), and each field that can carry a fallback or a
+// whole-population pass, planted in the engine's own shape, is FAIL naming it.
+test('an unclassified replay work field or value is UNKNOWN, and each engine fallback field is FAIL naming it', async () => {
+  const { judgeWork } = await cases();
+  const engineWork = {
+    grouped: true, measured: true, groupsAdmitted: 0, groupReferencesAdmitted: 0, rawEdgeGroupsAdmitted: 0,
+    rawReferencePopulation: 35, rawReferencesVisited: 23, tempReferencesWritten: 0, mainReferencesWritten: 0,
+    edgeInsertAttempts: 0, baseEdgesActivated: 0, mainEdgesWritten: 0, sealReferencesVisited: 0, sealEdgesVisited: 0,
+    groupRejections: { noProof: 0, contactChanged: 0, batchChanged: 0, probeChanged: 0 },
+    goFuncField: { result: 'not-attempted', checks: 0, edgeSeeks: 0, nodeSeeks: 0, proposals: 0 },
+    dependencyExecution: keyedAttempt.dependencyExecution,
+  };
+  const { groupsAdmitted, groupReferencesAdmitted, groupRejections, ...withoutGroups } = engineWork;
+  const judged = work => judgeWork([{ type: 'preload' }, { type: 'replayOverlay', work }], 0);
+  const probes = [
+    // Fields that classify as route accounting, not a fallback.
+    ['the engine record on the keyed route', engineWork, 'PASS', /keyed incremental work 75/],
+    ['no group counters (b2 deletes them)', withoutGroups, 'PASS', /keyed incremental work/],
+    ['references rejected from group reuse', { ...engineWork, groupRejections: { ...groupRejections, contactChanged: 2 } }, 'PASS', /keyed/],
+    ['a successful overlay producer seek', { ...engineWork, overlayAffectedReferences: { postingsVisited: 4, producers: 2,
+      pathsCompared: 1, pathsVisited: 1, fallback: 'incomplete-overlay-proof' } }, 'PASS', /keyed/],
+    ['Go func-field reuse', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'reused', checks: 3 } }, 'PASS', /keyed/],
+    // A field or value the check cannot classify.
+    ['a planted field', { ...engineWork, plantedField: 1 }, 'UNKNOWN', /plantedField/],
+    ['a planted dependency route', { ...engineWork, dependencyExecution: { ...engineWork.dependencyExecution, route: 'planted' } },
+      'UNKNOWN', /dependencyExecution\.route "planted"/],
+    ['a planted dependency field', { ...engineWork, dependencyExecution: { ...engineWork.dependencyExecution, plantedCount: 1 } },
+      'UNKNOWN', /dependencyExecution\.plantedCount/],
+    ['a planted Go func-field result', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'planted' } },
+      'UNKNOWN', /goFuncField\.result "planted"/],
+    ['a planted overlay seek word', { ...engineWork, overlayAffectedReferences: { postingsVisited: 0, producers: 0, fallback: 'planted' } },
+      'UNKNOWN', /overlayAffectedReferences\.fallback "planted"/],
+    ['a counter that is not a count', { ...engineWork, mainEdgesWritten: -1 }, 'UNKNOWN', /mainEdgesWritten/],
+    // Each engine field that carries a fallback or a whole-population pass.
+    ['affected references without a proof (replay-reference-groups.ts AffectedReferenceFallback)',
+      { ...engineWork, affectedReferences: { postingsVisited: 4, producers: 0, fallback: 'missing-base-proof' } },
+      'FAIL', /affectedReferences fallback \(missing-base-proof\)/],
+    ['Go func-field pass unavailable (go-func-field-replay.ts)', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'unavailable' } },
+      'FAIL', /goFuncField unavailable/],
+    ['Go func-field pass mismatch', { ...engineWork, goFuncField: { ...engineWork.goFuncField, result: 'mismatch', changedInput: 'method' } },
+      'FAIL', /goFuncField mismatch/],
+    ['C/C++ language gate flip (scoped-c-fnptr-synthesis.ts CFnPtrReplayWork)', { ...engineWork, cFnPtr: { evaluatedFiles: 3,
+      evaluationRounds: 1, postingRows: 0, externalProbeRevalidations: 0, languageGateMembers: 12, proposalsReplaced: 0 } },
+      'FAIL', /cFnPtr languageGateMembers 12/],
+    ['a whole-domain synthesis partition (c4 replay-facts.ts SynthesisWork)', { ...engineWork, synthesis: { activitySeeks: 2,
+      passes: { cFnPtr: { active: true, partitionsSelected: ['#domain'], partitionsEvaluated: ['#domain'], evaluatorCalls: 1 } } } },
+      'FAIL', /synthesis pass cFnPtr partition "#domain"/],
+  ].map(([name, work, state, reason]) => ({ name, state, reason, verdict: judged(work) }));
+  assert.deepEqual(probes.map(({ name, verdict }) => `${name}: ${verdict.state}`), probes.map(({ name, state }) => `${name}: ${state}`),
+    JSON.stringify(probes.map(({ name, verdict }) => ({ name, state: verdict.state, reason: verdict.reason }))));
+  for (const { name, reason, verdict } of probes) assert.match(verdict.reason, reason, name);
+  // The case record keeps each attempt's whole work record, planted field included.
+  assert.deepEqual(probes[5].verdict.replayWork, [{ ...engineWork, plantedField: 1 }]);
+});
+
+test('a bundle synthesis that leaves a pass unscoped or returns a key the check does not know is not PASS', async () => {
+  const { judgeWork } = await cases();
+  const result = engineSynthesis;
+  const judged = change => judgeWork(attempt({}, [settled(change)]), 0);
+  const probes = [
+    ['the engine result, every pass scoped', {}, 'PASS', /keyed/],
+    ['an unscoped pass', { unscopedPasses: ['goFuncField'] }, 'FAIL', /unscoped passes \["goFuncField"\]/],
+    ['a global pass', { globalPasses: ['emitterEdges'] }, 'FAIL', /global passes \["emitterEdges"\]/],
+    ['a whole-domain partition (c4 work.synthesis)', { work: { ...result.work, synthesis: { activitySeeks: 0,
+      passes: { callbacks: { active: true, partitionsSelected: [''], partitionsEvaluated: [], evaluatorCalls: 1 } } } } },
+      'FAIL', /synthesis pass callbacks partition ""/],
+    ['a planted result key', { plantedResult: true }, 'UNKNOWN', /plantedResult/],
+    ['a planted work key', { work: { ...result.work, plantedWork: 1 } }, 'UNKNOWN', /work\.plantedWork/],
+  ].map(([name, change, state, reason]) => ({ name, state, reason, verdict: judged(change) }));
+  assert.deepEqual(probes.map(({ name, verdict }) => `${name}: ${verdict.state}`), probes.map(({ name, state }) => `${name}: ${state}`),
+    JSON.stringify(probes.map(({ name, verdict }) => ({ name, state: verdict.state, reason: verdict.reason }))));
+  for (const { name, reason, verdict } of probes) assert.match(verdict.reason, reason, name);
+  assert.equal(judgeWork(attempt({}, [{ type: 'settleBundleSynthesis', work: result.work, globalPasses: [], unscopedPasses: [] }]), 0).state,
+    'UNKNOWN', 'a synthesis record without its result keys cannot be read closed-world');
 });
 
 const pairs = (shared, stock) => shared.map((seconds, i) => ({ trial: i + 1, checked: true,

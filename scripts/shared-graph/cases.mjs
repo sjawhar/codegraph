@@ -83,14 +83,142 @@ export function readCaseList(file, repo) {
   return list.cases;
 }
 
-// Judges the companion's replay counters (records written by case-work.cjs).
+// What the engine's work records say, field by field. Every field the engine
+// writes into a replay's ReplayWork (src/shared/replay-facts.ts at composition
+// 14dd3352 and at the part branches b1 f397d53a, b2 70d00f18, c2 43fd3200, c3
+// 9f13290f and c4 b81f26f2) and every key settleBundleSynthesis returns
+// (src/shared/replay-bundle-synthesis.ts) is classified here from where the
+// engine sets it. A field, key or value outside these tables is one the check
+// cannot classify, so the work is UNKNOWN naming it (closed world, M1). A field
+// the engine leaves out is not read: b2 deletes the group counters.
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const join2 = (path, key) => path ? `${path}.${key}` : key;
+const unclassified = (out, path, value, what = '') => out.unclassified.push(`${path} ${JSON.stringify(value ?? null)}${what}`);
+const count = (value, path, out) => { if (!isCount(value)) unclassified(out, path, value, ' is not a count'); };
+const flag = (value, path, out) => { if (typeof value !== 'boolean') unclassified(out, path, value, ' is not a boolean'); };
+const text = (value, path, out) => { if (typeof value !== 'string') unclassified(out, path, value, ' is not text'); };
+const word = words => (value, path, out) => { if (!words.includes(value)) unclassified(out, path, value); };
+// Accounting the check keeps but does not judge (lists, sets and names).
+const accounting = () => {};
+// Read by the measured-population check in judgeWork (H1).
+const readBelow = () => {};
+const fields = shape => (value, path, out) => {
+  if (!isObject(value)) return unclassified(out, path, value, ' is not an object');
+  for (const [key, inner] of Object.entries(value)) {
+    if (inner === undefined) continue;
+    if (Object.hasOwn(shape, key)) shape[key](inner, join2(path, key), out);
+    else out.unclassified.push(join2(path, key));
+  }
+};
+// `used` is incremental work; `fallback` left the keyed route (affected: replay-affected-references.ts;
+// transitive: replay.ts and replay-transitive-references.ts).
+const execution = (name, used) => (value, path, out) => {
+  if (value?.result === 'fallback') {
+    out.fallback.push(`${name} fallback (${value.reason ?? 'no reason'})`);
+    return fields({ result: accounting, reason: text })(value, path, out);
+  }
+  if (value?.result === 'used') return fields({ result: accounting, ...used })(value, path, out);
+  unclassified(out, join2(path, 'result'), value?.result);
+};
+const names = (value, path, out) => {
+  if (!Array.isArray(value) || !value.every(name => typeof name === 'string')) unclassified(out, path, value, ' is not a list of names');
+};
+// SynthesisWork (c3, c4): a partition named '' or '#domain' is the pass's whole domain.
+const synthesisWork = (value, path, out) => fields({
+  activitySeeks: count,
+  passes: (passes, passesPath) => {
+    if (!isObject(passes)) return unclassified(out, passesPath, passes, ' is not an object');
+    for (const [name, pass] of Object.entries(passes)) {
+      fields({ active: flag, partitionsSelected: names, partitionsEvaluated: names, evaluatorCalls: count })(pass, join2(passesPath, name), out);
+      const partitions = ['partitionsSelected', 'partitionsEvaluated'].flatMap(key => Array.isArray(pass?.[key]) ? pass[key] : []);
+      for (const partition of new Set(partitions.filter(partition => partition === '' || partition === '#domain'))) {
+        out.wholePopulation.push(`synthesis pass ${name} partition ${JSON.stringify(partition)}`);
+      }
+    }
+  },
+})(value, path, out);
+const REPLAY_WORK = fields({
+  // b2 builds production work with grouped = false: not a forced exact replay.
+  grouped: flag,
+  measured: readBelow,
+  groupsAdmitted: count, groupReferencesAdmitted: count, rawEdgeGroupsAdmitted: count,
+  // References not admitted to group reuse are resolved exactly (replay-reference-groups.ts).
+  groupRejections: fields({ noProof: count, contactChanged: count, batchChanged: count, probeChanged: count }),
+  // A non-null fallback makes planAffectedExecution give up the affected route (replay-affected-references.ts).
+  affectedReferences: fields({ postingsVisited: count, producers: count, fallback: (value, path, out) => {
+    if (typeof value === 'string') out.fallback.push(`affectedReferences fallback (${value})`);
+    else if (value !== null) unclassified(out, path, value);
+  } }),
+  // The overlay seek sets its word on success too (overlay-reference-dependencies.ts); its route is affectedExecution.
+  overlayAffectedReferences: fields({ postingsVisited: count, producers: count, pathsCompared: count, pathsVisited: count,
+    fallback: word(['missing-overlay-proof', 'incomplete-overlay-proof', 'missing-changed-paths']) }),
+  affectedExecution: execution('affectedExecution', { producers: count, retainedProducersCopied: count,
+    retainedPostingsCopied: count, retainedEdgePayloadsCopied: count }),
+  sparsePublicationFallback: (value, path, out) => out.fallback.push(`sparsePublicationFallback (${value})`),
+  transitiveExecution: execution('transitiveExecution', { directProducers: accounting, edgeProducers: accounting,
+    edgeKeysVisited: count, edgePostingsVisited: count, directPostingsVisited: count, producerRowsVisited: count, edgeQueries: count,
+    edgeRowsVisited: count }),
+  dependencyExecution: (value, path, out) => {
+    fields({ route: word(['keyed', 'fallback']), producerVisits: count, postingReads: count, exactAttempts: count, donorBytes: count,
+      reason: text })(value, path, out);
+    if (value?.route === 'fallback' || value?.reason !== undefined) out.fallback.push(`dependencyExecution fallback (${value.reason ?? 'no reason'})`);
+    else if (value?.route === 'keyed') {
+      out.keyedWork += [value.producerVisits, value.postingReads, value.exactAttempts].reduce((sum, n) => sum + (isCount(n) ? n : 0), 0);
+    }
+  },
+  dependencySelection: fields({ keys: count, basePostings: count, overlayPostings: count, producers: accounting, changedNodes: accounting,
+    changedOccurrences: count, changedLookups: accounting, existingFiles: flag, alignedSlots: accounting, candidateRows: count }),
+  // "All eligible paths are affected when the C/C++ language gate flips" (scoped-c-fnptr-synthesis.ts).
+  cFnPtr: fields({ evaluatedFiles: count, evaluationRounds: count, postingRows: count, externalProbeRevalidations: count,
+    proposalsReplaced: count, languageGateMembers: (value, path, out) => {
+      count(value, path, out);
+      if (isCount(value) && value > 0) out.wholePopulation.push(`cFnPtr languageGateMembers ${value}`);
+    } }),
+  synthesis: synthesisWork,
+  rawReferencePopulation: readBelow, rawReferencesVisited: readBelow, sealReferencesVisited: readBelow,
+  tempReferencesWritten: count, mainReferencesWritten: count, edgeInsertAttempts: count, baseEdgesActivated: count,
+  mainEdgesWritten: count, sealEdgesVisited: count,
+  // `unavailable` and `mismatch` run the Go func-field pass's exact evaluator (go-func-field-replay.ts).
+  goFuncField: (value, path, out) => {
+    fields({ result: word(['not-attempted', 'reused', 'unavailable', 'mismatch']), changedInput: text, checks: count, edgeSeeks: count,
+      nodeSeeks: count, proposals: count })(value, path, out);
+    if (value?.result === 'unavailable' || value?.result === 'mismatch') out.fallback.push(`goFuncField ${value.result}`);
+  },
+});
+const passList = label => (value, path, out) => {
+  if (!Array.isArray(value) || !value.every(name => typeof name === 'string')) return unclassified(out, path, value, ' is not a list of names');
+  if (value.length) out.wholePopulation.push(`bundle synthesis ${label} ${JSON.stringify(value)}`);
+};
+const SYNTHESIS_RESULT = {
+  derivedPartitions: (value, path, out) => count(value?.length, `${path}.length`, out),
+  proposalReplacements: (value, path, out) => count(value?.length, `${path}.length`, out),
+  writes: count,
+  // Passes the scoped settlement left unsettled, and passes that read globally.
+  unscopedPasses: passList('left unscoped passes'),
+  globalPasses: passList('ran global passes'),
+  work: fields({ priorProposals: accounting, derivedPostings: accounting, goOwnership: accounting, emitter: accounting,
+    goFuncFieldReuse: word(['not-checked', 'overlay-replaced', 'affected', 'unavailable', 'unaffected']), constAlias: accounting,
+    synthesis: synthesisWork }),
+};
+const RECEIPTS = ['preload', 'missing-export', 'replayOverlay', 'settleBundleSynthesis', 'synthesizeCallbackEdges'];
+
+// Judges the companion's replay work (records written by case-work.cjs).
 export function judgeWork(records, exit) {
   const attempts = records.filter(row => row.type === 'replayOverlay');
   const synthesis = records.filter(row => row.type === 'settleBundleSynthesis' || row.type === 'synthesizeCallbackEdges');
   const fallback = [];
   const wholePopulation = [];
   const unmeasured = [];
+  const unknownFields = [];
   let keyedWork = 0;
+  const classify = (at, judge, value) => {
+    const out = { fallback: [], wholePopulation: [], unclassified: [], keyedWork: 0 };
+    judge(value, '', out);
+    fallback.push(...out.fallback.map(reason => `${at}: ${reason}`));
+    wholePopulation.push(...out.wholePopulation.map(reason => `${at}: ${reason}`));
+    unknownFields.push(...[...new Set(out.unclassified)].map(field => `${at}: ${field}`));
+    keyedWork += out.keyedWork;
+  };
   for (const [i, { work }] of attempts.entries()) {
     if (!work) continue;
     const at = `attempt ${i + 1}`;
@@ -98,42 +226,41 @@ export function judgeWork(records, exit) {
     const notCounts = POPULATION.filter(key => !isCount(work[key]));
     if (notCounts.length) unmeasured.push(`${at}: ${notCounts.map(key => `${key} ${JSON.stringify(work[key] ?? null)}`).join(', ')} is not a count`);
     else if (work.rawReferencePopulation === 0) unmeasured.push(`${at}: raw reference population 0`);
-    const dependency = work.dependencyExecution;
-    if (dependency?.route === 'fallback') fallback.push(`${at}: dependencyExecution fallback (${dependency.reason ?? 'no reason'})`);
-    if (work.sparsePublicationFallback !== undefined) fallback.push(`${at}: sparsePublicationFallback (${work.sparsePublicationFallback})`);
-    if (work.transitiveExecution?.result === 'fallback') {
-      fallback.push(`${at}: transitiveExecution fallback (${work.transitiveExecution.reason ?? 'no reason'})`);
-    }
-    if (work.affectedExecution?.result === 'fallback') {
-      fallback.push(`${at}: affectedExecution fallback (${work.affectedExecution.reason ?? 'no reason'})`);
-    }
+    classify(at, REPLAY_WORK, work);
     const visited = Math.max(work.rawReferencesVisited ?? 0, work.sealReferencesVisited ?? 0);
     if (work.rawReferencePopulation > 0 && visited >= work.rawReferencePopulation) {
       wholePopulation.push(`${at}: visited ${visited} of ${work.rawReferencePopulation} raw references`);
     }
-    if (dependency?.route === 'keyed') keyedWork += (dependency.producerVisits ?? 0) + (dependency.postingReads ?? 0) + (dependency.exactAttempts ?? 0);
   }
-  for (const row of synthesis) {
-    if (row.type === 'synthesizeCallbackEdges') wholePopulation.push('the whole-graph callback synthesis ran');
-    else if (row.globalPasses?.length) wholePopulation.push(`bundle synthesis ran global passes ${JSON.stringify(row.globalPasses)}`);
+  for (const [j, row] of synthesis.entries()) {
+    const at = `synthesis ${j + 1}`;
+    if (row.type === 'synthesizeCallbackEdges') wholePopulation.push(`${at}: the whole-graph callback synthesis ran`);
+    else if (!Array.isArray(row.keys)) unknownFields.push(`${at}: the record lists no result keys`);
+    else {
+      classify(at, (value, path, out) => {
+        for (const key of row.keys) if (!Object.hasOwn(SYNTHESIS_RESULT, key)) out.unclassified.push(key);
+        fields(SYNTHESIS_RESULT)(value, path, out);
+      }, row.result);
+    }
   }
-  const counters = attempts.map(({ work }) => work && {
-    dependencyExecution: work.dependencyExecution ?? null, sparsePublicationFallback: work.sparsePublicationFallback ?? null,
-    transitiveExecution: work.transitiveExecution ?? null, affectedExecution: work.affectedExecution ?? null,
-    rawReferencePopulation: work.rawReferencePopulation, rawReferencesVisited: work.rawReferencesVisited,
-    sealReferencesVisited: work.sealReferencesVisited,
-  });
-  const verdict = (state, reason) => ({ state, reason, attempts: attempts.length, keyedWork, fallback, wholePopulation, unmeasured, counters });
+  for (const row of records) {
+    if (!RECEIPTS.includes(row.type) && !String(row.type).endsWith('-error')) unknownFields.push(`receipt type ${JSON.stringify(row.type ?? null)}`);
+  }
+  // The whole work records stay in the case record (M1).
+  const verdict = (state, reason) => ({ state, reason, attempts: attempts.length, keyedWork, fallback, wholePopulation, unmeasured,
+    unclassified: unknownFields, replayWork: attempts.map(({ work }) => work ?? null),
+    synthesis: synthesis.map(({ pid, ...row }) => row) });
   if (exit !== 0) return verdict('UNKNOWN', `the traced companion sync exited ${exit}`);
   if (!records.some(row => row.type === 'preload')) return verdict('UNKNOWN', 'the replay preload did not run');
   const missing = records.filter(row => row.type === 'missing-export').map(row => `${row.module} ${row.key}`);
   if (missing.length) return verdict('UNKNOWN', `the bundle lacks ${missing.join(', ')}`);
-  const errors = records.filter(row => row.type.endsWith('-error')).map(row => `${row.type}: ${row.message}`);
+  const errors = records.filter(row => String(row.type).endsWith('-error')).map(row => `${row.type}: ${row.message}`);
   if (errors.length) return verdict('UNKNOWN', errors.join('; '));
   if (!attempts.length) return verdict('UNKNOWN', 'no replay attempt recorded');
   if (attempts.some(({ work }) => !work)) return verdict('UNKNOWN', 'a replay attempt recorded no counters');
   if (fallback.length || wholePopulation.length) return verdict('FAIL', [...fallback, ...wholePopulation].join('; '));
   if (unmeasured.length) return verdict('UNKNOWN', unmeasured.join('; '));
+  if (unknownFields.length) return verdict('UNKNOWN', `the check cannot classify ${unknownFields.join('; ')}`);
   if (keyedWork > 0) return verdict('PASS', `keyed incremental work ${keyedWork}`);
   return verdict('FAIL', 'no positive incremental work on the keyed route');
 }
