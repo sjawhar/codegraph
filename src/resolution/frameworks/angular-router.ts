@@ -659,22 +659,30 @@ function angularMountsInFile(file: string, context: ResolutionContext): readonly
   return content ? parseAngularRoutes(content).mounts : [];
 }
 
+/**
+ * A file's prefix is its own walk up the mount chain, cut where the walk meets a file again. Only a
+ * walk that reached a file with no mount is memoized: a prefix computed under a cycle cut depends on
+ * where the walk started, and memoizing it made the answer depend on which file asked first (review M6).
+ */
 function angularPrefixes<Prefix>(loadedBy: ReadonlyMap<string, { parent: string; prefix: Prefix }>,
   segments: (mount: { parent: string; prefix: Prefix }) => string[]): (file: string) => string[] {
   const memo = new Map<string, string[]>();
-  const prefixOf = (file: string, seen: Set<string> = new Set()): string[] => {
+  const walk = (file: string, seen: Set<string>): { prefix: string[]; cut: boolean } => {
     const hit = memo.get(file);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) return { prefix: hit, cut: false };
     const mount = loadedBy.get(file);
-    let prefix: string[] = [];
-    if (mount && !seen.has(file)) {
-      seen.add(file);
-      prefix = [...prefixOf(mount.parent, seen), ...segments(mount)];
+    if (!mount) {
+      memo.set(file, []);
+      return { prefix: [], cut: false };
     }
-    memo.set(file, prefix);
-    return prefix;
+    if (seen.has(file)) return { prefix: [], cut: true };
+    seen.add(file);
+    const parent = walk(mount.parent, seen);
+    const prefix = [...parent.prefix, ...segments(mount)];
+    if (!parent.cut) memo.set(file, prefix);
+    return { prefix, cut: parent.cut };
   };
-  return file => prefixOf(file);
+  return file => walk(file, new Set()).prefix;
 }
 
 const MOUNT_PARTITION = 'mount\0';
@@ -759,19 +767,40 @@ export function angularRouteNames(context: ResolutionContext, partitions?: PostE
       for (const mount of mounts) partitions.record(partition, 'mount-target', mount.target);
     }
     outputs.set(file, mounts);
-    if (!full) for (const mount of [...priorMounts(file), ...mounts]) dirtyRoutes.add(mount.target);
-  }
-  if (!full && active) {
-    // A cycle's first route in file order can seed the cached prefix for every
-    // route in the cycle. Follow both ways so that seed still runs first.
-    for (const file of dirtyRoutes) {
-      if (!outputs.has(file)) outputs.set(file, priorMounts(file));
-      for (const mount of outputs.get(file)!) dirtyRoutes.add(mount.target);
-      for (const read of partitions.lookup('mount-target', file)) {
-        dirtyRoutes.add(read.partition.slice(MOUNT_PARTITION.length));
+    if (!full) {
+      // A target's prefix reads this file's mounts onto it, in order: only a target whose mounts
+      // changed is reached (review M6).
+      const byTarget = (list: readonly AngularMountOutput[]) => {
+        const map = new Map<string, string>();
+        for (const mount of list) map.set(mount.target, `${map.get(mount.target) ?? ''}${JSON.stringify(mount)}\n`);
+        return map;
+      };
+      const before = byTarget(priorMounts(file));
+      const after = byTarget(mounts);
+      for (const target of new Set([...before.keys(), ...after.keys()])) {
+        if (before.get(target) !== after.get(target)) dirtyRoutes.add(target);
       }
     }
   }
+  if (!full && active) {
+    // A prefix is a function of the file's own mount chain (angularPrefixes), so a change reaches the
+    // routes of its file and of the files mounted below it. The files above only supply the mounts
+    // a prefix reads: their outputs are loaded, and their routes are not evaluated (review M6).
+    for (const file of dirtyRoutes) {
+      if (!outputs.has(file)) outputs.set(file, priorMounts(file));
+      for (const mount of outputs.get(file)!) dirtyRoutes.add(mount.target);
+    }
+    const above = [...dirtyRoutes];
+    for (const file of above) {
+      for (const read of partitions.lookup('mount-target', file)) {
+        const parent = read.partition.slice(MOUNT_PARTITION.length);
+        if (outputs.has(parent)) continue;
+        outputs.set(parent, priorMounts(parent));
+        above.push(parent);
+      }
+    }
+  }
+
   const loadedBy = new Map<string, AngularMountOutput>();
   for (const file of [...outputs.keys()].sort(compareSourcePaths)) {
     for (const mount of outputs.get(file)!) if (!loadedBy.has(mount.target)) loadedBy.set(mount.target, mount);

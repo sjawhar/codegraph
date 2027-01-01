@@ -380,20 +380,15 @@ export function aspnetRouteNames(context: ResolutionContext, partitions?: PostEx
   }
   const head = active ? scopedGroupHead(context, partitions, full, files) : null;
   if (active) {
-    // The inherited-template memo is shared by ordered routes. Join every
-    // file that can share one of these names, including missing declarations.
+    // Record each file's own reads of its base chain. The inherited-template memo is a cache of a
+    // function of (name, depth) alone (inheritedTemplate), so a file that shares a base with a changed
+    // file is not joined: only a file whose recorded reads the change hits is reconciled (review M6).
     for (const file of files) {
-      for (const parent of partitions.prior(file)) {
-        if (parent.lookupKind === 'inherited-name') {
-          for (const read of partitions.lookup('inherited-name', parent.lookupKey)) files.add(read.partition);
-        }
-      }
       const bases = routes(file).flatMap(route => INHERITED_ROUTE.exec(route.qualifiedName)?.[1] ?? []);
       if (!bases.length) continue;
       partitions.evaluate(file, view => {
         const names = new Set(bases);
         for (const name of names) {
-          for (const read of partitions.lookup('inherited-name', name)) files.add(read.partition);
           partitions.record(file, 'inherited-name', name);
           for (const decl of view.getNodesByName(name)) {
             if (decl.language !== 'csharp' || decl.kind !== 'class') continue;
@@ -559,10 +554,11 @@ function inheritedControllerRoutes(context: ResolutionContext, routes: readonly 
 
 /** The first `[Route]` template the C# class `name` passes to its subclasses: its own, or a base's (a few levels up). */
 function inheritedTemplate(name: string, context: ResolutionContext, memo: Map<string, string | null>, depth: number): string | null {
-  const hit = memo.get(name);
+  // The answer is a function of (name, depth): the depth bound ends a cycle, so no lookup under way
+  // is memoized and the answer does not depend on which route asks first (review M6).
+  const key = `${depth}\0${name}`;
+  const hit = memo.get(key);
   if (hit !== undefined) return hit;
-  // A cycle, or a lookup already under way, finds nothing.
-  memo.set(name, null);
   let found: string | null = null;
   for (const decl of context.getNodesByName(name)) {
     if (decl.language !== 'csharp' || decl.kind !== 'class') continue;
@@ -574,9 +570,10 @@ function inheritedTemplate(name: string, context: ResolutionContext, memo: Map<s
     else if (declared.next && depth < 4) found = inheritedTemplate(declared.next, context, memo, depth + 1);
     if (found !== null) break;
   }
-  memo.set(name, found);
+  memo.set(key, found);
   return found;
 }
+
 
 /**
  * A FastEndpoints route named by a constant (`Post(CreateContributorRequest.Route)`)
