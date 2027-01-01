@@ -144,7 +144,7 @@ function measureSeed() {
     return rows;
   };
   const openReceipt = synthesisProposals.openSynthesisProposalReceipt;
-  vi.spyOn(synthesisProposals, 'openSynthesisProposalReceipt').mockImplementation((...args) => {
+  const spies: { mockRestore(): void }[] = [vi.spyOn(synthesisProposals, 'openSynthesisProposalReceipt').mockImplementation((...args) => {
     const receipt = openReceipt(...args);
     if (!receipt) return receipt;
     const counted = (seek: synthesisProposals.SynthesisProposalReceipt['seek']) => (source: string, target: string) => {
@@ -153,22 +153,22 @@ function measureSeed() {
       return proposals;
     };
     return { ...receipt, seek: counted(receipt.seek), seekGoStructural: counted(receipt.seekGoStructural) };
-  });
+  })];
   const openOrder = edgeOrder.openSynthesisEdgeOrder;
-  vi.spyOn(edgeOrder, 'openSynthesisEdgeOrder').mockImplementation(db => {
+  spies.push(vi.spyOn(edgeOrder, 'openSynthesisEdgeOrder').mockImplementation(db => {
     const order = openOrder(db);
     return order && { ...order, owner: (phase, proposal) => {
       if (measuring) facts.ownerCalls++;
       return order.owner(phase, proposal);
     } };
-  });
+  }));
   const deletePartition = dependencies.deleteDerivedReadsByPartition;
-  vi.spyOn(dependencies, 'deleteDerivedReadsByPartition').mockImplementation((...args) => {
+  spies.push(vi.spyOn(dependencies, 'deleteDerivedReadsByPartition').mockImplementation((...args) => {
     if (measuring) facts.unchangedDeletes++;
     return deletePartition(...args);
-  });
+  }));
   const capture = initialSynthesis.captureInitialSynthesis;
-  vi.spyOn(initialSynthesis, 'captureInitialSynthesis').mockImplementation(db => {
+  spies.push(vi.spyOn(initialSynthesis, 'captureInitialSynthesis').mockImplementation(db => {
     const inner = capture(db);
     return { ...inner, prepare() {
       facts.heap.beforePrepare = heapUsed();
@@ -191,8 +191,12 @@ function measureSeed() {
         }
       } };
     } };
-  });
-  return { facts, restore: () => { StatementSync.prototype.all = all; } };
+  }));
+  // Each measurement wraps the original functions, not the previous measurement's spies.
+  return { facts, restore: () => {
+    StatementSync.prototype.all = all;
+    for (const spy of spies) spy.mockRestore();
+  } };
 }
 
 function publishedReceipts(checkout: SharedCheckout, generation: string) {
