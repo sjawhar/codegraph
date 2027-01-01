@@ -1268,6 +1268,92 @@ end
   } finally { previous.close(); }
 }, 90_000);
 
+const RUBY_FLOW_FILES = {
+  'lib/reference.rb': `class Reference
+  def add_to(table)
+    table.column(:a)
+  end
+end
+`,
+  'lib/tables.rb': `class TableDefinition
+  def references(name)
+    Reference.new.add_to(self)
+  end
+
+  def column(name)
+    name
+  end
+end
+`,
+  'lib/guess.rb': `class Table
+  def column(name)
+    name
+  end
+end
+`,
+  'lib/mention.rb': "NOTE = 'add_to'\n",
+};
+
+// Repair plan D2 (ruling 191 item 4): exact replay is a §5 rebuild, so it seals keyed receipts in a
+// checkout with a Ruby file too, and the next edit is keyed.
+test.runIf(process.platform === 'linux')('keys the next Ruby flow edit after an exact replay and keeps the overlay on an unchanged sync', async () => {
+  const runs: replay.OverlayReplay[] = [];
+  const original = replay.replayOverlay;
+  const forced = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, forceExactReplay: true, measureReplayWork: true });
+    runs.push(result);
+    return result;
+  });
+  const { checkout, generation, directory } = await fixture(4, false, RUBY_FLOW_FILES, 'clean',
+    root => {
+      write(root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
+      // A second dirty file keeps a delta when the Ruby file returns to the base's text.
+      write(root, 'background0.go', 'package background\nfunc background0() { unrelatedTarget0() }\n// Keep the overlay open.\n');
+    }).finally(() => forced.mockRestore());
+  expect(runs).toHaveLength(1);
+  const initial = dependencyExecution(runs[0]!);
+  expect(initial, JSON.stringify(initial)).toMatchObject({ route: 'fallback' });
+  expect(initial!.exactAttempts).toBeGreaterThan(0);
+  expect(runs[0]!.publication).toBeUndefined();
+  const targets = (db: SqliteDatabase) => db.prepare(`SELECT target.qualified_name AS name FROM edges e
+    JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+    WHERE e.kind = 'calls' AND source.qualified_name = 'Reference::add_to'`).all();
+  const exact = openPublished(checkout, generation);
+  try { expect(targets(exact.getDb())).toEqual([{ name: 'TableDefinition::column' }]); }
+  finally { exact.close(); }
+  for (const [source, target] of [
+    ["NOTE = 'add_to'\n", 'Table::column'],
+    ["NOTE = 'unrelated'\n", 'TableDefinition::column'],
+  ] as const) {
+    write(checkout.root, 'lib/mention.rb', source);
+    const actualPhases = fs.mkdtempSync(path.join(directory, 'ruby-exact-phases-'));
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    expect(measured.runs).toHaveLength(1);
+    const { result } = measured.runs[0]!;
+    const execution = dependencyExecution(result);
+    expect(execution, JSON.stringify(execution)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+    expect(result.publication?.kind).toBe('patched');
+    const latest = openPublished(checkout, generation);
+    try {
+      expect(targets(latest.getDb())).toEqual([{ name: target }]);
+      await expectFresh(checkout.root, directory, latest.getDb(), actualPhases, []);
+    } finally {
+      latest.close();
+      fs.rmSync(getDatabasePath(checkout.root), { force: true });
+    }
+  }
+  // An unchanged sync keeps the overlay: no replay and no resolution.
+  const before = fs.statSync(overlayPath(checkout), { bigint: true });
+  const unchanged = await observeSync(checkout);
+  if (unchanged.outcome.kind === 'refused') throw unchanged.outcome.error;
+  expect(unchanged.runs).toHaveLength(0);
+  expect(unchanged.attempts).toEqual([]);
+  const after = fs.statSync(overlayPath(checkout), { bigint: true });
+  expect({ ino: after.ino, mtime: after.mtimeNs }).toEqual({ ino: before.ino, mtime: before.mtimeNs });
+}, 90_000);
+
 function deleteEmptyPosting(base: string): void {
   const fileMode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, fileMode | 0o200);
