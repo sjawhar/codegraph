@@ -5,6 +5,21 @@
  */
 import { describe, expect, test } from 'vitest';
 import { SynthesisReads } from '../src/resolution/synthesis-reads';
+import { tierFileCollector } from '../src/resolution/tier-synthesizer';
+import type { ImportMapping, ResolutionContext } from '../src/resolution/types';
+import type { DerivedRead } from '../src/shared/resolution-dependencies';
+import type { Node } from '../src/types';
+
+function fnNode(file: string, name: string, startLine: number, endLine: number): Node {
+  return {
+    id: `${file}::${name}`, kind: 'function', name, qualifiedName: `${file}::${name}`, filePath: file,
+    language: 'typescript', startLine, endLine, startColumn: 0, endColumn: 1,
+  } as Node;
+}
+
+function readSet(reads: readonly DerivedRead[]): string[] {
+  return reads.map(read => JSON.stringify([read.lookupKind, read.lookupKey, read.empty])).sort();
+}
 
 // Design 3.4, as the resolver's capture (resolution-dependencies.ts replayMemo):
 // a hit on an entry that no fill of this capture saved has no reads to give. While
@@ -30,5 +45,57 @@ describe('a synthesis memo hit with no saved reads', () => {
   test('control: a capture that is off never throws', () => {
     const reads = new SynthesisReads('capture-test', 'capturePass', false);
     expect(() => reads.inPartition('P', () => reads.replayMemo({}, 'aliases'))).not.toThrow();
+  });
+});
+
+// Design 3.4, second bullet (risk 7.2): tierFileCollector keeps one file-facts cache
+// for every partition. A partition whose facts come from that cache must record the
+// same reads as it records with a cold cache; the hypothesis was that the lazy
+// `nodes` getter leaves `graph-file` in the first partition only.
+describe('tierFileCollector: a partition served from the shared file cache', () => {
+  const SOURCES: Record<string, string> = {
+    'a.ts': "import { svc } from './b';\nexport function load() {\n  return svc.get('/users');\n}\n",
+    'c.ts': "import { svc } from './b';\nexport function save() {\n  return svc.post('/users');\n}\n",
+    'b.ts': "import axios from 'axios';\nexport const svc = axios.create({ baseURL: '/api' });\nexport function ping() {\n  return svc.get('/ping');\n}\n",
+  };
+  const NODES: Record<string, Node[]> = {
+    'a.ts': [fnNode('a.ts', 'load', 2, 4)],
+    'c.ts': [fnNode('c.ts', 'save', 2, 4)],
+    'b.ts': [fnNode('b.ts', 'ping', 3, 5)],
+  };
+  const svc = (file: string): ImportMapping[] => [
+    { localName: 'svc', exportedName: 'svc', source: './b', isDefault: false, isNamespace: false, resolvedPath: 'b.ts' },
+  ].filter(() => file !== 'b.ts');
+  const context = (): ResolutionContext => ({
+    input: { readText: (file: string) => SOURCES[file] ?? null },
+    readFile: (file: string) => SOURCES[file] ?? null,
+    fileExists: (file: string) => file in SOURCES,
+    isIndexedFile: (file: string) => file in SOURCES,
+    getAllFiles: () => Object.keys(SOURCES),
+    getNodesInFile: (file: string) => NODES[file] ?? [],
+    getNodesByName: (name: string) => Object.values(NODES).flat().filter(node => node.name === name),
+    getImportMappings: (file: string) => svc(file),
+  }) as unknown as ResolutionContext;
+
+  function httpSites(facts: ReturnType<ReturnType<typeof tierFileCollector>>['facts']): number {
+    return facts.filter(fact => fact.kind === 'http').length;
+  }
+
+  test('records the reads a cold cache records, for an importer and for the cached file itself', () => {
+    const warm = tierFileCollector(context());
+    warm('a.ts', [], true);
+    const warmC = warm('c.ts', [], true);
+    const warmB = warm('b.ts', [], true);
+    const coldC = tierFileCollector(context())('c.ts', [], true);
+    const coldB = tierFileCollector(context())('b.ts', [], true);
+    // Not vacuous: c.ts finds its site only through b.ts's client (svc is no client name), and b.ts its own.
+    if (httpSites(coldC.facts) !== 1 || httpSites(coldB.facts) !== 1 || httpSites(warmC.facts) !== 1 || httpSites(warmB.facts) !== 1) {
+      throw new Error(`UNKNOWN: the fixture found ${httpSites(coldC.facts)}/${httpSites(warmC.facts)} sites in c.ts and ` +
+        `${httpSites(coldB.facts)}/${httpSites(warmB.facts)} in b.ts (cold/warm), not 1 each`);
+    }
+    expect(readSet(warmC.reads)).toEqual(readSet(coldC.reads));
+    expect(readSet(warmB.reads)).toEqual(readSet(coldB.reads));
+    expect(readSet(warmC.reads)).toContain(JSON.stringify(['source', 'b.ts', false]));
+    expect(readSet(warmB.reads)).toContain(JSON.stringify(['graph-file', 'b.ts', false]));
   });
 });
