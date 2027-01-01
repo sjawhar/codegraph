@@ -118,5 +118,35 @@
     "testFile": "__tests__/shared-react-router-synthesis.test.ts",
     "testName": "publishes ordered React Router links through keyed sync after an unrelated Go edit",
     "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-react-router-scope.test.ts",
+    "testName": "matches a fresh index when an edit meets a file's own React Router inputs: a file gains a link",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-react-router-scope.test.ts",
+    "testName": "matches a fresh index when an edit meets a file's own React Router inputs: a page drops its links",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-react-router-scope.test.ts",
+    "testName": "matches a fresh index when an edit meets a file's own React Router inputs: a route path changes",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-react-router-scope.test.ts",
+    "testName": "matches a fresh index when an edit meets a file's own React Router inputs: a styled(Link) wrapper stops wrapping Link",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-react-router-scope.test.ts",
+    "testName": "matches a fresh index when an edit meets a file's own React Router inputs: a file becomes a styled(Link) wrapper",
+    "closedBy": "c3"
   }
 ]
