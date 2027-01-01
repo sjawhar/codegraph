@@ -595,6 +595,8 @@ async function collect({
       output: {
         object: gsUrl(result), generation: result.generation, status,
         http: Number.isInteger(reply?.status) ? reply.status : null, reason: typeof reply?.reason === 'string' ? reply.reason : null, line,
+        // The collect pod's own DELETE status (204 when storage removed the generation), beside the GET proof.
+        delete: Number.isInteger(reply?.delete) ? reply.delete : null,
       },
     };
   } finally {

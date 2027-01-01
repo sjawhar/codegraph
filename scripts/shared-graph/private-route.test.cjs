@@ -813,7 +813,7 @@ async function assertRefusedThenDeleted(c, storage, result, reason) {
   assert.equal(result.readback, 'REFUSED');
   assert.match(result.refusal, reason);
   for (const name of ['results', 'results.tar', 'results.unverified']) assert.equal(fs.existsSync(path.join(c.dir, name)), false, name);
-  assert.deepEqual(result.output, { object: `gs://${c.key}`, generation: c.generation, status: 'ABSENT', http: 404, reason: 'notFound', line: true });
+  assert.deepEqual(result.output, { object: `gs://${c.key}`, generation: c.generation, status: 'ABSENT', http: 404, reason: 'notFound', line: true, delete: 204 });
   assert.equal(storage.objects.has(c.key), false);
   assert.deepEqual(storage.requests.filter((r) => r.method === 'DELETE').map((r) => r.query.ifGenerationMatch), [c.generation]);
   assert.equal(await c.server.run.exited, 0);
@@ -832,7 +832,7 @@ test('collect authenticates the served ciphertext, checks the receipt, then has 
     assert.deepEqual(fs.readFileSync(path.join(c.dir, 'results', 'observations.tgz')), c.pod.members['observations.tgz']);
     assert.equal(fs.existsSync(path.join(c.dir, 'results.unverified')), false);
     assert.deepEqual([result.harnessExit, result.failedStep, result.sha256, result.collectPodUid], [0, null, sha256(c.bytes), collectPodUid]);
-    assert.deepEqual(result.output, { object: `gs://${c.key}`, generation: c.generation, status: 'ABSENT', http: 404, reason: 'notFound', line: true });
+    assert.deepEqual(result.output, { object: `gs://${c.key}`, generation: c.generation, status: 'ABSENT', http: 404, reason: 'notFound', line: true, delete: 204 });
     assert.equal(storage.objects.has(c.key), false);
     assert.equal(await c.server.run.exited, 0);
     assert.equal(c.server.run.stdout, `SERVING theorem-build-io ${outputName} ${c.generation} ${sha256(c.bytes)}\nDELETED ${outputName} ${c.generation} 404\n`);
@@ -913,7 +913,8 @@ test('collect reports PRESENT when storage keeps the object, UNKNOWN on 403 and 
   await withCollect({}, async (c, storage) => {
     storage.faults.ignoreDelete.add(c.key);
     const result = await lib().collect(c.args);
-    assert.deepEqual([result.output.status, result.output.http], ['PRESENT', 200]);
+    // The collect pod's DELETE answered 204, yet the generation is still there: both are recorded.
+    assert.deepEqual([result.output.status, result.output.http, result.output.delete], ['PRESENT', 200, 204]);
     assert.equal(storage.objects.has(c.key), true);
     assert.equal(await c.server.run.exited, 1);
     assert.equal(c.server.run.stdout.split('\n')[1], `DELETED ${outputName} ${c.generation} 200`);
@@ -921,7 +922,7 @@ test('collect reports PRESENT when storage keeps the object, UNKNOWN on 403 and 
   await withCollect({}, async (c, storage) => {
     storage.faults.forbidden.add(c.key);
     const result = await lib().collect(c.args);
-    assert.deepEqual([result.output.status, result.output.http], ['UNKNOWN', 403]);
+    assert.deepEqual([result.output.status, result.output.http, result.output.delete], ['UNKNOWN', 403, 403]);
     assert.equal(await c.server.run.exited, 1);
   });
   // The log the session reads claims 404; only the reply's missing notFound reason is left to refuse it.
@@ -968,7 +969,8 @@ test('the collect CLI port-forwards with kubectl, writes collect.json, and print
       `COLLECTED gs://theorem-build-io/${outputName} ${generation} ${sha256(bytes)} harnessExit=0`,
       `CLEANUP gs://theorem-build-io/${outputName} ${generation} ABSENT 404`, ''].join('\n'));
     const written = fs.readFileSync(path.join(session, 'collect.json'), 'utf8');
-    assert.equal(JSON.parse(written).output.status, 'ABSENT');
+    // collect.json records the collect pod's DELETE status (tester's smaller point), not only the GET proof.
+    assert.deepEqual([JSON.parse(written).output.status, JSON.parse(written).output.delete], ['ABSENT', 204]);
     for (const text of [result.stdout, result.stderr, written]) assert.equal(text.includes(canaryValue), false);
     assert.equal(storage.objects.has(`theorem-build-io/${outputName}`), false);
     assert.equal(await server.run.exited, 0);
