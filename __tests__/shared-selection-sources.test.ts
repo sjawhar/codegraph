@@ -31,8 +31,9 @@ import { sharedCheckout } from '../src/shared/config';
 import * as selection from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { classifyInheritedInputChanges } from '../src/shared/replay-dependency-selection';
 import * as hierarchyVisibility from '../src/shared/replay-hierarchy-visibility';
-import { generationDirectory, openSharedIndex } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, readManifest } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const repo = 'github.com/example/selection-sources';
@@ -565,12 +566,23 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
     const written = [...new Set([...Object.keys(spec.change), ...Object.keys(options.secondChange ?? {})])];
     // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T;
-    // targetFrameworks are the frameworks a resolver detected over T.
+    // targetFrameworks are the frameworks a resolver detected over T; changedInputOperations are
+    // P's changed resolver operations that P's readers own, every posting a positive producer
+    // (T3 39837f8cf, src/shared/base-resolution-scope.ts).
+    const inheritedInputs = readManifest(checkout.repoDir, generation).resolutionInputs;
     const parentBaseArm = (db: SqliteDatabase, targetFrameworks: readonly string[]): Arm => {
       const indexed = db.prepare(`SELECT 1 FROM base.files WHERE path = @file
         UNION ALL SELECT 1 FROM main.files WHERE path = @file LIMIT 1`);
       const changedPaths = written.filter(file => indexed.get({ file }) !== undefined);
-      const source = selection.parentBaseSelectionSource(db, { changedPaths, inputPaths: written, targetFrameworks });
+      const posted = db.prepare(`SELECT producer FROM base.resolution_dependency_posting
+        WHERE kind = 'input-operation' AND key = ?`);
+      const changedInputOperations = classifyInheritedInputChanges(targetRoot, inheritedInputs).changedOperations
+        .filter(operation => {
+          const producers = posted.all(operation).map(row => Number(row.producer));
+          return producers.length > 0 && producers.every(producer => Number.isSafeInteger(producer) && producer > 0);
+        });
+      const source = selection.parentBaseSelectionSource(db,
+        { changedPaths, inputPaths: written, targetFrameworks, changedInputOperations });
       const selectors = new Map<number, string[]>();
       return {
         result: selection.selectChangedReaders(source.views,
