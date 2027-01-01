@@ -16,9 +16,13 @@
  * cpp-macro-visibility.ts, ruby-constant-paths.ts, frameworks/expo-modules.ts),
  * so a case red at b2's head is c1's expected red.
  *
- * Two census memos have no case: PYTHON_MEMBER_LINES and GO_SCOPE_INDEXES. Their
- * route is keyed, but in three fixtures each (probe Jobs b2l5-rd-d3-probe-2, -3
- * and -4) the change moved no later reader's answer in a file the change leaves.
+ * PYTHON_MEMBER_LINES and GO_SCOPE_INDEXES, which earlier fixtures could not reach
+ * (probe Jobs b2l5-rd-d3-probe-2, -3 and -4: no later reader's answer moved), have
+ * cases built so that it moves (probe Jobs b2l7-gapsb-d3-probe1 to -3). The Python
+ * case is green at b2's head: each reader reads the file through its own view, and
+ * the later one hits a routed memo whose reads name it. The Go case is c1's expected
+ * red: its readers post the changed file and the graph matches, but the memo is not
+ * routed, so no later reader hits a routed memo.
  */
 import { describe } from 'vitest';
 import { expectSecondReader, runReaderCase, type ReaderCase } from './shared-d3-reader-fixture';
@@ -27,8 +31,8 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
 // file, the pull request that turns it green, and the failure it shows until then.
 // Each red is a memo defect at b2's head on the keyed route (reasons from Jobs
-// b2l5-rd-d3-red-1, -probe-2 and -probe-3): c1 routes the memo (its file is c1's by plan
-// 1.1). Two catch-all-kept entries also show a reader posting ('scope','project'), which
+// b2l5-rd-d3-red-1, -probe-2, -probe-3 and b2l7-gapsb-d3-probe3): c1 routes the memo
+// (its file is c1's by plan 1.1). Two catch-all-kept entries also show a reader posting ('scope','project'), which
 // only c2 removes (plan 1.1, src/resolution/index.ts catch-all sites), so they name c2; c1's
 // routing changes their reason and updates the pattern.
 const EXPECTED_RED: ExpectedRedTable = {
@@ -127,6 +131,14 @@ const EXPECTED_RED: ExpectedRedTable = {
   'expo bindingMemo: a changed native module type reaches the second call (catch-all removed)': {
     pr: 'c1',
     reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- memo: memo \d+ hit by producer \d+: its reads name no changed file[^\n]*$/,
+  },
+  'GO_SCOPE_INDEXES: a receiver type argument that shadows the result type reaches the later caller': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all kept\): 1 problem\(s\)\n- memo: no later reader hit a routed memo[^\n]*$/,
+  },
+  'GO_SCOPE_INDEXES: a receiver type argument that shadows the result type reaches the later caller (catch-all removed)': {
+    pr: 'c1',
+    reason: /^second reader \(catch-all removed\): 1 problem\(s\)\n- memo: no later reader hit a routed memo[^\n]*$/,
   },
 };
 const test = expectedRedTest(EXPECTED_RED);
@@ -375,6 +387,44 @@ const cases: Record<string, D3Case> = {
     change: {
       'src/ExpoCameraManager.ts': "import { requireNativeModule } from 'expo-modules-core';\nimport type { CameraNativeModule } from './CameraNative';\n" +
         "import type { OtherNativeModule } from './OtherNative';\n\nexport default requireNativeModule<OtherNativeModule>('ExpoCamera');\n",
+    },
+  },
+  // PYTHON_MEMBER_LINES (pythonMemberLines, rows-a1 name-matcher.ts 613): pythonMembers reads a
+  // class's body from the memoized lines of its file, and an assignment to the member's name in
+  // that body, an instance assignment in __init__ included, shadows the method. `return Box.get`
+  // and `return Box.update` are Python member values (function_ref). The change renames the
+  // instance attribute xpdate to update at the same length, so Box.update in c_second.py names
+  // the class, not the method, in a fresh index. (A shadowing name inside a docstring moves
+  // nothing: the memo holds comment- and string-stripped lines.)
+  'PYTHON_MEMBER_LINES: an instance assignment shadows the later member value': {
+    memo: 'a1 PYTHON_MEMBER_LINES',
+    before: {
+      'lib.py': 'class Box:\n    def __init__(self):\n        self.xpdate = 1\n\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+      'b_first.py': 'from lib import Box\n\n\ndef first():\n    return Box.get\n',
+      'c_second.py': 'from lib import Box\n\n\ndef second():\n    return Box.update\n',
+    },
+    change: {
+      'lib.py': 'class Box:\n    def __init__(self):\n        self.update = 1\n\n    def get(self):\n        pass\n\n    def update(self):\n        pass\n',
+    },
+  },
+  // GO_SCOPE_INDEXES (goScopeIndex, rows-a1 name-matcher.ts 4002): goSignatureResultType reads
+  // the type parameters in scope at a method's declaration from the memoized scope index of its
+  // file (goTypeParamsAt: a generic receiver's type arguments name its type's parameters).
+  // Renaming Set's type argument in One's receiver to R at the same length makes One's result
+  // type the parameter, not the struct R, so `s.One().Update()` in c_second.go loses its
+  // target; Q also declares Update, so no unique-name fallback picks R's. (Two earlier designs,
+  // a generic function's own type parameter, moved no answer in c_second.go: probe Jobs
+  // b2l7-gapsb-d3-probe1 and -probe2.)
+  'GO_SCOPE_INDEXES: a receiver type argument that shadows the result type reaches the later caller': {
+    memo: 'a1 GO_SCOPE_INDEXES',
+    before: {
+      'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+      'lib.go': 'package contacts\n\ntype R struct{}\n\nfunc (R) Get() {}\n\nfunc (R) Update() {}\n\ntype Q struct{}\n\nfunc (Q) Update() {}\n\ntype Set[T any] struct{}\n\nfunc (s Set[T]) One() R {\n\treturn R{}\n}\n',
+      'b_first.go': 'package contacts\n\nfunc first() {\n\tvar s Set[int]\n\ts.One().Get()\n}\n',
+      'c_second.go': 'package contacts\n\nfunc second() {\n\tvar s Set[int]\n\ts.One().Update()\n}\n',
+    },
+    change: {
+      'lib.go': 'package contacts\n\ntype R struct{}\n\nfunc (R) Get() {}\n\nfunc (R) Update() {}\n\ntype Q struct{}\n\nfunc (Q) Update() {}\n\ntype Set[T any] struct{}\n\nfunc (s Set[R]) One() R {\n\treturn R{}\n}\n',
     },
   },
 };
