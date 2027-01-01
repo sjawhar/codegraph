@@ -45,6 +45,7 @@
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { declaredSupertypes } from './name-matcher';
+import { contentClassMembers } from './content-classes';
 import { PASCAL_SYSTEM_NAMES } from '../extraction/languages/pascal-system';
 
 type Mode = 'call' | 'read' | 'ref' | 'recv' | 'args';
@@ -2506,8 +2507,9 @@ function unitFileNamed(lower: string, fromFile: string, context: ResolutionConte
       }
       // A unit's file is named after it, which Delphi enforces: one whose
       // `unit` header the parser lost to an error is the unit its file names.
-      for (const file of context.getAllFiles()) {
-        if (headed.has(file) || !/\.pas$/i.test(file)) continue;
+      // The `.pas` files are the pascal-units class, whose paths alone decide it.
+      for (const file of contentClassMembers(context, 'pascal-units')) {
+        if (headed.has(file)) continue;
         add(file.slice(file.lastIndexOf('/') + 1, -'.pas'.length).toLowerCase(), file);
       }
       return units;

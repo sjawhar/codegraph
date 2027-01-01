@@ -255,6 +255,12 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     extensions: ['.php'],
     named: file => CODEIGNITER_CONTROLLER_FILE.test(file),
   },
+  {
+    // pascal-scope unitFileNamed: every `.pas` file, in any letter case, by its path alone (a unit its file names).
+    id: 'pascal-units',
+    extensions: ['.pas'],
+    ignoreCase: true,
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [
