@@ -341,6 +341,8 @@ export class ResolutionDependencyCapture {
   }
 
   replayMemo(memo: object, key: string): void {
+    // CONTROL: a memo hit posts none of the fill's reads.
+    if (memo) return;
     const reads = this.memoReads.get(memo)?.get(key);
     if (!reads) {
       // The memo was warmed outside an observed occurrence.
