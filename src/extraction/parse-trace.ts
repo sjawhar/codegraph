@@ -35,20 +35,30 @@ function resolveLinks(file: string): string {
 
 /**
  * The file that indexing the project at `projectRoot` appends its parse trace
- * to: CODEGRAPH_TRACE_PARSE, or null when that is unset or names the project
- * or a path inside it. A trace there would be a file of the project, which the
- * next sync could index, so writing it would change the graph it records; it
- * is refused, reported as incomplete, and indexing goes on.
+ * to: CODEGRAPH_TRACE_PARSE, or null when that is unset, already failed, names
+ * the project or a path inside it, or cannot be written.
+ *
+ * A trace inside the project would be a file of the project, which the next
+ * sync could index, so writing it would change the graph it records. A trace
+ * that cannot be written is found here, before indexing hands the file to its
+ * parse workers, so the failure is reported once and not once by each worker.
+ * Either is reported as incomplete, and indexing goes on.
  */
 export function parseTraceFile(projectRoot: string): string | null {
   const trace = process.env.CODEGRAPH_TRACE_PARSE;
-  if (!trace) return null;
+  if (!trace || trace === failedTrace) return null;
   const relative = path.relative(resolveLinks(projectRoot), resolveLinks(trace));
-  if (path.isAbsolute(relative) || relative.split(path.sep)[0] === '..') return trace;
-  if (trace !== failedTrace) {
+  if (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') {
     reportIncomplete(trace, `${trace} is inside the project being indexed (${projectRoot}); write the trace to a file outside it`);
+    return null;
   }
-  return null;
+  try {
+    appendFileSync(trace, '');
+  } catch (error) {
+    reportIncomplete(trace, error instanceof Error ? error.message : String(error));
+    return null;
+  }
+  return trace;
 }
 
 /**

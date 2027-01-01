@@ -174,6 +174,19 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     expect(r.stderr).toContain('sjawhar/dotfiles');
   });
 
+  it('reports a trace file it cannot write once, not once for each parse worker', () => {
+    // Enough files that both workers parse some.
+    for (let i = 0; i < 96; i++) fs.writeFileSync(path.join(tempDir, `f${i}.ts`), `export const value${i} = ${i};\n`);
+    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
+      CODEGRAPH_TRACE_PARSE: traceDir,
+      CODEGRAPH_PARSE_WORKERS: '2',
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr.match(/CODEGRAPH_TRACE_PARSE is incomplete: EISDIR/g), r.stderr).toHaveLength(1);
+    const node = runCodegraph(['node', 'greet'], tempDir);
+    expect(node.stdout).toContain('return hello(name)');
+  });
+
   it('refuses a trace file inside the project, so the trace never becomes part of the graph', () => {
     // Written there, the trace is a TypeScript file the next sync would index.
     const trace = path.join(tempDir, 'trace.ts');
