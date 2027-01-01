@@ -84,3 +84,22 @@ describeTailPassCapture('erlangBehaviourEdges', {
     ),
   },
 });
+
+describeTailPassCapture('nixOptionEdges', {
+  // The meeting edit renames the written agent inside channel launchd.user. A
+  // new module that declares and writes services.skhd creates channel services.skhd.
+  creatingEdit: {
+    'modules/skhd.nix': lines(
+      '{ config, lib, ... }:',
+      '{',
+      '  options.services.skhd.enable = lib.mkOption {',
+      '    type = lib.types.bool;',
+      '    default = false;',
+      '  };',
+      '  config = {',
+      '    services.skhd.enable = true;',
+      '  };',
+      '}',
+    ),
+  },
+});

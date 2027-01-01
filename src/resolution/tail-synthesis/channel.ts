@@ -12,7 +12,13 @@ import {
   erlangBehaviourCallbackEdges,
   erlangBehaviourDomain,
   erlangBehaviourSites,
+  nixOptionPathChannelEdges,
+  nixOptionPathDomain,
+  nixOptionPathFileSites,
+  type ChannelEdge,
+  type ChannelSite,
   type ErlangBehaviourSite,
+  type NixOptionSite,
 } from '../callback-synthesizer';
 import { channelEvaluator, type PartitionedEvaluator } from './partitioned';
 
@@ -35,6 +41,42 @@ const erlangBehaviourEdges = channelEvaluator<ErlangBehaviourSite>({
     erlangBehaviourCallbackEdges(callback, files, view.queries, view.ctx, sitesOf),
 });
 
+/** The nix files: the language of every binding nixOptionEdges reads. */
+const NIX_EXT = /\.nix$/;
+
+/** A nixOptionEdges site as a channel site: keyed by its channel, at its place in its file's scan. */
+interface NixOptionChannelSite extends ChannelSite {
+  readonly site: NixOptionSite;
+}
+
+/**
+ * nixOptionEdges: one partition per channel, the first two segments of an option
+ * path (`opt:<a>.<b>`; wave A's key, agreed with C4Lead3): every declared prefix a
+ * write can match starts with them. The scan reads a file's nodes only, so a
+ * channel's files are its stored `graph-file` reads. Proposals are unordered: an
+ * edge's source is a write, and a write belongs to one channel. The legacy run
+ * emits channel by channel, so the order is the channels' (`'keys'`).
+ */
+const nixOptionEdges = channelEvaluator<NixOptionChannelSite>({
+  pass: 'nixOptionEdges',
+  prefix: 'opt:',
+  fileRe: NIX_EXT,
+  fileKinds: ['graph-file'],
+  order: 'keys',
+  files: (view) => nixOptionPathDomain(view.queries),
+  scan: (file, view) =>
+    nixOptionPathFileSites(file, view.queries).map((site, offset) => ({ key: site.channel, file, offset, site })),
+  channel: (channel, files, _view, _prepared, sitesOf) => {
+    const sites = files.flatMap((file) => sitesOf(file, channel));
+    const writes = new Map(sites.map((site) => [site.site.binding.id, site]));
+    return nixOptionPathChannelEdges(channel, sites.map((site) => site.site)).map((edge): ChannelEdge => {
+      const write = writes.get(edge.source)!;
+      return { edge, file: write.file, offset: write.offset };
+    });
+  },
+});
+
 export const CHANNEL_EVALUATORS: Record<string, PartitionedEvaluator> = {
   erlangBehaviourEdges,
+  nixOptionEdges,
 };
