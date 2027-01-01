@@ -5,10 +5,16 @@
  * output the partition holds (file paths are never '' or '#domain'; the loop's
  * key guard checks it).
  */
+import { isTestPath } from '../../search/query-utils';
 import type { Edge } from '../../types';
 import { SVELTEKIT_LOAD_PAGE_RE, svelteKitLoadDomain, svelteKitLoadPageEdges } from '../callback-synthesizer';
 import { svelteKitTable, type SvelteKitTable } from '../frameworks/sveltekit-router';
-import { svelteKitPageDomain, svelteKitPageFileEdges } from '../sveltekit-synthesizer';
+import {
+  svelteKitLinkDomain,
+  svelteKitLinkFileEdges,
+  svelteKitPageDomain,
+  svelteKitPageFileEdges,
+} from '../sveltekit-synthesizer';
 import type { CapturedView, SynthesisChange } from '../synthesis-pass-evaluators';
 import { partitionedEvaluator, partitionedTableEvaluator, type PartitionedEvaluator } from './partitioned';
 
@@ -80,6 +86,34 @@ function svelteKitPageCandidates(change: SynthesisChange): Set<string> {
   return keys;
 }
 
+/** A markup file svelteKitLinkEdges reads: a non-test `.svelte` file (svelteKitLinkDomain). */
+function isLinkMarkup(file: string): boolean {
+  return file.endsWith('.svelte') && !isTestPath(file);
+}
+
+/**
+ * svelteKitLinkEdges for one markup file: its `path-exists` (a file that is gone
+ * records the read that sees it come back), then svelteKitLinkFileEdges, which
+ * reads the file's source and graph-file and records the `name` of each route an
+ * href reaches and of each literal href path that reaches none.
+ */
+function svelteKitLinkItem(file: string, table: SvelteKitTable, view: CapturedView): readonly Edge[] {
+  view.ctx.fileExists(file);
+  return svelteKitLinkFileEdges(file, table, view.ctx);
+}
+
+/**
+ * svelteKitLinkEdges's keys the change can create or join: each changed markup
+ * file (a changed file, or the file of a changed row). A route row that is added
+ * or removed meets the stored `name` reads of the files whose hrefs named it; a
+ * new dynamic route or a new app root that an unchanged file's href now meets is
+ * the route-table input that is not keyed yet (the expected-red rows of
+ * shared-synthesis-sveltekit-route-table.test.ts).
+ */
+function svelteKitLinkCandidates(change: SynthesisChange): Set<string> {
+  return new Set([...changedPaths(change)].filter(isLinkMarkup));
+}
+
 /** The SvelteKit evaluators, by pass. */
 export const SVELTEKIT_EVALUATORS: Record<string, PartitionedEvaluator> = {
   /** One partition per `+page.svelte` / `+layout.svelte` file. */
@@ -99,5 +133,17 @@ export const SVELTEKIT_EVALUATORS: Record<string, PartitionedEvaluator> = {
     domain: (view, table = svelteKitTable(view.ctx)) => svelteKitPageDomain(table),
     item: (file, table, view) => svelteKitPageItem(file, table, view),
     candidates: (change) => svelteKitPageCandidates(change),
+  }),
+  /**
+   * One partition per markup file (a non-test `.svelte` file under an app root
+   * with a page). The route table is read in the domain; each file records by key
+   * what its hrefs asked of it.
+   */
+  svelteKitLinkEdges: partitionedTableEvaluator<SvelteKitTable>({
+    pass: 'svelteKitLinkEdges',
+    table: (view) => svelteKitTable(view.ctx),
+    domain: (view, table = svelteKitTable(view.ctx)) => svelteKitLinkDomain(table, view.ctx),
+    item: (file, table, view) => svelteKitLinkItem(file, table, view),
+    candidates: (change) => svelteKitLinkCandidates(change),
   }),
 };
