@@ -1070,7 +1070,9 @@ const cases: Record<string, A1Case> = {
   // RUST_FILES_BY_DIR holds the files of a directory; reader 1 fills it for `src` at rustPlacedByName 11999, reader 2
   // iterates the hit and posts no path-exists|src/main.rs. The change adds src/main.rs (a new file, no existing node edited)
   // whose `mod` lines place both readers by name. Parent: claimed by zz_loader -> src/zz_loader/impl_x.rs helper1;
-  // target: placed by main.rs -> super = crate root -> src/impl_x.rs helper1.
+  // target: placed by main.rs -> super = crate root -> src/impl_x.rs helper1. The listing posts ('directory-files','src')
+  // (ruling 206 in the resolver view, C2Review M4), the key that src/main.rs entering src touches; no longer
+  // ('source-order',''), which every added file anywhere touched.
   'RUST_FILES_BY_DIR (rustFilesIn)': {
     memos: 'RUST_FILES_BY_DIR; also RUST_PATH_LOADERS, RUST_PATH_LOADS, RUST_PATH_DECLS, RUST_USES',
     spec: {
@@ -1087,7 +1089,7 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    inputKeys: [['source-order', '']],
+    inputKeys: [['directory-files', 'src']],
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },

@@ -138,8 +138,12 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'getAllFiles': capture.read('source-order', ''); break;
       // A member's own edit is seen through its source; a file that starts to match, through this.
       case 'filesInContentClass': capture.read('content-class', first, empty); break;
-      // The indexed set's membership, as getAllFiles: an added or removed file changes the source order.
-      case 'getFilesInDirectory': capture.read('source-order', ''); break;
+      // The same key: the caller's own read of the list keys which files are asked about.
+      case 'filesInContentClassAmong': capture.read('content-class', first, empty); break;
+      // The indexed files directly in the directory ('' is the root), as QueryBuilder.getFilesInDirectory
+      // lists them: a source that enters or leaves the directory changes the answer, and an edit in place
+      // or a file added anywhere else does not (ruling 206, in the resolver view; C2Review M4).
+      case 'getFilesInDirectory': capture.read('directory-files', first, empty); break;
       case 'getProjectRoot': break;
       case 'getSuperclassNodes':
       case 'getSupertypeNodes':

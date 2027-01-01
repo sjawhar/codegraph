@@ -219,6 +219,14 @@ export interface ResolutionContext {
    */
   filesInContentClass?(id: string): readonly string[];
   /**
+   * The members of a content class among `files`, in path order: for a reader
+   * that looks at a bounded part of the file list, so the answer reads no
+   * file outside it. Posts ('content-class', id) as filesInContentClass does;
+   * the caller's own read of `files` keys the list. Optional for
+   * external/test contexts, which read the files themselves.
+   */
+  filesInContentClassAmong?(id: string, files: readonly string[]): readonly string[];
+  /**
    * The indexed files directly in `dir` ('' is the root), in path order.
    * Optional for external/test contexts, which scan getAllFiles instead.
    */

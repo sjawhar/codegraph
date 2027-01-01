@@ -23,9 +23,9 @@ import { pythonRootsDigest } from '../resolution/import-resolver';
 import type { PythonRoots } from '../resolution/types';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { contentClassReader, stageReplayContentClasses } from './content-class-stage';
-import { detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY, type DetectionChanges,
-  type DetectionPart } from './framework-detection';
-import { encodePythonRoots, isPythonRootInput, PYTHON_ROOTS_ROW, stageReplayPythonRoots } from './python-roots-stage';
+import { detectionKindsCondition, detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY,
+  type DetectionChanges, type DetectionPart } from './framework-detection';
+import { changesPythonRootInput, encodePythonRoots, PYTHON_ROOTS_ROW, stageReplayPythonRoots } from './python-roots-stage';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder,
   type BundleReferenceOrderPlan } from './replay-bundle-coordinates';
@@ -120,12 +120,12 @@ function reusableDetection(db: SqliteDatabase, fromBase: boolean, changes: Detec
   return { extraction: reuse(record?.extraction ?? null), resolver: reuse(record?.resolver ?? null) };
 }
 
-/** Whether a changed or removed file held a node of one of `kinds` in the predecessor graph. */
+/** Whether a changed or removed file held a node of one of the `kinds` entries in the predecessor graph. */
 function predecessorHasKinds(db: SqliteDatabase, files: readonly string[], kinds: readonly string[]): boolean {
-  const marks = kinds.map(() => '?').join(', ');
-  const read = db.prepare(`SELECT 1 FROM base.nodes WHERE file_path = ? AND kind IN (${marks})
-    UNION ALL SELECT 1 FROM prior_overlay.nodes WHERE file_path = ? AND kind IN (${marks}) LIMIT 1`);
-  return files.some(file => read.get(file, ...kinds, file, ...kinds) !== undefined);
+  const { sql, args } = detectionKindsCondition(kinds);
+  const read = db.prepare(`SELECT 1 FROM base.nodes WHERE file_path = ? AND ${sql}
+    UNION ALL SELECT 1 FROM prior_overlay.nodes WHERE file_path = ? AND ${sql} LIMIT 1`);
+  return files.some(file => read.get(file, ...args, file, ...args) !== undefined);
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
@@ -330,7 +330,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
     const previousSources = new Set(previousPaths);
     const candidates = new Set(inputPaths);
-    // Sources that entered or left the indexed list: by an edit, or by an ignore rule or config change.
+    // Sources that entered or left the indexed list: by an edit or by an ignore rule. A codegraph.json
+    // change never reaches this patch: the base read the file as a resolver input, so its changed
+    // witness forces the exact replay (init.ts 'changed-inherited-resolver-input'). A keyed route for
+    // it must first add these lookups (shared-keyed-deleted-sources.test.ts pins the fallback).
     // Git's index keeps a tracked source deleted from the working tree, so the scan (and the list the
     // predecessor published) can name a path that is not indexed: a changed path is in the list when
     // it is a file now, and was in it when the predecessor indexed it (ruling 206 item 3).
@@ -445,11 +448,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       if (extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
         throw new Error('Could not seal the keyed extraction database in rollback-journal mode');
       }
-      // The kinds trigger: a row of a kind the resolver's detection read, written by this
-      // sync's extraction or held by a changed or removed file in the predecessor graph.
+      // The kinds trigger: a row of a kind the resolver's detection read (of one language, for a
+      // `<language>:<kind>` entry), written by this sync's extraction or held by a changed or
+      // removed file in the predecessor graph.
       const kinds = detection.resolver?.kinds ?? [];
-      if (kinds.length && (extracted.getDb().prepare(`SELECT 1 FROM nodes WHERE kind IN (${kinds.map(() => '?').join(', ')})
-        LIMIT 1`).get(...kinds) || predecessorHasKinds(db, changed, kinds))) detection.resolver = null;
+      const kindRows = detectionKindsCondition(kinds);
+      if (kinds.length && (extracted.getDb().prepare(`SELECT 1 FROM nodes WHERE ${kindRows.sql} LIMIT 1`).get(...kindRows.args) ||
+        predecessorHasKinds(db, changed, kinds))) detection.resolver = null;
       verifiedExtractionPath = extractedPath;
       // Go's resolver reads the bytes of a package file stored over the source
       // limit to tell whether a type declares a method (`witnessGoUnreadMethod`)
@@ -475,15 +480,17 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const contentClasses = stageReplayContentClasses(db, contentClassesOf);
     if (contentClasses) resolver.setReplayContentClasses(contentClasses);
     // The Python root set (ruling 202), staged when this change cannot move a
-    // root, before any reference is resolved: no root input changed by its
-    // name, and the selection left ('python-root-set','') untouched. The
+    // root, before any reference is resolved: no root input changed (a config
+    // by its text, an `__init__.py` or `setup.py` by entering or leaving the
+    // list), and the selection left ('python-root-set','') untouched. The
     // bundle path's selection comes after scoped post-extract has run
     // (resolveScopedExtraction), so there the set is staged up front when no
     // Python source entered or left the list either, which a folder's first
     // or last Python file needs; the selection must then leave it untouched.
     let pythonRoots: PythonRoots | undefined;
-    // A changed config read outside the discovered paths (an ignored one) moves the roots too.
-    const rootInputChanged = changed.some(isPythonRootInput) || derivedInputPaths.some(isPythonRootInput);
+    // A changed config read outside the discovered paths (an ignored one) moves the roots too; an
+    // __init__.py or setup.py edited in place does not (C2Review H1).
+    const rootInputChanged = changesPythonRootInput([...changed, ...derivedInputPaths], enteredOrLeft);
     const touchesRoots = (selection: NonNullable<typeof work.dependencySelection>) =>
       selection.changedLookups.some(([kind]) => kind === 'python-root-set');
     const stagePythonRoots = () => {

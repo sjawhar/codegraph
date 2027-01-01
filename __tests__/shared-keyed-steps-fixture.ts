@@ -35,6 +35,8 @@ export interface StepsCase {
   untracked?: Record<string, string>;
   /** Each step's change to the working tree, synced in order; null deletes a file. */
   steps: Array<Record<string, string | null>>;
+  /** A null stages its delete (`git rm`); without this it leaves Git's index and removes the file only. */
+  stageDeletes?: boolean;
 }
 
 export interface StepsOptions {
@@ -44,6 +46,8 @@ export interface StepsOptions {
   metadataKeys?: readonly string[];
   /** Change the Python root set a keyed patch staged on its resolver (a control's fault). */
   editStagedRoots?: (staged: StagedPythonRoots) => void;
+  /** Read more from the published index and from each fresh index: its database and the tree it indexed. */
+  inspect?: (db: SqliteDatabase, root: string) => unknown;
 }
 
 /** A whole scan the sync made, by the first known reader on its stack. */
@@ -72,6 +76,8 @@ export interface StepRun {
   target: GraphRows;
   published: Record<string, string | null>;
   fresh: Record<string, string | null>;
+  /** What `inspect` read from the published index and from the fresh index, when the case asked. */
+  inspected?: { published: unknown; fresh: unknown };
 }
 
 export interface StepsRun {
@@ -86,11 +92,13 @@ function git(cwd: string, args: string[]): string {
     { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function writeFiles(root: string, files: Record<string, string | null>): void {
+function writeFiles(root: string, files: Record<string, string | null>, stageDeletes = false): void {
   for (const [file, text] of Object.entries(files)) {
     const target = path.join(root, file);
     if (text === null) {
-      fs.rmSync(target);
+      // -f: an earlier step may have edited the file, and no step commits.
+      if (stageDeletes) git(root, ['rm', '-q', '-f', '--', file]);
+      else fs.rmSync(target);
       continue;
     }
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -162,7 +170,7 @@ export async function runSteps(spec: StepsCase, options: StepsOptions = {}): Pro
       git(directory, ['clone', '-q', '--no-hardlinks', root, oracleRoot]);
       git(oracleRoot, ['checkout', '-q', parentCommit]);
       writeFiles(oracleRoot, spec.untracked ?? {});
-      for (const change of changes) writeFiles(oracleRoot, change);
+      for (const change of changes) writeFiles(oracleRoot, change, spec.stageDeletes);
       vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, `unused-store-${label}`));
       try {
         const graph = await CodeGraph.init(oracleRoot);
@@ -170,13 +178,15 @@ export async function runSteps(spec: StepsCase, options: StepsOptions = {}): Pro
           expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
         } finally { graph.close(); }
         const db = createDatabase(getDatabasePath(oracleRoot), { readOnly: true }).db;
-        try { return { rows: readRows(db), metadata: readMetadata(db, keys) }; } finally { db.close(); }
+        try {
+          return { rows: readRows(db), metadata: readMetadata(db, keys), inspected: options.inspect?.(db, oracleRoot) };
+        } finally { db.close(); }
       } finally { vi.stubEnv('CODEGRAPH_SHARED_DIR', store); }
     };
 
     const steps: StepRun[] = [];
     for (const [index, change] of spec.steps.entries()) {
-      writeFiles(root, change);
+      writeFiles(root, change, spec.stageDeletes);
       const run = { routes: [] as Route[], producers: [] as number[][], rootSet: [] as boolean[],
         stagedRoots: 0, classes: [] as Array<Record<string, string[]>>,
         scans: { 'manual-mocks': [], 'declaration-files': [], 'python-module-index': [], other: [] } as Record<ScanOrigin, string[]>,
@@ -248,12 +258,15 @@ export async function runSteps(spec: StepsCase, options: StepsOptions = {}): Pro
       if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
       let synced: GraphRows;
       let published: Record<string, string | null>;
+      let inspected: unknown;
       try {
         synced = readRows(connection.getDb());
         published = readMetadata(connection.getDb(), keys);
+        inspected = options.inspect?.(connection.getDb(), root);
       } finally { connection.close(); }
       const target = await fresh(`step-${index}`, spec.steps.slice(0, index + 1));
-      steps.push({ ...run, synced, target: target.rows, published, fresh: target.metadata });
+      steps.push({ ...run, synced, target: target.rows, published, fresh: target.metadata,
+        ...(options.inspect ? { inspected: { published: inspected, fresh: target.inspected } } : {}) });
     }
     const parent = await fresh('parent', []);
     return { references, parent: parent.rows, parentMetadata: parent.metadata, steps };

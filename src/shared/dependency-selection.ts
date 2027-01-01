@@ -465,6 +465,11 @@ function deriveChangedReaders(
       membershipChanges.set(file, current.exists);
       add('graph-file', file);
       add('source-order', '');
+      // A directory listing holds the directory's direct children (QueryBuilder.getFilesInDirectory),
+      // so a path that entered or left the indexed set changes its parent's listing and no other (ruling 206;
+      // C2Review M4 b88428c0, ported from replay-dependency-selection.ts at the P1b merge).
+      const slash = file.lastIndexOf('/');
+      add('directory-files', slash < 0 ? '' : file.slice(0, slash));
       // An indexed directory can come or go, and with it the package.json files projectPackageNames reads.
       add('project-package-inventory', '');
       if (file.endsWith('.go')) goFileDirs[current.exists ? 'added' : 'deleted'].add(parentDir(file));

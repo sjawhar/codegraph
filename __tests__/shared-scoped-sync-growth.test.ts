@@ -16,7 +16,8 @@
  * resolve window are kept as a separate field. The postings each background
  * reference holds in the base may not grow with the background (c1 review
  * M1: a memo that scans the whole project posts every scanned file for every
- * reader). Discovery, revalidation and the CLI's maxRSS (M6) are recorded
+ * reader). The CLI's peak RSS (M6) may grow by at most RSS_GROWTH on a row
+ * whose CLI runs with its passes. Discovery and revalidation are recorded
  * beside the keyed work, not asserted.
  *
  * Counters come from b1's sync record (CODEGRAPH_SYNC_RECORD) when the build
@@ -74,9 +75,16 @@ const KEYED_ROW_BOUND = 512;
 // reader grows them with the number of files (Jobs c67c1675-9f1e-4237-84e0-fc6ca076785b and
 // ca9c085e-721b-4981-a369-eb90619721ec: 12 readers x 30 more headers gave 360 more rows).
 const POSTINGS_PER_REFERENCE_GROWTH = 1.5;
-// M6 (plan 2.1): the CLI's maxRSS for the next edit is recorded at each size and printed, not
-// asserted. Red Job 2 (UID 810de657-77ea-47c3-a77d-9a4aeba23c64) read the batch boundary at 1.18x
-// and a later run with the same counters at 1.04x; C2Lead decides M6 from data at the integrated head.
+// M6 (plan 2.1, C2Lead2's decision on 2027-01-01): the CLI's peak RSS (VmHWM) for the next edit may
+// grow by at most this factor from the smallest background to the largest, on each row whose CLI
+// runs with the row's passes. Growth Job c2l2-detect2-growth2 at b59bbca1 (UID
+// b4c46472-b475-41c0-97b9-42ab60221d3b) read 1.139x on the angular row (finding F1) and at most
+// 1.036x on every other row. Set to 1.01, the bound failed the django, javascript, java and dart
+// rows (control Job c2l2-detect2-ctl-m6, UID 45f8779b-1a1f-48e3-9d7e-46936b3e6cfb). Red Job 2
+// (UID 810de657-77ea-47c3-a77d-9a4aeba23c64) once read the batch boundary at 1.18x and a later run
+// with the same counters at 1.04x. A row whose passes are disabled in this process, and a control
+// row, which runs no CLI, have no comparable reading: each records why and asserts nothing.
+const RSS_GROWTH = 1.15;
 // The five QueryBuilder scans ruling 191a counts while resolution runs (plan 4.2).
 // When b1's record is present its own scan names are checked against these.
 const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'] as const;
@@ -930,7 +938,9 @@ async function measureRow(row: Row, options: { forceExact?: boolean; rss?: boole
       let cli: unknown = null;
       // The CLI runs in its own process, where the row's disabled passes are on again: no comparable reading.
       if (row.disabledPasses?.length) cli = { skipped: `passes disabled in this process only: ${row.disabledPasses.join(', ')}` };
-      else if (options.rss !== false && measured.refused === null) {
+      // A control checks counters on a forced or fanned-out sync and runs no CLI.
+      else if (options.rss === false) cli = { skipped: 'control row: the CLI is not run' };
+      else if (measured.refused === null) {
         apply(checkout.root, built.edits[1]);
         cli = cliMaxRss(checkout.root, directory);
       }
@@ -950,7 +960,7 @@ const counterLine = (samples: Sample[]) => Object.fromEntries(COUNTERS
 function publish(title: string, samples: Sample[]): string {
   const evidence = JSON.stringify(samples);
   console.log(`R9_GROWTH ${title} ${evidence}`);
-  // M6: recorded and printed only.
+  // M6: printed here; rssProblems asserts the bound.
   console.log(`R9_GROWTH_RSS ${title} ${JSON.stringify(samples.map(sample => {
     const cli = sample.cli as { maxRSSKiB?: number | null; ruMaxRSSKiB?: number | null; skipped?: string } | null;
     return [sample.size, cli?.maxRSSKiB ?? cli?.skipped ?? null, cli?.ruMaxRSSKiB ?? null];
@@ -1065,17 +1075,40 @@ function fail(problems: string[], evidence: string): void {
   if (problems.length) throw new Error(`${problems.join('\n')}\nevidence ${evidence}`);
 }
 
+/**
+ * M6: the CLI's VmHWM at the largest background over the smallest, at most RSS_GROWTH. A row whose
+ * passes are disabled in this process, or a control that runs no CLI, records why and asserts
+ * nothing; a row whose CLI gave no reading at some size is UNKNOWN, not a pass.
+ */
+function rssProblems(title: string, samples: Sample[]): string[] {
+  const clis = samples.map(sample => sample.cli as { status?: number | null; maxRSSKiB?: number | null; skipped?: string } | null);
+  const skipped = clis.find(cli => cli?.skipped)?.skipped;
+  if (skipped) {
+    console.log(`R9_GROWTH_RSS_BOUND ${title} record-only: ${skipped}`);
+    return [];
+  }
+  const unread = samples.filter((_, i) => clis[i]?.status !== 0 || typeof clis[i]?.maxRSSKiB !== 'number');
+  if (unread.length) return unread.map(sample => `UNKNOWN: no VmHWM reading at ${sample.size}: ${JSON.stringify(sample.cli)}`);
+  const first = clis[0]!.maxRSSKiB!;
+  const last = clis[clis.length - 1]!.maxRSSKiB!;
+  const ratio = last / first;
+  console.log(`R9_GROWTH_RSS_BOUND ${title} ${ratio.toFixed(3)}x (bound ${RSS_GROWTH})`);
+  return ratio > RSS_GROWTH ? [`VmHWM grows with the background: ${first} KiB at ${samples[0]!.size}, ` +
+    `${last} KiB at ${samples[samples.length - 1]!.size}, ${ratio.toFixed(3)}x above ${RSS_GROWTH}`] : [];
+}
+
 // ---------------------------------------------------------------------------
 // Rows.
 
 test.runIf(process.platform === 'linux').each(ROWS.map(row => [row.title, row] as const))('%s', async (title, row) => {
   const samples = await measureRow(row);
-  fail(keyedProblems(row, samples), publish(title, samples));
+  fail([...keyedProblems(row, samples), ...rssProblems(title, samples)], publish(title, samples));
 }, 900_000);
 
 test.runIf(process.platform === 'linux')('batch boundary', async () => {
   const samples = await measureRow(batchBoundaryRow);
-  fail(keyedProblems(batchBoundaryRow, samples), publish(batchBoundaryRow.title, samples));
+  fail([...keyedProblems(batchBoundaryRow, samples), ...rssProblems(batchBoundaryRow.title, samples)],
+    publish(batchBoundaryRow.title, samples));
 }, 1_200_000);
 
 // ---------------------------------------------------------------------------
@@ -1086,12 +1119,15 @@ test.runIf(process.platform === 'linux')('batch boundary', async () => {
 // each whole-population counter the row reaches is seen at every size across the whole sync, and
 // those whose rows are a whole list (file paths, node names) strictly grow in rows. The exact path
 // fingerprints the Python roots with no list (no paths to count), which b1's rule counts as
-// whole-project; the zero-node heal reads the stage's file rows, which red Job 2 read as 0 rows.
+// whole-project. `getAllFiles` is not reached: its one caller on this route was the zero-node heal,
+// which a selected-files run no longer makes (cafb43e97), so the growth Job at 118e698c (UID
+// 0faa0a34-cdda-406b-bad4-d201ba1a11f4) saw 0 calls at every size; a whole list read is still
+// counted by the scan and context counters.
 // Scala, Rust and C# reach the scan sites red Job 2 found (C# only on this route at c2's base).
 const forcedRows: readonly (readonly [string, Row, readonly Counter[], readonly Counter[]])[] = [
-  ['python', ROWS[1]!, [FINGERPRINT, 'getAllFiles', 'getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES, 'buildPythonModuleIndex'],
+  ['python', ROWS[1]!, [FINGERPRINT, 'getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES, 'buildPythonModuleIndex'],
     ['getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES, 'buildPythonModuleIndex']],
-  ['go', ambientGoRow, ['getAllFiles', 'getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES],
+  ['go', ambientGoRow, ['getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES],
     ['getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES]],
   ['scala', languageRow('scala'), ['scalaPackageObjects'], ['scalaPackageObjects']],
   ['rust', languageRow('rust'), ['rustPathLoads'], ['rustPathLoads']],
@@ -1123,7 +1159,8 @@ test.runIf(process.platform === 'linux').each(forcedRows)('control: forced exact
       problems.push(`control did not grow: ${counter} rows ${JSON.stringify(per.map(count => count.rows))}`);
     }
   }
-  fail(problems, publish(`control forced exact ${name}`, samples));
+  const title = `control forced exact ${name}`;
+  fail([...problems, ...rssProblems(title, samples)], publish(title, samples));
 }, 1_200_000);
 
 // C2 (ruling 136 line 20): a keyed sync whose edit really reaches more: N readers of the changed
@@ -1156,5 +1193,5 @@ test.runIf(process.platform === 'linux')('control: keyed fan-out grows', async (
     const values = samples.map(sample => sample[counter]);
     if (!strictlyGrowing(values)) problems.push(`control did not grow: ${counter} ${JSON.stringify(values)}`);
   }
-  fail(problems, publish(fanOutRow.title, samples));
+  fail([...problems, ...rssProblems(fanOutRow.title, samples)], publish(fanOutRow.title, samples));
 }, 900_000);

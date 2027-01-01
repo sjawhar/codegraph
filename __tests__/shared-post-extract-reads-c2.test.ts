@@ -133,6 +133,27 @@ describe('post-extract reads: a change selects every partition whose read it can
     expect(select(context, reads, { changedPaths: ['types/env.d.ts'] })).toEqual(['ambient', 'declarations']);
   });
 
+  // C2Review M3: ambient-modules.ts reads a declaration file in any letter case (isDeclarationFile), so a
+  // changed `Env.D.TS` can change an ambient answer; a partition the change does not select keeps it.
+  test.each(['types/Env.D.TS', 'types/env.d.MTS', 'types/env.D.cts'])(
+    'an ambient read selects its reader when the declaration file %s changes', file => {
+      const context = graph([], {}, { getAmbientDeclaration: () => undefined, getDeclarationFiles: () => [] });
+      const reads = recorded(context, {
+        ambient: view => view.getAmbientDeclaration?.('class:x'),
+        declarations: view => view.getDeclarationFiles?.(),
+      });
+      expect(select(context, reads, { changedPaths: [file] })).toEqual(['ambient', 'declarations']);
+    });
+
+  test('control: a changed source that is not a declaration file selects no ambient reader', () => {
+    const context = graph([], {}, { getAmbientDeclaration: () => undefined, getDeclarationFiles: () => [] });
+    const reads = recorded(context, {
+      ambient: view => view.getAmbientDeclaration?.('class:x'),
+      declarations: view => view.getDeclarationFiles?.(),
+    });
+    expect(select(context, reads, { changedPaths: ['types/env.TS', 'types/d.ts', 'types/env.d.tsx'] })).toEqual([]);
+  });
+
   test('a direct input read selects its reader when that input changes', () => {
     const input = {
       readText: (file: string) => file === 'codegraph.json' ? '{}' : null,
@@ -277,13 +298,17 @@ describe('post-extract reads: content classes and the staged Python roots', () =
       main: view => view.readFile('app/main.py'),
     });
     const after = tree(files, { stagedPythonRoots: () => roots });
-    // Ruling 202's root inputs: a build or tool config, setup.py, __init__.py, and a folder that
-    // gains or loses its first Python file. An edit to a module in place moves no root.
+    // Ruling 202's root inputs: a build or tool config (the root set reads its text), setup.py and
+    // __init__.py by entering or leaving the list (it reads them only for whether each exists), and a
+    // folder that gains or loses its first Python file. An edit to a module in place moves no root,
+    // and neither does an edit of setup.py or __init__.py in place (C2Review H1).
     const cases: Array<[label: string, change: Partial<PostExtractScope>, expected: string[]]> = [
       ['pyproject.toml changes', { changedInputPaths: ['pyproject.toml'] }, ['roots']],
       ['a service\'s pytest.ini changes', { changedInputPaths: ['svc/pytest.ini'] }, ['roots']],
       ['svc/setup.py is added', enteredOrLeft('svc/setup.py'), ['roots']],
-      ['an __init__.py is edited', changedFile('svc/__init__.py'), ['roots']],
+      ['an __init__.py is added', enteredOrLeft('svc/__init__.py'), ['roots']],
+      ['an __init__.py is edited in place', changedFile('svc/__init__.py'), []],
+      ['svc/setup.py is edited in place', changedFile('svc/setup.py'), []],
       ['a folder gains its first Python file', enteredOrLeft('jobs/run.py'), ['roots']],
       ['svc loses its only Python file', enteredOrLeft('svc/items.py'), ['roots']],
       ['a module is edited in place', changedFile('svc/items.py'), []],

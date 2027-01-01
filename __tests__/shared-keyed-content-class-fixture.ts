@@ -38,6 +38,8 @@ import { comparePaths } from '../src/resolution/content-classes';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoRun } from './shared-memo-fixture';
 
 const WHOLE_SCANS = ['getAllFilePaths', 'getAllFiles', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes'] as const;
+/** Unrelated files of the language the growth test adds (C2Review M4). */
+const GROWTH_SIZES = [4, 16, 64] as const;
 
 export interface ClassCase {
   /** The language's name in test titles. */
@@ -440,6 +442,33 @@ export function describeContentClass(c: ClassCase): void {
       expect(run.synced.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
       expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
     }, 300_000);
+
+    // C2Review M4, ruling 199 item 6: adding unrelated files of the language, in a directory no reader
+    // lists, selects no reader at any size (4, 16 and 64 files), so no reader posts again for them.
+    // Each added file is the class-free file's text under a new name.
+    test(`adding unrelated ${c.language} files selects no reader, at 4, 16 and 64 files`, async () => {
+      const lookups = captureSelections();
+      const extension = path.extname(c.plain);
+      const selectedAt: Record<number, string[]> = {};
+      for (const size of GROWTH_SIZES) {
+        const seen = lookups.length;
+        const added = Object.fromEntries(Array.from({ length: size }, (_, i) => [`grown/unrelated_${i}${extension}`, c.fixed[c.plain]!]));
+        const run = await runMemoCase({ before: { ...c.fixed, [c.member]: c.matching }, change: added }, options);
+        expect(keyed(run), `${size} files: the sync took the keyed route: ${JSON.stringify(run.routes)}`).toBe(true);
+        const changed = new Set(lookups.slice(seen).flat().map(([kind, key]) => `${kind}\0${key}`));
+        expect(changed.size, `${size} files: the keyed sync selected`).toBeGreaterThan(0);
+        selectedAt[size] = baseReferences(run).filter(reference => c.readers.includes(reference.file))
+          .flatMap(reference => reference.postings
+            .filter(posting => !(posting.kind === 'scope' && posting.key === 'project') && changed.has(`${posting.kind}\0${posting.key}`))
+            .map(posting => `${reference.file}:${reference.line}:${reference.column} ${reference.referenceName} <- ${posting.kind} ${posting.key}`));
+        expect(run.synced.edges, `${size} files: published edges against a fresh index of the target`).toEqual(run.target.edges);
+        expect(run.synced.refs, `${size} files: published references against a fresh index of the target`).toEqual(run.target.refs);
+      }
+      console.log(JSON.stringify({ check: 'content-class-growth', classId: c.classId,
+        selected: Object.fromEntries(Object.entries(selectedAt).map(([size, rows]) => [size, rows.length])) }));
+      expect(selectedAt, 'readers the added files select (their posting), by the number of files added')
+        .toEqual(Object.fromEntries(GROWTH_SIZES.map(size => [size, []])));
+    }, 900_000);
 
     test(`control: a forced exact ${c.language} sync of the same edit shows the site scan`, async () => {
       const counted = await forcedExactScans(unrelatedEdit(c), c.sites, c.disabledPasses);

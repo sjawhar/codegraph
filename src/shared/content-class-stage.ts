@@ -21,8 +21,17 @@ export const BASE_CONTENT_CLASSES = 'shared_base_content_classes';
 export const BASE_CONTENT_CLASS_MEMBERS = 'shared_base_content_class_members';
 const INDEX_VERSION = 2;
 
-/** One class's base members, in path order: a range probe on the primary key. */
-export const BASE_MEMBER_LOOKUP = `SELECT path FROM ${BASE_CONTENT_CLASS_MEMBERS} WHERE class = ? ORDER BY path`;
+/**
+ * One class's base members that neither the prior overlay nor this sync replaced, in path order: a range
+ * probe on the member table's primary key, then one primary-key probe of each of the three tables per
+ * member (ruling 203 item 2), so the bytes read follow the class, not the family or the population. Runs on
+ * a keyed sync's stage: `base` and `prior_overlay` attached, `temp.dependency_touched_file` made.
+ */
+export const BASE_MEMBER_LOOKUP = `SELECT m.path FROM base.${BASE_CONTENT_CLASS_MEMBERS} m WHERE m.class = ?
+  AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path p WHERE p.path = m.path)
+  AND NOT EXISTS (SELECT 1 FROM prior_overlay.files f WHERE f.path = m.path)
+  AND NOT EXISTS (SELECT 1 FROM temp.dependency_touched_file t WHERE t.path = m.path)
+  ORDER BY m.path`;
 
 /** Checks bytes read from the checkout against the witnessed input (snapshot.ts verifySourceReads). */
 export type VerifyRead = (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number) => boolean;
@@ -89,11 +98,7 @@ export function stageReplayContentClasses(db: SqliteDatabase,
   if (index?.version !== INDEX_VERSION || !Array.isArray(index.classes) || !Array.isArray(index.families)) return undefined;
   const classes = new Set(index.classes as unknown[]);
   const families = new Set(index.families as unknown[]);
-  const lookup = db.prepare(`SELECT m.path FROM base.${BASE_CONTENT_CLASS_MEMBERS} m WHERE m.class = ?
-    AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path p WHERE p.path = m.path)
-    AND NOT EXISTS (SELECT 1 FROM prior_overlay.files f WHERE f.path = m.path)
-    AND NOT EXISTS (SELECT 1 FROM temp.dependency_touched_file t WHERE t.path = m.path)
-    ORDER BY m.path`);
+  const lookup = db.prepare(BASE_MEMBER_LOOKUP);
   let changed: Map<string, string[]> | undefined;
   const lists = new Map<string, readonly string[]>();
   return {

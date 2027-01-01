@@ -1,9 +1,11 @@
 import { posix } from 'node:path';
 import type { DerivedPartitionUpdate } from '../../shared/replay-derived-dependencies';
+import { UnprovedOverlayPatch } from '../../shared/replay-patch-proof';
 import type { DerivedRead } from '../../shared/resolution-dependencies';
 import { NODE_KINDS, type Node } from '../../types';
+import { isDeclarationFile } from '../ambient-modules';
 import { contentClassesOfBytes, contentClassesReadText, mayBeInContentClass } from '../content-classes';
-import { isPythonRootInput } from '../import-resolver';
+import { changesPythonRootInput } from '../import-resolver';
 import { observeInputText, type InputReader } from '../input-reader';
 import type { ResolutionContext } from '../types';
 
@@ -51,7 +53,6 @@ type NodeKeyKind = (typeof NODE_KEY_KINDS)[number];
 const NODE_KEY_KIND = new Set<string>(NODE_KEY_KINDS);
 const READ_KIND = 'read-kind';
 const KNOWN_NODE_KINDS = new Set<string>(NODE_KINDS);
-const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 
 type Recorder = (kind: string, key: string, empty?: boolean) => void;
 
@@ -72,9 +73,13 @@ function empty(answer: unknown): boolean {
     (Array.isArray(answer) && answer.length === 0);
 }
 
-/** A read no lookup can select: its partition would keep a stale answer, so the pass stops instead. */
+/**
+ * A read no lookup can select: its partition would keep a stale answer, so the pass stops instead. The
+ * refusal is the keyed patch's own (requirePatch), so a keyed sync takes its recorded fallback with this
+ * reason rather than crash (C2Review M2).
+ */
 function unkeyed(read: string): never {
-  throw new Error(`post-extract read ${read} is unkeyed: no dirtyPaths lookup selects its partition when the answer changes`);
+  throw new UnprovedOverlayPatch(`post-extract read ${read} is unkeyed: no dirtyPaths lookup selects its partition when the answer changes`);
 }
 
 /** Record the keys one call read, each a key `dirtyPaths` looks up when the answer can change. */
@@ -200,6 +205,7 @@ function recordRead(method: PostExtractContextMethod, args: readonly unknown[], 
       // vocabulary covers them, and no post-extract pass reads them.
       return unkeyed(method);
     case 'filesInContentClass':
+    case 'filesInContentClassAmong':
       // A file that joins the class is in it now, which the class's key selects; a member that
       // leaves is selected through its own source, which its reader read (ruling 199).
       record('content-class', first, missing);
@@ -293,8 +299,9 @@ export function observePostExtract(context: ResolutionContext, recordPartition: 
             if (typeof value === 'function') Reflect.apply(value, target, [memo, key]);
             const reads = memoReads.get(memo)?.get(key);
             if (!reads) {
-              throw new Error(`post-extract memo hit on ${JSON.stringify(key)} has no fill recorded through a post-extract view, ` +
-                'so its reads cannot be recorded for this partition');
+              // Refused as unkeyed() is: a keyed sync takes its recorded fallback (C2Review M2).
+              throw new UnprovedOverlayPatch(`post-extract memo hit on ${JSON.stringify(key)} has no fill recorded through a ` +
+                'post-extract view, so its reads cannot be recorded for this partition');
             }
             for (const [kind, readKey, missing] of reads) record(kind, readKey, missing);
           };
@@ -396,7 +403,8 @@ export class PostExtractPartitions {
       for (const read of this.lookup('module-config', '')) selected.add(read.partition);
     }
     if (this.scope && this.scope.sourceOrderChanged !== false) for (const read of this.lookup('file-order', '')) selected.add(read.partition);
-    if ([...paths].some(file => DECLARATION_FILE.test(file))) {
+    // A declaration file as ambient-modules.ts reads one, in any letter case (C2Review M3).
+    if ([...paths].some(isDeclarationFile)) {
       for (const read of this.lookup('ambient', '')) selected.add(read.partition);
     }
     for (const id of this.changedContentClasses()) {
@@ -407,10 +415,11 @@ export class PostExtractPartitions {
     // its parent's listing and no other (ruling 206 item 2).
     const listed = new Set(enteredOrLeft.map(file => posix.dirname(file)));
     for (const dir of listed) for (const read of this.lookup('directory-files', dir === '.' ? '' : dir)) selected.add(read.partition);
-    // The Python root set (ruling 202) can move when a root input changes, by its name, or when a
-    // folder gains or loses its first Python file, which only a Python source entering or leaving can do.
+    // The Python root set (ruling 202) can move when a root input changes (a config by its text, an
+    // `__init__.py` or `setup.py` by entering or leaving the list), or when a folder gains or loses
+    // its first Python file, which only a Python source entering or leaving can do.
     const sources = [...(this.scope?.changedPaths ?? []), ...(this.scope?.changedInputPaths ?? [])];
-    if (sources.some(isPythonRootInput) || enteredOrLeft.some(file => file.endsWith('.py'))) {
+    if (changesPythonRootInput(sources, enteredOrLeft) || enteredOrLeft.some(file => file.endsWith('.py'))) {
       for (const read of this.lookup('pythonSearchRoots', '')) selected.add(read.partition);
     }
     for (const [kind, keys] of this.touchedNodeKeys()) {

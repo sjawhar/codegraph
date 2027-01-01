@@ -41,7 +41,7 @@ export function basePythonRoots(db: SqliteDatabase, root: string): string {
 }
 
 // Defined beside PYTHON_TOOL_CONFIGS, so that the post-extract view selects by the same test.
-export { isPythonRootInput } from '../resolution/import-resolver';
+export { changesPythonRootInput } from '../resolution/import-resolver';
 
 /**
  * The root set a keyed sync stages, or undefined when it must build the

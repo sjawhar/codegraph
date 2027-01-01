@@ -180,7 +180,12 @@ interface Case {
   detectors?: FrameworkResolver[];
   /** Remove the detection record from the base before the checkout opens it (a base an older engine built). */
   withoutRecord?: boolean;
+  /** A framework neither the base nor the fresh index of the changed tree detects. */
+  absent?: string;
 }
+
+/** The resolver's framework set as `resolver_frameworks_at_index` stores it. */
+const frameworkSet = (value: string | null | undefined): string[] => JSON.parse(value ?? '[]') as string[];
 
 interface CaseRun {
   exits: Exit[];
@@ -344,6 +349,23 @@ const app = express();
 app.use('${prefix}', routes);
 `;
 
+// Growth test (c)'s TypeScript and Scala rows (Job c2-integ-growth1 at 118e698c, UID
+// 0faa0a34-cdda-406b-bad4-d201ba1a11f4): files of functions that call the one before them.
+const typescriptFile = (name: string, count: number) => Array.from({ length: count }, (_, i) =>
+  `export function ${name}${i}(x: string): string {\n  return ${i ? `${name}${i - 1}(x)` : 'x'};\n}\n`).join('\n');
+const scalaObject = (name: string, count: number) => `object ${name} {\n${Array.from({ length: count }, (_, i) =>
+  `  def thing${i}(x: String): String = ${i ? `thing${i - 1}(x)` : 'x'}\n`).join('')}}\n`;
+const typescriptProject = (count: number): Record<string, string> => Object.fromEntries(
+  Array.from({ length: count }, (_, i) => [`lib/big${i}.ts`, typescriptFile(`big${i}_`, 3)]));
+// Growth test (c)'s angularRouteTable row: an Angular app whose route files are named `*.routes.ts`.
+// Express's detector read every file whose path holds `routes`, so each was a detection source.
+const angularRoutes = (name: string, page: string) => `import { Routes } from '@angular/router';\n\n` +
+  `export class ${page} {}\n\nexport const ${name}Routes: Routes = [\n  { path: '${name}', component: ${page} },\n];\n`;
+const angularProject = (count: number): Record<string, string> => ({
+  'package.json': '{"dependencies":{"@angular/core":"*","@angular/router":"*"}}\n',
+  ...Object.fromEntries(Array.from({ length: count }, (_, i) => [`src/app/pad${i}.routes.ts`, angularRoutes(`pad${i}`, `Pad${i}Page`)])),
+});
+
 /** Edits outside every detection input, each in a project with a detected framework. */
 const unrelated: Record<string, Case> = {
   // The keyed Go sync of b1's record test, beside the background package (framework `go`).
@@ -369,6 +391,29 @@ const unrelated: Record<string, Case> = {
     },
     change: providerEdit,
   },
+  // A TypeScript edit: React Native's detector read every `.ts` file among the first 200, so the edited
+  // file was a detection source and both sides detected again. No file holds a bridge marker.
+  TypeScript: {
+    files: { ...background, ...typescriptProject(3), 'app/solo.ts': typescriptFile('solo', 3) },
+    change: { 'app/solo.ts': typescriptFile('solo', 4) },
+    absent: 'react-native-bridge',
+  },
+  // A Scala edit that changes the `object Solo` row: cics read every `module` node to find a COBOL
+  // one, and a Scala `object` is a `module` node, so the resolver detected again. cics detects on a
+  // COBOL module only, so it is in neither set.
+  Scala: {
+    files: { ...background, 'lib/Big0.scala': scalaObject('Big0', 3), 'app/Solo.scala': scalaObject('Solo', 3) },
+    change: { 'app/Solo.scala': scalaObject('Solo', 4) },
+    absent: 'cics',
+  },
+  // Growth test (c)'s angularRouteTable edit (diagnostic Job c2l2-detect2-diag2, UID
+  // 7704acc8-414f-4c55-b906-d61211300796): a comment appended to a route file, which Express's
+  // detector read because its path holds `routes`. No file holds an Express marker.
+  Angular: {
+    files: { ...background, ...angularProject(3), 'src/app/edit.routes.ts': angularRoutes('edit', 'EditPage') },
+    change: { 'src/app/edit.routes.ts': `${angularRoutes('edit', 'EditPage')}/* edit 1 */\n` },
+    absent: 'express',
+  },
 };
 
 describe.runIf(process.platform === 'linux')('a keyed sync outside every detection input reuses the detection', () => {
@@ -388,6 +433,11 @@ describe.runIf(process.platform === 'linux')('a keyed sync outside every detecti
     expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual(['keyed']);
     expectFreshParity(run);
     expect(run.target.frameworks.resolver_frameworks_at_index, 'the fixture detects a framework').not.toBe('[]');
+    const absent = unrelated[name]!.absent;
+    if (absent) {
+      expect(frameworkSet(run.baseFrameworks), `${absent} before the change`).not.toContain(absent);
+      expect(frameworkSet(run.target.frameworks.resolver_frameworks_at_index), `${absent} after the change`).not.toContain(absent);
+    }
   }, 240_000);
 });
 
@@ -470,6 +520,11 @@ const opaqueProbe: FrameworkResolver = {
   detect: context => context.getNodesByName('OpaqueProbe').length > 0,
   resolve: () => null,
 };
+const languageKindProbe: FrameworkResolver = {
+  name: 'detection-probe-language-kind',
+  detect: context => (context.getNodeNamesOfKinds?.('python', ['class']) ?? []).includes('DetectionProbe'),
+  resolve: () => null,
+};
 
 const setupPy = (requires: string) => `from setuptools import setup\n\nsetup(name="example", install_requires=[${requires}])\n`;
 const terraform = 'variable "region" {\n  default = "us-east-1"\n}\n\nlocals {\n  zone = var.region\n}\n';
@@ -478,9 +533,15 @@ const javaClass = (i: number, annotation = '') =>
   `package example;\n\n${annotation}public class Plain${i} {\n    void run${i}() { helper${i}(); }\n    void helper${i}() {}\n}\n`;
 const javaProject = (count: number): Record<string, string> => Object.fromEntries(
   Array.from({ length: count }, (_, i) => [`src/main/java/example/Plain${i}.java`, javaClass(i)]));
+// A COBOL copybook (data items, no program) and the same file as a program: cics detects a COBOL `module` node.
+const copybook = '       01  WS-VARS.\n           05  WS-NAME            PIC X(04).\n';
+const cobolProgram = '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROGA.\n       PROCEDURE DIVISION.\n       P1.\n' +
+  '           DISPLAY "HI".\n';
+const turboModuleSpec = "import { TurboModuleRegistry } from 'react-native';\n\nexport interface Spec {}\n\n" +
+  "export default TurboModuleRegistry.get<Spec>('Geo');\n";
 
 /** Changes that move the framework set, one per re-detection trigger, with the exit today's code takes. */
-const triggers: Record<string, Case & { exit: string }> = {
+const triggers: Record<string, Case & { exit: string; adds?: string }> = {
   // Detection read `requirements.txt` while it was absent.
   'an absent manifest that appears': {
     files: { ...background, ...python }, change: { 'requirements.txt': 'django\n' }, exit: 'changed-inherited-resolver-input',
@@ -511,6 +572,16 @@ const triggers: Record<string, Case & { exit: string }> = {
     files: { ...background, ...python }, change: { 'changing_provider.py': `${provider}\nclass DetectionProbe:\n    pass\n` },
     detectors: [kindProbe], exit: 'changed-post-extract-scope',
   },
+  // Detection read the Python `class` nodes' names; the provider gains the class the probe looks for.
+  'a changed row of a kind read in one language': {
+    files: { ...background, ...python }, change: { 'changing_provider.py': `${provider}\nclass DetectionProbe:\n    pass\n` },
+    detectors: [languageKindProbe], exit: 'changed-post-extract-scope', adds: 'detection-probe-language-kind',
+  },
+  // cics read the COBOL `module` nodes; a copybook that becomes a program adds one.
+  'a COBOL program that appears in an indexed file': {
+    files: { ...background, 'cobol/WSVARS.cpy': copybook }, change: { 'cobol/WSVARS.cpy': cobolProgram },
+    exit: 'changed-post-extract-scope', adds: 'cics',
+  },
   // Detection asked for nodes by name, a read the record cannot key.
   'an opaque read': {
     files: { ...background, ...python }, change: { 'changing_provider.py': `${provider}\ndef OpaqueProbe():\n    return 3\n` },
@@ -521,6 +592,20 @@ const triggers: Record<string, Case & { exit: string }> = {
     files: { ...background, ...javaProject(3) },
     change: { 'src/main/java/example/Plain1.java': javaClass(1, '@Service\n') },
     exit: 'changed-post-extract-scope',
+  },
+  // React Native's detector asked which `.ts` files among the first 200 carry a TurboModule spec;
+  // a file that gains one joins the react-native-bridge class and adds React Native.
+  'a .ts file that gains a TurboModule spec': {
+    files: { ...background, ...typescriptProject(3), 'src/NativeGeo.ts': 'export interface Spec {}\n' },
+    change: { 'src/NativeGeo.ts': turboModuleSpec },
+    exit: 'changed-post-extract-scope', adds: 'react-native-bridge',
+  },
+  // Express's detector read the files whose path holds `routes`, `controllers` or `middleware` for
+  // an Express marker; a route file that gains one adds Express.
+  'a route file that gains an Express marker': {
+    files: { ...background, 'src/routes/api.ts': 'export const api = 1;\n' },
+    change: { 'src/routes/api.ts': "import express from 'express';\n\nexport const api = express.Router();\n" },
+    exit: 'changed-post-extract-scope', adds: 'express',
   },
   // A base built before the record: detection runs as today.
   'a base without the detection record': {
@@ -537,6 +622,10 @@ describe.runIf(process.platform === 'linux')('each re-detection trigger moves th
     expect(run.work.syncs).toBe(1);
     expect(run.target.frameworks.resolver_frameworks_at_index, 'the change moves the fresh framework set')
       .not.toBe(run.baseFrameworks);
+    if (spec.adds) {
+      expect(frameworkSet(run.baseFrameworks), `${spec.adds} before the change`).not.toContain(spec.adds);
+      expect(frameworkSet(run.target.frameworks.resolver_frameworks_at_index), `${spec.adds} after the change`).toContain(spec.adds);
+    }
     expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual([spec.exit]);
     expectFreshParity(run);
   }, 240_000);
@@ -550,12 +639,39 @@ describe.runIf(process.platform === 'linux')('each re-detection trigger moves th
   }, 240_000);
 });
 
-/** Every string in `value`, at any depth, that names a `.java` file. */
-function javaStrings(value: unknown): string[] {
-  if (typeof value === 'string') return value.endsWith('.java') ? [value] : [];
-  if (Array.isArray(value)) return value.flatMap(javaStrings);
-  if (value && typeof value === 'object') return Object.values(value).flatMap(javaStrings);
+/** Every string in `value`, at any depth, that names a file ending in `ending`. */
+function pathStrings(value: unknown, ending: string): string[] {
+  if (typeof value === 'string') return value.endsWith(ending) ? [value] : [];
+  if (Array.isArray(value)) return value.flatMap(item => pathStrings(item, ending));
+  if (value && typeof value === 'object') return Object.values(value).flatMap(item => pathStrings(item, ending));
   return [];
+}
+
+interface RecordRow { size: number; indexed: number; entries: number; recordBytes: number; frameworks: string[] }
+
+/** The detection record a base build wrote for `project(size)` beside the background, at 4, 16 and 64 files. */
+async function recordGrowth(project: (size: number) => Record<string, string>, ending: string): Promise<RecordRow[]> {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const rows: RecordRow[] = [];
+  for (const size of [4, 16, 64]) {
+    const { basePath } = await buildFixtureBase({ ...background, ...project(size) });
+    const db = createDatabase(basePath, { readOnly: true }).db;
+    try {
+      const metadata = db.prepare('SELECT value FROM project_metadata WHERE key = ?');
+      const value = (metadata.get(RECORD_KEY)?.value as string | undefined) ?? 'null';
+      const record = JSON.parse(value) as { extraction?: unknown; resolver?: unknown } | null;
+      expect(record?.extraction, `the base's extraction detection record at ${size} files`).toBeTruthy();
+      expect(record?.resolver, `the base's resolver detection record at ${size} files`).toBeTruthy();
+      rows.push({
+        size,
+        indexed: (db.prepare('SELECT count(*) AS n FROM files WHERE path LIKE ?').get(`%${ending}`) as { n: number }).n,
+        entries: pathStrings(record, ending).length,
+        recordBytes: value.length,
+        frameworks: JSON.parse((metadata.get('resolver_frameworks_at_index')?.value as string | undefined) ?? '[]') as string[],
+      });
+    } finally { db.close(); }
+  }
+  return rows;
 }
 
 /**
@@ -568,31 +684,50 @@ function javaStrings(value: unknown): string[] {
  */
 describe.runIf(process.platform === 'linux')('a Java project without Spring', () => {
   test('the detection record holds as many .java entries at 4, 16 and 64 files', async () => {
-    vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
-    const rows: { size: number; indexedJava: number; javaEntries: number; recordBytes: number; frameworks: string[] }[] = [];
-    for (const size of [4, 16, 64]) {
-      const { basePath } = await buildFixtureBase({ ...background, ...javaProject(size) });
-      const db = createDatabase(basePath, { readOnly: true }).db;
-      try {
-        const metadata = db.prepare('SELECT value FROM project_metadata WHERE key = ?');
-        const value = (metadata.get(RECORD_KEY)?.value as string | undefined) ?? 'null';
-        const record = JSON.parse(value) as { extraction?: unknown; resolver?: unknown } | null;
-        expect(record?.extraction, `the base's extraction detection record at ${size} files`).toBeTruthy();
-        expect(record?.resolver, `the base's resolver detection record at ${size} files`).toBeTruthy();
-        rows.push({
-          size,
-          indexedJava: (db.prepare("SELECT count(*) AS n FROM files WHERE path LIKE '%.java'").get() as { n: number }).n,
-          javaEntries: javaStrings(record).length,
-          recordBytes: value.length,
-          frameworks: JSON.parse((metadata.get('resolver_frameworks_at_index')?.value as string | undefined) ?? '[]') as string[],
-        });
-      } finally { db.close(); }
-    }
+    const rows = await recordGrowth(javaProject, '.java');
     console.log(JSON.stringify({ check: 'java-detection-record-growth', rows }));
-    expect(rows.map(row => row.indexedJava), 'the base indexes every .java file').toEqual([4, 16, 64]);
+    expect(rows.map(row => row.indexed), 'the base indexes every .java file').toEqual([4, 16, 64]);
     for (const row of rows) expect(row.frameworks, `no Spring in the fixture at ${row.size} files`).not.toContain('spring');
-    expect(rows.map(row => row.javaEntries), '.java entries in the detection record at 4, 16 and 64 files')
-      .toEqual(rows.map(() => rows[0]!.javaEntries));
+    expect(rows.map(row => row.entries), '.java entries in the detection record at 4, 16 and 64 files')
+      .toEqual(rows.map(() => rows[0]!.entries));
+  }, 240_000);
+});
+
+/**
+ * TypeScript without React Native: React Native's detector asks whether any
+ * `.ts` file among the first 200 of the file list carries a TurboModule spec.
+ * The record must not hold each of those paths, or every keyed sync of a
+ * TypeScript edit detects again (growth test (c)'s TypeScript row) and the
+ * record grows with the TypeScript population.
+ */
+describe.runIf(process.platform === 'linux')('a TypeScript project without React Native', () => {
+  test('the detection record holds as many .ts entries at 4, 16 and 64 files', async () => {
+    const rows = await recordGrowth(typescriptProject, '.ts');
+    console.log(JSON.stringify({ check: 'typescript-detection-record-growth', rows }));
+    expect(rows.map(row => row.indexed), 'the base indexes every .ts file').toEqual([4, 16, 64]);
+    for (const row of rows) {
+      expect(row.frameworks, `no React Native in the fixture at ${row.size} files`).not.toContain('react-native-bridge');
+    }
+    expect(rows.map(row => row.entries), '.ts entries in the detection record at 4, 16 and 64 files')
+      .toEqual(rows.map(() => rows[0]!.entries));
+  }, 240_000);
+});
+
+/**
+ * Angular without Express: Express's detector asks whether any file whose path
+ * holds `routes`, `controllers` or `middleware` carries an Express marker. The
+ * record must not hold each of those paths, or every keyed sync of a route
+ * file detects again (growth test (c)'s angularRouteTable row) and the record
+ * grows with the route files.
+ */
+describe.runIf(process.platform === 'linux')('an Angular project without Express', () => {
+  test('the detection record holds as many .routes.ts entries at 4, 16 and 64 files', async () => {
+    const rows = await recordGrowth(angularProject, '.routes.ts');
+    console.log(JSON.stringify({ check: 'angular-detection-record-growth', rows }));
+    expect(rows.map(row => row.indexed), 'the base indexes every route file').toEqual([4, 16, 64]);
+    for (const row of rows) expect(row.frameworks, `no Express in the fixture at ${row.size} files`).not.toContain('express');
+    expect(rows.map(row => row.entries), '.routes.ts entries in the detection record at 4, 16 and 64 files')
+      .toEqual(rows.map(() => rows[0]!.entries));
   }, 240_000);
 });
 

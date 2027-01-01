@@ -49,7 +49,7 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { contentClass, contentClassesOfBytes, contentFamilyOf, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
+import { comparePaths, contentClass, contentClassesOfBytes, contentFamilyOf, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
 import type { StagedContentClasses } from '../shared/content-class-stage';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -76,7 +76,7 @@ import { FlowChange, planParameterFlows, stockParameterFlowRecords } from './par
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
-import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
+import { DetectionReads, detectionEntryKind, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, frameworkDetectionReads,
   goModuleReads, inputStat, isNpmPackageName, lastWorkspaceDiscovery, pythonRootSetReads, readInputMemo, readResolverSource, replayInputMemo,
@@ -595,7 +595,7 @@ export class ReferenceResolver {
   // Per-`.razor`/`.cshtml`-file `@using` namespace set (own directives + folder
   // `_Imports.razor`, cascading to the project root). Used to disambiguate a
   // markup type ref to the right C# namespace.
-  private razorUsingsCache = new Map<string, string[]>();
+  private razorUsingsCache = new Map<string, { usings: string[]; observed: boolean }>();
   // Bound the node and source lookups by both entry count and payload size.
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   /** By a file's nodes, as nodeCache holds them: those of each name (getNodesInFileNamed). */
@@ -842,7 +842,8 @@ export class ReferenceResolver {
    */
   getDetectionRecord(): DetectionPart | null {
     const record = this.detectionRecord;
-    if (!record || record.opaque || !record.kinds.some(kind => this.crossFileKinds.has(kind))) return record;
+    // A `<language>:<kind>` entry counts by its kind: a cross-file pass's rows are not keyed by language.
+    if (!record || record.opaque || !record.kinds.some(kind => this.crossFileKinds.has(detectionEntryKind(kind)))) return record;
     return { ...record, opaque: true };
   }
 
@@ -1286,6 +1287,28 @@ export class ReferenceResolver {
     });
   }
 
+  /**
+   * The members of a content class among `files`, in path order. A keyed
+   * sync, or a class (a family) already scanned, answers from its member
+   * list; else only the listed files of the class's extensions are read, as
+   * filesInContentClass reads them (no reader's), and nothing is cached: a
+   * bounded reader (React Native's detection window) must not cost a scan
+   * of the whole class.
+   */
+  private filesInContentClassAmong(id: string, files: readonly string[]): readonly string[] {
+    const family = contentFamilyOf(id);
+    const known = this.replayContentClasses?.members(id) ?? this.contentClassMembers.get(id) ??
+      (family && this.contentFamiliesScanned.has(family.id) ? NO_CONTENT_CLASS_MEMBERS : undefined);
+    if (known) {
+      const members = new Set(known);
+      return files.filter(file => members.has(file)).sort(comparePaths);
+    }
+    const named = contentClass(id);
+    return unownedInputReads(this.input, () => files.filter(file => hasContentClassExtension(named, file) && (!named.matches ||
+      contentClassesOfBytes(file, readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES).bytes).includes(id)))
+      .sort(comparePaths));
+  }
+
   /** Each content class's members as a keyed sync derives them, so resolution reads no other file of a class's extensions. */
   setReplayContentClasses(classes: StagedContentClasses): void {
     this.replayContentClasses = classes;
@@ -1553,6 +1576,7 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
       filesInContentClass: (id) => this.filesInContentClass(id),
+      filesInContentClassAmong: (id, files) => this.filesInContentClassAmong(id, files),
       stagedPythonRoots: () => this.replayPythonRoots,
       // The ambient-module scan's list (DECLARATION_FILES_CLASS); its readers post ('ambient', 'declaration-files').
       getDeclarationFiles: () => this.filesInContentClass(DECLARATION_FILES_CLASS),
@@ -5218,11 +5242,14 @@ export class ReferenceResolver {
    */
   private getRazorUsings(filePath: string): string[] {
     // Another reference in the same file hits this entry: it posts the files
-    // the fill read (ruling 190), as the fill's own reference did.
+    // the fill read (ruling 190), as the fill's own reference did. A fill made
+    // outside the observed context saved no reads, so an observed reader reads
+    // again (as inferredPhpWebRoots does; C2Review M2).
+    const context = this.context;
     const cached = this.razorUsingsCache.get(filePath);
-    if (cached) {
-      this.context.replayDependencyMemo?.(this.razorUsingsCache, filePath);
-      return cached;
+    if (cached && (cached.observed || !context.captureDependencyMemo)) {
+      context.replayDependencyMemo?.(this.razorUsingsCache, filePath);
+      return cached.usings;
     }
     const read = (): string[] => {
       const usings = new Set<string>();
@@ -5241,10 +5268,10 @@ export class ReferenceResolver {
       }
       return [...usings];
     };
-    const arr = this.context.captureDependencyMemo
-      ? this.context.captureDependencyMemo(this.razorUsingsCache, filePath, read) : read();
-    this.razorUsingsCache.set(filePath, arr);
-    return arr;
+    const answer = context.captureDependencyMemo
+      ? context.captureDependencyMemo(this.razorUsingsCache, filePath, read) : read();
+    this.razorUsingsCache.set(filePath, { usings: answer, observed: context.captureDependencyMemo !== undefined });
+    return answer;
   }
 
   /**
