@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import type { SynthesisProposalEmit } from '../src/resolution/synthesis-pass-evaluators';
 import type { DerivedRead } from '../src/shared/resolution-dependencies';
 import type { Edge } from '../src/types';
+import { TAIL_PASS_FIXTURES } from './shared-synthesis-pass-fixtures-tail';
 import {
   applyEdit,
   capturingView,
@@ -170,9 +171,13 @@ const events = (kept: readonly string[]): unknown[] =>
  * A scoped run of `pass` for `edit` over `files`, against a fresh index of the
  * edited tree: the base's keys whose stored reads the edit touches, plus
  * `candidates`, are evaluated with the base's reads as `priorReads`; every other
- * key keeps its stored proposals.
+ * key keeps its stored proposals. `base` is the fresh winners before the edit.
  */
-async function scopedAgainstFresh(pass: string, files: Files, edit: Files): Promise<{ selected: string[]; scoped: string[]; fresh: string[] }> {
+async function scopedAgainstFresh(
+  pass: string,
+  files: Files,
+  edit: Files,
+): Promise<{ selected: string[]; scoped: string[]; fresh: string[]; base: string[] }> {
   const evaluator = tailEvaluator(pass);
   const base = await fixtureIndex(applyEdit(files, {}));
   try {
@@ -191,7 +196,7 @@ async function scopedAgainstFresh(pass: string, files: Files, edit: Files): Prom
       const rerun = selected.length ? (await evaluateCaptured(evaluator, edited, selected, { reads: stored.reads, change })).emits : [];
       const kept = stored.emits.filter((emit) => !selected.includes(emit.partition));
       const fresh = await evaluateAllCaptured(evaluator, edited);
-      return { selected, scoped: winners([...kept, ...rerun]), fresh: winners(fresh.emits) };
+      return { selected, scoped: winners([...kept, ...rerun]), fresh: winners(fresh.emits), base: winners(stored.emits) };
     } finally {
       edited.close();
     }
@@ -251,5 +256,30 @@ describe('arkuiEmitter scoped runs keep parity with a fresh index', () => {
     expect(run.selected).toEqual(expect.arrayContaining(['bucket:name::CartEvents.ADD', 'bucket:name:feature/cart:CartEvents.ADD']));
     expect(run.fresh.map((winner) => JSON.parse(winner)[0])).toEqual(['bucket:name:feature/cart:CartEvents.ADD']);
     expect(run.scoped).toEqual(run.fresh);
+  }, 120_000);
+});
+
+describe('erlangBehaviourEdges scoped runs keep parity with a fresh index', () => {
+  test('a new behaviour that declares the same callback name/arity unlinks the unchanged dispatch', async () => {
+    // worker_behaviour declares handle_thing/1 and dispatches it, and worker_a
+    // implements it. A new file declares handle_thing/1 in a second behaviour:
+    // exactly one behaviour no longer declares it, so a fresh index drops
+    // dispatch -> worker_a:handle_thing although neither file changed. The new
+    // behaviour comes after worker_behaviour in path order, so a rule of "the
+    // first behaviour wins" would keep the edge. The new -callback is a site of
+    // cb:handle_thing/1, so candidates select that key and the keyed run's pool
+    // holds the new file beside the key's stored files.
+    const run = await scopedAgainstFresh('erlangBehaviourEdges', TAIL_PASS_FIXTURES.erlangBehaviourEdges!.files, {
+      'src/worker_pool_behaviour.erl': lines(
+        '-module(worker_pool_behaviour).',
+        '',
+        '-callback handle_thing(Req :: term()) -> ok.',
+      ),
+    });
+    // Guard: the edit changes the unchanged files' edges in a fresh index.
+    expect(run.base.map((winner) => (JSON.parse(winner) as [string, Edge])[1].metadata?.via)).toEqual(['worker_behaviour:handle_thing/1']);
+    expect(run.fresh).toEqual([]);
+    expect(run.scoped).toEqual(run.fresh);
+    expect(run.selected).toEqual(['cb:handle_thing/1']);
   }, 120_000);
 });
