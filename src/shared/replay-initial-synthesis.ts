@@ -86,8 +86,9 @@ export function captureInitialSynthesis(db: SqliteDatabase): InitialSynthesisCap
       const order = openSynthesisEdgeOrder(db);
       if (!order) return { unsealed: 'unproved-initial-synthesis-receipt' };
       const before = proposalGroups(db, 'base', base);
+      if (!(before instanceof Map)) return before;
       const after = proposalGroups(db, 'main', current);
-      if (!before || !after) return { unsealed: 'unproved-initial-synthesis-receipt' };
+      if (!(after instanceof Map)) return after;
       // The schedule seal accounts for hidden base synthesized edges only inside the base's certified span.
       // An older base, a base whose seal declined the span, or a damaged span certifies none: record why the
       // overlay is no keyed predecessor instead of refusing the rebuild at the closure check.
@@ -136,16 +137,21 @@ function same(alias: string): string {
     AND e.metadata IS ${alias}.metadata AND e.provenance IS ${alias}.provenance`;
 }
 
-/** Every proposal of a receipt, grouped by the (pass, partition) keyed replay replaces. */
-function proposalGroups(db: SqliteDatabase, schema: 'base' | 'main', receipt: SynthesisProposalReceipt) {
+/** Every proposal of a receipt, grouped by the (pass, partition) keyed replay replaces, or why it proves none. */
+function proposalGroups(db: SqliteDatabase, schema: 'base' | 'main', receipt: SynthesisProposalReceipt): Map<string, Group> | { unsealed: string } {
   const groups = new Map<string, Group>();
-  const endpoint = (field: string) => `coalesce(json_extract(edge, '$.edge.${field}'), json_extract(edge, '$.${field}'))`;
+  // json_extract raises on a payload that is not JSON: read its endpoints only from a valid payload.
+  const endpoint = (field: string) => `CASE WHEN json_valid(edge) THEN
+    coalesce(json_extract(edge, '$.edge.${field}'), json_extract(edge, '$.${field}')) END`;
   for (const [table, seek] of [['synthesis_proposals', receipt.seek], ['synthesis_go_structural', receipt.seekGoStructural]] as const) {
-    const pairs = db.prepare(`SELECT DISTINCT ${endpoint('source')} AS source, ${endpoint('target')} AS target
-      FROM ${schema}.${table}`).all() as { source: string; target: string }[];
+    const pairs = db.prepare(`SELECT DISTINCT json_valid(edge) AS valid, ${endpoint('source')} AS source, ${endpoint('target')} AS target
+      FROM ${schema}.${table}`).all() as { valid: number; source: string; target: string }[];
+    // A payload that is not JSON is damage: the seal stores JSON.stringify output (B1Lead decision D-c). The
+    // seed records it as the overlay's cause, and the exact rebuild publishes its graph.
+    if (pairs.some(({ valid }) => !valid)) return { unsealed: 'damaged-synthesis-proposal-receipt' };
     for (const { source, target } of pairs) {
       const proposals = seek(source, target);
-      if (!proposals) return undefined;
+      if (!proposals) return { unsealed: 'unproved-initial-synthesis-receipt' };
       for (const proposal of proposals) {
         const partition = synthesisProposalPartition(proposal);
         const address = JSON.stringify([proposal.pass, partition]);
