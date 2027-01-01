@@ -3,7 +3,7 @@ import {
   copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -148,9 +148,15 @@ function graphRows(connection) {
   return graphTables.map((table) => db.prepare(`SELECT * FROM temp.${table}`).all().map((row) => JSON.stringify(row)).sort());
 }
 
+// A WAL publication adds the ID of its attempt, a random UUID, to the pending marker.
+const attemptId = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/;
 function markerIsPending(pair) {
-  return existsSync(pair.marker) && statSync(pair.marker).isFile() && isDeepStrictEqual(
-    json(readFileSync(pair.marker, 'utf8')), { generation: pair.generation, pending: true, reason: pendingReason });
+  if (!existsSync(pair.marker) || !statSync(pair.marker).isFile()) return false;
+  const value = json(readFileSync(pair.marker, 'utf8'));
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { attempt, ...marker } = value;
+  return (attempt === undefined || (typeof attempt === 'string' && attemptId.test(attempt))) &&
+    isDeepStrictEqual(marker, { generation: pair.generation, pending: true, reason: pendingReason });
 }
 
 // Task 0's inventory follows the real marker API. Intercept only the requested
@@ -288,18 +294,64 @@ function verifyPause(fixture, pair, spec, ready, windows, pid) {
   assertFallback(fixture, pair, records);
 }
 
-function assertFallback(fixture, pair, records) {
+// The writer can reach the overlay directory through a descriptor it holds
+// (/proc/self/fd/N/<name>). Name such a path by the writer's own open of N, in
+// record order. A path with the marker's file name that no open names is UNKNOWN.
+const descriptorPath = /^\/proc\/([^/]+)\/fd\/(\d+)(?:\/(.*))?$/;
+function nameDescriptorPaths(fixture, records, fileName) {
+  const opened = new Map();
+  return records.map((record) => {
+    const name = (file) => {
+      const match = typeof file === 'string' ? descriptorPath.exec(file) : null;
+      if (!match) return file;
+      const directory = match[1] === 'self' || match[1] === String(record.pid) ? opened.get(Number(match[2])) : undefined;
+      if (directory !== undefined) return match[3] === undefined ? directory : join(directory, match[3]);
+      if (basename(file) === fileName) throw new Unknown(`no open on record names descriptor path ${file}`, fixture);
+      return file;
+    };
+    const named = { ...record, path: name(record.path), dest: name(record.dest) };
+    if (record.kind === 'call' && !record.threw && Number.isInteger(record.fd)) {
+      if (/^(?:promises\.)?open(?:Sync)?$/.test(record.op)) opened.set(record.fd, named.path);
+      else if (/^close(?:Sync)?$/.test(record.op)) opened.delete(record.fd);
+    }
+    return named;
+  });
+}
+
+const markerReads = /^(?:promises\.)?(?:l?stat|exists|access|readFile|realpath)(?:Sync)?(?:\.native)?$/;
+
+export function assertFallback(fixture, pair, records) {
   const detail = { subject: fixture.caseName, path: pair.marker };
+  const isStaged = (r, edge) => r.kind === 'window' && r.window === 'late-revalidation' && r.route === 'private-swap' &&
+    r.edge === edge && r.publish === 'rename';
   const wal = records.findIndex((r) => r.kind === 'window' && r.window === 'late-revalidation' && r.route === 'wal' &&
     r.edge === 'start' && r.publish === 'commit');
   const transitions = records.flatMap((r, i) => r.kind === 'transition' && r.transition === 'unproved-patch' ? [i] : []);
-  const staged = records.findIndex((r) => r.kind === 'window' && r.window === 'late-revalidation' && r.route === 'private-swap' &&
-    r.edge === 'start' && r.publish === 'rename');
+  const staged = records.findIndex((r) => isStaged(r, 'start'));
   if (wal < 0 || transitions.length !== 1 || !(wal < transitions[0] && transitions[0] < staged)) {
     throw new Unknown('the first WAL late receipt did not trigger one packaged fallback into private-swap verification', fixture);
   }
-  stale.assert(records.slice(transitions[0] + 1, staged).some((r) => r.op === 'renameSync' && r.dest === pair.marker && !r.threw),
-    detail, 'fallback entered private-swap verification without rewriting the pending marker');
+  const stagedEnd = records.findIndex((r, i) => i > staged && isStaged(r, 'end'));
+  // Compare real directories: a sibling checkout's overlay has the same file name.
+  const canonical = (file) => {
+    try { return join(realpathSync(dirname(file)), basename(file)); } catch { return resolve(file); }
+  };
+  const fileName = basename(pair.marker);
+  const marker = canonical(pair.marker);
+  const isMarker = (file) => typeof file === 'string' && basename(file) === fileName && canonical(file) === marker;
+  const named = nameDescriptorPaths(fixture, records, fileName);
+  // Every call on the marker except a successful read: a write, a removal, a
+  // rename either way, or a read that found no marker.
+  const changes = (from, to) => named.slice(from, to).filter((r) => r.kind === 'call' &&
+    (isMarker(r.path) || isMarker(r.dest)) && (r.threw || !markerReads.test(r.op)));
+  const arms = (r) => r.op === 'renameSync' && !r.threw && isMarker(r.dest) && !isMarker(r.path);
+  // The WAL route armed the marker before its late revalidation. From the
+  // fallback through the private-swap revalidation, only a rename that arms
+  // it again may change it.
+  const armed = changes(0, transitions[0]).at(-1);
+  const kept = changes(transitions[0] + 1, stagedEnd < 0 ? named.length : stagedEnd);
+  stale.assert(armed !== undefined && arms(armed) && kept.every(arms), detail,
+    'fallback reached private-swap verification without its pending marker in place');
 }
 
 function prepareWriterFixture(fixture, spec, subject) {

@@ -16,7 +16,8 @@ import {
 import { windowPopulation } from './check-repair.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
 import { compareReadStreams } from './standalone-parity.mjs';
-import { sweepOperation } from './sync-controls.mjs';
+import { Unknown } from './repair-fixture.mjs';
+import { assertFallback, sweepOperation } from './sync-controls.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const faults = join(here, 'faults.cjs');
@@ -491,6 +492,54 @@ test('the forced fallback throws the product class once at the WAL late-revalida
   assert.deepEqual(result.stdout.trim().split('\n'), ['fallback:harness-forced-fallback', 'wal']);
   const [file] = readdirSync(dir).filter((name) => /^faults\.\d+\.jsonl$/.test(name));
   assert.equal(lines(join(dir, file)).filter(({ kind }) => kind === 'transition').length, 1);
+});
+
+test('the fallback oracle finds the pending marker through the writer’s own descriptors', () => {
+  const root = cell();
+  const own = join(root, 'shared', '.codegraph');
+  const sibling = join(root, 'sibling', '.codegraph');
+  for (const dir of [own, sibling]) mkdirSync(dir, { recursive: true });
+  const marker = 'overlay-test.db.refusal';
+  const pair = { marker: join(own, marker), generation: 'test-generation' };
+  const fixture = { caseName: 'fallback-oracle', root };
+  const pid = 4242;
+  const call = (op, path, extra = {}) => ({ kind: 'call', pid, thread: 0, op, path, threw: false, ...extra });
+  const phase = (window, route, edge, publish) => ({ kind: 'window', pid, thread: 0, window, route, edge, publish });
+  const fd = (n) => `/proc/self/fd/${n}`;
+  const arm = (dir) => [call('writeFileSync', `${dir}/${marker}.a.tmp`),
+    call('renameSync', `${dir}/${marker}.a.tmp`, { dest: `${dir}/${marker}` })];
+  const remove = (dir) => [call('unlinkSync', `${dir}/${marker}`)];
+  const records = ({ armed = arm(fd(20)), between = [], during = [] } = {}) => [
+    call('openSync', own, { fd: 20 }),
+    call('openSync', sibling, { fd: 21 }),
+    ...armed,
+    call('lstatSync', `${fd(20)}/${marker}`),
+    phase('late-revalidation', 'wal', 'start', 'commit'),
+    { kind: 'transition', pid, thread: 0, transition: 'unproved-patch' },
+    ...between,
+    phase('late-revalidation', 'private-swap', 'start', 'rename'),
+    ...during,
+    phase('late-revalidation', 'private-swap', 'end', 'rename'),
+    ...remove(fd(20)),
+  ];
+  const stale = (options) => expectCheckFailure(() => assertFallback(fixture, pair, records(options)), 'STALE_READ');
+  const unknown = (options) => assert.throws(() => assertFallback(fixture, pair, records(options)),
+    (error) => error instanceof Unknown);
+
+  assert.doesNotThrow(() => assertFallback(fixture, pair, records()), 'armed through descriptor 20 and kept');
+  assert.doesNotThrow(() => assertFallback(fixture, pair, records({ armed: arm(own) })), 'armed by its path');
+  assert.doesNotThrow(() => assertFallback(fixture, pair, records({ between: arm(fd(20)) })), 'armed again after the fallback');
+  // The sibling checkout's overlay has the same file name in another directory.
+  stale({ armed: arm(fd(21)) });
+  stale({ armed: [] });
+  stale({ armed: [...arm(fd(20)), ...remove(fd(20))] });
+  stale({ between: remove(fd(20)) });
+  stale({ during: remove(own) });
+  stale({ between: [call('lstatSync', `${fd(20)}/${marker}`, { threw: true })] });
+  stale({ during: [call('renameSync', `${fd(20)}/${marker}`, { dest: `${fd(20)}/${marker}.old` })] });
+  // A descriptor with no open on record, or one already closed, cannot name the marker.
+  unknown({ armed: arm(fd(22)) });
+  unknown({ between: [call('closeSync', own, { fd: 20 }), ...arm(fd(20))] });
 });
 
 test('the read audit maps a read only to a trace line of the same pid and thread', () => {
