@@ -152,7 +152,7 @@ export function nextRouteTable(context: ResolutionContext): NextTable {
 }
 
 /** `/users/${…}?tab=x` → `['users', '*']`; an absolute URL keeps its path; a relative href is nothing. */
-function hrefSegments(href: HrefLiteral): string[] | null {
+export function hrefSegments(href: HrefLiteral): string[] | null {
   let p = href.path;
   const absolute = /^(?:[a-z][a-z0-9+.-]*:)?\/\/[^/]*(\/.*)?$/i.exec(p);
   if (absolute) p = absolute[1] ?? '/';

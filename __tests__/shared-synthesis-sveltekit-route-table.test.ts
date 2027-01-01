@@ -4,9 +4,8 @@
  * every route row in `#domain`. A new route can change an unchanged file's links
  * (a dynamic route its href now matches, an exact route that shadows its dynamic
  * match, a new app root), and no read the file stores today meets that route.
- * These rows stay red until the route-table lookup lands (the architect's ruling
- * on a pattern-lookup posting kind); the PR that adds it names its read kinds in
- * ROUTE_TABLE_LOOKUP_KINDS and deletes the entries:
+ * The route-table look-up is keyed by the `synthesis-key` kind (ruling 216,
+ * tail-synthesis/synthesis-keys.ts), named in ROUTE_TABLE_LOOKUP_KINDS:
  * - growth: a new route that no unrelated markup file's href can match selects
  *   none of them (no re-run of the whole app root, ruling 191 item 1);
  * - parity: a new dynamic route that an unchanged file's href matches selects
@@ -23,6 +22,7 @@
  *   an earlier route of the same name serves it when that route goes.
  */
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { SYNTHESIS_KEY_KIND } from '../src/resolution/tail-synthesis/synthesis-keys';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRed, type ExpectedRedTable } from './expected-red';
 import { TAIL_PASS_FIXTURES } from './shared-synthesis-pass-fixtures-tail';
 import { fixtureFiles, synthesizedEdges, type Files } from './shared-synthesis-pass-harness';
@@ -33,10 +33,10 @@ import {
 const PASS = 'svelteKitLinkEdges';
 
 /**
- * The read kinds the route-table lookup posts for svelteKitLinkEdges. Empty until
- * the lookup lands; the control drops them from every read the pass records.
+ * The read kinds the route-table look-up posts for svelteKitLinkEdges (ruling 216:
+ * `synthesis-key`); the control drops them from every read the pass records.
  */
-const ROUTE_TABLE_LOOKUP_KINDS: readonly string[] = [];
+const ROUTE_TABLE_LOOKUP_KINDS: readonly string[] = [SYNTHESIS_KEY_KIND];
 
 /** An unchanged markup file whose href names no route at base, and the dynamic route it matches after the edit. */
 const NAV = 'src/lib/Nav.svelte';
@@ -89,23 +89,27 @@ const ROWS = {
   control: `${PASS} route table control: with the route-table lookup dropped, the same route leaves that file unselected and parity fails`,
 } as const;
 
-// Expected-red table (INFRA-6812 R9 repair plan, section 1): these rows stay red
-// until the route-table look-up (ruling 216, `synthesis-key`) lands.
+// Expected-red table (INFRA-6812 R9 repair plan, section 1).
 const c4 = (reason: RegExp): ExpectedRed => ({ pr: 'c4', reason });
-// The control row holds without the look-up (nothing posts the kind yet): no entry.
+// The control row drops the look-up's reads, so it holds before and after the look-up: no entry.
+// With the look-up, the keyed sync selects each row's file; the published edges
+// still differ in position or ordinal only (c3's partition-in-edge-position fix,
+// C3GoOwn), which c4 takes when it rebases onto it, and the entries go then.
+const EDGE_ORDER = String.raw`parity differs: .*(?:invalid or repeated published edge ordinal \d+|edge payload at position \d+ \(.*\) differs)`;
+const c3EdgeOrder = (row: string, selected: string): ExpectedRed =>
+  ({ pr: 'c3', reason: new RegExp(`^${row}: ${selected}; .*${EDGE_ORDER}`) });
 const EXPECTED_RED: ExpectedRedTable = {
-  // The keys select no unrelated file; the published edges differ in order only
-  // (c3's partition-in-edge-position fix, C3GoOwn), which c4 takes when it rebases.
-  [ROWS.growth]: { pr: 'c3', reason: /^growth: selected unrelated markup \[\]; .*parity differs: .* edge payload at position \d+ \(.*\) differs$/ },
-  [ROWS.parity]: c4(/^parity: src\/lib\/Nav\.svelte selected false; /),
-  [ROWS.shadow]: c4(/^shadow: src\/lib\/News\.svelte selected false; /),
-  [ROWS.tie]: c4(/^tie: src\/lib\/Tee\.svelte selected false; /),
-  [ROWS.rootAdded]: c4(/^rootAdded: apps\/web\/src\/lib\/Link\.svelte selected false; /),
+  [ROWS.growth]: c3EdgeOrder('growth', String.raw`selected unrelated markup \[\]`),
+  [ROWS.parity]: c3EdgeOrder('parity', String.raw`src/lib/Nav\.svelte selected true`),
+  [ROWS.shadow]: c3EdgeOrder('shadow', String.raw`src/lib/News\.svelte selected true`),
+  [ROWS.tie]: c3EdgeOrder('tie', String.raw`src/lib/Tee\.svelte selected true`),
+  [ROWS.rootAdded]: c3EdgeOrder('rootAdded', String.raw`apps/web/src/lib/Link\.svelte selected true`),
   // Deleting a `.svelte` file admits jsxEdges (shared/scoped-synthesis-admission.ts),
   // which is then unproved: the sync falls back before these passes run keyed.
   [ROWS.rootRemoved]: c4(/^unproved-synthesis-passes: jsxEdges; /),
   [ROWS.pageRegained]: c4(/^unproved-synthesis-passes: jsxEdges; /),
 };
+
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 

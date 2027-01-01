@@ -655,6 +655,7 @@ export class QueryBuilder {
     getNodesByName?: NodeStatement;
     getNodesByNamePrefix?: SqliteStatement;
     getNodesOfKindInPathRange?: NodeStatement;
+    getNodesOfKindInNameRange?: NodeStatement;
     fileHasExportedNode?: SqliteStatement;
     existingNodeIdsFull?: SqliteStatement;
     getExportedNodesByFile?: SqliteStatement;
@@ -1922,15 +1923,30 @@ export class QueryBuilder {
 
   /**
    * The nodes of a kind whose file path is in [from, to), in getNodesByKind order,
-   * by index range scan (idx_nodes_kind). A synthesis reader's keyed look-up uses it
-   * instead of the whole kind.
+   * by index range scan (idx_nodes_kind); at most `limit` of them (-1: no limit).
+   * A synthesis reader's keyed look-up uses it instead of the whole kind.
    */
-  getNodesOfKindInPathRange(kind: NodeKind, from: string, to: string): Node[] {
+  getNodesOfKindInPathRange(kind: NodeKind, from: string, to: string, limit = -1): Node[] {
     if (!this.stmts.getNodesOfKindInPathRange) {
       this.stmts.getNodesOfKindInPathRange = prepareNodeStatement(this.db,
-        'SELECT * FROM nodes WHERE kind = ? AND file_path >= ? AND file_path < ? ORDER BY file_path, start_line, id');
+        'SELECT * FROM nodes WHERE kind = ? AND file_path >= ? AND file_path < ? ORDER BY file_path, start_line, id LIMIT ?');
     }
-    return this.stmts.getNodesOfKindInPathRange.all(kind, from, to);
+    return this.stmts.getNodesOfKindInPathRange.all(kind, from, to, limit);
+  }
+
+  /**
+   * The nodes of a kind whose name is in [from, to) (SQLite's binary order, so a
+   * caller's bounds are exact for every character), in getNodesByKind order, by
+   * index range scan (idx_nodes_name). A synthesis reader's keyed look-up uses it
+   * instead of the whole kind.
+   */
+  getNodesOfKindInNameRange(kind: NodeKind, from: string, to: string): Node[] {
+    if (!this.stmts.getNodesOfKindInNameRange) {
+      this.stmts.getNodesOfKindInNameRange = prepareNodeStatement(this.db,
+        // `+kind`: the name range picks the rows, never the whole kind.
+        'SELECT * FROM nodes WHERE name >= ? AND name < ? AND +kind = ? ORDER BY file_path, start_line, id');
+    }
+    return this.stmts.getNodesOfKindInNameRange.all(from, to, kind);
   }
 
   /**
