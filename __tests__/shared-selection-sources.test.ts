@@ -553,6 +553,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     // P's changed resolver operations that P's readers own, every posting a positive producer
     // (T3 39837f8cf, src/shared/base-resolution-scope.ts).
     const inheritedInputs = readManifest(checkout.repoDir, generation).resolutionInputs;
+    // Arm S reads T's Python root-set key from its own resolver; arm U, from a resolver over T (T3 holds one).
+    let targetRoots: string | undefined;
     const parentBaseArm = (db: SqliteDatabase, targetFrameworks: readonly string[]): Arm => {
       const indexed = db.prepare(`SELECT 1 FROM base.files WHERE path = @file
         UNION ALL SELECT 1 FROM main.files WHERE path = @file LIMIT 1`);
@@ -564,8 +566,11 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
           const producers = posted.all(operation).map(row => Number(row.producer));
           return producers.length > 0 && producers.every(producer => Number.isSafeInteger(producer) && producer > 0);
         });
-      const source = selection.parentBaseSelectionSource(db,
-        { changedPaths, inputPaths: written, targetFrameworks, changedInputOperations });
+      const roots = targetRoots;
+      const source = selection.parentBaseSelectionSource(db, {
+        changedPaths, inputPaths: written, targetFrameworks, changedInputOperations,
+        targetPythonRoots: roots === undefined ? undefined : () => roots,
+      });
       const selectors = new Map<number, string[]>();
       return {
         result: selection.selectChangedReaders(source.views,
@@ -585,6 +590,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
         attachImmutableBase(db, basePath);
         // Detection over T, as resolveFullIndex runs it first.
         this.initialize();
+        targetRoots = this.pythonRootSetKey();
         try { preSeal = parentBaseArm(db, this.getDetectedFrameworks()); } finally { db.exec('DETACH DATABASE base'); }
         return resolveFullIndex.apply(this, args);
       });
@@ -1060,13 +1066,26 @@ const pythonNamespace: SelectionCase = {
   change: { 'nsp/mod.py': 'def f():\n    return 1\n' },
   readers: [{ file: 'reader.py', kind: 'imports', name: 'mod' }, { file: 'reader.py', kind: 'calls', name: 'mod.f' }],
 };
+// A build config declares a package root: the script import resolves into it. The readers post
+// the root-set key (the roots fingerprint) and no key of pyproject.toml (L9 census item 7).
+const pythonRoots: SelectionCase = {
+  before: {
+    'pyproject.toml': '[project]\nname = "r"\n', 'pkgs/widgets.py': 'def make():\n    return 1\n',
+    'runner.py': 'import widgets\n\n\ndef run():\n    return widgets.make()\n',
+  },
+  change: { 'pyproject.toml': '[project]\nname = "r"\n\n[tool.setuptools.packages.find]\nwhere = ["pkgs"]\n' },
+  readers: [{ file: 'runner.py', kind: 'imports', name: 'widgets' }],
+};
 const throughRows: Record<string, KindRow> = {
   'graph-file': { kind: 'graph-file', ...namespaceImport },
   'export-name': { kind: 'export-name', ...namedImport },
   source: { kind: 'source', ...namedImport },
-  'source-order': { kind: 'source-order', ...pythonPackage, readers: [pythonPackage.readers[0]!] },
+  // No 'source-order' row: its reader here was the Python module index fill, which L9 census item 2
+  // made post nothing (its lookups post their own keys). The other resolver reads of the project's
+  // file list that post it are memos that post it for the reader that fills them (C# global usings,
+  // C++ namespace aliases, C feature variants), so no fixture's named readers all post it.
   'python-module-file': { kind: 'python-module-file', ...pythonPackage },
-  'python-root-set': { kind: 'python-root-set', ...pythonPackage },
+  'python-root-set': { kind: 'python-root-set', ...pythonRoots },
   'python-module-dir': { kind: 'python-module-dir', ...pythonNamespace },
   'python-root-head': {
     kind: 'python-root-head', ...pythonNamespace,

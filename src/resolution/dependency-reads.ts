@@ -67,7 +67,9 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'pythonModuleDirectory': capture.read('python-module-dir', key, answer === false); break;
       case 'pythonFolderSuffix': capture.read('python-folder-suffix', key, answer === false); break;
       case 'pythonRootHeads': capture.read('python-root-head', key); break;
-      case 'pythonSearchRoots': capture.read('python-root-set', ''); break;
+      // Keyed by the roots fingerprint read: the change side touches a posted fingerprint
+      // only when the target's root set differs from it (dependency-selection.ts).
+      case 'pythonSearchRoots': capture.read('python-root-set', typeof answer === 'string' ? answer : ''); break;
     }
   }
 

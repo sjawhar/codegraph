@@ -171,6 +171,8 @@ export class ResolverPool {
   private synthWaiters = new Map<number, { resolve: (r: SynthPassResult) => void; reject: (e: Error) => void }>();
   private recycleWaiters = new Map<number, () => void>();
   private failed: Error | null = null;
+  /** Takes the module-config files a worker read (see ReferenceResolver.takeModuleConfigFiles). */
+  private readonly onModuleConfigFiles?: (files: string[]) => void;
   /** Fail the workers still starting: a failure is a pool that will never be ready. */
   private failStarts: Array<(err: Error) => void> = [];
 
@@ -225,13 +227,16 @@ export class ResolverPool {
    * otherwise. `CODEGRAPH_RESOLVE_WORKERS` overrides the computed size
    * (0 disables the pool; values are capped at 16). `beforeStart` runs once the
    * pool is going to start, before any worker opens the database.
+   * `onModuleConfigFiles` takes the module-config files each result's worker
+   * read, for the caller's snapshot.
    */
   static tryCreate(
     dbPath: string,
     projectRoot: string,
     frameworks?: readonly string[],
     worth?: number,
-    beforeStart?: () => void
+    beforeStart?: () => void,
+    onModuleConfigFiles?: (files: string[]) => void
   ): ResolverPool | null {
     if (process.env.CODEGRAPH_NO_PARALLEL_RESOLVE === '1') return null;
     const workerScript = path.join(__dirname, 'resolver-worker.js');
@@ -259,13 +264,17 @@ export class ResolverPool {
     if (size === null) return null;
     beforeStart?.();
     try {
-      return new ResolverPool(workerScript, dbPath, projectRoot, size, frameworks);
+      return new ResolverPool(workerScript, dbPath, projectRoot, size, frameworks, onModuleConfigFiles);
     } catch {
       return null;
     }
   }
 
-  private constructor(workerScript: string, dbPath: string, projectRoot: string, size: number, frameworks?: readonly string[]) {
+  private constructor(
+    workerScript: string, dbPath: string, projectRoot: string, size: number, frameworks?: readonly string[],
+    onModuleConfigFiles?: (files: string[]) => void
+  ) {
+    this.onModuleConfigFiles = onModuleConfigFiles;
     for (let i = 0; i < size; i++) {
       const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
       const started = workerStarted(worker);
@@ -280,12 +289,15 @@ export class ResolverPool {
       ready.catch(() => undefined);
       this.failStarts.push(readyReject);
       const pw: PoolWorker = { worker, ready, started, busy: 0 };
-      worker.on('message', (msg: { type: string; id?: number; message?: string; edges?: Edge[]; ms?: number; syncWork?: SyncWorkCounters } & Partial<ChunkResult>) => {
+      worker.on('message', (msg: {
+        type: string; id?: number; message?: string; edges?: Edge[]; ms?: number; syncWork?: SyncWorkCounters; moduleConfigFiles?: string[];
+      } & Partial<ChunkResult>) => {
         if (msg.type === 'ready') {
           readyResolve();
         } else if (msg.type === 'result' && msg.id !== undefined) {
           pw.busy--;
           addSyncWork(msg.syncWork);
+          if (msg.moduleConfigFiles?.length) this.onModuleConfigFiles?.(msg.moduleConfigFiles);
           const waiter = this.waiters.get(msg.id);
           this.waiters.delete(msg.id);
           waiter?.resolve({
@@ -298,6 +310,7 @@ export class ResolverPool {
         } else if (msg.type === 'synth-result' && msg.id !== undefined) {
           pw.busy--;
           addSyncWork(msg.syncWork);
+          if (msg.moduleConfigFiles?.length) this.onModuleConfigFiles?.(msg.moduleConfigFiles);
           const waiter = this.synthWaiters.get(msg.id);
           this.synthWaiters.delete(msg.id);
           waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });

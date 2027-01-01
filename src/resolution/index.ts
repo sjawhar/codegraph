@@ -72,14 +72,14 @@ import { loadWebRoot, PROJECT_CONFIG_FILENAME, webRootFromText } from '../projec
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
-import { FlowChange, planParameterFlows } from './parameter-flow';
+import { FlowChange, planParameterFlows, stockParameterFlowRecords } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
 import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, frameworkDetectionReads,
-  inputStat, isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
+  inputStat, isNpmPackageName, lastWorkspaceDiscovery, pythonRootSetReads, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
 import { harnessWholeGraphSynthesis, type SharedPhaseObserver } from '../shared/phases';
@@ -731,6 +731,9 @@ export class ReferenceResolver {
   // files the maps above were read from, as absolute paths. A sync compares
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
+  // Of those, the files a resolver worker's resolver already sent to the main
+  // thread (see takeModuleConfigFiles).
+  private sentModuleConfigFiles = new Set<string>();
   private readonly input: InputReader;
   private readonly diskReads: ContextReads;
   referenceWitnesses?: ReferenceWitnesses;
@@ -3823,7 +3826,8 @@ export class ReferenceResolver {
         this.projectRoot,
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
-        parallel.beforePool
+        parallel.beforePool,
+        (files) => this.adoptModuleConfigFiles(files)
       );
       if (p && parallel.shareFrameworks) {
         const scans = this.projectScans();
@@ -4373,6 +4377,11 @@ export class ReferenceResolver {
       const sharedDb = this.baseDerivedDb ?? this.sharedFlowCapture?.db;
       const basePlan = sharedDb && await planSharedParameterFlows(this.queries, this.context, sharedDb);
       const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
+      // The shared planner keeps its flow state in receipts and leaves no record. The record is what a
+      // stock pass leaves for a stock sync, and a fresh index of the tree writes it (c-r2 parity): plan it
+      // here, on the graph before any flow write, as the fresh index does. A stock plan that fails writes
+      // no record in a fresh index, so it changes nothing here either.
+      const stockRecords = basePlan ? await stockParameterFlowRecords(this.queries, this.context) : undefined;
       for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
           // Keyed replay cannot rewrite references a resolved parameter flow moves.
@@ -4394,7 +4403,7 @@ export class ReferenceResolver {
           const files = new Set(restore.flatMap((r) => (r.reference.filePath === undefined ? [] : [r.reference.filePath])));
           await this.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles([...files]));
         }
-        flows.setRecord(language, record);
+        flows.setRecord(language, stockRecords?.get(language) ?? record);
         changed += retarget.length + drop.length + restore.length;
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] parameter-flow: ${Date.now() - t0}ms ${JSON.stringify(stats)}`);
       }
@@ -4473,7 +4482,8 @@ export class ReferenceResolver {
         .sort((a, b) => a.bytes.compare(b.bytes))
         .map(({ file }) => file);
     }
-    return pythonRootFingerprint(context, onRoots);
+    // The stamp's config reads are the root discovery's, proved by ('python-root-set','').
+    return pythonRootSetReads(this.input, () => pythonRootFingerprint(context, onRoots));
   }
 
   /**
@@ -4532,6 +4542,25 @@ export class ReferenceResolver {
   }
 
   /**
+   * The module-config files this resolver read since the last call. A resolver
+   * worker sends them with each result and the main thread's resolver adopts
+   * them (`adoptModuleConfigFiles`), so an index resolved on the pool stamps
+   * the snapshot an index resolved on one thread stamps: the workers' reads of
+   * a go.mod, a tsconfig's `paths` or a folder's package.json were lost, and a
+   * sync after an edit to one of them did not re-resolve what it governs.
+   */
+  takeModuleConfigFiles(): string[] {
+    const files = [...this.moduleConfigFiles].filter((file) => !this.sentModuleConfigFiles.has(file));
+    for (const file of files) this.sentModuleConfigFiles.add(file);
+    return files;
+  }
+
+  /** Module-config files a resolver worker read for this resolver's work (see `takeModuleConfigFiles`). */
+  adoptModuleConfigFiles(files: readonly string[]): void {
+    for (const file of files) this.moduleConfigFiles.add(file);
+  }
+
+  /**
    * The folders C# and VB.NET resolution read project files from, as listing
    * paths (see CSHARP_PROJECT_LISTING): the folder of every indexed file of
    * the language and each folder above it. Taken from the index, not from
@@ -4579,6 +4608,7 @@ export class ReferenceResolver {
     this.cargoCrates = undefined;
     this.cppIncludeDirs = undefined;
     this.moduleConfigFiles.clear();
+    this.sentModuleConfigFiles.clear();
     this.clearCaches();
     // Its manifests stay in the snapshot, whatever this sync resolves.
     this.readCargoCrates();
@@ -4644,6 +4674,15 @@ export class ReferenceResolver {
   workspacePackageDirOf(file: string): string | null {
     const ws = this.context.getWorkspacePackages?.();
     return ws ? workspacePackageDirOf(ws, file) : null;
+  }
+
+  /**
+   * The Python root-set key over this resolver's tree: the roots fingerprint each
+   * root-set reader posts (`python-root-set`, dependency-reads.ts). The keyed selection
+   * touches only the posted keys that differ from it.
+   */
+  pythonRootSetKey(): string {
+    return getPythonModuleLayout(this.context).rootsFingerprint;
   }
 
   /** What a sync must re-open after these Python files were added or removed (see `pythonReopenScope`). */

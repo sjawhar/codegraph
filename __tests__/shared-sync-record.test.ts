@@ -32,17 +32,10 @@ const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', '
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
-// deletes its entry.
-// R9 finding (b1 record report, "R9 finding"): the keyed Go sync reads the whole file
-// population twice while it resolves, once in `ReferenceResolver.manualMockNames`
-// (src/resolution/index.ts:5692) and once in the ambient-module declaration scan
-// (src/resolution/dependency-reads.ts:16 -> src/resolution/index.ts:1421). Those reads
-// are c2's (D4). The pattern matches that one count, `getAllFilePaths` at 2 with every
-// other whole-population count at 0; any other count or failure stays red.
-const KEYED_GO_WHOLE_SCANS = /^keyed whole-population work \{"exactReplays":0,"wholeGraphSynthesisCalls":0,"wholeProjectPythonFingerprints":0,"getAllFilePaths":2,"getAllNodeNames":0,"iterateNodeNames":0,"getAllNodes":0,"getAllFiles":0\}: expected /;
-const EXPECTED_RED: ExpectedRedTable = {
-  'a keyed sync records the keyed route and no whole-population work': { pr: 'c2', reason: KEYED_GO_WHOLE_SCANS },
-};
+// deletes its entry. c2's D4 (44087187) removed the keyed Go sync's two whole file
+// scans (`ReferenceResolver.manualMockNames`, the ambient-module declaration scan),
+// so the keyed-route test below is green where c2 is merged, and its entry is gone.
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -60,6 +53,12 @@ const pythonFiles = {
   'changing_provider.py': provider,
 };
 const pythonEdit = ['changing_provider.py', `${provider}\ndef new_action():\n    return 2\n`] as const;
+// `pkg/app/__init__.py` makes `pkg/app` a package: its script folder stops being a
+// root and `pkg` becomes a local one, so the change moves the Python root set.
+const appPackage = {
+  'pkg/app/core.py': 'def helper():\n    return 1\n',
+  'pkg/app/main.py': 'import core\n\ndef run():\n    return core.helper()\n',
+};
 
 interface SyncRecord {
   version: number;
@@ -92,7 +91,10 @@ function scratch(name: string): string {
 }
 
 function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(root, file), source);
+  for (const [file, source] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), source);
+  }
 }
 
 function commitFixture(root: string, files: Record<string, string>): void {
@@ -305,14 +307,30 @@ test.runIf(process.platform === 'linux')('a keyed sync records the keyed route a
   expect(unchanged.counters).toMatchObject({ replayRuns: 0, exactAttempts: 0, resolveOneCalls: 0 });
 }, 120_000);
 
-test.runIf(process.platform === 'linux')('a keyed Python sync counts the whole-project Python fingerprint (M2)', async () => {
+// M2 under ruling 202 (c2 cff626be): a keyed sync whose change cannot move a Python
+// root stages the root set from the predecessor's row and stamps its digest, so it
+// computes no whole-project fingerprint; a change that moves a root computes it once
+// on the keyed route, as a fresh index does. Before ruling 202 every keyed Python
+// sync computed it, which the first test fails on.
+test.runIf(process.platform === 'linux')('a keyed Python sync that keeps the root set counts no whole-project Python fingerprint (M2)', async () => {
   const { checkout, directory, root } = await sharedFixture('python', pythonFiles);
   await syncShared(checkout);
   fs.writeFileSync(path.join(root, pythonEdit[0]), pythonEdit[1]);
   const keyed = readRecord(await recordedSync(checkout, directory, 'python-keyed'));
   console.log(JSON.stringify({ check: 'python-keyed-sync-record', record: keyed }));
-  expect(keyed.counters.wholeProjectPythonFingerprints).toBeGreaterThan(0);
   expect(keyed.route).toBe('keyed');
+  expect(wholePopulation(keyed), `keyed Python whole-population work ${JSON.stringify(wholePopulation(keyed))}`)
+    .toEqual(zeroWholePopulation);
+}, 120_000);
+
+test.runIf(process.platform === 'linux')('a keyed Python sync that moves the root set counts one whole-project Python fingerprint (M2)', async () => {
+  const { checkout, directory, root } = await sharedFixture('python-roots', appPackage);
+  await syncShared(checkout);
+  fs.writeFileSync(path.join(root, 'pkg/app/__init__.py'), '# package\n');
+  const keyed = readRecord(await recordedSync(checkout, directory, 'python-roots-keyed'));
+  console.log(JSON.stringify({ check: 'python-roots-keyed-sync-record', record: keyed }));
+  expect(keyed.route).toBe('keyed');
+  expect(keyed.counters.wholeProjectPythonFingerprints).toBe(1);
 }, 120_000);
 
 test.runIf(process.platform === 'linux')('forced exact replay shows every counter the oracle path reaches', async () => {

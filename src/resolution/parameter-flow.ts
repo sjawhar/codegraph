@@ -476,8 +476,22 @@ const flowKey = (flow: TypedFlow): string =>
 
 const flowKeyName = (key: string): string => key.slice(0, key.indexOf('\0'));
 
+const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * The record's text, in one order: its flows are a set and its counts a map, so
+ * the text must not follow the order the index hands rows back in. A shared
+ * index's logical view lists a re-indexed file after the others, and a fresh
+ * index lists files as it stored them, yet both must write one record.
+ */
 function serializeRecord(record: FlowRecord): string {
-  return JSON.stringify({ flows: record.flows, written: [...record.written].map(([name, files]) => [name, [...files]]) });
+  const flows = record.flows
+    .map(flow => ({ key: flow.key, names: flow.names && [...flow.names].sort(byText) }))
+    .sort((a, b) => byText(a.key, b.key));
+  const written = [...record.written]
+    .map(([name, files]) => [name, [...files].sort(([a], [b]) => byText(a, b))] as const)
+    .sort(([a], [b]) => byText(a, b));
+  return JSON.stringify({ flows, written });
 }
 
 /** The record `raw` holds; null for none, or for one this can't read. */
@@ -795,4 +809,27 @@ export async function planParameterFlows(queries: QueryBuilder, context: Resolut
     if (plan) plans.push(plan);
   }
   return plans;
+}
+
+/**
+ * Each language's record (see `FlowRecord`) as a stock pass over the graph as it
+ * is now writes it, for an index whose own pass keeps its state elsewhere: the
+ * shared planner keeps receipts and stamps no record, and a shared index must
+ * still read the record a fresh index of the tree writes. A language with no
+ * file, or whose pass fails, is left out, as a fresh index then writes none.
+ */
+export async function stockParameterFlowRecords(queries: QueryBuilder, context: ResolutionContext): Promise<Map<Language, string>> {
+  const flows = queries.parameterFlows;
+  const records = new Map<Language, string>();
+  for (const language of LANGUAGES) {
+    const files = flows.getFilePathsByLanguage(language.language);
+    if (files.length === 0) continue;
+    try {
+      const plan = await planFlows(language, flows, context, files);
+      if (plan) records.set(language.language, plan.record);
+    } catch {
+      // A fresh index whose pass fails writes no record.
+    }
+  }
+  return records;
 }

@@ -15,6 +15,7 @@ import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
+import { stockParameterFlowRecords } from '../resolution/parameter-flow';
 import type { Language } from '../types';
 import { pythonRootsDigest } from '../resolution/import-resolver';
 import type { PythonRoots } from '../resolution/types';
@@ -474,7 +475,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     // Python source entered or left the list either, which a folder's first
     // or last Python file needs; the selection must then leave it untouched.
     let pythonRoots: PythonRoots | undefined;
-    const rootInputChanged = changed.some(isPythonRootInput) || inputPaths.some(isPythonRootInput);
+    // A changed config read outside the discovered paths (an ignored one) moves the roots too.
+    const rootInputChanged = changed.some(isPythonRootInput) || derivedInputPaths.some(isPythonRootInput);
     const touchesRoots = (selection: NonNullable<typeof work.dependencySelection>) =>
       selection.changedLookups.some(([kind]) => kind === 'python-root-set');
     const stagePythonRoots = () => {
@@ -499,6 +501,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     let synthesisInputUpdates: ReadonlyMap<string, boolean> | undefined;
     let flowWrites: ReplayFlowWrites | undefined;
     let flowOrder: ReturnType<typeof openReplayFlowOutputOrder> | undefined;
+    /** The stock parameter-flow records planned before this sync's flow outputs show; set only when a Ruby file changed. */
+    let flowRecords: ReadonlyMap<Language, string> | undefined;
     let postExtract: ScopedPostExtractResult | undefined;
     function installRanks(ranks: BundleReferenceOrderPlan) {
       initializeReplayDerivedReferenceOrder(db);
@@ -537,6 +541,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       let unprovedInputOperation: UnprovedInputOperation | undefined;
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
         { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
+          targetPythonRoots: () => resolver.pythonRootSetKey(),
           changedInputOperations, onUnprovedInputOperation: reason => { unprovedInputOperation ??= reason; },
           liveBaseFrameworkReference: stage.liveBaseFrameworkReference,
           contentClassesOf,
@@ -643,6 +648,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           return result.writes;
         },
         async settleParameterFlow(context) {
+          // A fresh index stamps the record its stock pass plans on the graph before any flow write. A changed
+          // Ruby file can move it, so plan it here, before this sync's flow outputs show.
+          if (rubyFlowFiles(db, changed).length) flowRecords = await stockParameterFlowRecords(queries, context);
           stage.showParameterFlowOutputs();
           if (!queries.hasFilesOfLanguage('ruby') && !rubyFlowFiles(db, changed).length) return;
           const output = openReplayFlowWrites(db, stage);
@@ -758,15 +766,19 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     // and computing it reads every Python file. With the set staged from a
     // row that digests to the predecessor's stamp, the digest is that stamp,
     // or '' when no Python file is left. Otherwise it is computed once, as a
-    // fresh index does. The overlay keeps the set for the next sync.
+    // fresh index does. The overlay keeps the set for the next sync. The scan
+    // keeps a tracked source deleted from the working tree but not staged, so
+    // a candidate counts only when the index holds it, as getPythonRootFingerprint
+    // filters its candidates: the first one held ends the search.
     const pythonFiles = scan.paths.filter(file => file.endsWith('.py'));
     let publishedRoots = pythonRoots;
     const pythonFingerprint = publishedRoots
-      ? (pythonFiles.length ? pythonRootsDigest(publishedRoots) : '')
+      ? (pythonFiles.some(file => queries.getFileByPath(file) !== null) ? pythonRootsDigest(publishedRoots) : '')
       : resolver.getPythonRootFingerprint(pythonFiles, roots => { publishedRoots = roots; });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
       pythonFiles, scan.paths, pythonFingerprint);
     if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
+    stampParameterFlowRecords(db, queries, flowRecords);
     // The metadata stamp reads resolver inputs too: flush their postings after it.
     capture.flush();
     const owners = new Map(bundle.edgeOwners);
@@ -833,4 +845,28 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     throw error;
   } finally { connection.close(); }
+}
+
+const FLOW_RECORD_PREFIX = 'parameter_flow_record_';
+
+/**
+ * Each `parameter_flow_record_<language>` as a fresh index of the tree writes it
+ * (c-r2 parity): a keyed overlay holds only the metadata its replay stamps. A
+ * language's record reads only that language's files, so with none of them
+ * changed the predecessor's record stands. With one changed, `planned` holds
+ * what a stock pass planned on the graph before any flow write, and a language
+ * it lacks (no file left, or a failed pass) gets none, as in a fresh index.
+ */
+function stampParameterFlowRecords(db: SqliteDatabase, queries: QueryBuilder, planned: ReadonlyMap<Language, string> | undefined): void {
+  const previous = new Map<string, string>();
+  for (const schema of ['base', 'prior_overlay']) {
+    const rows = db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key >= ? AND key < ?`)
+      .all(FLOW_RECORD_PREFIX, `${FLOW_RECORD_PREFIX}\u{10FFFF}`) as Array<{ key: string; value: string }>;
+    for (const { key, value } of rows) previous.set(key, value);
+  }
+  const planning = new Set([...(planned?.keys() ?? [])].map(language => `${FLOW_RECORD_PREFIX}${language}`));
+  // Planned only for Ruby, the one language with a flow pass; its key is replaced or left out, never carried.
+  if (planned) planning.add(`${FLOW_RECORD_PREFIX}ruby`);
+  for (const [key, value] of previous) if (!planning.has(key)) queries.setMetadata(key, value);
+  for (const [language, record] of planned ?? []) queries.setMetadata(`${FLOW_RECORD_PREFIX}${language}`, record);
 }

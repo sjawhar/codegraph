@@ -65,6 +65,31 @@ function indexedGraph(root: string, env: NodeJS.ProcessEnv): { graph: string; lo
   return { graph, log: result.stderr };
 }
 
+/**
+ * The module-config snapshot an index of `root` stamps (src/index.ts stampModuleConfigSnapshot), each file's
+ * entry cut to its digest: the two runs write their stat stamps at different times.
+ */
+function indexedSnapshot(root: string, env: NodeJS.ProcessEnv): { files: Record<string, string>; log: string } {
+  const result = spawnSync(process.execPath, [cli, 'init', '-y', root], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_NO_UPDATE_CHECK: '1', DO_NOT_TRACK: '1', ...env },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  const db = DatabaseConnection.open(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true });
+  let stored: unknown;
+  try {
+    stored = db.getDb().prepare("SELECT value FROM project_metadata WHERE key = 'module_config_snapshot'").get()?.value;
+  } finally {
+    db.close();
+  }
+  fs.rmSync(path.join(root, '.codegraph'), { recursive: true, force: true });
+  expect(typeof stored).toBe('string');
+  const snapshot: Record<string, string> = JSON.parse(String(stored));
+  const entries = Object.entries(snapshot).map(([file, entry]) => [file, entry.split('@')[0]!] as const);
+  return { files: Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))), log: result.stderr };
+}
+
 describe('the resolver pool', () => {
   let root: string;
 
@@ -83,6 +108,26 @@ describe('the resolver pool', () => {
     expect(pooled.log).toMatch(/batch pool: \d+ refs/);
     expect(alone.graph.length).toBeGreaterThan(1000);
     expect(pooled.graph === alone.graph).toBe(true);
+  }, 120_000);
+
+  it('stamps the module configs its workers read, as one thread does', () => {
+    // Configs only resolution reads: a folder import's package.json, a tsconfig's paths, a go.mod's module.
+    fs.writeFileSync(path.join(root, 'package.json'), '{"name":"pool-fixture","main":"src/service0.ts"}\n');
+    fs.mkdirSync(path.join(root, 'app'));
+    fs.writeFileSync(path.join(root, 'app', 'root-main.ts'), "import { helper0 } from '..';\nexport function rootMain(): void { helper0(); }\n");
+    fs.mkdirSync(path.join(root, 'lib', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'lib', 'tsconfig.json'), '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/*"]}}}\n');
+    fs.writeFileSync(path.join(root, 'lib', 'src', 'a.ts'), "import { b } from '@lib/b';\nexport function a(): void { b(); }\n");
+    fs.writeFileSync(path.join(root, 'lib', 'src', 'b.ts'), 'export function b(): void {}\n');
+    fs.mkdirSync(path.join(root, 'gomod', 'util'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'gomod', 'go.mod'), 'module example.com/gomod\n\ngo 1.21\n');
+    fs.writeFileSync(path.join(root, 'gomod', 'main.go'), 'package main\n\nimport "example.com/gomod/util"\n\nfunc main() { util.Helper() }\n');
+    fs.writeFileSync(path.join(root, 'gomod', 'util', 'util.go'), 'package util\n\nfunc Helper() {}\n');
+    const alone = indexedSnapshot(root, { CODEGRAPH_NO_PARALLEL_RESOLVE: '1' });
+    const pooled = indexedSnapshot(root, { CODEGRAPH_PARALLEL_RESOLVE_MIN: '0', CODEGRAPH_RESOLVE_WORKERS: '2', CODEGRAPH_SYNTH_TIMINGS: '1' });
+    expect(pooled.log).toMatch(/batch pool: \d+ refs/);
+    expect(Object.keys(alone.files)).toEqual(expect.arrayContaining(['package.json', 'lib/tsconfig.json', 'gomod/go.mod']));
+    expect(pooled.files).toEqual(alone.files);
   }, 120_000);
 });
 
