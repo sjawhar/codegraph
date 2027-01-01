@@ -960,7 +960,7 @@ function hasCppParameterSyntax(params: string): boolean {
  * error recovery dropped every symbol. Returns the declaration that decides
  * it, for tests and diagnostics, or null.
  *
- * Three shapes, read from a code-only view ({@link cDeclarationView}) of the
+ * Four shapes, read from a code-only view ({@link cDeclarationView}) of the
  * whole file:
  * - a reference to const (`const qstring &name`) — {@link CPP_CONST_REF_RE};
  * - a declaration whose type is a template instantiation
@@ -971,7 +971,9 @@ function hasCppParameterSyntax(params: string): boolean {
  *   declaration looks like, so a call or an expression can't stand in for
  *   one: it begins a declaration, carries a type besides specifiers and
  *   qualifiers, and its name is neither a keyword (`if`, `sizeof`,
- *   `__attribute__`) nor an ALL-CAPS macro (`static DEFINE_SPINLOCK(x);`).
+ *   `__attribute__`) nor an ALL-CAPS macro (`static DEFINE_SPINLOCK(x);`);
+ * - a function defined in a struct or union body
+ *   (`struct FastShard { void Clear() {} };`) — {@link findCppMemberDefinition}.
  *
  * An Objective-C header — an `#import`, or an `@` anywhere in its code
  * (`@interface`, `@"…"`, `@[…]`) — is left alone: its generics and block
@@ -1001,6 +1003,87 @@ export function findCppDeclarationSyntax(source: string): string | null {
     if (params !== null && hasCppParameterSyntax(params)) {
       return `${m[0].replace(/^[;{}]/, '').trim()}${params})`;
     }
+  }
+  return findCppMemberDefinition(code);
+}
+
+/** A parenthesised group nested up to three deep: `((packed))`, `((aligned(8)))`, `(align(16))`. */
+const C_PAREN_GROUP = String.raw`\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)`;
+/**
+ * A struct or union opening its body, and the body up to the next brace when
+ * that brace is a `{`: `struct FastShard { void Clear() {`. Between the
+ * keyword and the tag may sit `__attribute__((…))`, `__declspec(…)`, another
+ * reserved `__name` with or without arguments (`__packed`, `__aligned(8)`),
+ * `alignas(…)`, `_Alignas(…)` or `[[…]]`; `final` may follow the tag. Group 1
+ * is the tag (none for an anonymous body), group 2 the body up to that `{`.
+ * The body holds no brace, so it never reaches into a nested body or past the
+ * closing `}`, and the bodies of two matches never overlap: one pass.
+ */
+const CPP_AGGREGATE_BODY_RE = new RegExp(
+  String.raw`\b(?:struct|union)\b(?:\s*\[\[[^\[\]{}]*\]\]|\s+__\w+(?:\s*${C_PAREN_GROUP})?|\s+(?:alignas|_Alignas)\s*${C_PAREN_GROUP})*` +
+    String.raw`(?:\s+(${CPP_ID}))?(?:\s+final)?\s*\{([^{}]*)\{`,
+  'g'
+);
+/**
+ * The end of a function head before its body: the parameter list's `)`, then
+ * cv-, ref- and exception qualifiers or `override`/`final`. A constructor's
+ * member initializer list (`S() : n(0)`) ends in a `)` too. A run of `&` is
+ * read one way only (`(?!&)`), so a long one can't split combinatorially.
+ */
+const CPP_MEMBER_HEAD_END_RE = /\)\s*(?:(?:const|volatile|noexcept|override|final)\b\s*|&&?(?!&)\s*)*$/;
+/** Words that make a member a nested type, not a function: `union __attribute__((aligned(8))) {`. */
+const C_TYPE_KEYWORDS = new Set(['struct', 'union', 'enum', 'class', 'typedef']);
+/** What a member function may carry besides its return type. */
+const CPP_MEMBER_SPECIFIERS = new Set(['virtual', 'explicit', 'friend', 'consteval']);
+
+/**
+ * Whether the last member of a struct or union body, up to a `{`, is the head
+ * of a function defined there: a return type and a name, or the type's own
+ * name (a constructor or `~` destructor), then a parameter list and its
+ * qualifiers. C has no member functions: a `{` in a C struct body only opens a
+ * nested struct, union or enum, whose head names its keyword
+ * (`struct __attribute__((packed)) {`); a function-pointer member ends in `;`
+ * and an array bound in `]`. The name is held to what
+ * {@link findCppDeclarationSyntax} allows a function: no keyword or
+ * attribute, no ALL-CAPS macro.
+ */
+function isCppMemberDefinitionHead(member: string, tag: string | undefined): boolean {
+  if (!CPP_MEMBER_HEAD_END_RE.test(member)) return false;
+  const open = member.indexOf('(');
+  let end = open;
+  while (end > 0 && /\s/.test(member[end - 1]!)) end--;
+  let start = end;
+  while (start > 0 && /\w/.test(member[start - 1]!)) start--;
+  const name = member.slice(start, end);
+  if (!/^[A-Za-z_]/.test(name) || C_NOT_FUNCTION_NAMES.has(name)) return false;
+  const words = member.slice(0, start).match(/[A-Za-z_]\w*/g) ?? [];
+  if (words.some((w) => C_TYPE_KEYWORDS.has(w) || C_STATEMENT_KEYWORDS.has(w))) return false;
+  if (name === tag) return true;
+  if (/^_*[A-Z][A-Z0-9_]*$/.test(name)) return false;
+  return words.some((w) => !C_DECL_SPECIFIERS.has(w) && !CPP_MEMBER_SPECIFIERS.has(w));
+}
+
+/**
+ * A function defined in a struct or union body, in a code-only view: a header
+ * of plain structs with inline member functions (`struct FastShard { void
+ * Clear() {} };`) has none of the shapes above, and the C grammar has no
+ * member functions, so the method was lost. Only the member just before the
+ * body's first `{` is read; a member function after a nested body
+ * (`struct S { enum { A } k; void f() {} };`) is not seen. When that member
+ * is not a function head, the scan resumes at it, so a nested struct it opens
+ * (`struct S { int a; struct T {`) is read in turn. Returns
+ * `struct FastShard { void Clear() {`, or null.
+ */
+function findCppMemberDefinition(code: string): string | null {
+  CPP_AGGREGATE_BODY_RE.lastIndex = 0;
+  for (let m = CPP_AGGREGATE_BODY_RE.exec(code); m; m = CPP_AGGREGATE_BODY_RE.exec(code)) {
+    const body = m[2]!;
+    const member = body.slice(body.lastIndexOf(';') + 1);
+    if (isCppMemberDefinitionHead(member, m[1])) {
+      const opener = m[0].slice(0, m[0].length - body.length - 1).trim();
+      return `${opener} ${member.trim().replace(/\s+/g, ' ')} {`;
+    }
+    CPP_AGGREGATE_BODY_RE.lastIndex = m.index + m[0].length - 1 - member.length;
   }
   return null;
 }
