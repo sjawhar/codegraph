@@ -469,3 +469,79 @@ export default router;
     expect(publishedRoutes, 'route nodes').toEqual(oracleRoutes);
   } finally { oracle.close(); published.close(); }
 }, 60_000);
+
+// Review H1 (reviewer probe E, review-report.md "Port 1"): an edit that adds a detected framework
+// stays keyed, and the keyed publication equals a fresh index. Arm E: a new routes/api.ts makes
+// Express detected, and the unchanged server.ts holds an Express-shaped route that only Express's
+// `extract` reads. E0 is a control: Express is detected at base and the same edit changes no
+// framework set. (No arm isolates the ('framework-set', <language>) touch: a Svelte reader of
+// `$lib/...` also posts keys a package.json edit touches, a new .svelte file leaves the keyed route at
+// the SvelteKit synthesis passes (c3), and a rune such as `$state` resolves to no edge.)
+const frameworkSetServer = `const app = { get(path: string, handler: unknown) { return handler; } };
+function authenticate() { return true; }
+function health() { return authenticate(); }
+app.get('/health', health);
+export { app };
+`;
+const frameworkSetRoutes = `import express from 'express';
+const router = express.Router();
+function list(req, res) { res.send('list'); }
+router.get('/list', list);
+export default router;
+`;
+const fileFacts = (db: SqliteDatabase, file: string) => ({
+  nodes: db.prepare('SELECT kind, name, qualified_name FROM nodes WHERE file_path = ? ORDER BY id').all(file),
+  edges: db.prepare(`SELECT s.name AS source, t.name AS target, e.kind AS kind FROM edges e JOIN nodes s ON s.id = e.source
+    JOIN nodes t ON t.id = e.target WHERE s.file_path = ? ORDER BY s.name, t.name, e.kind`).all(file),
+  refs: db.prepare(`SELECT reference_name AS name, reference_kind AS kind, status FROM unresolved_refs
+    WHERE file_path = ? ORDER BY reference_name, reference_kind`).all(file),
+});
+test.runIf(process.platform === 'linux').each<{
+  arm: string; files: Record<string, string>; edit: Record<string, string>; probe: string; setChanges: boolean;
+}>([
+  { arm: 'E: an edit makes Express detected', probe: 'server.ts', setChanges: true,
+    files: { 'package.json': '{"name":"fixture"}', 'server.ts': frameworkSetServer },
+    edit: { 'routes/api.ts': frameworkSetRoutes } },
+  { arm: 'E0: Express is detected at base', probe: 'server.ts', setChanges: false,
+    files: { 'package.json': '{"name":"fixture","dependencies":{"express":"^4.0.0"}}', 'server.ts': frameworkSetServer },
+    edit: { 'routes/api.ts': frameworkSetRoutes } },
+])('H1: $arm stays keyed and equals a fresh index', async ({ files, edit, probe, setChanges }) => {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const { root, checkout, generation } = await sharedFixture(files);
+  const initial = openSharedIndex(checkout).connection!;
+  let base: unknown;
+  try { base = fileFacts(initial.getDb(), probe); } finally { initial.close(); }
+  const original = replay.replayOverlay;
+  const outcomes: replay.OverlayReplay[] = [];
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    outcomes.push(result);
+    return result;
+  });
+  for (const [file, source] of Object.entries(edit)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), source);
+  }
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(outcomes).toHaveLength(1);
+  const execution = outcomes[0].replayWork.dependencyExecution;
+  expect(execution, execution?.reason).toMatchObject({ route: 'keyed', donorBytes: 0 });
+  expect(outcomes[0].publication?.kind).toBe('patched');
+  const fresh = await CodeGraph.init(root);
+  try { expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); } finally { fresh.close(); }
+  const oraclePath = path.join(path.dirname(root), 'oracle.db');
+  fs.renameSync(getDatabasePath(root), oraclePath);
+  const published = openSharedIndex(checkout).connection!;
+  const oracle = createDatabase(oraclePath, { readOnly: true }).db;
+  try {
+    const trace = JSON.stringify({ base, published: fileFacts(published.getDb(), probe), oracle: fileFacts(oracle, probe) });
+    // The arm can show the defect only if a fresh index reads the unchanged file differently after
+    // the edit; a control's file reads the same.
+    expect(JSON.stringify(fileFacts(oracle, probe)) !== JSON.stringify(base), `probe file changes: ${trace}`).toBe(setChanges);
+    const nodeRows = (db: SqliteDatabase) => db.prepare('SELECT id, kind, name, qualified_name, file_path FROM nodes ORDER BY id').all();
+    expect(nodeRows(published.getDb()), `nodes ${trace}`).toEqual(nodeRows(oracle));
+    for (const table of ['edges', 'unresolved_refs'] as const) {
+      expect(orderedPayload(published.getDb(), table), `${table} ${trace}`).toEqual(orderedPayload(oracle, table));
+    }
+  } finally { oracle.close(); published.close(); }
+}, 60_000);

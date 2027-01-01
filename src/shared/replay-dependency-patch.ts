@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import CodeGraph from '../index';
 import { DatabaseConnection } from '../db';
-import { createDatabase } from '../db/sqlite-adapter';
+import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
@@ -15,6 +15,8 @@ import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
+import { getAllFrameworkResolvers, getApplicableFrameworks } from '../resolution/frameworks';
+import type { Language } from '../types';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder,
@@ -126,7 +128,54 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
   } finally { connection.close(); }
 }
 
+/** Parse a sorted JSON name list from project metadata; undefined when absent or not a list of names. */
+function nameList(value: unknown): string[] | undefined {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.every(name => typeof name === 'string') ? parsed : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * The unchanged files whose extraction a framework-set change alters: each file the predecessor
+ * stored in a language that an added or removed framework's `extract` applies to. The predecessor
+ * records the frameworks every file was extracted with (`frameworks_at_index`) and any change a sync
+ * recorded since (`frameworks_since_index`); each framework named there counts as changed too.
+ */
+function frameworkChangeFiles(db: SqliteDatabase, detected: readonly string[], paths: readonly string[],
+  candidates: ReadonlySet<string>): string[] {
+  const metadata = db.prepare(`SELECT value FROM prior_overlay.project_metadata WHERE key = @key
+    UNION ALL SELECT value FROM base.project_metadata WHERE key = @key LIMIT 1`);
+  const atIndex = nameList(metadata.get({ key: 'frameworks_at_index' })?.value);
+  // Every publication stamps the frameworks its extraction ran with (CodeGraph.stampIndexedFrameworks),
+  // so a predecessor without them has an older format or is damaged.
+  requireIntact(atIndex, 'missing-predecessor-extraction-frameworks');
+  const changedNames = new Set([...atIndex.filter(name => !detected.includes(name)),
+    ...detected.filter(name => !atIndex.includes(name))]);
+  const since = metadata.get({ key: 'frameworks_since_index' })?.value;
+  if (typeof since === 'string' && since) {
+    let recorded: { added?: unknown; removed?: unknown } | undefined;
+    try { recorded = JSON.parse(since); } catch { recorded = undefined; }
+    requireIntact(recorded, 'damaged-predecessor-extraction-frameworks');
+    for (const list of [recorded.added, recorded.removed]) {
+      for (const name of Array.isArray(list) ? list : []) if (typeof name === 'string') changedNames.add(name);
+    }
+  }
+  const extractors = getAllFrameworkResolvers().filter(framework => framework.extract && changedNames.has(framework.name));
+  if (!extractors.length) return [];
+  const language = db.prepare(`SELECT language FROM prior_overlay.files WHERE path = @path
+    UNION ALL SELECT language FROM base.files WHERE path = @path
+      AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
+  return paths.filter(file => {
+    if (candidates.has(file)) return false;
+    const stored = language.get({ path: file })?.language;
+    return typeof stored === 'string' && getApplicableFrameworks(extractors, stored as Language).length > 0;
+  });
+}
+
 /** Settle the affected occurrences against a private stage with no donor copy. */
+
 export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay | undefined> {
   const { checkoutRoot, baseDbPath, previousOverlayPath, discovery, verificationInputs } = options;
   // A sync always supplies discovery and the source scan (init.ts); a caller
@@ -188,12 +237,15 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const candidates = new Set(inputPaths);
     for (const file of scan.paths) if (!previousSources.has(file)) candidates.add(file);
     for (const file of previousPaths) if (!offsets.has(file)) candidates.add(file);
-    const extractedFiles = scan.paths.filter(file => candidates.has(file) &&
-      fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile());
-    const indexedReplacements = new Set(extractedFiles);
-    const changed = [...extractedFiles, ...[...candidates].filter(file =>
-      !indexedReplacements.has(file) && alreadyIndexed.get({ path: file }))];
-    const moved = movedSourcePaths(previousPaths, offsets, new Set(changed));
+    const selectChanged = () => {
+      const extractedFiles = scan.paths.filter(file => candidates.has(file) &&
+        fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile());
+      const indexedReplacements = new Set(extractedFiles);
+      const changed = [...extractedFiles, ...[...candidates].filter(file =>
+        !indexedReplacements.has(file) && alreadyIndexed.get({ path: file }))];
+      return { extractedFiles, indexedReplacements, changed, moved: movedSourcePaths(previousPaths, offsets, new Set(changed)) };
+    };
+    let { extractedFiles, indexedReplacements, changed, moved } = selectChanged();
     // Bundle replacement is the only edit route (ruling 136 item 1, S-e). A prior overlay
     // without the bundle reference order, or a base without the raw reference bundle index,
     // has an older receipt format. A staged first predecessor uses the base's order.
@@ -224,6 +276,15 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, new QueryBuilder(extracted.getDb()), checks);
     let inputError: unknown;
     try {
+      // A framework's `extract` runs only for the detected frameworks (extraction/tree-sitter.ts), so an
+      // edit that adds or removes one changes the extraction of files it did not change (review H1).
+      // Detect first, over the same scan extraction reads, and replace the bundle of every file an
+      // added or removed framework's `extract` applies to; the extraction below keeps this detection.
+      const reextracted = frameworkChangeFiles(db, orchestrator.redetectFrameworkNames([...scan.paths]), scan.paths, candidates);
+      if (reextracted.length) {
+        for (const file of reextracted) candidates.add(file);
+        ({ extractedFiles, indexedReplacements, changed, moved } = selectChanged());
+      }
       const extraction = replayExtractionSelection(extracted.getDb(), indexedReplacements, new Map(verificationInputs), (file, language) =>
         JSON.stringify([language, orchestrator.extractionSignature(file, language), kernelRoutes(language),
           process.env.CODEGRAPH_KERNEL_PATH ?? null]));
@@ -231,6 +292,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
           ...extraction,
           sourceScan: scan,
+          keepFrameworkDetection: true,
           selectFiles: () => extractedFiles,
           onParse: options.onParse,
           verifyRead: (file, bytes, stats) => {
