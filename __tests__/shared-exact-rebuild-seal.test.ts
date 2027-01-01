@@ -492,7 +492,22 @@ test.runIf(process.platform === 'linux')('c3 span probe population: every regist
 });
 
 test.runIf(process.platform === 'linux').each(Object.keys(PROBE_FIXTURES))('c3 span probe: %s', async pass => {
-  const record = await probeFixture(pass);
+  // Pass-through: count the hidden base synthesized edges the seed explains (the closure check's input).
+  const capture = initialSynthesis.captureInitialSynthesis;
+  const explained: number[] = [];
+  vi.spyOn(initialSynthesis, 'captureInitialSynthesis').mockImplementation(db => {
+    const real = capture(db);
+    return { ...real, prepare() {
+      const seed = real.prepare();
+      if (!('publish' in seed)) return seed;
+      return { publish() {
+        const out = seed.publish();
+        explained.push(Number(db.prepare(`SELECT count(*) AS n FROM temp.${out.explainedBaseEdges}`).get()!.n));
+        return out;
+      } };
+    } };
+  });
+  const record = { ...await probeFixture(pass), explained };
   const evidence = JSON.stringify(record);
   console.log(`R9_C3_SPAN_PROBE ${evidence}`);
   // The live-route control: the rebuild took exact replay.
