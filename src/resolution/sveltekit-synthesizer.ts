@@ -39,9 +39,9 @@ import type { Edge, Node } from '../types';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { isTestPath } from '../search/query-utils';
-import { HOLE, readStringAt, routesForFile, toHref } from './frameworks/expo-router';
-import { destinationsForHref } from './frameworks/nextjs';
-import { svelteKitTable } from './frameworks/sveltekit-router';
+import { appRootFor, HOLE, readStringAt, routesForFile, toHref, type HrefLiteral } from './frameworks/expo-router';
+import { destinationsForHref, type HrefDestination } from './frameworks/nextjs';
+import { svelteKitTable, type SvelteKitTable } from './frameworks/sveltekit-router';
 import { enclosingFn, makeLineAt } from './synth-utils';
 
 const MARKUP_FILE = /\.svelte$/;
@@ -56,62 +56,105 @@ export async function svelteKitLinkEdges(ctx: ResolutionContext, onYield: MaybeY
   const table = svelteKitTable(ctx);
   if (table.byRoot.size === 0) return [];
   const edges: Edge[] = [];
+  let scanned = 0;
+  for (const file of svelteKitLinkDomain(table, ctx)) {
+    if ((++scanned & 63) === 0) await onYield();
+    for (const edge of svelteKitLinkFileEdges(file, table, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The markup files svelteKitLinkEdges reads, in index order: each non-test
+ * `.svelte` file under an app root whose route table has a page, with the route
+ * table (`svelteKitTable`, from every route node). The keyed evaluator
+ * (tail-synthesis/sveltekit.ts) keeps a partition for every markup file instead.
+ */
+export function svelteKitLinkDomain(table: SvelteKitTable, ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => {
+    if (!MARKUP_FILE.test(file) || isTestPath(file)) return false;
+    const routes = routesForFile(table, file);
+    return !!routes && routes.exact.size > 0;
+  });
+}
+
+/**
+ * svelteKitLinkEdges for one markup file: each internal `<a href>` → the page
+ * it names, from the component it is written in. The route table is the
+ * domain's; the file records by key what it asked of it: the name of each
+ * route an href reaches, and for an href that reaches none, the path as
+ * written. Every edge starts at a component of this file, so the duplicate
+ * check and the per-component cap never meet another file's edges.
+ */
+export function svelteKitLinkFileEdges(file: string, table: SvelteKitTable, ctx: ResolutionContext): Edge[] {
+  const routes = routesForFile(table, file);
+  if (!routes || routes.exact.size === 0) return [];
+  return svelteKitLinkEdgesOf(file, ctx, (href) => {
+    const destinations = destinationsForHref(href, routes);
+    for (const { node: page } of destinations) ctx.observeDependency?.('name', page.name, false);
+    if (destinations.length === 0 && !href.path.includes(HOLE)) ctx.observeDependency?.('name', href.path);
+    return destinations;
+  });
+}
+
+/**
+ * svelteKitLinkEdges for one markup file under an app root, with the routes each
+ * href names from `destinations`: the table's (svelteKitLinkFileEdges) or the
+ * keyed look-ups' (tail-synthesis/sveltekit.ts), one code path for both.
+ */
+export function svelteKitLinkEdgesOf(
+  file: string, ctx: ResolutionContext, destinations: (href: HrefLiteral) => HrefDestination[],
+): Edge[] {
+  const edges: Edge[] = [];
+  const source = ctx.readFile(file);
+  if (!source || !source.includes('href')) return edges;
   const seen = new Set<string>();
   const perComponent = new Map<string, number>();
-  let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
-    if (!MARKUP_FILE.test(file) || isTestPath(file)) continue;
-    const routes = routesForFile(table, file);
-    if (!routes || routes.exact.size === 0) continue;
-    if ((++scanned & 63) === 0) await onYield();
-    const source = ctx.readFile(file);
-    if (!source || !source.includes('href')) continue;
-    const nodes = ctx.getNodesInFile(file);
-    const lineOf = makeLineAt(source, 1);
-    LINK_TAG.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = LINK_TAG.exec(source)) !== null) {
-      let literal: string | null = m[2] ?? m[3] ?? null;
-      if (literal === null) {
-        // `href={…}`: a string or a template with holes.
-        const at = m.index + m[0].length;
-        const ch = source[at];
-        if (ch === '"' || ch === "'" || ch === '`') literal = readStringAt(source, at);
-      }
-      if (literal === null) continue;
-      // An external href is a link out of the site, not a transition. A
-      // Svelte `{expr}` inside a quoted attribute is an interpolation, so it
-      // becomes the same hole a template literal's `${…}` does — which is how
-      // `/profile/@{user.username}` reaches the `/profile/@:user` page.
-      if (!literal.startsWith('/')) continue;
-      const href = toHref(literal.replace(/\{[^}]*\}/g, HOLE));
-      if (!href) continue;
-      const line = lineOf(m.index);
-      const component = enclosingFn(nodes, line);
-      if (!component) continue;
-      // A destination written as a choice names one route per arm, and the
-      // user reaches every one of them — each is drawn.
-      for (const { node: page, href: arm } of destinationsForHref(href, routes)) {
-        const key = `${component.id}>${page.id}`;
-        if (seen.has(key)) continue;
-        const count = (perComponent.get(component.id) ?? 0) + 1;
-        perComponent.set(component.id, count);
-        if (count > MAX_LINKS_PER_COMPONENT) continue;
-        seen.add(key);
-        edges.push({
-          source: component.id,
-          target: page.id,
-          kind: 'navigates',
-          line,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'sveltekit-link',
-            href: arm.display,
-            navMethod: 'a',
-            registeredAt: `${file}:${line}`,
-          },
-        });
-      }
+  const nodes = ctx.getNodesInFile(file);
+  const lineOf = makeLineAt(source, 1);
+  LINK_TAG.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LINK_TAG.exec(source)) !== null) {
+    let literal: string | null = m[2] ?? m[3] ?? null;
+    if (literal === null) {
+      // `href={…}`: a string or a template with holes.
+      const at = m.index + m[0].length;
+      const ch = source[at];
+      if (ch === '"' || ch === "'" || ch === '`') literal = readStringAt(source, at);
+    }
+    if (literal === null) continue;
+    // An external href is a link out of the site, not a transition. A
+    // Svelte `{expr}` inside a quoted attribute is an interpolation, so it
+    // becomes the same hole a template literal's `${…}` does — which is how
+    // `/profile/@{user.username}` reaches the `/profile/@:user` page.
+    if (!literal.startsWith('/')) continue;
+    const href = toHref(literal.replace(/\{[^}]*\}/g, HOLE));
+    if (!href) continue;
+    const line = lineOf(m.index);
+    const component = enclosingFn(nodes, line);
+    if (!component) continue;
+    // A destination written as a choice names one route per arm, and the
+    // user reaches every one of them — each is drawn.
+    for (const { node: page, href: arm } of destinations(href)) {
+      const key = `${component.id}>${page.id}`;
+      if (seen.has(key)) continue;
+      const count = (perComponent.get(component.id) ?? 0) + 1;
+      perComponent.set(component.id, count);
+      if (count > MAX_LINKS_PER_COMPONENT) continue;
+      seen.add(key);
+      edges.push({
+        source: component.id,
+        target: page.id,
+        kind: 'navigates',
+        line,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'sveltekit-link',
+          href: arm.display,
+          navMethod: 'a',
+          registeredAt: `${file}:${line}`,
+        },
+      });
     }
   }
   return edges;
@@ -144,10 +187,41 @@ export async function svelteKitPageComponentEdges(ctx: ResolutionContext, onYiel
   if (table.byRoot.size === 0) return [];
   const edges: Edge[] = [];
   let scanned = 0;
-  const pages = new Set<Node>();
-  for (const routes of table.byRoot.values()) for (const page of routes.exact.values()) pages.add(page);
-  for (const page of pages) {
+  for (const file of svelteKitPageDomain(table)) {
     if ((++scanned & 31) === 0) await onYield();
+    for (const edge of svelteKitPageFileEdges(file, table, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `+page.svelte` files the route table serves, in the table's order: the
+ * files svelteKitPageEdges's whole run reads. The keyed evaluator
+ * (tail-synthesis/sveltekit.ts) keeps a partition for the file of every table route.
+ */
+export function svelteKitPageDomain(table: SvelteKitTable): string[] {
+  const files = new Set<string>();
+  for (const routes of table.byRoot.values()) for (const page of routes.exact.values()) files.add(page.filePath);
+  return [...files];
+}
+
+/**
+ * svelteKitPageEdges for one page file: each route the table holds for it →
+ * the component in the same file. A page's table is its own app root's, so
+ * only that root is read, and each route edge starts at a route of this file.
+ */
+export function svelteKitPageFileEdges(file: string, table: SvelteKitTable, ctx: ResolutionContext): Edge[] {
+  const routes = table.byRoot.get(appRootFor(file));
+  if (!routes) return [];
+  const pages = new Set<Node>();
+  for (const page of routes.exact.values()) if (page.filePath === file) pages.add(page);
+  return svelteKitPageEdgesOf(pages, ctx);
+}
+
+/** svelteKitPageEdges for the routes of one page file the table holds: each → the component in its file. */
+export function svelteKitPageEdgesOf(pages: Iterable<Node>, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  for (const page of pages) {
     const component = ctx.getNodesInFile(page.filePath).find((n) => n.kind === 'component');
     if (!component) continue;
     edges.push({

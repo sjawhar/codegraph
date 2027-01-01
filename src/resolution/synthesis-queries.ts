@@ -206,6 +206,8 @@ export const QUERY_CAPTURE: { readonly [M in QueryMember]: QueryCapture<M> } = {
   getNodeNamePairsByFiles: UNMAPPED,
   getNodeNamesByFiles: UNMAPPED,
   getNodesByNamePrefix: UNMAPPED,
+  getNodesOfKindInNameRange: UNMAPPED,
+  getNodesOfKindInPathRange: UNMAPPED,
   getOutgoingEdgesToKinds: UNMAPPED,
   getParsedFileCounts: UNMAPPED,
   getPhpDocumentRootIncludes: UNMAPPED,

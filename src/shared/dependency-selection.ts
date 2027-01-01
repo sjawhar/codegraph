@@ -219,6 +219,14 @@ export function selectChangedReaders(
   }
 }
 
+/**
+ * The manifests getWorkspacePackages answers from: every package.json and
+ * oh-package.json5, and the pnpm-workspace.yaml beside each (workspace-packages.ts:
+ * readWorkspaceGlobs, collectPathDeps). An edit of any of them touches
+ * ('workspace-set', ''), the read its callers record.
+ */
+const WORKSPACE_MANIFEST = /(?:^|\/)(?:package\.json|oh-package\.json5|pnpm-workspace\.yaml)$/;
+
 function deriveChangedReaders(
   { before, after }: { before: SelectionView; after: SelectionView }, postings: PostingLookup, change: ChangeSet,
 ): SelectionResult {
@@ -264,8 +272,8 @@ function deriveChangedReaders(
       add('python-root-set', '');
     }
     if (isManualMockPath(file)) add('manual-mocks', '');
+    if (WORKSPACE_MANIFEST.test(file)) add('workspace-set', '');
     if (/(?:^|\/)package\.json$/.test(file)) {
-      add('workspace-set', '');
       add('declared-package', '');
       // projectPackageNames reads the package.json at or above each indexed directory.
       add('project-package-inventory', '');

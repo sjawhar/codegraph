@@ -259,6 +259,55 @@ class AuthTest extends TestCase {
     }
   });
 
+  it("gives a test file the same edges whatever earlier test files the index holds (the helper memo stays in its file)", async () => {
+    // postAsAdmin → postAs → jsonAs → $this->json is two helper levels, one
+    // more than a request helper may take. An earlier test file that calls
+    // postAs directly must not make postAsAdmin a request helper for a later
+    // file: a re-run of the later file alone would then disagree with a fresh
+    // index. The trait's path sorts after both test files, so only AaaTest can
+    // reach postAs before ZzzTest does.
+    const helpers = `<?php
+trait MakesHttpRequests {
+    private function jsonAs($user, string $method, $uri, array $data = []) {
+        return $this->withToken('t')->json($method, $uri, $data);
+    }
+    protected function postAs(string $url, array $data, $user = null) { return $this->jsonAs($user, 'post', $url, $data); }
+    protected function postAsAdmin(string $url, array $data) { return $this->postAs($url, $data, 'admin'); }
+}
+`;
+    const earlier = `<?php
+class AaaTest extends TestCase {
+    use MakesHttpRequests;
+    public function testUserLogin() { $this->postAs('api/me', []); }
+}
+`;
+    const later = `<?php
+class ZzzTest extends TestCase {
+    use MakesHttpRequests;
+    public function testAdminLogin() { $this->postAsAdmin('api/me', []); }
+}
+`;
+    const edgesOf = async (files: Record<string, string>): Promise<string[]> => {
+      const { cg } = await indexed(files);
+      try {
+        return requests(cg);
+      } finally {
+        cg.close();
+      }
+    };
+    const alone = await edgesOf({ ...LARAVEL, 'tests/Support/MakesHttpRequests.php': helpers, 'tests/Feature/ZzzTest.php': later });
+    const withEarlier = await edgesOf({
+      ...LARAVEL,
+      'tests/Support/MakesHttpRequests.php': helpers,
+      'tests/Feature/AaaTest.php': earlier,
+      'tests/Feature/ZzzTest.php': later,
+    });
+    const laterEdges = (all: string[]) => all.filter((r) => r.startsWith('testAdminLogin '));
+    expect(withEarlier).toContain('testUserLogin → POST /api/me');
+    expect(laterEdges(withEarlier)).toEqual(laterEdges(alone));
+    expect(laterEdges(alone)).toEqual([]);
+  });
+
   it("links Pest's helpers from the test file, and ignores container lookups, route() names and app code", async () => {
     const { cg } = await indexed({
       ...LARAVEL,

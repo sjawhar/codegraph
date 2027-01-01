@@ -308,33 +308,49 @@ async function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionCont
  * Flutter State classes. Over-approximation accepted (reachability-correct).
  */
 async function flutterBuildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const cls of queries.iterateNodesByKind('class')) {
+  let scanned255 = 0;
+  for (const id of flutterBuildDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    const children = queries.getOutgoingEdges(cls.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n && n.kind === 'method');
-    const build = children.find((n) => n.name === 'build');
-    if (!build || !build.filePath.endsWith('.dart')) continue;
-    let added = 0;
-    for (const m of children) {
-      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-      if (m.id === build.id) continue;
-      const content = ctx.readFile(m.filePath);
-      const src = content && sliceLines(content, m.startLine, m.endLine);
-      if (!src || !FLUTTER_SETSTATE_RE.test(src)) continue;
-      const key = `${m.id}>${build.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: m.id, target: build.id, kind: 'calls', line: m.startLine,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'flutter-build', via: 'setState', registeredAt: `${build.filePath}:${build.startLine}` },
-      });
-      added++;
-    }
+    for (const edge of flutterBuildClassEdges(id, queries, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The classes flutterEdges looks at, by id, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per class.
+ */
+export function flutterBuildDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const cls of queries.iterateNodesByKindIn('class', ['dart'])) ids.push(cls.id);
+  return ids;
+}
+
+/** flutterEdges for one class: each sibling method whose body calls `setState(` → the class's `build`. */
+export function flutterBuildClassEdges(classId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const cls = queries.getNodeById(classId);
+  if (!cls) return edges;
+  const children = queries.getOutgoingEdges(cls.id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n && n.kind === 'method');
+  const build = children.find((n) => n.name === 'build');
+  if (!build || !build.filePath.endsWith('.dart')) return edges;
+  const seen = new Set<string>();
+  for (const m of children) {
+    if (edges.length >= MAX_CALLBACKS_PER_CHANNEL) break;
+    if (m.id === build.id) continue;
+    const content = ctx.readFile(m.filePath);
+    const src = content && sliceLines(content, m.startLine, m.endLine);
+    if (!src || !FLUTTER_SETSTATE_RE.test(src)) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    edges.push({
+      source: m.id, target: build.id, kind: 'calls', line: m.startLine,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'flutter-build', via: 'setState', registeredAt: `${build.filePath}:${build.startLine}` },
+    });
   }
   return edges;
 }
@@ -370,47 +386,150 @@ const ARKUI_ARRAY_MUTATORS = 'push|pop|shift|unshift|splice|sort|reverse|fill';
  * all-sibling-methods design would erase).
  */
 async function arkuiStateBuildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const struct of queries.iterateNodesByKindIn('struct', ['arkts'])) {
+  let scanned255 = 0;
+  for (const id of arkuiStateBuildDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    const children = queries.getOutgoingEdges(struct.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n);
-    const build = children.find((n) => n.kind === 'method' && n.name === 'build');
-    if (!build) continue;
-    const reactiveProps = children.filter(
-      (n) => n.kind === 'property' && (n.decorators ?? []).some((d) => ARKUI_REACTIVE_DECORATORS.has(d))
-    );
-    if (reactiveProps.length === 0) continue;
-    const propAlternation = reactiveProps
-      .map((p) => p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('|');
-    // `this.count = …` / `+=` / `++` / `--` / `this.todos.push(…)`. The
-    // `=(?!=)` keeps `this.done == x` comparisons out.
-    const mutationRe = new RegExp(
-      `this\\.(?:${propAlternation})\\s*(?:=(?!=)|\\+\\+|--|[+\\-*/%&|^]=|\\.(?:${ARKUI_ARRAY_MUTATORS})\\s*\\()`
-    );
-    let added = 0;
-    for (const m of children) {
-      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-      if (m.kind !== 'method' || m.id === build.id) continue;
-      const content = ctx.readFile(m.filePath);
-      const src = content && sliceLines(content, m.startLine, m.endLine);
-      if (!src || !mutationRe.test(stripCommentsForRegex(src, 'typescript'))) continue;
-      const key = `${m.id}>${build.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: m.id, target: build.id, kind: 'calls', line: m.startLine,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'arkui-state', via: 'state assignment', registeredAt: `${build.filePath}:${build.startLine}` },
-      });
-      added++;
-    }
+    for (const edge of arkuiStateBuildStructEdges(id, queries, ctx)) edges.push(edge);
   }
   return edges;
+}
+
+/**
+ * The ArkTS structs arkuiStateEdges looks at, by id, in the pass's order: its
+ * domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per struct.
+ */
+export function arkuiStateBuildDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const struct of queries.iterateNodesByKindIn('struct', ['arkts'])) ids.push(struct.id);
+  return ids;
+}
+
+/** arkuiStateEdges for one struct: each sibling method that assigns a reactive property → the struct's `build`. */
+export function arkuiStateBuildStructEdges(structId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const struct = queries.getNodeById(structId);
+  if (!struct) return edges;
+  const children = queries.getOutgoingEdges(struct.id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n);
+  const build = children.find((n) => n.kind === 'method' && n.name === 'build');
+  if (!build) return edges;
+  const reactiveProps = children.filter(
+    (n) => n.kind === 'property' && (n.decorators ?? []).some((d) => ARKUI_REACTIVE_DECORATORS.has(d))
+  );
+  if (reactiveProps.length === 0) return edges;
+  const propAlternation = reactiveProps
+    .map((p) => p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  // `this.count = …` / `+=` / `++` / `--` / `this.todos.push(…)`. The
+  // `=(?!=)` keeps `this.done == x` comparisons out.
+  const mutationRe = new RegExp(
+    `this\\.(?:${propAlternation})\\s*(?:=(?!=)|\\+\\+|--|[+\\-*/%&|^]=|\\.(?:${ARKUI_ARRAY_MUTATORS})\\s*\\()`
+  );
+  const seen = new Set<string>();
+  for (const m of children) {
+    if (edges.length >= MAX_CALLBACKS_PER_CHANNEL) break;
+    if (m.kind !== 'method' || m.id === build.id) continue;
+    const content = ctx.readFile(m.filePath);
+    const src = content && sliceLines(content, m.startLine, m.endLine);
+    if (!src || !mutationRe.test(stripCommentsForRegex(src, 'typescript'))) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    edges.push({
+      source: m.id, target: build.id, kind: 'calls', line: m.startLine,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'arkui-state', via: 'state assignment', registeredAt: `${build.filePath}:${build.startLine}` },
+    });
+  }
+  return edges;
+}
+
+/**
+ * A channel pass's site (INFRA-6812 R9, D6, PR c4): one place in one file that
+ * joins a channel (an event type, a request type, a callback, a bucket). `key`
+ * names the channel; a channel pass keeps one partition per key.
+ */
+export interface ChannelSite {
+  key: string;
+  file: string;
+  offset: number;
+}
+
+/** One edge of a channel, with the file and offset of the site the pass's own order sorts it by. */
+export interface ChannelEdge {
+  edge: Edge;
+  file: string;
+  offset: number;
+}
+
+/** A channel's sites in one of its files, in the file's order. */
+export type ChannelSitesOf<S extends ChannelSite> = (file: string, key: string) => readonly S[];
+
+/**
+ * A channel pass over its whole domain: each file scanned once, its sites
+ * grouped by channel, then each channel's edges from that channel's files
+ * (in domain order), merged by {@link mergeChannelEdges}.
+ */
+async function channelPassEdges<S extends ChannelSite>(
+  files: readonly string[],
+  scan: (file: string) => readonly S[],
+  channel: (key: string, keyFiles: readonly string[], sitesOf: ChannelSitesOf<S>) => readonly ChannelEdge[],
+  onYield: MaybeYield,
+): Promise<Edge[]> {
+  const byFile = new Map<string, Map<string, S[]>>();
+  const keyFiles = new Map<string, string[]>();
+  let scanned = 0;
+  for (const file of files) {
+    if ((++scanned & 15) === 0) await onYield();
+    for (const site of scan(file)) {
+      let byKey = byFile.get(file);
+      if (!byKey) byFile.set(file, (byKey = new Map()));
+      const sites = byKey.get(site.key);
+      if (sites) sites.push(site);
+      else {
+        byKey.set(site.key, [site]);
+        const known = keyFiles.get(site.key);
+        if (known) known.push(file);
+        else keyFiles.set(site.key, [file]);
+      }
+    }
+  }
+  const sitesOf: ChannelSitesOf<S> = (file, key) => byFile.get(file)?.get(key) ?? [];
+  const channels: (readonly ChannelEdge[])[] = [];
+  for (const [key, inFiles] of keyFiles) {
+    if ((++scanned & 15) === 0) await onYield();
+    channels.push(channel(key, inFiles, sitesOf));
+  }
+  return mergeChannelEdges(files, channels);
+}
+
+/**
+ * Channel edges in the pass's own order: by the ordering site's file (in
+ * `files` order), then its offset; the sort is stable, so one site's edges keep
+ * their channel's order. The first edge of each (source, target) pair is kept,
+ * as the pass's run-wide `seen` set kept it.
+ */
+function mergeChannelEdges(files: readonly string[], channels: readonly (readonly ChannelEdge[])[]): Edge[] {
+  const rank = new Map<string, number>();
+  files.forEach((file, i) => rank.set(file, i));
+  const ordered: ChannelEdge[] = [];
+  for (const channel of channels) for (const e of channel) ordered.push(e);
+  ordered.sort((a, b) => rank.get(a.file)! - rank.get(b.file)! || a.offset - b.offset);
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  for (const { edge } of ordered) {
+    const pair = `${edge.source}>${edge.target}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    edges.push(edge);
+  }
+  return edges;
+}
+
+/** A channel's sites in `file`, from a fresh scan of that file. */
+function channelSitesOf<S extends ChannelSite>(scan: (file: string) => readonly S[]): ChannelSitesOf<S> {
+  return (file, key) => scan(file).filter((site) => site.key === key);
 }
 
 /** Emit/subscribe call sites of HarmonyOS's `@ohos.events.emitter` bus. */
@@ -439,93 +558,126 @@ const ARKUI_EMITTER_FANOUT_CAP = 8;
  * so targeting that method keeps the chain connected.
  */
 async function arkuiEmitterEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  interface Site { nodeId: string; file: string; line: number }
-  // bucket key -> emit sites / handler sites
-  const emits = new Map<string, Site[]>();
-  const handlers = new Map<string, Site[]>();
+  const moduleDirs = arkuiEmitterModuleDirs(ctx);
+  return channelPassEdges(
+    arkuiEmitterDomain(ctx),
+    (file) => arkuiEmitterSites(file, ctx, moduleDirs),
+    (key, files, sitesOf) => arkuiEmitterBucketEdges(key, files, ctx, moduleDirs, sitesOf),
+    onYield,
+  );
+}
 
-  const moduleDirs = (() => {
-    const ws = ctx.getWorkspacePackages?.();
-    return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
-  })();
-  const moduleScopeOf = (file: string): string => {
+/** An emit, on or once site of the emitter bus, keyed by its bucket (`num:<file>:<id>` or `name:<scope>:<name>`). */
+export interface ArkuiEmitterSite extends ChannelSite {
+  verb: string;
+  nodeId: string;
+  line: number;
+}
+
+/** The `.ets` files arkuiEmitter reads, in path order: its domain. */
+export function arkuiEmitterDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.ets'));
+}
+
+/** The workspace module directories, longest first: the scope of a named bucket. A domain read. */
+export function arkuiEmitterModuleDirs(ctx: ResolutionContext): string[] {
+  const ws = ctx.getWorkspacePackages?.();
+  return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
+}
+
+/** arkuiEmitter's sites in one `.ets` file, each with its bucket key. */
+export function arkuiEmitterSites(file: string, ctx: ResolutionContext, moduleDirs: readonly string[]): ArkuiEmitterSite[] {
+  const sites: ArkuiEmitterSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !content.includes('emitter.')) return sites;
+  const moduleScope = (): string => {
     for (const dir of moduleDirs) {
       if (file === dir || file.startsWith(dir + '/')) return dir;
     }
     return '';
   };
+  const safe = stripCommentsForRegex(content, 'typescript');
+  const nodes = ctx.getNodesInFile(file)
+    .filter((n) => n.kind === 'method' || n.kind === 'function');
 
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.ets')) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('emitter.')) continue;
-    const safe = stripCommentsForRegex(content, 'typescript');
-    const nodes = ctx.getNodesInFile(file)
-      .filter((n) => n.kind === 'method' || n.kind === 'function');
+  ARKUI_EMITTER_CALL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ARKUI_EMITTER_CALL_RE.exec(safe))) {
+    const verb = m[1]!;
+    const arg = m[2]!.trim();
+    const line = lineOf(safe, m.index);
+    const encl = nodes
+      .filter((n) => n.startLine <= line && n.endLine >= line)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    if (!encl) continue;
 
-    ARKUI_EMITTER_CALL_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = ARKUI_EMITTER_CALL_RE.exec(safe))) {
-      const verb = m[1]!;
-      const arg = m[2]!.trim();
-      const line = lineOf(safe, m.index);
-      const encl = nodes
-        .filter((n) => n.startLine <= line && n.endLine >= line)
-        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-      if (!encl) continue;
-
-      // Recover the event key from the first argument.
-      let key: string | null = null;
-      const idLit = arg.startsWith('{') ? arg.match(/\beventId\s*:\s*([\w$.]+)/)?.[1] : undefined;
-      const token = idLit ?? arg;
-      if (token !== undefined) {
-        if (/^\d+$/.test(token)) {
-          key = `num:${file}:${token}`; // numeric: same-file only
-        } else if (token.includes('.')) {
-          key = `name:${moduleScopeOf(file)}:${token}`;
-        } else {
-          // Local variable — chase its same-file declaration one level:
-          // `let x = new EventsId(K)` / `const x = K`.
-          const declRe = new RegExp(
-            `\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*(?::[^=\\n]+)?=\\s*(?:new\\s+[\\w$.]+\\(\\s*([^)\\n]+?)\\s*\\)|([\\w$.]+))`
-          );
-          const decl = safe.match(declRe);
-          const inner = (decl?.[1] ?? decl?.[2])?.trim();
-          if (inner && /^\d+$/.test(inner)) key = `num:${file}:${inner}`;
-          else if (inner && /^[\w$.]+$/.test(inner)) key = `name:${moduleScopeOf(file)}:${inner}`;
-        }
-      }
-      if (!key) continue;
-
-      const site: Site = { nodeId: encl.id, file, line };
-      if (verb === 'emit') {
-        (emits.get(key) ?? emits.set(key, []).get(key)!).push(site);
+    // Recover the event key from the first argument.
+    let key: string | null = null;
+    const idLit = arg.startsWith('{') ? arg.match(/\beventId\s*:\s*([\w$.]+)/)?.[1] : undefined;
+    const token = idLit ?? arg;
+    if (token !== undefined) {
+      if (/^\d+$/.test(token)) {
+        key = `num:${file}:${token}`; // numeric: same-file only
+      } else if (token.includes('.')) {
+        key = `name:${moduleScope()}:${token}`;
       } else {
-        (handlers.get(key) ?? handlers.set(key, []).get(key)!).push(site);
+        // Local variable — chase its same-file declaration one level:
+        // `let x = new EventsId(K)` / `const x = K`.
+        const declRe = new RegExp(
+          `\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*(?::[^=\\n]+)?=\\s*(?:new\\s+[\\w$.]+\\(\\s*([^)\\n]+?)\\s*\\)|([\\w$.]+))`
+        );
+        const decl = safe.match(declRe);
+        const inner = (decl?.[1] ?? decl?.[2])?.trim();
+        if (inner && /^\d+$/.test(inner)) key = `num:${file}:${inner}`;
+        else if (inner && /^[\w$.]+$/.test(inner)) key = `name:${moduleScope()}:${inner}`;
       }
     }
+    if (!key) continue;
+    sites.push({ key, file, offset: m.index, verb, nodeId: encl.id, line });
   }
+  return sites;
+}
 
-  const edges: Edge[] = [];
+/**
+ * arkuiEmitter for one bucket: each emit site's method → each on/once site's
+ * method, from the bucket's sites in `files` (in path order). Each edge is
+ * ordered by its own emit site. Two buckets can give the same pair (one method
+ * emits both, one method subscribes to both); both emit sites are then in the
+ * source method's file, so the earlier of them keeps the pair, and a scoped
+ * re-run of one bucket orders it by the site's offset alone.
+ */
+export function arkuiEmitterBucketEdges(
+  key: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  moduleDirs: readonly string[],
+  sitesOf: ChannelSitesOf<ArkuiEmitterSite> = channelSitesOf((file) => arkuiEmitterSites(file, ctx, moduleDirs)),
+): ChannelEdge[] {
+  const emitSites: ArkuiEmitterSite[] = [];
+  const handlerSites: ArkuiEmitterSite[] = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) (site.verb === 'emit' ? emitSites : handlerSites).push(site);
+  }
+  const edges: ChannelEdge[] = [];
+  const first = emitSites[0];
+  if (!first || handlerSites.length === 0) return edges;
+  if (emitSites.length > ARKUI_EMITTER_FANOUT_CAP || handlerSites.length > ARKUI_EMITTER_FANOUT_CAP) return edges;
+  const eventLabel = key.slice(key.lastIndexOf(':') + 1);
   const seen = new Set<string>();
-  for (const [key, emitSites] of emits) {
-    const handlerSites = handlers.get(key);
-    if (!handlerSites) continue;
-    if (emitSites.length > ARKUI_EMITTER_FANOUT_CAP || handlerSites.length > ARKUI_EMITTER_FANOUT_CAP) continue;
-    const eventLabel = key.slice(key.lastIndexOf(':') + 1);
-    for (const e of emitSites) for (const h of handlerSites) {
-      if (e.nodeId === h.nodeId) continue;
-      const dedupe = `${e.nodeId}>${h.nodeId}`;
-      if (seen.has(dedupe)) continue;
-      seen.add(dedupe);
-      edges.push({
+  for (const e of emitSites) for (const h of handlerSites) {
+    if (e.nodeId === h.nodeId) continue;
+    const dedupe = `${e.nodeId}>${h.nodeId}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    edges.push({
+      edge: {
         source: e.nodeId, target: h.nodeId, kind: 'calls', line: e.line,
         provenance: 'heuristic',
         metadata: { synthesizedBy: 'arkui-emitter', event: eventLabel, registeredAt: `${h.file}:${h.line}` },
-      });
-    }
+      },
+      file: e.file,
+      offset: e.offset,
+    });
   }
   return edges;
 }
@@ -546,63 +698,97 @@ const ARKUI_ROUTER_RE = /\brouter\s*\.\s*(?:pushUrl|replaceUrl)\s*\(\s*\{[^)]{0,
  */
 async function arkuiRouterEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   const edges: Edge[] = [];
-  const seen = new Set<string>();
+  let scannedFiles = 0;
+  for (const file of arkuiRouterDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of arkuiRouterFileEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
 
-  const allFiles = ctx.getAllFiles();
-  const moduleDirs = (() => {
-    const ws = ctx.getWorkspacePackages?.();
-    return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
-  })();
-  const moduleScopeOf = (file: string): string => {
+/**
+ * The `.ets` files arkuiRoutes reads for `router.` calls, in the pass's order:
+ * its domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition
+ * per navigating file.
+ */
+export function arkuiRouterDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.ets'));
+}
+
+/**
+ * The indexed files whose path ends with `suffix` (`/src/main/ets/<url>.ets`),
+ * found by key: the file nodes named by the suffix's basename, in place of a
+ * match over every indexed path. Each file the extractor parsed has a file node
+ * named by its basename.
+ */
+function arkuiRouteTargetFiles(suffix: string, ctx: ResolutionContext): string[] {
+  const basename = suffix.slice(suffix.lastIndexOf('/') + 1);
+  const files = new Set<string>();
+  for (const n of ctx.getNodesByName(basename)) {
+    if (n.kind === 'file' && n.filePath.endsWith(suffix)) files.add(n.filePath);
+  }
+  return [...files];
+}
+
+/**
+ * arkuiRoutes for one navigating file: each literal `router.pushUrl/replaceUrl`
+ * url → the `@Entry` struct of the page it names. Every edge starts at a
+ * function of this file, so no other file can emit the same pair.
+ */
+export function arkuiRouterFileEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !content.includes('router.')) return edges;
+  const seen = new Set<string>();
+  let moduleDirs: string[] | null = null;
+  const moduleScopeOf = (candidate: string): string => {
+    if (moduleDirs === null) {
+      const ws = ctx.getWorkspacePackages?.();
+      moduleDirs = ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
+    }
     for (const dir of moduleDirs) {
-      if (file === dir || file.startsWith(dir + '/')) return dir;
+      if (candidate === dir || candidate.startsWith(dir + '/')) return dir;
     }
     return '';
   };
 
-  let scannedFiles = 0;
-  for (const file of allFiles) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.ets')) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('router.')) continue;
-    const safe = stripCommentsForRegex(content, 'typescript');
-    const nodes = ctx.getNodesInFile(file)
-      .filter((n) => n.kind === 'method' || n.kind === 'function');
+  const safe = stripCommentsForRegex(content, 'typescript');
+  const nodes = ctx.getNodesInFile(file)
+    .filter((n) => n.kind === 'method' || n.kind === 'function');
 
-    ARKUI_ROUTER_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = ARKUI_ROUTER_RE.exec(safe))) {
-      const url = m[1]!;
-      const line = lineOf(safe, m.index);
-      const encl = nodes
-        .filter((n) => n.startLine <= line && n.endLine >= line)
-        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-      if (!encl) continue;
+  ARKUI_ROUTER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ARKUI_ROUTER_RE.exec(safe))) {
+    const url = m[1]!;
+    const line = lineOf(safe, m.index);
+    const encl = nodes
+      .filter((n) => n.startLine <= line && n.endLine >= line)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    if (!encl) continue;
 
-      const suffix = `/src/main/ets/${url}.ets`;
-      let candidates = allFiles.filter((f) => f.endsWith(suffix));
-      if (candidates.length > 1) {
-        const scope = moduleScopeOf(file);
-        const sameModule = candidates.filter((f) => moduleScopeOf(f) === scope);
-        if (sameModule.length > 0) candidates = sameModule;
-      }
-      if (candidates.length !== 1) continue; // ambiguous or unresolved — never guess
-
-      const page = ctx.getNodesInFile(candidates[0]!).find(
-        (n) => n.kind === 'struct' && (n.decorators ?? []).includes('Entry')
-      );
-      if (!page) continue;
-
-      const key = `${encl.id}>${page.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: encl.id, target: page.id, kind: 'calls', line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'arkui-route', event: url, registeredAt: `${candidates[0]}:${page.startLine}` },
-      });
+    const suffix = `/src/main/ets/${url}.ets`;
+    let candidates = arkuiRouteTargetFiles(suffix, ctx);
+    if (candidates.length > 1) {
+      const scope = moduleScopeOf(file);
+      const sameModule = candidates.filter((f) => moduleScopeOf(f) === scope);
+      if (sameModule.length > 0) candidates = sameModule;
     }
+    if (candidates.length !== 1) continue; // ambiguous or unresolved — never guess
+    if (!ctx.fileExists(candidates[0]!)) continue;
+
+    const page = ctx.getNodesInFile(candidates[0]!).find(
+      (n) => n.kind === 'struct' && (n.decorators ?? []).includes('Entry')
+    );
+    if (!page) continue;
+
+    const key = `${encl.id}>${page.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: encl.id, target: page.id, kind: 'calls', line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'arkui-route', event: url, registeredAt: `${candidates[0]}:${page.startLine}` },
+    });
   }
   return edges;
 }
@@ -620,41 +806,60 @@ async function arkuiRouterEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
  * template's name, overrides nothing and is overridden by nothing.
  */
 async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const methodsOf = (classId: string): Node[] =>
+  let scanned255 = 0;
+  for (const id of cppOverrideDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of cppOverrideClassEdges(id, queries, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The C++ classes cppEdges looks at, by id, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per subclass.
+ */
+export function cppOverrideDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const cls of queries.iterateNodesByKindIn('class', ['cpp'])) ids.push(cls.id);
+  return ids;
+}
+
+/** cppEdges for one class: each base method → the class's method of the same name (the override). */
+export function cppOverrideClassEdges(classId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const methodsOf = (id: string): Node[] =>
     queries
-      .getOutgoingEdges(classId, ['contains'])
+      .getOutgoingEdges(id, ['contains'])
       .map((e) => queries.getNodeById(e.target))
       .filter((n): n is Node => !!n && n.kind === 'method');
   const overridable = (m: Node): boolean => cppSpecializationArguments(m, ctx) === null;
-  for (const cls of queries.iterateNodesByKind('class')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const subMethods = methodsOf(cls.id).filter((n) => n.language === 'cpp');
-    if (subMethods.length === 0) continue;
-    for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
-      const base = queries.getNodeById(ext.target);
-      if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
-      const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
-      let added = 0;
-      for (const m of subMethods) {
-        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-        const bm = baseMethods.get(m.name);
-        if (!bm || bm.id === m.id || !overridable(m)) continue;
-        const key = `${bm.id}>${m.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: bm.id,
-          target: m.id,
-          kind: 'calls',
-          line: bm.startLine,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'cpp-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
-        });
-        added++;
-      }
+  const cls = queries.getNodeById(classId);
+  if (!cls) return edges;
+  const subMethods = methodsOf(cls.id).filter((n) => n.language === 'cpp');
+  if (subMethods.length === 0) return edges;
+  const seen = new Set<string>();
+  for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
+    const base = queries.getNodeById(ext.target);
+    if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
+    const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
+    let added = 0;
+    for (const m of subMethods) {
+      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+      const bm = baseMethods.get(m.name);
+      if (!bm || bm.id === m.id || !overridable(m)) continue;
+      const key = `${bm.id}>${m.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: bm.id,
+        target: m.id,
+        kind: 'calls',
+        line: bm.startLine,
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'cpp-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
+      });
+      added++;
     }
   }
   return edges;
@@ -1433,19 +1638,46 @@ function kmpKindsCompatible(a: string, b: string): boolean {
 }
 
 async function kotlinExpectActualEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
+  let scanned255 = 0;
+  for (const qualifiedName of kotlinExpectActualDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of kotlinExpectActualNameEdges(qualifiedName, queries)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The qualified names of the Kotlin `actual` declarations, in the pass's order
+ * (each name where its first `actual` comes): kotlinExpectActual's domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per name.
+ */
+export function kotlinExpectActualDomain(queries: QueryBuilder): string[] {
+  const names = new Set<string>();
   // SQL-side language+decorator pre-filter, streamed. The old
   // `getAllNodes().filter(...)` hydrated the ENTIRE node table into one array
   // just to find kotlin `actual` declarations — on a 2M-node graph that alone
   // exceeded Node's default heap and killed the index (#1212). The LIKE
   // pre-filter can over-match (substring), so the exact decorator check stays.
   for (const act of queries.iterateNodesByLanguageWithDecorator('kotlin', 'actual')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    if (!act.decorators?.includes('actual')) continue;
+    if (act.decorators?.includes('actual')) names.add(act.qualifiedName);
+  }
+  return [...names];
+}
+
+/**
+ * kotlinExpectActual for one qualified name: each declaration of that name → each
+ * `actual` of it. One exact qualified-name lookup finds both sides, in the
+ * domain's node order, so the actuals come in the pass's order.
+ */
+export function kotlinExpectActualNameEdges(qualifiedName: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const named = queries.getNodesByQualifiedNameExact(qualifiedName);
+  for (const act of named) {
+    if (act.language !== 'kotlin' || !act.decorators?.includes('actual')) continue;
     let added = 0;
-    for (const cand of queries.getNodesByQualifiedNameExact(act.qualifiedName)) {
+    for (const cand of named) {
       if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
       // The declaration side: same FQN + compatible kind, a different file, NOT
       // itself an `actual` (that would be a sibling platform impl, not the decl).
@@ -2415,7 +2647,70 @@ export async function reactJsxChildEdges(
  */
 async function vueTemplateEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
+  const edges: Edge[] = [];
+  const nuxtComponents = await vueNuxtComponents(ctx, onYield);
+  for (const file of vueTemplateDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of vueTemplateFileEdges(file, nuxtComponents, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `.vue` files vueEdges reads, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per file.
+ */
+export function vueTemplateDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.vue'));
+}
+
+/**
+ * Nuxt auto-imports nested components by a DIRECTORY-PREFIXED name —
+ * `components/media/Card.vue` is used as `<MediaCard/>`, not `<Card/>` — but
+ * the component node is named by basename (`Card`), so a direct tag match
+ * misses it (flat components match by basename and don't need this). Map each
+ * nested component's Nuxt name → node (the first in index order) so those
+ * template usages resolve. It is vueEdges' domain table: built from every
+ * component node, once per run; a file reads it by the tags it names.
+ */
+export async function vueNuxtComponents(ctx: ResolutionContext, onYield: MaybeYield): Promise<Map<string, Node>> {
   let scanned255 = 0;
+  const nuxtComponents = new Map<string, Node>();
+  for (const c of (ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'))) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    const nn = nuxtComponentName(c.filePath);
+    if (nn && !nuxtComponents.has(nn)) nuxtComponents.set(nn, c);
+  }
+  return nuxtComponents;
+}
+
+/**
+ * The names a component answering the Nuxt name `tag` is likely to carry: its
+ * file's basename, for each tail of `tag` that starts a word, as written in
+ * PascalCase, kebab-case or camelCase (`MediaCard` → `MediaCard`, `media-card`,
+ * `mediaCard`, `Card`, `card`).
+ */
+function nuxtComponentBasenames(tag: string): Set<string> {
+  const names = new Set<string>();
+  for (let i = 0; i < tag.length; i++) {
+    if (tag[i]! < 'A' || tag[i]! > 'Z') continue;
+    const tail = tag.slice(i);
+    names.add(tail);
+    names.add(tail.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase());
+    names.add(tail.charAt(0).toLowerCase() + tail.slice(1));
+  }
+  return names;
+}
+
+/**
+ * vueEdges for one `.vue` file: the file's template tags → the components they
+ * render, and its event bindings → their handlers. Every edge starts at this
+ * file's component node, so no other file can emit the same pair. A Nuxt
+ * dir-prefixed name is looked up in `nuxtComponents` (vueNuxtComponents); the
+ * file records that lookup by key: each basename a component answering the
+ * tag can carry, and the chosen component's own name in its file.
+ */
+export function vueTemplateFileEdges(file: string, nuxtComponents: ReadonlyMap<string, Node>, ctx: ResolutionContext): Edge[] {
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const COMPONENT_KINDS = new Set(['component', 'function', 'class']);
@@ -2423,104 +2718,95 @@ async function vueTemplateEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
   // A composable's returned member may be a fn (`function close(){}`) or an
   // arrow assigned to a const (`const close = () => {}`).
   const RETURN_KINDS = new Set(['method', 'function', 'variable', 'constant']);
-  // Nuxt auto-imports nested components by a DIRECTORY-PREFIXED name —
-  // `components/media/Card.vue` is used as `<MediaCard/>`, not `<Card/>` — but
-  // the component node is named by basename (`Card`), so a direct tag match
-  // misses it (flat components match by basename and don't need this). Map each
-  // nested component's Nuxt name → node so those template usages resolve.
-  const nuxtComponents = new Map<string, Node>();
-  for (const c of (ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'))) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const nn = nuxtComponentName(c.filePath);
-    if (nn && !nuxtComponents.has(nn)) nuxtComponents.set(nn, c);
+  const content = ctx.readFile(file);
+  const tpl = content && content.match(/<template[^>]*>([\s\S]*)<\/template>/i)?.[1];
+  if (!tpl) return edges;
+  const comp = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
+  if (!comp) return edges;
+  const nuxtComponent = (tag: string): Node | undefined => {
+    for (const name of nuxtComponentBasenames(tag)) ctx.observeDependency?.('name', name);
+    const c = nuxtComponents.get(tag);
+    if (c) ctx.observeDependency?.('file-name', JSON.stringify([c.filePath, c.name]), false);
+    return c;
+  };
+
+  // Composable-destructure map: alias → { composable, key }. Lets us resolve a
+  // template handler that isn't a local function but a destructured composable
+  // return (`@click="closeSidebar"` ← `const { close: closeSidebar } = useSidebarControl()`).
+  const script = content.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] ?? '';
+  const destructured = new Map<string, { composable: string; key: string }>();
+  VUE_DESTRUCTURE_RE.lastIndex = 0;
+  let dm: RegExpExecArray | null;
+  while ((dm = VUE_DESTRUCTURE_RE.exec(script))) {
+    if (!/^use[A-Z]/.test(dm[2]!)) continue; // composables / hooks only
+    for (const part of dm[1]!.split(',')) {
+      const pm = part.trim().match(/^(\w+)\s*(?::\s*(\w+))?$/); // key | key: alias
+      if (pm) destructured.set(pm[2] || pm[1]!, { composable: dm[2]!, key: pm[1]! });
+    }
   }
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.vue')) continue;
-    const content = ctx.readFile(file);
-    const tpl = content && content.match(/<template[^>]*>([\s\S]*)<\/template>/i)?.[1];
-    if (!tpl) continue;
-    const comp = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
-    if (!comp) continue;
 
-    // Composable-destructure map: alias → { composable, key }. Lets us resolve a
-    // template handler that isn't a local function but a destructured composable
-    // return (`@click="closeSidebar"` ← `const { close: closeSidebar } = useSidebarControl()`).
-    const script = content.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] ?? '';
-    const destructured = new Map<string, { composable: string; key: string }>();
-    VUE_DESTRUCTURE_RE.lastIndex = 0;
-    let dm: RegExpExecArray | null;
-    while ((dm = VUE_DESTRUCTURE_RE.exec(script))) {
-      if (!/^use[A-Z]/.test(dm[2]!)) continue; // composables / hooks only
-      for (const part of dm[1]!.split(',')) {
-        const pm = part.trim().match(/^(\w+)\s*(?::\s*(\w+))?$/); // key | key: alias
-        if (pm) destructured.set(pm[2] || pm[1]!, { composable: dm[2]!, key: pm[1]! });
-      }
-    }
+  let added = 0;
+  const addEdge = (target: Node | undefined, meta: Record<string, unknown>) => {
+    if (added >= MAX_JSX_CHILDREN || !target || target.id === comp.id ||
+        crossesCodeBoundary(comp.language, target.language)) return;
+    const k = `${comp.id}>${target.id}>${meta.synthesizedBy}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    edges.push({ source: comp.id, target: target.id, kind: 'calls', line: comp.startLine, provenance: 'heuristic', metadata: meta });
+    added++;
+  };
+  // Prefer a target in THIS SFC (handlers live in the same file's script) —
+  // avoids cross-file mis-match when a name repeats across a monorepo. A name
+  // the SFC imports from a package (`import { NButton } from 'naive-ui'`) is
+  // the package's: no other project symbol, nor a Nuxt auto-imported
+  // component (`fallback`), is what it renders or calls.
+  const resolve = (name: string, kinds: Set<string>, fallback?: Node): Node | undefined => {
+    const matches = ctx.getNodesByName(name).filter((n) => kinds.has(n.kind) && !isManualMockHiddenFrom(n.filePath, file));
+    const local = matches.find((n) => n.filePath === file);
+    if (local || importedFromPackage(ctx, name, file)) return local;
+    return matches[0] ?? fallback;
+  };
 
-    let added = 0;
-    const addEdge = (target: Node | undefined, meta: Record<string, unknown>) => {
-      if (added >= MAX_JSX_CHILDREN || !target || target.id === comp.id ||
-          crossesCodeBoundary(comp.language, target.language)) return;
-      const k = `${comp.id}>${target.id}>${meta.synthesizedBy}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      edges.push({ source: comp.id, target: target.id, kind: 'calls', line: comp.startLine, provenance: 'heuristic', metadata: meta });
-      added++;
-    };
-    // Prefer a target in THIS SFC (handlers live in the same file's script) —
-    // avoids cross-file mis-match when a name repeats across a monorepo. A name
-    // the SFC imports from a package (`import { NButton } from 'naive-ui'`) is
-    // the package's: no other project symbol, nor a Nuxt auto-imported
-    // component (`fallback`), is what it renders or calls.
-    const resolve = (name: string, kinds: Set<string>, fallback?: Node): Node | undefined => {
-      const matches = ctx.getNodesByName(name).filter((n) => kinds.has(n.kind) && !isManualMockHiddenFrom(n.filePath, file));
-      const local = matches.find((n) => n.filePath === file);
-      if (local || importedFromPackage(ctx, name, file)) return local;
-      return matches[0] ?? fallback;
-    };
-
-    let m: RegExpExecArray | null;
-    VUE_KEBAB_RE.lastIndex = 0;
-    while ((m = VUE_KEBAB_RE.exec(tpl))) {
-      const tag = kebabToPascal(m[1]!);
-      addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponents.get(tag)), { synthesizedBy: 'jsx-render', via: m[1] });
-    }
-    // PascalCase component tags. Try a direct name match first (flat components
-    // and explicit registrations), then the Nuxt dir-prefixed auto-import name
-    // (`<MediaCard>` → components/media/Card.vue). Built-ins match neither → no edge.
-    VUE_PASCAL_RE.lastIndex = 0;
-    while ((m = VUE_PASCAL_RE.exec(tpl))) {
-      const tag = m[1]!;
-      addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponents.get(tag)), { synthesizedBy: 'jsx-render', via: tag });
-    }
-    VUE_HANDLER_RE.lastIndex = 0;
-    while ((m = VUE_HANDLER_RE.exec(tpl))) {
-      const event = m[1]!;
-      const expr = m[2]!.trim();
-      if (expr.includes('=>') || expr.startsWith('$')) continue; // inline arrow / $emit
-      // `@click="save"` names a method Vue calls with the event. A handler that
-      // is an expression — `save(item)`, `emit('close')`, `open = true` — is
-      // the template's own code: the Vue extractor records its calls, on their
-      // line (#2340), so resolving its leading name here too doubled those
-      // edges and bound `emit(…)` / `open = …` to any function of that name.
-      const name = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:\(|$)/)?.[1];
-      if (!name) continue;
-      const direct = name === expr ? resolve(name, HANDLER_KINDS) : undefined;
-      if (direct) { addEdge(direct, { synthesizedBy: 'vue-handler', event }); continue; }
-      // Composable-destructure handler → resolve to the composable's returned fn.
-      const d = destructured.get(name);
-      if (!d) continue;
-      const composable = resolve(d.composable, HANDLER_KINDS);
-      // Resolve to the SPECIFIC returned member (e.g. `close`) defined in the
-      // composable's file. No fallback to the composable itself — the component
-      // already has a static `useX()` call edge, so that would just be redundant
-      // and less precise.
-      const keyFn = composable
-        ? ctx.getNodesByName(d.key).find((n) => RETURN_KINDS.has(n.kind) && n.filePath === composable.filePath)
-        : undefined;
-      if (keyFn) addEdge(keyFn, { synthesizedBy: 'vue-handler', event, via: d.composable });
-    }
+  let m: RegExpExecArray | null;
+  VUE_KEBAB_RE.lastIndex = 0;
+  while ((m = VUE_KEBAB_RE.exec(tpl))) {
+    const tag = kebabToPascal(m[1]!);
+    addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponent(tag)), { synthesizedBy: 'jsx-render', via: m[1] });
+  }
+  // PascalCase component tags. Try a direct name match first (flat components
+  // and explicit registrations), then the Nuxt dir-prefixed auto-import name
+  // (`<MediaCard>` → components/media/Card.vue). Built-ins match neither → no edge.
+  VUE_PASCAL_RE.lastIndex = 0;
+  while ((m = VUE_PASCAL_RE.exec(tpl))) {
+    const tag = m[1]!;
+    addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponent(tag)), { synthesizedBy: 'jsx-render', via: tag });
+  }
+  VUE_HANDLER_RE.lastIndex = 0;
+  while ((m = VUE_HANDLER_RE.exec(tpl))) {
+    const event = m[1]!;
+    const expr = m[2]!.trim();
+    if (expr.includes('=>') || expr.startsWith('$')) continue; // inline arrow / $emit
+    // `@click="save"` names a method Vue calls with the event. A handler that
+    // is an expression — `save(item)`, `emit('close')`, `open = true` — is
+    // the template's own code: the Vue extractor records its calls, on their
+    // line (#2340), so resolving its leading name here too doubled those
+    // edges and bound `emit(…)` / `open = …` to any function of that name.
+    const name = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:\(|$)/)?.[1];
+    if (!name) continue;
+    const direct = name === expr ? resolve(name, HANDLER_KINDS) : undefined;
+    if (direct) { addEdge(direct, { synthesizedBy: 'vue-handler', event }); continue; }
+    // Composable-destructure handler → resolve to the composable's returned fn.
+    const d = destructured.get(name);
+    if (!d) continue;
+    const composable = resolve(d.composable, HANDLER_KINDS);
+    // Resolve to the SPECIFIC returned member (e.g. `close`) defined in the
+    // composable's file. No fallback to the composable itself — the component
+    // already has a static `useX()` call edge, so that would just be redundant
+    // and less precise.
+    const keyFn = composable
+      ? ctx.getNodesByName(d.key).find((n) => RETURN_KINDS.has(n.kind) && n.filePath === composable.filePath)
+      : undefined;
+    if (keyFn) addEdge(keyFn, { synthesizedBy: 'vue-handler', event, via: d.composable });
   }
   return edges;
 }
@@ -2896,36 +3182,63 @@ const FABRIC_NATIVE_SUFFIXES = ['', 'View', 'ViewManager', 'ComponentView', 'Man
  * `<file>::<module>.<method>` by the framework extractor.
  */
 async function expoCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const byKey = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKind('method')) {
+  let scanned255 = 0;
+  for (const key of expoCrossPlatformDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    if (!m.id.startsWith('expo-module:')) continue;
-    const key = m.qualifiedName.split('::').pop(); // `<module>.<method>`
-    if (!key) continue;
-    const arr = byKey.get(key);
-    if (arr) arr.push(m);
-    else byKey.set(key, [m]);
+    for (const edge of expoCrossPlatformMethodEdges(key, queries)) edges.push(edge);
   }
-  for (const group of byKey.values()) {
-    if (group.length < 2) continue;
-    for (const a of group) {
-      for (const b of group) {
-        if (a.id === b.id || a.language === b.language) continue; // cross-platform only
-        const key = `${a.id}>${b.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: a.id,
-          target: b.id,
-          kind: 'calls',
-          line: a.startLine,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'expo-cross-platform', via: a.name },
-        });
-      }
+  return edges;
+}
+
+/** The `<module>.<method>` an Expo method node stands for (its qualified name is `<file>::<module>.<method>`). */
+export function expoModuleMethodKey(m: Node): string | undefined {
+  return m.qualifiedName.split('::').pop() || undefined;
+}
+
+/**
+ * The `<module>.<method>` keys of the Expo method nodes, in the pass's order (each
+ * where its first node comes): expoXPlatEdges's domain. The partitioner (INFRA-6812
+ * R9, D6, PR c4) keeps one partition per key.
+ */
+export function expoCrossPlatformDomain(queries: QueryBuilder): string[] {
+  const keys = new Set<string>();
+  // The framework extractor makes these nodes from `.swift` and `.kt` files only
+  // (frameworks/expo-modules.ts), as swift or kotlin.
+  for (const m of queries.iterateNodesByKindIn('method', ['swift', 'kotlin'])) {
+    if (!m.id.startsWith('expo-module:')) continue;
+    const key = expoModuleMethodKey(m);
+    if (key) keys.add(key);
+  }
+  return [...keys];
+}
+
+/**
+ * expoXPlatEdges for one `<module>.<method>`: each platform's impl ↔ each other
+ * platform's impl. The group's members are the Expo method nodes named `<method>`
+ * (the extractor names each node for its method), in the domain's node order.
+ */
+export function expoCrossPlatformMethodEdges(key: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const method = key.slice(key.lastIndexOf('.') + 1);
+  const group = queries.getNodesByName(method)
+    .filter((m) => m.kind === 'method' && m.id.startsWith('expo-module:') && expoModuleMethodKey(m) === key);
+  if (group.length < 2) return edges;
+  const seen = new Set<string>();
+  for (const a of group) {
+    for (const b of group) {
+      if (a.id === b.id || a.language === b.language) continue; // cross-platform only
+      const pair = `${a.id}>${b.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        source: a.id,
+        target: b.id,
+        kind: 'calls',
+        line: a.startLine,
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'expo-cross-platform', via: a.name },
+      });
     }
   }
   return edges;
@@ -3081,53 +3394,78 @@ async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield
  * mapper interfaces are typically uniquely named within a project.
  */
 async function mybatisJavaXmlEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
+  let scanned255 = 0;
+  for (const key of mybatisJavaXmlDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of mybatisJavaXmlStatementEdges(key, queries)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `<ClassName>::<id>` an XML statement is for: its qualified name is
+ * `<namespace>::<id>`, and `ClassName` is the namespace's last dotted segment.
+ */
+export function mybatisStatementKey(xml: Node): string | undefined {
+  const colonIdx = xml.qualifiedName.lastIndexOf('::');
+  if (colonIdx < 0) return undefined;
+  const namespace = xml.qualifiedName.slice(0, colonIdx);
+  const id = xml.qualifiedName.slice(colonIdx + 2);
+  if (!namespace || !id) return undefined;
+  const dotIdx = namespace.lastIndexOf('.');
+  const className = dotIdx >= 0 ? namespace.slice(dotIdx + 1) : namespace;
+  return `${className}::${id}`;
+}
+
+/** The `<ClassName>::<methodName>` of a Java or Kotlin method: the last two segments of its qualified name. */
+function mybatisMethodKey(m: Node): string | undefined {
+  const parts = m.qualifiedName.split('::');
+  const last = parts[parts.length - 1];
+  const cls = parts[parts.length - 2];
+  return last && cls ? `${cls}::${last}` : undefined;
+}
+
+/**
+ * The `<ClassName>::<id>` keys of the MyBatis XML statements (extracted as
+ * xml-language method nodes), in the pass's order (each where its first
+ * statement comes): mybatisEdges's domain. The Java and Kotlin methods are not
+ * part of it; each key looks its methods up by name. The partitioner (INFRA-6812
+ * R9, D6, PR c4) keeps one partition per key.
+ */
+export function mybatisJavaXmlDomain(queries: QueryBuilder): string[] {
+  const keys = new Set<string>();
+  for (const xml of queries.iterateNodesByKindIn('method', ['xml'])) {
+    const key = mybatisStatementKey(xml);
+    if (key) keys.add(key);
+  }
+  return [...keys];
+}
+
+/**
+ * mybatisEdges for one `<ClassName>::<id>`: the one Java or Kotlin method
+ * `<ClassName>::<id>` → each XML statement of the key. Precision over recall:
+ * ambiguous mappers (multiple Java classes with the same simple name) are
+ * dropped. One name lookup of `<id>` finds both sides: the extractors name a
+ * statement and a method for the last segment of its qualified name.
+ */
+export function mybatisJavaXmlStatementEdges(key: string, queries: QueryBuilder): Edge[] {
+  const edges: Edge[] = [];
+  const sep = key.lastIndexOf('::');
+  const className = key.slice(0, sep);
+  const id = key.slice(sep + 2);
+  const named = queries.getNodesByName(id).filter((m) => m.kind === 'method');
+  const candidates = named.filter((m) => (m.language === 'java' || m.language === 'kotlin') && mybatisMethodKey(m) === key);
+  // Drop ambiguous matches (multiple same-name classes); the user can
+  // disambiguate by adding the package-suffix match in a future enhancement.
+  if (candidates.length !== 1) return edges;
+  const java = candidates[0]!;
   const seen = new Set<string>();
-  // Collect the XML side FIRST (mapper `<select id=…>` statements extracted as
-  // xml-language method nodes): if the project has none — every Java+XML repo
-  // that doesn't use MyBatis — return before paying the full java-method
-  // stream below. Same rowid stream order as matching inline, so the edge
-  // output is byte-identical when mappers do exist.
-  const xmlMethods: Node[] = [];
-  for (const m of queries.iterateNodesByKindIn('method', ['xml'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    xmlMethods.push(m);
-  }
-  if (xmlMethods.length === 0) return edges;
-
-  // Index Java methods by `<ClassName>::<methodName>` for O(1) lookup.
-  const javaIndex = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKindIn('method', ['java', 'kotlin'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const parts = m.qualifiedName.split('::');
-    const last = parts[parts.length - 1];
-    const cls = parts[parts.length - 2];
-    if (!last || !cls) continue;
-    const key = `${cls}::${last}`;
-    const arr = javaIndex.get(key);
-    if (arr) arr.push(m); else javaIndex.set(key, [m]);
-  }
-
-  for (const xml of xmlMethods) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    // Qualified name: `<namespace>::<id>`. Extract the simple class name.
-    const colonIdx = xml.qualifiedName.lastIndexOf('::');
-    if (colonIdx < 0) continue;
-    const namespace = xml.qualifiedName.slice(0, colonIdx);
-    const id = xml.qualifiedName.slice(colonIdx + 2);
-    if (!namespace || !id) continue;
-    const dotIdx = namespace.lastIndexOf('.');
-    const className = dotIdx >= 0 ? namespace.slice(dotIdx + 1) : namespace;
-    const candidates = javaIndex.get(`${className}::${id}`);
-    if (!candidates || candidates.length === 0) continue;
-    // Drop ambiguous matches (multiple same-name classes); the user can
-    // disambiguate by adding the package-suffix match in a future enhancement.
-    if (candidates.length > 1) continue;
-    const java = candidates[0]!;
-    const key = `${java.id}>${xml.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+  for (const xml of named) {
+    if (xml.language !== 'xml' || mybatisStatementKey(xml) !== key) continue;
+    const pair = `${java.id}>${xml.id}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
     edges.push({
       source: java.id,
       target: xml.id,
@@ -3314,40 +3652,64 @@ async function pascalFormEdges(ctx: ResolutionContext, onYield: MaybeYield): Pro
 async function svelteKitLoadEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const edges: Edge[] = [];
-  const allFiles = new Set(ctx.getAllFiles());
+  for (const file of svelteKitLoadDomain(ctx)) {
+    if ((++scannedFiles & 255) === 0) await onYield();
+    for (const edge of svelteKitLoadPageEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/** A route directory's `+page.svelte` / `+layout.svelte`: the directory and the prefix. */
+export const SVELTEKIT_LOAD_PAGE_RE = /(.*\/)(\+(?:page|layout))\.svelte$/;
+
+/**
+ * The `+page.svelte` / `+layout.svelte` files svelteKitEdges links, in the
+ * pass's order: its domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps
+ * one partition per page file.
+ */
+export function svelteKitLoadDomain(ctx: ResolutionContext): string[] {
+  return [...new Set(ctx.getAllFiles())].filter((file) => SVELTEKIT_LOAD_PAGE_RE.test(file));
+}
+
+/**
+ * svelteKitEdges for one page file: its component → each hook of the sibling
+ * loaders (`+page.server.{ts,js}`, `+page.{ts,js}`, same for `+layout`), read
+ * by path. A loader is indexed when it exists, and a file the index does not
+ * hold has no nodes, so a path check and the loader's nodes give the edges a
+ * check against the whole file list gave.
+ */
+export function svelteKitLoadPageEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
   const HOOKS = new Set(['load', 'actions']);
   const HOOK_KINDS = new Set(['function', 'method', 'constant', 'variable']);
-  for (const file of allFiles) {
-    if ((++scannedFiles & 255) === 0) await onYield();
-    const m = file.match(/(.*\/)(\+(?:page|layout))\.svelte$/);
-    if (!m) continue;
-    const dir = m[1]!;
-    const prefix = m[2]!;
-    const page = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
-    if (!page) continue;
-    for (const ext of ['.server.ts', '.server.js', '.ts', '.js']) {
-      const loaderFile = `${dir}${prefix}${ext}`;
-      if (!allFiles.has(loaderFile)) continue;
-      for (const hook of ctx.getNodesInFile(loaderFile)) {
-        // `load` and `actions` by name, and every function the loader file
-        // declares — a form action is an arrow inside `actions`, and it is a
-        // node of its own (`default`, `logout`), where the redirect that ends
-        // the submission is actually written.
-        const named = HOOK_KINDS.has(hook.kind) && HOOKS.has(hook.name);
-        if (!named && hook.kind !== 'function' && hook.kind !== 'method') continue;
-        edges.push({
-          source: page.id,
-          target: hook.id,
-          kind: 'calls',
-          line: page.startLine,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'sveltekit-load',
-            via: hook.name,
-            registeredAt: `${loaderFile}:${hook.startLine ?? 0}`,
-          },
-        });
-      }
+  const m = file.match(SVELTEKIT_LOAD_PAGE_RE);
+  if (!m) return edges;
+  const dir = m[1]!;
+  const prefix = m[2]!;
+  const page = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
+  if (!page) return edges;
+  for (const ext of ['.server.ts', '.server.js', '.ts', '.js']) {
+    const loaderFile = `${dir}${prefix}${ext}`;
+    if (!ctx.fileExists(loaderFile)) continue;
+    for (const hook of ctx.getNodesInFile(loaderFile)) {
+      // `load` and `actions` by name, and every function the loader file
+      // declares — a form action is an arrow inside `actions`, and it is a
+      // node of its own (`default`, `logout`), where the redirect that ends
+      // the submission is actually written.
+      const named = HOOK_KINDS.has(hook.kind) && HOOKS.has(hook.name);
+      if (!named && hook.kind !== 'function' && hook.kind !== 'method') continue;
+      edges.push({
+        source: page.id,
+        target: hook.id,
+        kind: 'calls',
+        line: page.startLine,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'sveltekit-load',
+          via: hook.name,
+          registeredAt: `${loaderFile}:${hook.startLine ?? 0}`,
+        },
+      });
     }
   }
   return edges;
@@ -3681,8 +4043,8 @@ const SPRING_PUBLISH_RE = /\.publishEvent\s*\(\s*new\s+([A-Z][A-Za-z0-9_]*)/g;
 const SPRING_LISTENER_ANNO_RE = /@(?:EventListener|TransactionalEventListener)\b/;
 const SPRING_ANNO_TYPE_RE = /@(?:EventListener|TransactionalEventListener)\s*\(\s*([A-Z][A-Za-z0-9_]*)\.class/;
 const SPRING_APP_LISTENER_RE = /\bApplicationListener\s*</;
-const SPRING_JAVA_EXT = /\.java$/;
-const SPRING_FANOUT_CAP = 80;
+export const SPRING_JAVA_EXT = /\.java$/;
+export const SPRING_FANOUT_CAP = 80;
 
 /** The first parameter's type from a Java method `signature` (`"void (XEvent e)"` → `XEvent`).
  *  Skips a leading `final`/`@Anno`, strips generics, and requires a PascalCase class name (event
@@ -3702,22 +4064,33 @@ function springFirstParamType(sig: string | undefined): string | null {
 }
 
 async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // Pass 1 — event-type → listener methods, scanning only event-relevant files.
-  // This is the ONLY full read sweep: publisher files are recorded here so
-  // pass 2 re-reads just those instead of every .java file again (#1212 —
-  // the double full-repo read was one of the tail's longest unyielded spans).
-  const listeners = new Map<string, Node[]>();
-  const publisherFiles: string[] = [];
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!SPRING_JAVA_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content) continue;
-    if (content.includes('.publishEvent(')) publisherFiles.push(file);
-    const hasAnno = content.includes('@EventListener') || content.includes('@TransactionalEventListener');
-    const hasAppListener = SPRING_APP_LISTENER_RE.test(content);
-    if (!hasAnno && !hasAppListener) continue;
+  return channelPassEdges(
+    springEventDomain(ctx),
+    (file) => springEventSites(file, ctx),
+    (type, files, sitesOf) => springEventTypeEdges(type, files, ctx, sitesOf),
+    onYield,
+  );
+}
+
+/** A site of springEdges, keyed by the event type: a listener method of the type, or a `publishEvent(new X(…))`. */
+export type SpringEventSite = ChannelSite & (
+  | { kind: 'listener'; node: Node }
+  | { kind: 'publish'; line: number }
+);
+
+/** The `.java` files springEdges reads, in path order: its domain. */
+export function springEventDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => SPRING_JAVA_EXT.test(file));
+}
+
+/** springEdges's sites in one `.java` file: its listener methods and its publish sites, each with its event type. */
+export function springEventSites(file: string, ctx: ResolutionContext): SpringEventSite[] {
+  const sites: SpringEventSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  const hasAnno = content.includes('@EventListener') || content.includes('@TransactionalEventListener');
+  const hasAppListener = SPRING_APP_LISTENER_RE.test(content);
+  if (hasAnno || hasAppListener) {
     const lines = content.split('\n');
     for (const node of ctx.getNodesInFile(file)) {
       if (node.kind !== 'method') continue;
@@ -3738,47 +4111,70 @@ async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
         if (m) type = m[1]!;
       }
       if (!type) continue;
-      let arr = listeners.get(type);
-      if (!arr) { arr = []; listeners.set(type, arr); }
-      arr.push(node);
+      sites.push({ key: type, file, offset: 0, kind: 'listener', node }); // a listener orders no edge
     }
   }
-  if (!listeners.size) return [];
-
-  // Pass 2 — link each publishEvent(new XEvent(...)) site → every listener of
-  // XEvent. Only the publisher files recorded in pass 1 are (re-)read.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of publisherFiles) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('.publishEvent(')) continue;
+  if (content.includes('.publishEvent(')) {
     const safe = stripCommentsForRegex(content, 'java');
-    const nodesInFile = ctx.getNodesInFile(file);
     SPRING_PUBLISH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = SPRING_PUBLISH_RE.exec(safe)) && added < SPRING_FANOUT_CAP) {
-      const targets = listeners.get(m[1]!);
-      if (!targets || !targets.length) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+    while ((m = SPRING_PUBLISH_RE.exec(safe))) {
+      sites.push({ key: m[1]!, file, offset: m.index, kind: 'publish', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/**
+ * springEdges for one event type, from its sites in `files` (in path order):
+ * the method at each `publishEvent(new X(…))` site → every listener of X. At
+ * most SPRING_FANOUT_CAP edges per publishing file for this type.
+ */
+export function springEventTypeEdges(
+  type: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<SpringEventSite> = channelSitesOf((file) => springEventSites(file, ctx)),
+): ChannelEdge[] {
+  const listeners: Node[] = [];
+  const publishes: Array<SpringEventSite & { kind: 'publish' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, type)) {
+      if (site.kind === 'listener') listeners.push(site.node);
+      else publishes.push(site);
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (listeners.length === 0) return edges;
+  const seen = new Set<string>();
+  let file = '';
+  let added = 0;
+  for (const site of publishes) {
+    if (site.file !== file) {
+      file = site.file;
+      added = 0;
+    }
+    if (added >= SPRING_FANOUT_CAP) continue;
+    const disp = enclosingFn(ctx.getNodesInFile(site.file), site.line);
+    if (!disp) continue;
+    for (const target of listeners) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
-          metadata: { synthesizedBy: 'spring-event', via: m[1]!, registeredAt: `${file}:${line}` },
-        });
-        added++;
-      }
+          metadata: { synthesizedBy: 'spring-event', via: type, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
+      });
+      added++;
     }
   }
   return edges;
@@ -3811,8 +4207,8 @@ async function springEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
 const MEDIATR_HANDLER_BASE_RE = /(?:IRequestHandler|INotificationHandler)\s*<\s*([A-Za-z_]\w*)/;
 const MEDIATR_DISPATCH_RE = /([A-Za-z_][\w.]*)\s*\.\s*(Send|Publish)\s*\(\s*(new\s+[A-Z]\w*|[A-Za-z_]\w*)/g;
 const MEDIATR_RECEIVER_RE = /(?:mediator|sender|publisher)/i;
-const MEDIATR_CS_EXT = /\.cs$/;
-const MEDIATR_FANOUT_CAP = 80;
+export const MEDIATR_CS_EXT = /\.cs$/;
+export const MEDIATR_FANOUT_CAP = 80;
 const MEDIATR_HANDLER_DECL_LOOKAHEAD = 4; // lines from a class startLine to find a wrapped base list
 const MEDIATR_CLASS_HEAD_LINES = 16; // a primary constructor can push the base list down
 const MEDIATR_HANDLE_FIRST_PARAM_RE = /\bHandle\s*\(\s*(?:\[[^\]]*\]\s*)?(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*)/;
@@ -3888,15 +4284,38 @@ function resolveMediatrArgType(arg: string, lines: string[], methodStart: number
 }
 
 async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // Pass 1 — the mediator-ish .Send(x)/.Publish(x) sites and the type each sends. A project with
-  // none is done here, before any handler is looked for.
-  const sites: Array<{ file: string; line: number; verb: string; type: string; from: Node }> = [];
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!MEDIATR_CS_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || (!content.includes('.Send(') && !content.includes('.Publish('))) continue;
+  return channelPassEdges(
+    mediatrDomain(ctx),
+    (file) => mediatrSites(file, ctx),
+    (type, files, sitesOf) => mediatrTypeEdges(type, files, ctx, sitesOf),
+    onYield,
+  );
+}
+
+/**
+ * A site of mediatrEdges, keyed by the request/notification type: a mediator
+ * `.Send(x)`/`.Publish(x)` with the method it is in, or a handler's `Handle`
+ * registered for the type.
+ */
+export type MediatrSite = ChannelSite & (
+  | { kind: 'dispatch'; line: number; verb: string; from: Node }
+  | { kind: 'handler'; node: Node }
+);
+
+/** The `.cs` files mediatrEdges reads, in path order: its domain. */
+export function mediatrDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => MEDIATR_CS_EXT.test(file));
+}
+
+/**
+ * mediatrEdges's sites in one `.cs` file: its mediator dispatches, each with the
+ * type it sends, and one site per handler registration, with the type handled.
+ */
+export function mediatrSites(file: string, ctx: ResolutionContext): MediatrSite[] {
+  const sites: MediatrSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  if (content.includes('.Send(') || content.includes('.Publish(')) {
     const safe = stripCommentsForRegex(content, 'csharp');
     const safeLines = safe.split('\n');
     const nodesInFile = ctx.getNodesInFile(file);
@@ -3908,26 +4327,16 @@ async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
       const from = enclosingFn(nodesInFile, line);
       if (!from) continue;
       const type = resolveMediatrArgType(m[3]!, safeLines, from.startLine, line);
-      if (type) sites.push({ file, line, verb: m[2]!, type, from });
+      if (type) sites.push({ key: type, file, offset: m.index, kind: 'dispatch', line, verb: m[2]!, from });
     }
   }
-  if (!sites.length) return [];
-
-  // Pass 2 — request/notification type → the Handle method of each handler class.
-  const handlers = new Map<string, Node[]>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!MEDIATR_CS_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('Handle(')) continue;
+  if (content.includes('Handle(')) {
     const lines = content.split('\n');
     const nodesInFile = ctx.getNodesInFile(file);
     const handleMethods = nodesInFile.filter((n) => n.kind === 'method' && n.name === 'Handle');
-    if (handleMethods.length === 0) continue;
+    // A handler orders no edge; its type's channel keeps each Handle once, at its first registration.
     const addHandler = (type: string, handle: Node): void => {
-      const known = handlers.get(type);
-      if (!known) handlers.set(type, [handle]);
-      else if (!known.includes(handle)) known.push(handle);
+      sites.push({ key: type, file, offset: 0, kind: 'handler', node: handle });
     };
     for (const cls of nodesInFile) {
       if (cls.kind !== 'class') continue;
@@ -3946,33 +4355,63 @@ async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
       }
     }
   }
-  if (!handlers.size) return [];
+  return sites;
+}
 
-  // Pass 3 — link each site → the handler of the type it sends.
-  const edges: Edge[] = [];
+/**
+ * mediatrEdges for one request/notification type, from its sites in `files` (in
+ * path order): the method at each dispatch of the type → the `Handle` of each
+ * handler of the type the dispatch can reach. At most MEDIATR_FANOUT_CAP edges per
+ * dispatching file for this type.
+ */
+export function mediatrTypeEdges(
+  type: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<MediatrSite> = channelSitesOf((file) => mediatrSites(file, ctx)),
+): ChannelEdge[] {
+  const handlers: Node[] = [];
+  const handlerIds = new Set<string>();
+  const dispatches: Array<MediatrSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, type)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (!handlerIds.has(site.node.id)) {
+        handlerIds.add(site.node.id);
+        handlers.push(site.node);
+      }
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (handlers.length === 0) return edges;
   const seen = new Set<string>();
-  const addedPerFile = new Map<string, number>();
-  for (const { file, line, verb, type, from } of sites) {
-    const targets = handlers.get(type);
-    if (!targets) continue;
-    let added = addedPerFile.get(file) ?? 0;
+  let file = '';
+  let added = 0;
+  for (const site of dispatches) {
+    if (site.file !== file) {
+      file = site.file;
+      added = 0;
+    }
     if (added >= MEDIATR_FANOUT_CAP) continue;
-    for (const target of reachableHandlers(targets, file, verb)) {
-      if (target.id === from.id) continue;
-      const key = `${from.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+    for (const target of reachableHandlers(handlers, site.file, site.verb)) {
+      if (target.id === site.from.id) continue;
+      const pair = `${site.from.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
       edges.push({
-        source: from.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'mediatr-dispatch', via: type, registeredAt: `${file}:${line}` },
+        edge: {
+          source: site.from.id,
+          target: target.id,
+          kind: 'calls',
+          line: site.line,
+          provenance: 'heuristic',
+          metadata: { synthesizedBy: 'mediatr-dispatch', via: type, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
       });
       added++;
     }
-    addedPerFile.set(file, added);
   }
   return edges;
 }
@@ -3996,7 +4435,32 @@ const SIDEKIQ_WORKER_RE = /\binclude\s+Sidekiq::(?:Job|Worker)\b/;
 const SIDEKIQ_FANOUT_CAP = 80;
 
 async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  const edges: Edge[] = [];
   let scannedFiles = 0;
+  for (const file of sidekiqDispatchDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of sidekiqDispatchFileEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The Ruby files sidekiqEdges reads for dispatch sites, in the pass's order: its
+ * domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per file.
+ */
+export function sidekiqDispatchDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => SIDEKIQ_RB_EXT.test(file));
+}
+
+/**
+ * sidekiqEdges for one dispatching file: each `Worker.perform_async/_in/_at(…)`
+ * site's enclosing method → that worker's `perform`. A dispatcher is a node of
+ * this file, so no other file can emit the same pair.
+ */
+export function sidekiqDispatchFileEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !SIDEKIQ_DISPATCH_GATE.test(content)) return edges;
   // class node id → its instance `perform` method (null if the class isn't a Sidekiq worker),
   // memoized. Reads the class body for the mixin; only consulted for actual dispatch receivers.
   const performCache = new Map<string, Node | null>();
@@ -4004,10 +4468,10 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
     let v = performCache.get(cls.id);
     if (v !== undefined) return v;
     v = null;
-    const content = ctx.readFile(cls.filePath);
-    if (content) {
+    const classSource = ctx.readFile(cls.filePath);
+    if (classSource) {
       const end = cls.endLine ?? cls.startLine;
-      const body = content.split('\n').slice(cls.startLine - 1, end).join('\n');
+      const body = classSource.split('\n').slice(cls.startLine - 1, end).join('\n');
       if (SIDEKIQ_WORKER_RE.test(body)) {
         v = ctx.getNodesInFile(cls.filePath).find(
           (n) => n.kind === 'method' && n.name === 'perform' && n.startLine >= cls.startLine && n.startLine <= end
@@ -4032,37 +4496,30 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
     return workers.length === 1 ? performOf(workers[0]!) : null;
   };
 
-  const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!SIDEKIQ_RB_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !SIDEKIQ_DISPATCH_GATE.test(content)) continue;
-    const safe = stripCommentsForRegex(content, 'ruby');
-    const nodesInFile = ctx.getNodesInFile(file);
-    SIDEKIQ_DISPATCH_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = SIDEKIQ_DISPATCH_RE.exec(safe)) && added < SIDEKIQ_FANOUT_CAP) {
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      const target = resolve(m[1]!);
-      if (!target || target.id === disp.id) continue;
-      const key = `${disp.id}>${target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: disp.id,
-        target: target.id,
-        kind: 'calls',
-        line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'sidekiq-dispatch', via: m[1]!, registeredAt: `${file}:${line}` },
-      });
-      added++;
-    }
+  const safe = stripCommentsForRegex(content, 'ruby');
+  const nodesInFile = ctx.getNodesInFile(file);
+  SIDEKIQ_DISPATCH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let added = 0;
+  while ((m = SIDEKIQ_DISPATCH_RE.exec(safe)) && added < SIDEKIQ_FANOUT_CAP) {
+    const line = lineOf(safe, m.index);
+    const disp = enclosingFn(nodesInFile, line);
+    if (!disp) continue;
+    const target = resolve(m[1]!);
+    if (!target || target.id === disp.id) continue;
+    const key = `${disp.id}>${target.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: disp.id,
+      target: target.id,
+      kind: 'calls',
+      line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'sidekiq-dispatch', via: m[1]!, registeredAt: `${file}:${line}` },
+    });
+    added++;
   }
   return edges;
 }
@@ -4089,7 +4546,7 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
 // arbitrary — above the cap the site is skipped entirely and the boundary
 // stays visibly dynamic (explore's boundary announcer covers it) instead of
 // silently truncated.
-const ERLANG_EXT = /\.(?:erl|hrl)$/;
+export const ERLANG_EXT = /\.(?:erl|hrl)$/;
 // `Var:fn(` — variable (capitalized) module, lowercase function, immediate
 // open-paren. The leading char class rejects `?MODULE:fn(` (macro), `a:b(`
 // (static remote call, already linked), and mid-word matches.
@@ -4206,88 +4663,148 @@ function nixLeadingPlainSegments(name: string): string[] {
 }
 
 async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  type Rec = { id: string; filePath: string; startLine: number; endLine: number; segs: string[] };
-
-  // One streaming pass over nix bindings (variables + the odd function-valued
-  // option); memory stays O(bindings-kept), not O(all nodes) (#610).
-  const byFile = new Map<string, Rec[]>();
+  const channels = new Map<string, NixOptionSite[]>();
   let scanned = 0;
+  for (const file of nixOptionPathDomain(queries)) {
+    if ((++scanned & 15) === 0) await onYield();
+    for (const site of nixOptionPathFileSites(file, queries)) {
+      const sites = channels.get(site.channel);
+      if (sites) sites.push(site);
+      else channels.set(site.channel, [site]);
+    }
+  }
+  const edges: Edge[] = [];
+  for (const [channel, sites] of channels) {
+    for (const edge of nixOptionPathChannelEdges(channel, sites)) edges.push(edge);
+  }
+  return edges;
+}
+
+/** A nix binding nixOptionEdges reads: its node and the static segments of its name. */
+export interface NixOptionBinding {
+  id: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  segs: string[];
+}
+
+/**
+ * One site of nixOptionEdges in one file: a declaration of the option path
+ * `declares` (two segments or more), or a config write (`declares` absent).
+ * `channel` is the first two segments of the path (of a write's, after a leading
+ * `config`): every prefix a write can match starts with them, so a channel's sites
+ * decide its writes' edges alone.
+ */
+export interface NixOptionSite {
+  readonly channel: string;
+  readonly declares?: string;
+  readonly binding: NixOptionBinding;
+}
+
+/**
+ * The files of the nix bindings (variables, then the odd function-valued option),
+ * in the pass's order (each file where its first binding comes): nixOptionEdges's
+ * domain. One streaming pass over the bindings; memory stays O(files), not O(all
+ * nodes) (#610). The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per
+ * channel and finds a channel's files among the files its sites came from.
+ */
+export function nixOptionPathDomain(queries: QueryBuilder): string[] {
+  const files = new Set<string>();
   for (const kind of ['variable', 'function'] as NodeKind[]) {
-    for (const node of queries.iterateNodesByKindIn(kind, ['nix'])) {
-      if ((++scanned255 & 63) === 0) await onYield();
-      if ((++scanned & 0x3fff) === 0 && onYield) await onYield();
+    for (const node of queries.iterateNodesByKindIn(kind, ['nix'])) files.add(node.filePath);
+  }
+  return [...files];
+}
+
+/**
+ * The declarations and config writes of one nix file, each with its channel: the
+ * per-file site scan of nixOptionEdges. It reads that file's nodes only.
+ */
+export function nixOptionPathFileSites(file: string, queries: QueryBuilder): NixOptionSite[] {
+  // The file's bindings in the order the pass streams them: its variables by line
+  // (then id), then its functions.
+  const nodes = queries.getNodesByFile(file).filter((node) => node.language === 'nix');
+  const recs: NixOptionBinding[] = [];
+  for (const kind of ['variable', 'function'] as NodeKind[]) {
+    for (const node of nodes) {
+      if (node.kind !== kind) continue;
       const segs = nixLeadingPlainSegments(node.name);
       if (segs.length === 0) continue;
-      const rec: Rec = {
-        id: node.id,
-        filePath: node.filePath,
-        startLine: node.startLine,
-        endLine: node.endLine,
-        segs,
-      };
-      const arr = byFile.get(node.filePath);
-      if (arr) arr.push(rec);
-      else byFile.set(node.filePath, [rec]);
+      recs.push({ id: node.id, filePath: node.filePath, startLine: node.startLine, endLine: node.endLine, segs });
     }
   }
 
-  // Per file: walk bindings outermost-first with a stack of active option
-  // spans, composing nested declaration paths (`options = { services.foo = {
+  // Walk bindings outermost-first with a stack of active option spans,
+  // composing nested declaration paths (`options = { services.foo = {
   // enable = mkOption ...; }; }` registers services.foo AND services.foo.enable).
   // An `options` binding nested inside another option span is a SUBMODULE's
   // own namespace (`attrsOf (submodule { options = ...; })`) — its internals
   // are not globally addressable, so the sentinel blocks registration below it
   // while still excluding the region from write candidates.
   const SUBMODULE = '\u0000submodule';
-  const decls = new Map<string, Rec[]>();
-  const writes: Rec[] = [];
-  const register = (path: string[], rec: Rec) => {
+  const sites: NixOptionSite[] = [];
+  const register = (path: string[], rec: NixOptionBinding) => {
     if (path.length < 2 || path.includes(SUBMODULE)) return;
-    const key = path.join('.');
-    const arr = decls.get(key);
-    if (arr) arr.push(rec);
-    else decls.set(key, [rec]);
+    sites.push({ channel: path.slice(0, 2).join('.'), declares: path.join('.'), binding: rec });
   };
-  for (const recs of byFile.values()) {
-    recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
-    const stack: Array<{ start: number; end: number; prefix: string[] }> = [];
-    for (const rec of recs) {
-      while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
-      // Strict containment at line granularity: a one-line nested binding is
-      // indistinguishable from its container, so it stays unclassified (rare
-      // in module code, where option blocks are multi-line).
-      const enclosing =
-        stack.length > 0 &&
-        rec.startLine >= stack[stack.length - 1]!.start &&
-        rec.endLine <= stack[stack.length - 1]!.end &&
-        !(rec.startLine === stack[stack.length - 1]!.start && rec.endLine === stack[stack.length - 1]!.end)
-          ? stack[stack.length - 1]!
-          : null;
+  recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  const stack: Array<{ start: number; end: number; prefix: string[] }> = [];
+  for (const rec of recs) {
+    while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
+    // Strict containment at line granularity: a one-line nested binding is
+    // indistinguishable from its container, so it stays unclassified (rare
+    // in module code, where option blocks are multi-line).
+    const enclosing =
+      stack.length > 0 &&
+      rec.startLine >= stack[stack.length - 1]!.start &&
+      rec.endLine <= stack[stack.length - 1]!.end &&
+      !(rec.startLine === stack[stack.length - 1]!.start && rec.endLine === stack[stack.length - 1]!.end)
+        ? stack[stack.length - 1]!
+        : null;
 
-      if (rec.segs[0] === 'options') {
-        const ownPath = rec.segs.slice(1); // [] for the bare `options = { ... }` spelling
-        const prefix = enclosing ? [SUBMODULE] : ownPath;
-        register(prefix, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix });
-        continue;
-      }
-      if (enclosing) {
-        const composed = [...enclosing.prefix, ...rec.segs];
-        register(composed, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
-        continue;
-      }
-      if (rec.segs.length >= 2) {
-        writes.push(rec);
-      }
+    if (rec.segs[0] === 'options') {
+      const ownPath = rec.segs.slice(1); // [] for the bare `options = { ... }` spelling
+      const prefix = enclosing ? [SUBMODULE] : ownPath;
+      register(prefix, rec);
+      stack.push({ start: rec.startLine, end: rec.endLine, prefix });
+      continue;
+    }
+    if (enclosing) {
+      const composed = [...enclosing.prefix, ...rec.segs];
+      register(composed, rec);
+      stack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
+      continue;
+    }
+    // `config.services.x = ...` spells the same write with an explicit prefix.
+    const segs = rec.segs[0] === 'config' ? rec.segs.slice(1) : rec.segs;
+    if (rec.segs.length >= 2 && segs.length >= 2) {
+      sites.push({ channel: segs.slice(0, 2).join('.'), binding: rec });
     }
   }
-  if (decls.size === 0 || writes.length === 0) return [];
+  return sites;
+}
 
+/**
+ * nixOptionEdges for one channel: each config write → the option declaration whose
+ * path is its longest declared prefix, from the channel's sites in file order.
+ */
+export function nixOptionPathChannelEdges(channel: string, sites: readonly NixOptionSite[]): Edge[] {
+  const decls = new Map<string, NixOptionBinding[]>();
+  const writes: NixOptionBinding[] = [];
+  for (const site of sites) {
+    if (site.channel !== channel) continue;
+    if (site.declares === undefined) {
+      writes.push(site.binding);
+      continue;
+    }
+    const arr = decls.get(site.declares);
+    if (arr) arr.push(site.binding);
+    else decls.set(site.declares, [site.binding]);
+  }
   const edges: Edge[] = [];
+  if (decls.size === 0 || writes.length === 0) return edges;
   for (const w of writes) {
-    // `config.services.x = ...` spells the same write with an explicit prefix.
     const segs = w.segs[0] === 'config' ? w.segs.slice(1) : w.segs;
     if (segs.length < 2) continue;
     // Longest prefix wins; an ambiguous longest match does NOT fall back to a
@@ -4321,130 +4838,147 @@ async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): P
 }
 
 async function erlangBehaviourDispatchEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  let scanned255 = 0;
-  // Cheap language gate: no Erlang modules → no cost beyond one streamed
-  // kind scan (never a materialized array of every namespace — #1212).
-  const erlangModules: Node[] = [];
-  for (const n of queries.iterateNodesByKindIn('namespace', ['erlang'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    erlangModules.push(n);
-  }
-  if (erlangModules.length === 0) return [];
+  return channelPassEdges(
+    erlangBehaviourDomain(queries, ctx),
+    (file) => erlangBehaviourSites(file, ctx),
+    (key, files, sitesOf) => erlangBehaviourCallbackEdges(key, files, queries, ctx, sitesOf),
+    onYield,
+  );
+}
 
-  // Pass 1 — scan every Erlang file with `-callback` decls: behaviour module →
-  // its (name, arity) callback set, and the global `name/arity` → declaring
-  // behaviours map that drives the ambiguity gate.
-  const moduleByFile = new Map<string, Node>();
-  for (const ns of erlangModules) {
-    if (!moduleByFile.has(ns.filePath)) moduleByFile.set(ns.filePath, ns);
+/**
+ * A site of erlangBehaviourEdges, keyed by the callback's `name/arity`: a
+ * `-callback` declaration in a behaviour module, or a `Var:fn(…)` dispatch.
+ * The key is the callback, not the behaviour, because which behaviour a
+ * dispatch reaches depends on every declaration of that `name/arity`.
+ */
+export type ErlangBehaviourSite = ChannelSite & { fn: string; arity: number } & (
+  | { kind: 'callback'; behaviour: Node }
+  | { kind: 'dispatch'; line: number }
+);
+
+/**
+ * The Erlang files erlangBehaviourEdges reads, in path order: its domain. None
+ * when the index holds no Erlang module (no behaviour, so no edge).
+ */
+export function erlangBehaviourDomain(queries: QueryBuilder, ctx: ResolutionContext): string[] {
+  for (const _ of queries.iterateNodesByKindIn('namespace', ['erlang'])) {
+    return ctx.getAllFiles().filter((file) => ERLANG_EXT.test(file));
   }
-  const declaringBehaviours = new Map<string, Node[]>(); // `fn/arity` → behaviour namespaces
-  const callbackNames = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!ERLANG_EXT.test(file)) continue;
-    const behaviour = moduleByFile.get(file);
-    if (!behaviour) continue; // a .hrl or module-less file can't be a behaviour
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('-callback')) continue;
-    const safe = stripCommentsForRegex(content, 'erlang');
+  return [];
+}
+
+/** erlangBehaviourEdges's sites in one Erlang file: its module's `-callback` declarations and its `Var:fn(…)` calls. */
+export function erlangBehaviourSites(file: string, ctx: ResolutionContext): ErlangBehaviourSite[] {
+  const sites: ErlangBehaviourSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+  const hasCallbacks = content.includes('-callback');
+  const hasDispatches = /[A-Z][A-Za-z0-9_@]*:[a-z]/.test(content);
+  if (!hasCallbacks && !hasDispatches) return sites;
+  const safe = stripCommentsForRegex(content, 'erlang');
+  // A .hrl or module-less file can't be a behaviour.
+  const behaviour = hasCallbacks
+    ? ctx.getNodesInFile(file).find((n) => n.kind === 'namespace' && n.language === 'erlang')
+    : undefined;
+  if (behaviour) {
     ERLANG_CALLBACK_DECL_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = ERLANG_CALLBACK_DECL_RE.exec(safe))) {
-      const name = m[2]!.replace(/^'|'$/g, '');
+      const fn = m[2]!.replace(/^'|'$/g, '');
       const arity = erlangArityAt(safe, m.index + m[0].length - 1);
       if (arity < 0) continue;
-      const key = `${name}/${arity}`;
-      const arr = declaringBehaviours.get(key);
-      if (arr) {
-        if (!arr.some((b) => b.id === behaviour.id)) arr.push(behaviour);
-      } else {
-        declaringBehaviours.set(key, [behaviour]);
-      }
-      callbackNames.add(name);
+      sites.push({ key: `${fn}/${arity}`, file, offset: m.index, fn, arity, kind: 'callback', behaviour });
     }
   }
-  if (declaringBehaviours.size === 0) return [];
-
-  // Implementer target lookup, lazy per (behaviour, fn, arity): implementers
-  // come from the `implements` edges extraction resolved, and the target is
-  // the implementer module's own exported `fn` node OF THE SITE'S ARITY —
-  // function qualifiedNames carry arity (`mod::fn/2`, #1610), so the arity the
-  // dispatch site used selects among same-named definitions.
-  const targetCache = new Map<string, Node[]>();
-  const qnArity = (qn: string): number => {
-    const m = /\/(\d{1,3})$/.exec(qn);
-    return m ? Number(m[1]) : -1;
-  };
-  const targetsOf = (behaviour: Node, fn: string, arity: number): Node[] => {
-    const cacheKey = `${behaviour.id}#${fn}/${arity}`;
-    let targets = targetCache.get(cacheKey);
-    if (targets) return targets;
-    targets = [];
-    for (const e of queries.getIncomingEdges(behaviour.id, ['implements'])) {
-      const impl = queries.getNodeById(e.source);
-      if (!impl || impl.language !== 'erlang' || impl.kind !== 'namespace') continue;
-      const fnNode = ctx
-        .getNodesInFile(impl.filePath)
-        .find(
-          (n) =>
-            n.kind === 'function' &&
-            n.name === fn &&
-            qnArity(n.qualifiedName) === arity &&
-            n.isExported !== false,
-        );
-      if (fnNode) targets.push(fnNode);
-    }
-    targetCache.set(cacheKey, targets);
-    return targets;
-  };
-
-  // Pass 2 — dispatch sites. Only files containing a var-module call shape are
-  // scanned in full.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!ERLANG_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !/[A-Z][A-Za-z0-9_@]*:[a-z]/.test(content)) continue;
-    const safe = stripCommentsForRegex(content, 'erlang');
-    const nodesInFile = ctx.getNodesInFile(file);
+  if (hasDispatches) {
     ERLANG_DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = ERLANG_DISPATCH_RE.exec(safe))) {
       const fn = m[3]!;
-      if (!callbackNames.has(fn)) continue;
-      const openIdx = m.index + m[0].length - 1;
-      const arity = erlangArityAt(safe, openIdx);
+      const arity = erlangArityAt(safe, m.index + m[0].length - 1);
       if (arity < 0) continue;
-      const behaviours = declaringBehaviours.get(`${fn}/${arity}`);
-      if (!behaviours || behaviours.length !== 1) continue; // unknown or ambiguous
-      const behaviour = behaviours[0]!;
-      const targets = targetsOf(behaviour, fn, arity);
-      if (targets.length === 0 || targets.length > ERLANG_BEHAVIOUR_FANOUT_CAP) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+      sites.push({ key: `${fn}/${arity}`, file, offset: m.index, fn, arity, kind: 'dispatch', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/**
+ * erlangBehaviourEdges for one callback `name/arity`, from its sites in `files`
+ * (in path order): when exactly one behaviour declares it, each dispatch
+ * site's function → that callback in every implementer of the behaviour that
+ * defines and exports it with that arity. Implementers are keyed lookups (the
+ * behaviour's `implements` edges and the implementer's own nodes).
+ */
+export function erlangBehaviourCallbackEdges(
+  key: string,
+  files: readonly string[],
+  queries: QueryBuilder,
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<ErlangBehaviourSite> = channelSitesOf((file) => erlangBehaviourSites(file, ctx)),
+): ChannelEdge[] {
+  const behaviours: Node[] = [];
+  const dispatches: Array<ErlangBehaviourSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (!behaviours.some((b) => b.id === site.behaviour.id)) behaviours.push(site.behaviour);
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  // Unknown or ambiguous: a name+arity two behaviours declare bails.
+  if (behaviours.length !== 1 || dispatches.length === 0) return edges;
+  const behaviour = behaviours[0]!;
+  const { fn, arity } = dispatches[0]!;
+  // The target is the implementer module's own exported `fn` node OF THE
+  // SITE'S ARITY — function qualifiedNames carry arity (`mod::fn/2`, #1610),
+  // so the arity the dispatch site used selects among same-named definitions.
+  const qnArity = (qn: string): number => {
+    const m = /\/(\d{1,3})$/.exec(qn);
+    return m ? Number(m[1]) : -1;
+  };
+  const targets: Node[] = [];
+  for (const e of queries.getIncomingEdges(behaviour.id, ['implements'])) {
+    const impl = queries.getNodeById(e.source);
+    if (!impl || impl.language !== 'erlang' || impl.kind !== 'namespace') continue;
+    const fnNode = ctx
+      .getNodesInFile(impl.filePath)
+      .find(
+        (n) =>
+          n.kind === 'function' &&
+          n.name === fn &&
+          qnArity(n.qualifiedName) === arity &&
+          n.isExported !== false,
+      );
+    if (fnNode) targets.push(fnNode);
+  }
+  if (targets.length === 0 || targets.length > ERLANG_BEHAVIOUR_FANOUT_CAP) return edges;
+  const seen = new Set<string>();
+  for (const site of dispatches) {
+    const disp = enclosingFn(ctx.getNodesInFile(site.file), site.line);
+    if (!disp) continue;
+    for (const target of targets) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
           metadata: {
             synthesizedBy: 'erlang-behaviour',
             via: `${behaviour.name}:${fn}/${arity}`,
-            registeredAt: `${file}:${line}`,
+            registeredAt: `${site.file}:${site.line}`,
           },
-        });
-      }
+        },
+        file: site.file,
+        offset: site.offset,
+      });
     }
   }
   return edges;
@@ -4464,7 +4998,7 @@ async function erlangBehaviourDispatchEdges(queries: QueryBuilder, ctx: Resoluti
 // Only `event(new X)` is matched — queued JOBS dispatch via `::dispatch()` and their `handle()`
 // takes an injected service, never an event type, so jobs are excluded by construction.
 const LARAVEL_DISPATCH_RE = /\bevent\s*\(\s*new\s+\\?([A-Za-z_][\w\\]*)/g;
-const LARAVEL_FANOUT_CAP = 200;
+export const LARAVEL_FANOUT_CAP = 200;
 // A `$listen` entry: `Event::class => [Listener::class, …]`, key/values as `::class` or strings.
 const LISTEN_ENTRY_RE = /(?:([A-Za-z_\\][\w\\]*)::class|'([^']+)'|"([^"]+)")\s*=>\s*\[([^\]]*)\]/g;
 const LISTEN_CLASS_RE = /(?:([A-Za-z_\\][\w\\]*)::class|'([^']+)'|"([^"]+)")/g;
@@ -4497,98 +5031,162 @@ function phpArrayBody(src: string, openIdx: number): string | null {
 }
 
 async function laravelEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  // event short name → its listener `handle` methods (deduped by node id).
-  const listeners = new Map<string, Map<string, Node>>();
-  const add = (event: string, handle: Node) => {
-    let m = listeners.get(event);
-    if (!m) { m = new Map(); listeners.set(event, m); }
-    m.set(handle.id, handle);
-  };
-  const handleOf = (cls: Node): Node | null =>
-    ctx
-      .getNodesInFile(cls.filePath)
-      .find(
-        (n) => n.kind === 'method' && n.name === 'handle'
-          && n.startLine >= cls.startLine && n.startLine <= (cls.endLine ?? cls.startLine)
-      ) ?? null;
+  return channelPassEdges(
+    laravelEventDomain(ctx),
+    (file) => laravelEventSites(file, ctx),
+    (key, files, sitesOf) => laravelEventTypeEdges(key, files, ctx, sitesOf),
+    onYield,
+  );
+}
 
-  // Pass 1 — build the event→handle map from both registration mechanisms.
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!LARAVEL_PHP_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content) continue;
+/**
+ * A site of laravelEdges, keyed by the event's short class name: a listener
+ * `handle` typed with the event (one site per type of a union), a listener
+ * class a `$listen` entry registers for the event, or an `event(new X(…))`
+ * dispatch.
+ */
+export type LaravelEventSite = ChannelSite & (
+  | { kind: 'handle'; handle: Node }
+  | { kind: 'listen'; listener: string }
+  | { kind: 'dispatch'; line: number }
+);
 
-    // (A) typed listener handles — node-driven, so a commented-out method can't leak in.
-    if (content.includes('function handle')) {
-      const lines = content.split('\n');
-      for (const node of ctx.getNodesInFile(file)) {
-        if (node.kind !== 'method' || node.name !== 'handle') continue;
-        const decl = lines.slice(node.startLine - 1, node.startLine + 2).join('\n');
-        for (const ev of laravelHandleEventTypes(decl)) add(ev, node);
-      }
+/** The PHP files laravelEdges reads, in the index's file order: its domain. */
+export function laravelEventDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => LARAVEL_PHP_EXT.test(file));
+}
+
+/**
+ * laravelEdges's sites in one PHP file, in the order the pass reads them: its
+ * typed listener `handle` methods, its `$listen` map's listener classes, then
+ * its `event(new X(…))` dispatches.
+ */
+export function laravelEventSites(file: string, ctx: ResolutionContext): LaravelEventSite[] {
+  const sites: LaravelEventSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content) return sites;
+
+  // (A) typed listener handles — node-driven, so a commented-out method can't leak in.
+  if (content.includes('function handle')) {
+    const lines = content.split('\n');
+    const lineStart = [0];
+    for (const line of lines) lineStart.push(lineStart[lineStart.length - 1]! + line.length + 1);
+    for (const node of ctx.getNodesInFile(file)) {
+      if (node.kind !== 'method' || node.name !== 'handle') continue;
+      const decl = lines.slice(node.startLine - 1, node.startLine + 2).join('\n');
+      const offset = lineStart[node.startLine - 1] ?? content.length;
+      for (const key of laravelHandleEventTypes(decl)) sites.push({ key, file, offset, kind: 'handle', handle: node });
     }
+  }
 
-    // (B) the EventServiceProvider `$listen` map — parsed from comment-stripped source so a
-    // fully-commented map (firefly's, on auto-discovery) contributes nothing.
-    if (content.includes('$listen')) {
-      const safe = stripCommentsForRegex(content, 'php');
-      const decl = safe.search(/\$listen\s*=\s*\[/);
-      const body = decl >= 0 ? phpArrayBody(safe, safe.indexOf('[', decl)) : null;
-      if (body) {
-        LISTEN_ENTRY_RE.lastIndex = 0;
-        let em: RegExpExecArray | null;
-        while ((em = LISTEN_ENTRY_RE.exec(body))) {
-          const event = phpSimpleName(em[1] ?? em[2] ?? em[3] ?? '');
-          LISTEN_CLASS_RE.lastIndex = 0;
-          let lm: RegExpExecArray | null;
-          while ((lm = LISTEN_CLASS_RE.exec(em[4]!))) {
-            const ln = phpSimpleName(lm[1] ?? lm[2] ?? lm[3] ?? '');
-            const cls = ctx.getNodesByName(ln).find((n) => n.kind === 'class' && handleOf(n));
-            if (cls) add(event, handleOf(cls)!);
-          }
+  const hasListen = content.includes('$listen');
+  const hasDispatch = content.includes(LARAVEL_EVENT_DISPATCH);
+  if (!hasListen && !hasDispatch) return sites;
+  const safe = stripCommentsForRegex(content, 'php');
+
+  // (B) the EventServiceProvider `$listen` map — parsed from comment-stripped source so a
+  // fully-commented map (firefly's, on auto-discovery) contributes nothing. Each listener
+  // class of an entry is a site of the entry's event.
+  if (hasListen) {
+    const decl = safe.search(/\$listen\s*=\s*\[/);
+    const open = decl >= 0 ? safe.indexOf('[', decl) : -1;
+    const body = decl >= 0 ? phpArrayBody(safe, open) : null;
+    if (body) {
+      LISTEN_ENTRY_RE.lastIndex = 0;
+      let em: RegExpExecArray | null;
+      while ((em = LISTEN_ENTRY_RE.exec(body))) {
+        const key = phpSimpleName(em[1] ?? em[2] ?? em[3] ?? '');
+        const listOffset = open + 1 + em.index + em[0].length - 1 - em[4]!.length;
+        LISTEN_CLASS_RE.lastIndex = 0;
+        let lm: RegExpExecArray | null;
+        while ((lm = LISTEN_CLASS_RE.exec(em[4]!))) {
+          const listener = phpSimpleName(lm[1] ?? lm[2] ?? lm[3] ?? '');
+          sites.push({ key, file, offset: listOffset + lm.index, kind: 'listen', listener });
         }
       }
     }
   }
-  if (!listeners.size) return [];
 
-  // Pass 2 — link each event(new X(...)) site → every listener of X.
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!LARAVEL_PHP_EXT.test(file)) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes(LARAVEL_EVENT_DISPATCH)) continue;
-    const safe = stripCommentsForRegex(content, 'php');
-    const nodesInFile = ctx.getNodesInFile(file);
+  if (hasDispatch) {
     LARAVEL_DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    let added = 0;
-    while ((m = LARAVEL_DISPATCH_RE.exec(safe)) && added < LARAVEL_FANOUT_CAP) {
-      const targets = listeners.get(phpSimpleName(m[1]!));
-      if (!targets) continue;
-      const line = lineOf(safe, m.index);
-      const disp = enclosingFn(nodesInFile, line);
-      if (!disp) continue;
-      for (const target of targets.values()) {
-        if (target.id === disp.id) continue;
-        const key = `${disp.id}>${target.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
+    while ((m = LARAVEL_DISPATCH_RE.exec(safe))) {
+      sites.push({ key: phpSimpleName(m[1]!), file, offset: m.index, kind: 'dispatch', line: lineOf(safe, m.index) });
+    }
+  }
+  return sites;
+}
+
+/** A listener class's `handle` method, from the class's own file's nodes. */
+function laravelHandleOf(ctx: ResolutionContext, cls: Node): Node | null {
+  return ctx
+    .getNodesInFile(cls.filePath)
+    .find(
+      (n) => n.kind === 'method' && n.name === 'handle'
+        && n.startLine >= cls.startLine && n.startLine <= (cls.endLine ?? cls.startLine)
+    ) ?? null;
+}
+
+/**
+ * laravelEdges for one event (its short class name), from its sites in `files`
+ * (in domain order): each `event(new X(…))` site's enclosing function → every
+ * listener `handle` of the event, listeners in site order and deduped by id. A
+ * `$listen` entry's listener class is a keyed lookup by name. The fan-out cap
+ * counts per (dispatching file, event).
+ */
+export function laravelEventTypeEdges(
+  key: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  sitesOf: ChannelSitesOf<LaravelEventSite> = channelSitesOf((file) => laravelEventSites(file, ctx)),
+): ChannelEdge[] {
+  const listeners = new Map<string, Node>();
+  const dispatches: Array<LaravelEventSite & { kind: 'dispatch' }> = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) {
+      if (site.kind === 'dispatch') dispatches.push(site);
+      else if (site.kind === 'handle') listeners.set(site.handle.id, site.handle);
+      else {
+        const cls = ctx.getNodesByName(site.listener).find((n) => n.kind === 'class' && laravelHandleOf(ctx, n));
+        if (cls) {
+          const handle = laravelHandleOf(ctx, cls)!;
+          listeners.set(handle.id, handle);
+        }
+      }
+    }
+  }
+  const edges: ChannelEdge[] = [];
+  if (listeners.size === 0) return edges;
+  const seen = new Set<string>();
+  const addedIn = new Map<string, number>();
+  const nodesIn = new Map<string, readonly Node[]>();
+  for (const site of dispatches) {
+    let added = addedIn.get(site.file) ?? 0;
+    if (added >= LARAVEL_FANOUT_CAP) continue;
+    let nodesInFile = nodesIn.get(site.file);
+    if (!nodesInFile) nodesIn.set(site.file, (nodesInFile = ctx.getNodesInFile(site.file)));
+    const disp = enclosingFn(nodesInFile, site.line);
+    if (!disp) continue;
+    for (const target of listeners.values()) {
+      if (target.id === disp.id) continue;
+      const pair = `${disp.id}>${target.id}`;
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      edges.push({
+        edge: {
           source: disp.id,
           target: target.id,
           kind: 'calls',
-          line,
+          line: site.line,
           provenance: 'heuristic',
-          metadata: { synthesizedBy: 'laravel-event', via: phpSimpleName(m[1]!), registeredAt: `${file}:${line}` },
-        });
-        added++;
-      }
+          metadata: { synthesizedBy: 'laravel-event', via: key, registeredAt: `${site.file}:${site.line}` },
+        },
+        file: site.file,
+        offset: site.offset,
+      });
+      added++;
     }
+    addedIn.set(site.file, added);
   }
   return edges;
 }

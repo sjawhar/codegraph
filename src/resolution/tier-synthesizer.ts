@@ -383,7 +383,7 @@ const MEMBER_CLIENT_CALL = new RegExp(
 
 type TierEndpoint = Pick<Node, 'id' | 'filePath' | 'startLine'>;
 
-interface HttpRoute {
+export interface HttpRoute {
   node: TierEndpoint & Pick<Node, 'language'>;
   method: string;
   segs: string[];
@@ -403,7 +403,7 @@ interface HttpSite {
   display: string;
 }
 
-function httpRoutes(ctx: ResolutionContext): HttpRoute[] {
+export function httpRoutes(ctx: ResolutionContext): HttpRoute[] {
   return ctx.getNodesByKind('route').flatMap(node => {
     const route = tierHttpRoute(node);
     return route ? [route] : [];
@@ -1247,15 +1247,38 @@ function collectTestRequests(ctx: ResolutionContext, file: string, sites: TestSi
 export async function testRequestEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   const routes = httpRoutes(ctx);
   if (routes.length === 0) return [];
-  const sites: TestSite[] = [];
-  const helpers = new Map<string, boolean>();
-  let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
-    if (!isTestRequestFile(file)) continue;
-    if ((++scanned & 63) === 0) await onYield();
-    collectTestRequests(ctx, file, sites, helpers);
-  }
   const edges: Edge[] = [];
+  let scanned = 0;
+  for (const file of testRequestDomain(ctx)) {
+    if ((++scanned & 63) === 0) await onYield();
+    for (const edge of testRequestFileEdges(file, routes, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The test files testRequestEdges reads for requests (Java, Kotlin and PHP
+ * tests), in index order. With the route list (`httpRoutes`, from every route
+ * node) it is the pass's domain; the partitioner (INFRA-6812 R9, D6, PR c4)
+ * keeps one partition per test file.
+ */
+export function testRequestDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => isTestRequestFile(file));
+}
+
+/**
+ * testRequestEdges for one test file: each request the file makes → the route
+ * it reaches among `routes` (the domain's route list). The file records by key
+ * what it asked of that list: the route each request matched, and each
+ * request's method and path as written when it has no hole. Every edge starts
+ * at a node of this file, so the duplicate check never meets another file's
+ * pair. A request helper is looked up by name, once per name in the file.
+ */
+export function testRequestFileEdges(file: string, routes: readonly HttpRoute[], ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const sites: TestSite[] = [];
+  collectTestRequests(ctx, file, sites, new Map<string, boolean>());
+  if (sites.length === 0) return edges;
   const seen = new Set<string>();
   // A suite's request is served by the program it tests: a Java or Kotlin
   // test's MockMvc call by the JVM app's routes, a Laravel test's by PHP's.
@@ -1270,9 +1293,11 @@ export async function testRequestEdges(ctx: ResolutionContext, onYield: MaybeYie
     return own;
   };
   for (const site of sites) {
+    if (!site.segs.includes('*')) ctx.observeDependency?.('name', `${site.method} /${site.segs.join('/')}`);
     const route = matchHttp({ fn: site.from, file: site.from.filePath, line: site.line, column: site.column, callee: site.callee,
       method: site.method, segs: site.segs, suffix: false, display: site.display }, ownRoutes(site.from.language));
     if (!route) continue;
+    ctx.observeDependency?.('node', route.node.id, false);
     const key = `${site.from.id}>${route.node.id}`;
     if (seen.has(key)) continue;
     seen.add(key);

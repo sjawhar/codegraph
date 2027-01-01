@@ -38,6 +38,17 @@ export class SynthesisReads implements ResolutionReadCapture {
     try { return run(); } finally { this.active = parent; }
   }
 
+  /**
+   * Run a look-up with no read recorded. The caller posts the reads that cover its
+   * answer (`synthesis-key` keys, tail-synthesis/synthesis-keys.ts), since the key
+   * that covers an answer can be known only after the look-up runs.
+   */
+  lookUp<T>(run: () => T): T {
+    const parent = this.active;
+    this.active = undefined;
+    try { return run(); } finally { this.active = parent; }
+  }
+
   /** True while a partition, or a memo fill outside every partition, records reads. */
   get recording(): boolean {
     return this.active !== undefined;
