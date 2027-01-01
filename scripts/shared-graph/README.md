@@ -29,12 +29,26 @@ run makes no claim about full-tree I/O, parity or speed.
 
 ## Prepare full scenarios
 
-The harness accepts the pinned pairs in `fixtures.mjs`. Supply canonical clones
+The harness accepts the public pinned pairs in `fixtures.mjs` and the private
+pairs described below. Supply canonical clones
 with both pin objects, the first-parent history and the chosen pull-request
 objects. Do not use a shallow clone. The private fixture borrows Git objects
 from the supplied clone; keep that clone until the run is done. Use isolated,
 dependency-free fixture worktrees. Do not commit private source, object packs,
 fixture JSON, logs or credentials to the public fork.
+
+Public source pins Legion only. Agent Infrastructure's commits and sample
+digests are private identifiers (decision O1, ruling 212). Set
+`CODEGRAPH_PRIVATE_PINS` to a JSON file keyed by normalized repository name.
+Each entry is `{"from": SHA, "to": SHA, "manifest": {"base", "historySha256",
+"sha256", "old": {"base", "sha256"}}}`, where `manifest` has the form of a
+`samples/manifest.json` entry. The harness takes the repository's pair and its
+c-r9 sample entry from that file. It refuses a file of another shape and a
+repository that public source already pins. Without the variable, an Agent
+Infrastructure fixture or sample stops as UNKNOWN (`PrivatePinsUnknown`); it is
+never skipped. The session's source for the file is the Dispatch artifact
+`r9-agent-infra-pins.json` on INFRA-6812. Stage it with the other private
+inputs, not in the harness archive.
 
 A scenario JSON has `pullRequests` (five distinct real merged pull requests
 with numeric `number`, full `merge` commit, and `parent` equal to `merge^1`),
@@ -179,7 +193,8 @@ the jobs may run on separate workers, so sum the measured durations rather
 than subtract their timestamps. Measure-first is not a c-r9 verdict.
 
 Remove `--measure-first` for `c-r9`. The harness checks the fixed sample
-against the SHA-256 pinned for its base in `samples/manifest.json`. Legion
+against the SHA-256 pinned for its base in `samples/manifest.json`, or in the
+private pins file for Agent Infrastructure. Legion
 uses `samples/legion-edits-v1.json` and `samples/legion-old-edits-v1.json`.
 Stage the private Agent Infrastructure samples separately. Pass the newest
 file with `--edit-sample` and the older file with `--old-edit-sample`.
@@ -227,7 +242,10 @@ digest.
 The manifest has `version: 1` and `repositories`, keyed by normalized
 repository name. Each entry holds the verified `historySha256`, `base` and
 `sha256` for the newest sample and an `old` object with the older `base` and
-`sha256`. The history digest applies to both samples. Include the
+`sha256`. The history digest applies to both samples. Agent Infrastructure's
+entry is the `manifest` object of the private pins file; when preparing its
+samples, pass that object's `historySha256` as `--edit-sample-history-sha`.
+Include the
 manifest and both Legion samples in the harness archive. Keep the Agent
 Infrastructure selections and all private preparation inputs in private staging.
 
