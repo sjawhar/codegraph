@@ -51,6 +51,21 @@ const EXPECTED_RED: ExpectedRedTable = {
   "4.3: an exact rebuild of 'a const-alias synthesized base edge' seals keyed receipts with ordered parity": {
     pr: 'b2', reason: /^next: edges against a fresh index \{"published":/,
   },
+  // The React route table arms: each rebuild adds raw edges ahead of the base's resolved edges, so exact
+  // replay shifts the base edge order (overlay_base_edge_order), over which this seed seals no edge order
+  // receipt; the next edit then publishes in physical edge order, as in 'a const-alias synthesized base
+  // edge'. b2 seals the edge order over a shifted base order (5cef597e on infra-6812/r9-b2-l8-ps).
+  "4.3: an exact rebuild of 'an unchanged React route table' seals keyed receipts with ordered parity": {
+    pr: 'b2', reason: /^next: edges against a fresh index \{"published":/,
+  },
+  // The exact rebuild's seed seals only a framework suffix equal to the base's (b2's matchBaseFrameworkSuffix);
+  // b3 seals a changed one (task-suffixseal.md).
+  "4.3: an exact rebuild of 'a React route table gains a route' seals keyed receipts with ordered parity": {
+    pr: 'b3', reason: /^the exact rebuild published no keyed receipts: \{[\s\S]*"recordedReason":"unsealed-exact-appended-references"/,
+  },
+  "4.3: an exact rebuild of 'a React route table loses a route' seals keyed receipts with ordered parity": {
+    pr: 'b3', reason: /^the exact rebuild published no keyed receipts: \{[\s\S]*"recordedReason":"unsealed-exact-appended-references"/,
+  },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -869,6 +884,23 @@ const nextjsSite = {
 };
 const plainSetupPy = "from setuptools import setup\nsetup(name='app')\n";
 const docsInNext = { 'docs/package.json': '{"name":"docs","dependencies":{"next":"14.0.0"}}' };
+// The React route table rows of shared-exact-rebuild-seal.test.ts. React appends each route's component
+// reference after extraction (the framework suffix, resolution_post_extract_refs).
+const reactTable = (...pages: string[]) => pages.map(page => `import ${page} from './${page}';\n`).join('') +
+  `\nconst routes = [${pages.map(page => `{ path: '/${page.toLowerCase()}', element: <${page} /> }`).join(', ')}];\n\nexport default routes;\n`;
+const reactSite = (...pages: string[]) => ({
+  'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
+  'src/Home.tsx': 'export default function Home() { return <main>Home</main>; }\n',
+  'src/About.tsx': 'export default function About() { return <main>About</main>; }\n',
+  'src/routes.tsx': reactTable(...pages),
+  'src/App.tsx': "import { useRoutes } from 'react-router-dom';\nimport routes from './routes';\n\n" +
+    'export default function App() {\n  return useRoutes(routes);\n}\n',
+  'other.ts': 'export function other(): number { return 1; }\n',
+});
+// c3 makes the React Router link pass keyed (its scoped-synthesis admission gate); until then every keyed
+// edit of a checkout with a React route table leaves at that gate. These arms turn the pass off, in the
+// base build, every sync and the fresh index alike, so they show b3's own seal.
+const REACT_LINK_PASS_OFF = ['reactRouterLinkEdges'] as const;
 /** A file's nodes, its edges with each target's file, and its references. */
 const probeFacts = (db: SqliteDatabase, file: string) => ({
   nodes: db.prepare('SELECT kind, name, qualified_name FROM nodes WHERE file_path = ? ORDER BY id').all(file),
@@ -882,6 +914,8 @@ test.runIf(process.platform === 'linux').each<{
   next: Record<string, string>; probe: string; frameworksChange: boolean;
   /** The arm's live input: the rebuilt graph holds an edge of this synthesis pass. */
   synthesizedBy?: string;
+  /** Synthesis passes the arm turns off (their gate), for the whole test. */
+  disabledPasses?: readonly string[];
 }>([
   {
     // No framework or extraction-signature change. The rebuilt overlay holds other.ts and web/index.ts
@@ -942,8 +976,46 @@ test.runIf(process.platform === 'linux').each<{
     rebuilt: { 'web/index.ts': 'export const web = 1;\nexport function page(): number { return 1; }\n' },
     next: { 'other.ts': 'export function other(): number { return 3; }\n' },
   },
-])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange, synthesizedBy }) => {
+  {
+    // Control for the two arms below: the rebuild leaves the route table alone, so React appends the
+    // base's framework suffix again, and b2's seed inherits it (matchBaseFrameworkSuffix).
+    arm: 'an unchanged React route table', frameworksChange: false, probe: 'other.ts',
+    disabledPasses: REACT_LINK_PASS_OFF, files: reactSite('Home'),
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'other.ts': 'export function other(): number { return 3; }\nexport function more(): number { return 1; }\n' },
+    next: { 'other.ts': 'export function other(): number { return 4; }\n' },
+  },
+  {
+    // The rebuild adds a route to the table, so the references React appends differ from the base's
+    // framework suffix. The exact rebuild must seal the changed suffix as a keyed edit of the table does:
+    // the new references with their coordinates, the base's it no longer appends withdrawn.
+    arm: 'a React route table gains a route', frameworksChange: false, probe: 'src/routes.tsx',
+    disabledPasses: REACT_LINK_PASS_OFF, files: reactSite('Home'),
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'src/routes.tsx': reactTable('Home', 'About') },
+    // The next edit takes the route out again: keyed replay removes the reference the rebuild inserted,
+    // which it reads from the rebuilt overlay's suffix at its coordinate.
+    next: { 'src/routes.tsx': reactTable('Home') },
+  },
+  {
+    // The same when the rebuild removes a route: the suffix changes by removal.
+    arm: 'a React route table loses a route', frameworksChange: false, probe: 'src/routes.tsx',
+    disabledPasses: REACT_LINK_PASS_OFF, files: reactSite('Home', 'About'),
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'src/routes.tsx': reactTable('Home') },
+    // The next edit puts the route back: keyed replay inserts its reference at the coordinate of the base
+    // reference the rebuild withdrew.
+    next: { 'src/routes.tsx': reactTable('Home', 'About') },
+  },
+])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange, synthesizedBy, disabledPasses }) => {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  for (const name of disabledPasses ?? []) {
+    const pass = callbackSynthesis.SYNTH_PASSES.find(candidate => candidate.name === name);
+    if (!pass) throw new Error(`No synthesis pass named ${name}`);
+    const gate = pass.gate;
+    pass.gate = () => false;
+    onTestFinished(() => { pass.gate = gate; });
+  }
   const { root, checkout } = await sharedFixture(files);
   const original = replay.replayOverlay;
   let exact = false;
