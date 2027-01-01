@@ -9,9 +9,14 @@ import {
   GO_OWNERSHIP_BOUNDARY, GO_OWNERSHIP_MEMBER, GO_OWNERSHIP_PASS, goCrossFileMethodContainsEdges, goOwnershipKey,
 } from '../resolution/go-method-contains-synthesizer';
 import { isManualMockPath } from '../resolution/name-matcher';
+import {
+  DOMAIN_PARTITION, RECEIPT_PARTITION, type SynthesisChange, type SynthesisSelection,
+} from '../resolution/synthesis-pass-evaluators';
 import type { ResolutionContext } from '../resolution/types';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Edge, Node } from '../types';
-import type { DerivedRead } from './resolution-dependencies';
+import { priorDerivedReads } from './replay-derived-dependencies';
+import { derivedLookupKindSeek, type DerivedRead } from './resolution-dependencies';
 import { compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalReplacement } from './synthesis-proposals';
 
 type Lookup = { kind: string; key: string };
@@ -62,6 +67,107 @@ function readPair(value: string): Pair {
 }
 
 const registryOrder = new Map(SYNTH_PASSES.map(({ name }, i) => [name, i]));
+
+/** A pass's stored reads, under the boundary its evaluator stores them. */
+export type SynthesisReadsOf = Readonly<{ pass: string; boundary: string }>;
+
+/**
+ * The stored reads an activity decision consults (base plus prior overlay, minus
+ * replaced partitions), with the seeks it makes counted in `work.activitySeeks`.
+ */
+export interface SynthesisActivityReads {
+  readonly work: { activitySeeks: number };
+  /** Whether the base or the prior overlay stores any lookup of this kind for the pass. */
+  hasLookupKind(reads: SynthesisReadsOf, kind: string): boolean;
+  byLookup(reads: SynthesisReadsOf, kind: string, key: string): Iterable<DerivedRead>;
+}
+
+/** Each presence check is one prefix seek per schema; each address is one seek per schema. */
+export function synthesisActivityReads(
+  db: SqliteDatabase, prior: ScopedSynthesisInput['prior'] = priorDerivedReads(db),
+): SynthesisActivityReads {
+  const overlay = derivedLookupKindSeek(db, 'prior_overlay');
+  const base = derivedLookupKindSeek(db, 'base');
+  const work = { activitySeeks: 0 };
+  return {
+    work,
+    hasLookupKind({ pass, boundary }, kind) {
+      work.activitySeeks++;
+      if (overlay(boundary, pass, kind)) return true;
+      work.activitySeeks++;
+      return base(boundary, pass, kind);
+    },
+    byLookup({ pass, boundary }, kind, key) {
+      work.activitySeeks += 2;
+      return prior.byLookup(boundary, pass, kind, key);
+    },
+  };
+}
+
+/** Group an edit's touched addresses by kind, once per settlement. */
+export function touchedByKind(touched: Iterable<Lookup>): ReadonlyMap<string, ReadonlySet<string>> {
+  const byKind = new Map<string, Set<string>>();
+  for (const { kind, key } of touched) {
+    let keys = byKind.get(kind);
+    if (!keys) byKind.set(kind, keys = new Set());
+    keys.add(key);
+  }
+  return byKind;
+}
+
+/**
+ * The stored reads of one pass that the edit touches (design 3.2, decision C): for
+ * each touched kind, one presence seek, then the touched addresses of that kind only
+ * when the pass stores the kind. `met` says whether any read was touched, in any
+ * partition; `partitions` holds the touched partitions, never `RECEIPT_PARTITION` or
+ * `DOMAIN_PARTITION`.
+ */
+export function metSynthesisPartitions(
+  reads: SynthesisActivityReads, of: SynthesisReadsOf, touched: ReadonlyMap<string, ReadonlySet<string>>,
+): { met: boolean; partitions: Set<string> } {
+  let met = false;
+  const partitions = new Set<string>();
+  for (const [kind, keys] of touched) {
+    if (!reads.hasLookupKind(of, kind)) continue;
+    for (const key of keys) {
+      for (const { partition } of reads.byLookup(of, kind, key)) {
+        met = true;
+        if (partition !== RECEIPT_PARTITION && partition !== DOMAIN_PARTITION) partitions.add(partition);
+      }
+    }
+  }
+  return { met, partitions };
+}
+
+/**
+ * The selection a partitioner evaluates (`SynthesisSelection`): the selected
+ * partitions (never reserved, never empty) and each partition's stored reads before
+ * this run, base plus prior overlay minus replaced partitions.
+ */
+export function synthesisSelection(
+  prior: Pick<ScopedSynthesisInput['prior'], 'byPartition'>, of: SynthesisReadsOf,
+  partitions: Iterable<string>, change: SynthesisChange,
+): SynthesisSelection {
+  const selected: ReadonlySet<string> = new Set(partitions);
+  if (selected.has(RECEIPT_PARTITION) || selected.has(DOMAIN_PARTITION)) {
+    throw new Error('A synthesis selection cannot hold a reserved partition');
+  }
+  if (!selected.size) throw new Error('A synthesis selection holds at least one partition');
+  const stored = new Map<string, readonly Lookup[]>();
+  return {
+    partitions: selected,
+    change,
+    priorReads(partition) {
+      let reads = stored.get(partition);
+      if (!reads) {
+        reads = Array.from(prior.byPartition(of.boundary, of.pass, partition),
+          ({ lookupKind, lookupKey }) => ({ kind: lookupKind, key: lookupKey }));
+        stored.set(partition, reads);
+      }
+      return reads;
+    },
+  };
+}
 
 /** A pass gated out in both views has no proposals to carry or produce. */
 export function activeUnscopedSynthesisPasses(

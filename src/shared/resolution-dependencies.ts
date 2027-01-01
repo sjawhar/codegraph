@@ -143,6 +143,23 @@ export function* listDerivedPartitions(
   }
 }
 
+/**
+ * Whether the named schema holds any lookup of (boundary, pass, lookupKind): one
+ * prefix seek, LIMIT 1, on a statement prepared once per call of this function.
+ * Synthesis activity asks it before seeking a pass's touched addresses of a kind.
+ */
+export function derivedLookupKindSeek(db: SqliteDatabase, schema: DependencySchema) {
+  if (schema !== 'main' && schema !== 'base' && schema !== 'prior_overlay') {
+    throw new Error('Invalid derived dependency posting schema');
+  }
+  const first = db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_POSTINGS}
+    WHERE kind COLLATE BINARY = ? AND key COLLATE BINARY >= ? AND key COLLATE BINARY < ? AND producer = 0 LIMIT 1`);
+  return (boundary: string, pass: string, lookupKind: string): boolean => {
+    const prefix = encodeDerivedFields(boundary, pass, lookupKind);
+    return first.get(DERIVED_LOOKUP_POSTING_KIND, prefix, `${prefix.slice(0, -1)};`) !== undefined;
+  };
+}
+
 /** Read one partition's lookup memberships from the named schema. */
 export function* seekDerivedReadsByPartition(
   db: SqliteDatabase, schema: DependencySchema, boundary: string, pass: string, partition: string,
