@@ -1824,10 +1824,15 @@ function full(step) {
   fs.appendFileSync(witness, step + '\\n');
   throw Object.assign(new Error('fixture ENOSPC: ' + step), { code: 'ENOSPC' });
 }
+// A pending marker that cannot be written fails the sync and stores no refusal
+// (ruling 220), so the pending marker is written and only the refusal's marker fails.
+function pendingMarker(data) {
+  try { return JSON.parse(String(data)).pending === true; } catch { return false; }
+}
 const write = fs.writeFileSync;
 fs.writeFileSync = (file, ...args) => {
   if (typeof file === 'string' && file.endsWith('.tmp')) {
-    if (file.includes('.db.refusal.')) full('marker');
+    if (file.includes('.db.refusal.') && !pendingMarker(args[0])) full('marker');
     if (file.includes('.shared-overlay-owner.')) full('owner');
   }
   return write(file, ...args);
@@ -1845,7 +1850,13 @@ adapter.createDatabase = (file, options) => {
 `);
     const source = path.join(root, 'zeros.ts');
     const content = fs.readFileSync(source);
-    fs.appendFileSync(source, '// stale\n');
+    // The stale input links out of the checkout, so verification refuses it.
+    const outside = path.join(temp, 'outside-zeros.ts');
+    fs.writeFileSync(outside, Buffer.concat([content, Buffer.from('// stale\n')]));
+    fs.rmSync(source);
+    fs.symlinkSync(outside, source);
+    const overlay = overlayPath(checkout);
+    expect(fs.existsSync(overlay)).toBe(true);
     const run = (...args: string[]) => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, ...args], {
       cwd: root, encoding: 'utf8', timeout: 20_000, env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
     });
@@ -1855,18 +1866,21 @@ adapter.createDatabase = (file, options) => {
       const failures = fs.readFileSync(witness, 'utf8').trimEnd().split('\n');
       expect(failures).toContain('sqlite');
       expect(failures).toContain('marker');
+      expect(refusal.stderr).toContain('zeros.ts');
+      expect(fs.existsSync(overlay), refusal.stderr).toBe(false);
       const query = run(cli, 'query', 'retireTarget', '--json');
       expect({ status: query.status, stdout: query.stdout }, refusal.stderr).toEqual({ status: 1, stdout: '' });
       expect(refusal.stderr).toContain('removed the overlay because the refusal could not be stored');
       expect(failures).not.toContain('owner');
     } finally {
+      fs.rmSync(source, { force: true });
       fs.writeFileSync(source, content);
     }
     await initShared(checkout);
     const rebuilt = status();
     try { expect(rebuilt.status.publicationRevision).toBeGreaterThan(revision); }
     finally { rebuilt.graph?.close(); }
-  });
+  }, 120_000);
 
   it.each([false, true])('keeps an omitted excluded row unknown (changed base census=%s)', async changeCount => {
     await initShared(checkout);
