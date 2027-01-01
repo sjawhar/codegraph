@@ -390,7 +390,9 @@ export class ParseWorkerPool {
     this.parseCounts.set(w, 0);
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
-    const cap = setTimeout(() => this.onStartTimeout(w), this.loadSettleMs);
+    // The check phase follows the poll phase, which reads worker messages, so a
+    // start the worker reported before a main-thread stall is read first.
+    const cap = setTimeout(() => setImmediate(() => this.onStartTimeout(w)), this.loadSettleMs);
     cap.unref?.();
     this.loads.set(w, { settled, settle, cap });
     w.on('message', (m) => this.onMessage(w, (m ?? {}) as ParseWorkerMessage));
@@ -540,6 +542,7 @@ export class ParseWorkerPool {
    * once instead of waiting for a worker that may never come.
    */
   private onStartTimeout(w: ParsePoolWorker): void {
+    if (!this.loads.has(w)) return; // it reported ready, errored or exited after all
     this.loadSettled(w); // ends the wait of a destroy() already under way, which then terminates it
     if (!this.workers.has(w)) return; // destroy() took it
     this.removeWorker(w);
