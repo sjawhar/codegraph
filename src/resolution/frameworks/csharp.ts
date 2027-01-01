@@ -11,7 +11,13 @@ import { pickByNameAndKind } from './name-heuristic';
 import { csharpTypeArityFits } from '../name-matcher';
 import { aspnetAttributeRoutes, aspnetDeclaredTemplates, aspnetRoutePath } from './aspnet-routes';
 import { lineAt } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 import { compareSourcePaths, reconcileRouteNames, type PostExtractPartitions } from './post-extract-partitions';
+
+/** Project files, read for an ASP.NET reference (ruling 214: the read states its test, and detection records it). */
+const CSPROJ_FILES: FileTest = { suffix: '.csproj' };
+/** Controller, entrypoint and endpoint-group sources, read for an ASP.NET signature (ruling 214). */
+const ASPNET_SOURCES: FileTest = { pattern: /(?:Controller|Program|Startup|Endpoints?|Extensions)\.cs$|(?:^|\/)Endpoints\/[^/]+\.cs$/.source };
 
 export const aspnetResolver: FrameworkResolver = {
   name: 'aspnet',
@@ -22,17 +28,14 @@ export const aspnetResolver: FrameworkResolver = {
 
   detect(context: ResolutionContext): boolean {
     // Check for .csproj files with ASP.NET references
-    const allFiles = context.getAllFiles();
-    for (const file of allFiles) {
-      if (file.endsWith('.csproj')) {
-        const content = context.readFile(file);
-        if (content && (
-          content.includes('Microsoft.AspNetCore') ||
-          content.includes('Microsoft.NET.Sdk.Web') ||
-          content.includes('System.Web.Mvc')
-        )) {
-          return true;
-        }
+    for (const file of filesPassing(context, CSPROJ_FILES)) {
+      const content = context.readFile(file);
+      if (content && (
+        content.includes('Microsoft.AspNetCore') ||
+        content.includes('Microsoft.NET.Sdk.Web') ||
+        content.includes('System.Web.Mvc')
+      )) {
+        return true;
       }
     }
 
@@ -58,8 +61,7 @@ export const aspnetResolver: FrameworkResolver = {
     // reliable signal.
     // Endpoint-group apps (`Endpoints/TodoItems.cs : IEndpointGroup`) have
     // none of those names: their files, and the extension that maps them, count.
-    for (const file of allFiles) {
-      if (!/(?:Controller|Program|Startup|Endpoints?|Extensions)\.cs$/.test(file) && !/(?:^|\/)Endpoints\/[^/]+\.cs$/.test(file)) continue;
+    for (const file of filesPassing(context, ASPNET_SOURCES)) {
       const c = context.readFile(file);
       if (c && (
         /\[(?:ApiController|Route|Http(?:Get|Post|Put|Patch|Delete))\b/.test(c) ||

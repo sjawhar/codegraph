@@ -10,6 +10,10 @@ import { stripCommentsForRegex } from '../strip-comments';
 import { GO_TYPE_KINDS, isGoBareName } from '../name-matcher';
 import { pickByNameAndKind } from './name-heuristic';
 import { lineAt } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
+
+/** Go sources (ruling 214: the read states its test, and detection records it). */
+const GO_FILES: FileTest = { suffix: '.go' };
 
 export const goResolver: FrameworkResolver = {
   name: 'go',
@@ -23,8 +27,7 @@ export const goResolver: FrameworkResolver = {
     }
 
     // Check for .go files
-    const allFiles = context.getAllFiles();
-    return allFiles.some((f) => f.endsWith('.go'));
+    return filesPassing(context, GO_FILES).length > 0;
   },
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {

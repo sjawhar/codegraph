@@ -8,6 +8,7 @@
 import { Node } from '../../types';
 import { FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from '../types';
 import { inReferencingFolder } from './component-folder';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 /**
  * Svelte 5 runes — compiler-provided, not user code
@@ -43,6 +44,9 @@ const SVELTEKIT_MODULE_PREFIXES = [
   '$env/dynamic/public',
 ];
 
+/** The files whose presence detects Svelte (ruling 214: the read states its test, and detection records it). */
+const SVELTE_FILES: FileTest = { suffix: '.svelte' };
+
 export const svelteResolver: FrameworkResolver = {
   name: 'svelte',
   languages: ['svelte'],
@@ -66,8 +70,7 @@ export const svelteResolver: FrameworkResolver = {
     }
 
     // Check for .svelte files in project
-    const allFiles = context.getAllFiles();
-    return allFiles.some((f) => f.endsWith('.svelte'));
+    return filesPassing(context, SVELTE_FILES).length > 0;
   },
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {

@@ -37,16 +37,20 @@
 import * as path from 'path';
 import type { Node } from '../../types';
 import type { FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from '../types';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 /** `module.M:file` / `module.M:var.X` / `module.M:output.X` / `module.M:remote-output.X` — extractor-emitted scoped refs. */
 const SCOPED_REF = /^module\.([^.:\s]+):(file$|var\.|output\.|remote-output\.)/;
+
+/** Terraform and OpenTofu sources (ruling 214: the read states its test, and detection records it). */
+const TERRAFORM_FILES: FileTest = { pattern: /\.(?:tf|tfvars|tofu)$/.source };
 
 export const terraformResolver: FrameworkResolver = {
   name: 'terraform',
   languages: ['terraform'],
 
   detect(context: ResolutionContext): boolean {
-    return context.getAllFiles().some((f) => f.endsWith('.tf') || f.endsWith('.tfvars') || f.endsWith('.tofu'));
+    return filesPassing(context, TERRAFORM_FILES).length > 0;
   },
 
   // Scoped refs name no declared symbol; opt them through the resolver's

@@ -39,6 +39,8 @@ import {
   isObjcExposed,
 } from '../swift-objc-bridge';
 import { linesOf } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
+import { SWIFT_FILES } from './swift';
 
 /**
  * Memoized "Swift base name → ObjC method nodes" map.
@@ -264,6 +266,9 @@ function resolveObjcCallToSwift(
   return null;
 }
 
+/** Objective-C sources, read beside Swift sources (ruling 214: the read states its test, and detection records it). */
+const OBJC_FILES: FileTest = { pattern: /\.mm?$/.source };
+
 export const swiftObjcBridgeResolver: FrameworkResolver = {
   name: 'swift-objc-bridge',
   // Applies to both languages — bridging crosses the boundary.
@@ -275,15 +280,7 @@ export const swiftObjcBridgeResolver: FrameworkResolver = {
    * (and the empty reverse-map would be a no-op anyway).
    */
   detect(context) {
-    const files = context.getAllFiles();
-    let hasSwift = false;
-    let hasObjc = false;
-    for (const f of files) {
-      if (f.endsWith('.swift')) hasSwift = true;
-      else if (f.endsWith('.m') || f.endsWith('.mm')) hasObjc = true;
-      if (hasSwift && hasObjc) return true;
-    }
-    return false;
+    return filesPassing(context, SWIFT_FILES).length > 0 && filesPassing(context, OBJC_FILES).length > 0;
   },
 
   /**

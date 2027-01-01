@@ -10,6 +10,7 @@ import { FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from
 import { pageComponentRef, resolvePageComponent } from './page-component';
 import { inReferencingFolder } from './component-folder';
 import { lineAt } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 /**
  * Astro virtual module prefixes — framework-provided, not user code
@@ -25,6 +26,9 @@ const ASTRO_VIRTUAL_MODULES = [
   'astro:components',
   'astro:schema',
 ];
+
+/** The files whose presence detects Astro (ruling 214: the read states its test, and detection records it). */
+const ASTRO_FILES: FileTest = { suffix: '.astro' };
 
 export const astroResolver: FrameworkResolver = {
   name: 'astro',
@@ -45,8 +49,7 @@ export const astroResolver: FrameworkResolver = {
     }
 
     // Check for .astro files in project
-    const allFiles = context.getAllFiles();
-    return allFiles.some((f) => f.endsWith('.astro'));
+    return filesPassing(context, ASTRO_FILES).length > 0;
   },
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {

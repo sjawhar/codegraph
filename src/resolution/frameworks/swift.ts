@@ -10,6 +10,12 @@ import { stripCommentsForRegex } from '../strip-comments';
 import { pickByNameAndKind } from './name-heuristic';
 import { lineAt } from '../synth-utils';
 import { nodesAroundLine } from '../nodes-around';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
+
+/** Swift sources, read for a framework import (ruling 214: the read states its test, and detection records it). */
+export const SWIFT_FILES: FileTest = { suffix: '.swift' };
+/** An Xcode project or workspace path, whose presence detects SwiftUI (ruling 214). */
+const XCODE_PROJECTS: FileTest = { pattern: /\.(?:xcodeproj|xcworkspace)$/.source };
 
 // No extract(): a SwiftUI view is its own struct node, and a UIKit controller
 // its class. A one-line `component`/`class` twin per `struct X: View` (and per
@@ -21,22 +27,15 @@ export const swiftUIResolver: FrameworkResolver = {
 
   detect(context: ResolutionContext): boolean {
     // Check for SwiftUI imports in Swift files
-    const allFiles = context.getAllFiles();
-    for (const file of allFiles) {
-      if (file.endsWith('.swift')) {
-        const content = context.readFile(file);
-        if (content && content.includes('import SwiftUI')) {
-          return true;
-        }
+    for (const file of filesPassing(context, SWIFT_FILES)) {
+      const content = context.readFile(file);
+      if (content && content.includes('import SwiftUI')) {
+        return true;
       }
     }
 
     // Check for Xcode project with SwiftUI
-    for (const file of allFiles) {
-      if (file.endsWith('.xcodeproj') || file.endsWith('.xcworkspace')) {
-        return true;
-      }
-    }
+    if (filesPassing(context, XCODE_PROJECTS).length > 0) return true;
 
     return false;
   },
@@ -93,17 +92,14 @@ export const uikitResolver: FrameworkResolver = {
   languages: ['swift'],
 
   detect(context: ResolutionContext): boolean {
-    const allFiles = context.getAllFiles();
-    for (const file of allFiles) {
-      if (file.endsWith('.swift')) {
-        const content = context.readFile(file);
-        if (content && (
-          content.includes('import UIKit') ||
-          content.includes('UIViewController') ||
-          content.includes('UIView')
-        )) {
-          return true;
-        }
+    for (const file of filesPassing(context, SWIFT_FILES)) {
+      const content = context.readFile(file);
+      if (content && (
+        content.includes('import UIKit') ||
+        content.includes('UIViewController') ||
+        content.includes('UIView')
+      )) {
+        return true;
       }
     }
 
@@ -182,13 +178,10 @@ export const vaporResolver: FrameworkResolver = {
     }
 
     // Check for Vapor imports
-    const allFiles = context.getAllFiles();
-    for (const file of allFiles) {
-      if (file.endsWith('.swift')) {
-        const content = context.readFile(file);
-        if (content && content.includes('import Vapor')) {
-          return true;
-        }
+    for (const file of filesPassing(context, SWIFT_FILES)) {
+      const content = context.readFile(file);
+      if (content && content.includes('import Vapor')) {
+        return true;
       }
     }
 

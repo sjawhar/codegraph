@@ -9,6 +9,7 @@ import { FrameworkResolver, FrameworkExtractionResult, UnresolvedRef, ResolvedRe
 import { stripCommentsForRegex } from '../strip-comments';
 import { lineAt } from '../synth-utils';
 import { nodesNamed } from '../nodes-around';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 /**
  * A `resources` line's `only:` / `except:` action list, written any way Rails
@@ -28,6 +29,9 @@ function railsActionOption(tail: string, key: 'only' | 'except'): Set<string> | 
   if (m[2] !== undefined) return new Set(m[2].trim().split(/\s+/).filter(Boolean));
   return new Set([m[3] ?? m[4]!]);
 }
+
+/** A Rails or Rails engine routes file, at any depth (ruling 214: the read states its test, and detection records it). */
+const RAILS_ROUTES: FileTest = { pattern: /(?:^|\/)config\/routes\.rb$/.source };
 
 export const railsResolver: FrameworkResolver = {
   name: 'rails',
@@ -57,7 +61,7 @@ export const railsResolver: FrameworkResolver = {
     return (
       context.fileExists('app/controllers/application_controller.rb') ||
       context.fileExists('config/routes.rb') ||
-      context.getAllFiles().some((f) => /(?:^|\/)config\/routes\.rb$/.test(f))
+      filesPassing(context, RAILS_ROUTES).length > 0
     );
   },
 

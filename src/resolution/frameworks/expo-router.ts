@@ -46,6 +46,7 @@ import type {
 import { stripCommentsForRegex } from '../strip-comments';
 import { dependsOn } from './package-deps';
 import { lineAt } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 // =============================================================================
 // Route files
@@ -739,6 +740,11 @@ function scoreMatch(href: string[], route: string[]): number | null {
 // The resolver
 // =============================================================================
 
+/** An Expo Router root layout (ruling 214: the read states its test, and detection records it). */
+const EXPO_LAYOUT: FileTest = { pattern: /(?:^|\/)(?:src\/)?app\/_layout\.(?:tsx|jsx|ts|js)$/.source };
+/** An Expo app config at the root, read only beside a root layout (ruling 214). */
+const EXPO_CONFIG: FileTest = { pattern: /^app\.(?:json|config\.(?:js|ts))$/.source };
+
 export const expoRouterResolver: FrameworkResolver = {
   name: 'expo-router',
   languages: [...ROUTE_LANGUAGES],
@@ -746,10 +752,7 @@ export const expoRouterResolver: FrameworkResolver = {
 
   detect(context: ResolutionContext): boolean {
     if (dependsOn(context, 'expo-router')) return true;
-    const files = context.getAllFiles();
-    const hasLayout = files.some((f) => /(?:^|\/)(?:src\/)?app\/_layout\.(?:tsx|jsx|ts|js)$/.test(f));
-    const hasExpoConfig = files.some((f) => /^app\.(?:json|config\.(?:js|ts))$/.test(f));
-    return hasLayout && hasExpoConfig;
+    return filesPassing(context, EXPO_LAYOUT).length > 0 && filesPassing(context, EXPO_CONFIG).length > 0;
   },
 
   claimsReference(name: string): boolean {

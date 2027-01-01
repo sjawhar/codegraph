@@ -33,6 +33,7 @@ import { stripCommentsForRegex } from '../strip-comments';
 import { declaredDependencies } from './package-deps';
 import { compareSourcePaths, reconcileRouteNames, type PostExtractPartitions } from './post-extract-partitions';
 import { lineAt } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 // ---------------------------------------------------------------------------
 // Public surface — see comment at top of file. This file owns four NestJS
@@ -45,6 +46,9 @@ type JsLang = 'typescript' | 'javascript';
 const HTTP_METHODS = ['Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All'];
 const GQL_OPS = ['Query', 'Mutation', 'Subscription'];
 
+/** Conventionally named NestJS sources, read for a NestJS decorator (ruling 214: the read states its test, and detection records it). */
+const NEST_CONVENTION_FILES: FileTest = { pattern: /\.(?:controller\.(?:ts|js)|module\.ts|resolver\.ts|gateway\.ts)$/.source };
+
 export const nestjsResolver: FrameworkResolver = {
   name: 'nestjs',
   languages: ['typescript', 'javascript'],
@@ -55,26 +59,17 @@ export const nestjsResolver: FrameworkResolver = {
     for (const name of declaredDependencies(context)) if (name.startsWith('@nestjs/')) return true;
 
     // Fallback: NestJS-specific decorators in conventionally named files.
-    const allFiles = context.getAllFiles();
-    for (const file of allFiles) {
+    for (const file of filesPassing(context, NEST_CONVENTION_FILES)) {
+      const content = context.readFile(file);
       if (
-        file.endsWith('.controller.ts') ||
-        file.endsWith('.controller.js') ||
-        file.endsWith('.module.ts') ||
-        file.endsWith('.resolver.ts') ||
-        file.endsWith('.gateway.ts')
+        content &&
+        (content.includes('@nestjs/') ||
+          content.includes('@Controller') ||
+          content.includes('@Module(') ||
+          content.includes('@Resolver(') ||
+          content.includes('@WebSocketGateway('))
       ) {
-        const content = context.readFile(file);
-        if (
-          content &&
-          (content.includes('@nestjs/') ||
-            content.includes('@Controller') ||
-            content.includes('@Module(') ||
-            content.includes('@Resolver(') ||
-            content.includes('@WebSocketGateway('))
-        ) {
-          return true;
-        }
+        return true;
       }
     }
 

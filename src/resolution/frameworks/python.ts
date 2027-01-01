@@ -13,6 +13,7 @@ import { lineAt } from '../synth-utils';
 import { importsBoundTo } from '../import-lookup';
 import { evaluateRouteMounts, type RouteMount } from './post-extract-mounts';
 import type { PostExtractPartitions } from './post-extract-partitions';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 export const djangoResolver: FrameworkResolver = {
   name: 'django',
@@ -182,6 +183,9 @@ function resolveHandlerName(expr: string): { name: string; kind: 'references' | 
   return { name: last, kind: 'references' };
 }
 
+/** Flask app entrypoints, root or below (ruling 214: the read states its test, and detection records it). */
+const FLASK_ENTRYPOINTS: FileTest = { pattern: /(?:^|\/)(app|application|main|wsgi|__init__)\.py$/.source };
+
 export const flaskResolver: FrameworkResolver = {
   name: 'flask',
   languages: ['python'],
@@ -194,10 +198,7 @@ export const flaskResolver: FrameworkResolver = {
     // Any app entrypoint (root OR subdir, e.g. conduit/app.py) that imports flask
     // and instantiates Flask(...) — covers Flask(__name__), Flask(__name__.split…),
     // and the app-factory pattern. Bounded to entrypoint-named files.
-    const entrypoints = context
-      .getAllFiles()
-      .filter((f) => /(?:^|\/)(app|application|main|wsgi|__init__)\.py$/.test(f))
-      .slice(0, 50);
+    const entrypoints = filesPassing(context, FLASK_ENTRYPOINTS).slice(0, 50);
     for (const f of entrypoints) {
       const c = context.readFile(f);
       if (c && /\bFlask\s*\(/.test(c) && /\bimport\s+flask\b|\bfrom\s+flask\b/.test(c)) return true;
@@ -236,6 +237,11 @@ export const flaskResolver: FrameworkResolver = {
   },
 };
 
+/** The manifests and app modules FastAPI's detection reads, at any depth (ruling 214); the loop keeps its depth rule. */
+const FASTAPI_CANDIDATES: FileTest = {
+  pattern: /(?:^|[\\/])(?:requirements\.txt|pyproject\.toml|requirements-dev\.txt|main\.py|app\.py|api\.py)$/.source,
+};
+
 export const fastapiResolver: FrameworkResolver = {
   name: 'fastapi',
   languages: ['python'],
@@ -252,7 +258,7 @@ export const fastapiResolver: FrameworkResolver = {
     // A service that is one directory of a monorepo (`backend/pyproject.toml`,
     // `backend/app/main.py`): its manifest or its app object sits below the root.
     let looked = 0;
-    for (const file of context.getAllFiles()) {
+    for (const file of filesPassing(context, FASTAPI_CANDIDATES)) {
       const norm = file.replace(/\\/g, '/');
       const base = norm.slice(norm.lastIndexOf('/') + 1);
       if (base === 'requirements.txt' || base === 'pyproject.toml' || base === 'requirements-dev.txt') {

@@ -12,6 +12,7 @@ import { dependsOn } from './package-deps';
 import { pageComponentRef, resolvePageComponent } from './page-component';
 import { inReferencingFolder } from './component-folder';
 import { nodesNamed } from '../nodes-around';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 /** The languages a Vue app's scripts are written in. */
 const VUE_SCRIPT_LANGUAGES: ReadonlySet<string> = new Set(['vue', 'javascript', 'typescript', 'tsx', 'jsx']);
@@ -90,6 +91,11 @@ const NUXT_VIRTUAL_MODULES = [
 /** The alias prefixes a Vue app's imports name `src/` by, as Vue CLI and Nuxt set them up. */
 const VUE_ALIAS_PREFIXES = ['@/', '~/'];
 
+/** The files whose presence detects Vue (ruling 214: the read states its test, and detection records it). */
+const VUE_FILES: FileTest = { suffix: '.vue' };
+/** A Nuxt config file, at any depth (ruling 214). */
+const NUXT_CONFIG: FileTest = { pattern: /(?:^|\/)nuxt\.config\.(?:[cm]?[jt]s)$/.source };
+
 export const vueResolver: FrameworkResolver = {
   name: 'vue',
 
@@ -109,8 +115,7 @@ export const vueResolver: FrameworkResolver = {
     }
 
     // Check for .vue files in project
-    const allFiles = context.getAllFiles();
-    return allFiles.some((f) => f.endsWith('.vue'));
+    return filesPassing(context, VUE_FILES).length > 0;
   },
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
@@ -209,7 +214,7 @@ export const nuxtResolver: FrameworkResolver = {
 
   detect(context: ResolutionContext): boolean {
     if (dependsOn(context, 'nuxt', 'nuxt3', '@nuxt/kit')) return true;
-    return context.getAllFiles().some((f) => /(?:^|\/)nuxt\.config\.(?:[cm]?[jt]s)$/.test(f));
+    return filesPassing(context, NUXT_CONFIG).length > 0;
   },
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {

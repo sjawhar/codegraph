@@ -20,6 +20,7 @@ import { FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from
 import { isPlayRoutesFile } from '../../extraction/grammars';
 import { isJavaOutsideImport, retargetSelfOverload } from '../name-matcher';
 import { nodesNamed } from '../nodes-around';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 const ROUTE_LINE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+(.+)$/;
 const METHOD_KINDS = new Set(['method', 'function']);
@@ -27,6 +28,9 @@ const METHOD_KINDS = new Set(['method', 'function']);
 const CONTROLLER_KINDS = new Set(['class', 'module']);
 /** What a call in code names: those, or a Java interface or enum, which hold static members of their own. */
 const OWNER_KINDS = new Set([...CONTROLLER_KINDS, 'interface', 'enum']);
+
+/** Every path isPlayRoutesFile accepts passes this test (ruling 214: the read states its test, and detection records it). */
+const PLAY_ROUTE_CANDIDATES: FileTest = { pattern: /(?:^|\/)conf\/routes$|\.routes$/.source };
 
 export const playResolver: FrameworkResolver = {
   name: 'play',
@@ -41,7 +45,7 @@ export const playResolver: FrameworkResolver = {
     if (context.fileExists('conf/application.conf')) return true;
     // A repository of Play projects (playframework/play-samples) keeps each
     // one's `conf/routes` in its own directory.
-    return context.getAllFiles().some((f) => isPlayRoutesFile(f));
+    return filesPassing(context, PLAY_ROUTE_CANDIDATES).some((f) => isPlayRoutesFile(f));
   },
 
   // The handler is `Controller.method` (a class-qualified action), which names no

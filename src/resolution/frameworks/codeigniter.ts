@@ -24,6 +24,7 @@ import { FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from
 import { stripCommentsForRegex } from '../strip-comments';
 import { lineAt } from '../synth-utils';
 import { nodesNamedLower } from '../nodes-around';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 const ROUTES_FILE = /(?:^|\/)application\/(?:modules\/[^/]+\/)?config\/(?:[^/]+\/)?routes\.php$/;
 const CONTROLLER_FILE = /^(?:.*?\/)?(?:application\/controllers|modules\/([^/]+)\/controllers)\/(.+)\.php$/;
@@ -305,6 +306,9 @@ function propertyClass(property: string, file: string, context: ResolutionContex
   return own.length === 1 ? own[0]! : null;
 }
 
+/** A CodeIgniter routes file, at any depth (ruling 214: the read states its test, and detection records it). */
+const CODEIGNITER_ROUTES: FileTest = { suffix: 'application/config/routes.php' };
+
 export const codeigniterResolver: FrameworkResolver = {
   name: 'codeigniter',
   languages: ['php'],
@@ -319,7 +323,7 @@ export const codeigniterResolver: FrameworkResolver = {
     if (context.fileExists('system/core/CodeIgniter.php')) return true;
     // `system/` is often a Composer package, and `application/` can sit below the
     // repository root. A CodeIgniter routes file names its default controller.
-    const routes = context.getAllFiles().find((file) => file.endsWith('application/config/routes.php'));
+    const routes = filesPassing(context, CODEIGNITER_ROUTES)[0];
     return routes !== undefined && /\$route\s*\[\s*['"]default_controller['"]\s*\]/.test(context.readFile(routes) ?? '');
   },
 

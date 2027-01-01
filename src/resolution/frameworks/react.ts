@@ -8,6 +8,7 @@
 import { Language, Node } from '../../types';
 import { CrossFileNodes, FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from '../types';
 import { dependsOn } from './package-deps';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 import { resolveImportPath } from '../import-resolver';
 import { defaultExportBinding, extractLocalExportAliases } from '../alias-binding';
 import { stripCommentsForRegex } from '../strip-comments';
@@ -42,6 +43,9 @@ export function reactResolveIsNoop(ref: UnresolvedRef, context: ResolutionContex
   return ordinaryTypeScriptName(ref) && context.getImportMappings(ref.filePath, ref.language).length === 0;
 }
 
+/** JSX and TSX sources, whose presence detects React (ruling 214: the read states its test, and detection records it). */
+const JSX_FILES: FileTest = { pattern: /\.[jt]sx$/.source };
+
 export const reactResolver: FrameworkResolver = {
   name: 'react',
   // Includes 'tsx'/'jsx' so route extraction runs on JSX files (where
@@ -54,8 +58,7 @@ export const reactResolver: FrameworkResolver = {
     if (dependsOn(context, 'react', 'next', 'react-native')) return true;
 
     // Check for .jsx/.tsx files
-    const allFiles = context.getAllFiles();
-    return allFiles.some((f) => f.endsWith('.jsx') || f.endsWith('.tsx'));
+    return filesPassing(context, JSX_FILES).length > 0;
   },
 
   // A data-router `lazy: () => import('./routes/x')` route names a module, not

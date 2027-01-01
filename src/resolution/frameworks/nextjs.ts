@@ -52,6 +52,7 @@ import {
   type RouteTable,
 } from './expo-router';
 import { lineAt } from '../synth-utils';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 const ROUTE_LANGUAGES: readonly Language[] = ['typescript', 'javascript', 'tsx', 'jsx'];
 const HTTP_EXPORTS = 'GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS';
@@ -226,6 +227,11 @@ export function nextNavVerb(name: string): string | null {
 // The resolver
 // =============================================================================
 
+/** A Next.js config file (ruling 214: the read states its test, and detection records it). */
+const NEXT_CONFIG: FileTest = { pattern: /(?:^|\/)next\.config\.[cm]?[jt]s$/.source };
+/** Every path {@link nextRouteForFile} can name a route passes this test, read beside a config (ruling 214). */
+const NEXT_ROUTE_CANDIDATES: FileTest = { pattern: /(?:^|\/)(?:app|pages)\/.*\.(?:tsx|ts|jsx|js|mjs|cjs|mdx?)$/.source };
+
 export const nextjsResolver: FrameworkResolver = {
   name: 'nextjs',
   languages: [...ROUTE_LANGUAGES],
@@ -233,9 +239,8 @@ export const nextjsResolver: FrameworkResolver = {
 
   detect(context: ResolutionContext): boolean {
     if (dependsOn(context, 'next')) return true;
-    const files = context.getAllFiles();
-    const hasConfig = files.some((f) => /(?:^|\/)next\.config\.[cm]?[jt]s$/.test(f));
-    return hasConfig && files.some((f) => nextRouteForFile(f) !== null);
+    return filesPassing(context, NEXT_CONFIG).length > 0 &&
+      filesPassing(context, NEXT_ROUTE_CANDIDATES).some((f) => nextRouteForFile(f) !== null);
   },
 
   claimsReference(name: string): boolean {

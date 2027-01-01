@@ -62,6 +62,7 @@ import { FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from
 import { makeLineAt, lineAt } from '../synth-utils';
 import { matchBracket } from './object-literal';
 import { nodesNamed } from '../nodes-around';
+import { filesPassing, type FileTest } from '../../shared/framework-detection';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -695,6 +696,11 @@ function serviceOnLine(ref: UnresolvedRef, method: string, context: ResolutionCo
 // Resolver
 // ---------------------------------------------------------------------------
 
+/** A Drupal manifest (ruling 214: the read states its test, and detection records it). */
+const DRUPAL_INFO: FileTest = { suffix: '.info.yml' };
+/** A Drupal PHP or route file, read only beside a manifest (ruling 214). */
+const DRUPAL_SOURCES: FileTest = { pattern: /(?:\.routing\.yml|\.module|\.install|\.theme)$/.source };
+
 export const drupalResolver: FrameworkResolver = {
   name: 'drupal',
   languages: ['php', 'yaml'],
@@ -742,16 +748,8 @@ export const drupalResolver: FrameworkResolver = {
     // unmistakable Drupal signature is a `*.info.yml` manifest alongside a
     // Drupal PHP/route file. Require both so a stray `.info.yml` elsewhere
     // doesn't trigger a false positive.
-    const files = context.getAllFiles();
-    const hasInfoYml = files.some((f) => f.endsWith('.info.yml'));
-    if (!hasInfoYml) return false;
-    return files.some(
-      (f) =>
-        f.endsWith('.routing.yml') ||
-        f.endsWith('.module') ||
-        f.endsWith('.install') ||
-        f.endsWith('.theme')
-    );
+    if (filesPassing(context, DRUPAL_INFO).length === 0) return false;
+    return filesPassing(context, DRUPAL_SOURCES).length > 0;
   },
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
