@@ -843,7 +843,8 @@ public class UsersController : BaseApiController
 // exit sends an edit there), then an edit that keyed replay settles from the rebuilt overlay, and an
 // unchanged sync. `probe` is a file whose facts the rebuilt edit changes in a fresh index: the arm
 // sees a rebuild that kept the base's view only if they change.
-const SEALED_RECEIPTS = ['overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage', 'resolution_dependency_seal'];
+const SEALED_RECEIPTS = ['overlay_edge_order_receipt', 'overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage',
+  'resolution_dependency_seal'];
 const nextjsSite = {
   'web/package.json': '{"name":"web","dependencies":{"next":"14.0.0"}}', 'web/index.ts': 'export const web = 1;\n',
   'docs/package.json': '{"name":"docs"}', 'docs/app/api/ping/route.ts': 'export async function GET() { return 1; }\n',
@@ -851,6 +852,15 @@ const nextjsSite = {
 };
 const plainSetupPy = "from setuptools import setup\nsetup(name='app')\n";
 const docsInNext = { 'docs/package.json': '{"name":"docs","dependencies":{"next":"14.0.0"}}' };
+// Vue is detected from a .vue file in the file list and has no `extract` for TypeScript. With it,
+// `defineProps()` in the unchanged comp.ts is a compiler macro; without it the call resolves by name
+// to the decoy in lib/macros.ts.
+const vueMacro = {
+  'src/comp.ts': 'export function setup() {\n  return defineProps();\n}\n',
+  'src/lib/macros.ts': 'export function defineProps(): number { return 1; }\n',
+  'src/other.ts': 'export function other(): number { return 1; }\n',
+};
+const vueApp = { 'src/App.vue': '<template>\n  <div></div>\n</template>\n' };
 /** A file's nodes, its edges with each target's file, and its references. */
 const probeFacts = (db: SqliteDatabase, file: string) => ({
   nodes: db.prepare('SELECT kind, name, qualified_name FROM nodes WHERE file_path = ? ORDER BY id').all(file),
@@ -860,8 +870,8 @@ const probeFacts = (db: SqliteDatabase, file: string) => ({
     WHERE file_path = ? ORDER BY reference_name, reference_kind`).all(file),
 });
 test.runIf(process.platform === 'linux').each<{
-  arm: string; files: Record<string, string>; keyed: Record<string, string>; rebuilt: Record<string, string>;
-  next: Record<string, string>; probe: string; frameworksChange: boolean;
+  arm: string; files: Record<string, string>; keyed: Record<string, string | null>; rebuilt: Record<string, string | null>;
+  next: Record<string, string | null>; probe: string; frameworksChange: boolean; passesOff?: readonly string[];
 }>([
   {
     // No framework or extraction-signature change. The rebuilt overlay holds other.ts and web/index.ts
@@ -872,6 +882,16 @@ test.runIf(process.platform === 'linux').each<{
     files: nextjsSite,
     keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
     rebuilt: { 'web/index.ts': 'export const web = 1;\nexport function page(): number { return 1; }\n' },
+    next: { 'other.ts': 'export function other(): number { return 3; }\n' },
+  },
+  {
+    // The same, where the rebuilt edit deletes a.ts, whose contains edge is the base's first. Every
+    // later base edge takes another ordinal in the rebuilt overlay (overlay_base_edge_order), and the
+    // rebuild must still seal the edge order receipt.
+    arm: 'an edit after a deleted file', frameworksChange: false, probe: 'a.ts',
+    files: { ...nextjsSite, 'a.ts': 'export function a(): number { return 1; }\n' },
+    keyed: { 'other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'a.ts': null },
     next: { 'other.ts': 'export function other(): number { return 3; }\n' },
   },
   // Cause c: an exact rebuild whose framework detection or extraction signatures differ from the
@@ -910,8 +930,38 @@ test.runIf(process.platform === 'linux').each<{
     rebuilt: { ...docsInNext, 'other.ts': nextjsSite['other.ts'] },
     next: { 'other.ts': 'export function other(): number { return 3; }\n' },
   },
-])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange }) => {
+  // A resolver-only framework changes the set in the rebuild. No file is re-extracted for it.
+  // vueEdges is off: it leaves the keyed route before the selection (c3).
+  {
+    // Vue enters in the rebuild and leaves in the next edit. While Vue is in the set, its claim check
+    // reads ('scope', 'project') for every reference (frameworkClaimsReference), so any edit
+    // re-resolves comp.ts's reader.
+    arm: 'a resolver-only set change (Vue)', frameworksChange: true, probe: 'src/comp.ts', passesOff: ['vueEdges'],
+    files: vueMacro,
+    keyed: { 'src/other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: vueApp,
+    next: { 'src/App.vue': null },
+  },
+  {
+    // Vue is in the base's set, leaves in the rebuild and returns in the next edit. The rebuilt
+    // overlay resolved comp.ts's reader without Vue, so no claim read selects it: only the
+    // ('framework-set', language) key does, and only if the selection compares the new set with the
+    // set the rebuilt overlay recorded, not the base's (which equals the new set).
+    arm: 'a resolver-only set that returns (Vue)', frameworksChange: true, probe: 'src/comp.ts', passesOff: ['vueEdges'],
+    files: { ...vueMacro, ...vueApp },
+    keyed: { 'src/other.ts': 'export function other(): number { return 2; }\n' },
+    rebuilt: { 'src/App.vue': null },
+    next: vueApp,
+  },
+])('4.3: an exact rebuild of $arm seals keyed receipts with ordered parity', async ({ files, keyed, rebuilt, next, probe, frameworksChange, passesOff }) => {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  for (const name of passesOff ?? []) {
+    const pass = callbackSynthesis.SYNTH_PASSES.find(candidate => candidate.name === name);
+    if (!pass) throw new Error(`No synthesis pass named ${name}`);
+    const gate = pass.gate;
+    pass.gate = () => false;
+    onTestFinished(() => { pass.gate = gate; });
+  }
   const { root, checkout } = await sharedFixture(files);
   const original = replay.replayOverlay;
   let exact = false;
@@ -924,8 +974,11 @@ test.runIf(process.platform === 'linux').each<{
     return result;
   });
   const resolveOne = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
-  const sync = async (edit: Record<string, string>, force = false) => {
-    for (const [file, source] of Object.entries(edit)) fs.writeFileSync(path.join(root, file), source);
+  const sync = async (edit: Record<string, string | null>, force = false) => {
+    for (const [file, source] of Object.entries(edit)) {
+      if (source === null) fs.rmSync(path.join(root, file));
+      else fs.writeFileSync(path.join(root, file), source);
+    }
     exact = force;
     const from = runs.length;
     const calls = resolveOne.mock.calls.length;
@@ -954,7 +1007,10 @@ test.runIf(process.platform === 'linux').each<{
   const parity = async (label: string) => {
     const fresh = path.join(path.dirname(root), `fresh-${label}`);
     git(path.dirname(root), ['clone', '-q', '--no-hardlinks', root, fresh]);
-    for (const file of Object.keys({ ...files, ...keyed, ...rebuilt, ...next })) fs.copyFileSync(path.join(root, file), path.join(fresh, file));
+    for (const file of Object.keys({ ...files, ...keyed, ...rebuilt, ...next })) {
+      if (fs.existsSync(path.join(root, file))) fs.copyFileSync(path.join(root, file), path.join(fresh, file));
+      else fs.rmSync(path.join(fresh, file), { force: true });
+    }
     const graph = await CodeGraph.init(fresh);
     try { expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); } finally { graph.close(); }
     const published = openSharedIndex(checkout).connection!;
