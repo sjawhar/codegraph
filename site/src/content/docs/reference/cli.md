@@ -187,6 +187,6 @@ codegraph status --strict --json
 codegraph query MySymbol
 ```
 
-`codegraph init` verifies the checkout against the base without parsing files. After changing or switching a checkout, run `codegraph sync` before querying. A difference or interrupted verification blocks subsequent reads. Restore the matching inputs and rerun `codegraph sync` to resume reading. Shared checkouts use CLI reads.
+`codegraph init` verifies the checkout against the base without parsing files. Each shared CLI read checks that the current inputs still match. After an interrupted or failed `codegraph sync`, restore the matching inputs and rerun `codegraph sync` to resume reading.
 
-Run `codegraph uninit --force` to detach a checkout. This keeps the sealed base for other checkouts. Unset `CODEGRAPH_SHARED_CONFIG` to initialize and use a standalone index.
+Each checkout stays on the base generation it attached. To switch to a newly built base, check out its matching inputs, run `codegraph uninit --force`, then run `codegraph init --local-only`. Detaching leaves the base available to other checkouts. Unset `CODEGRAPH_SHARED_CONFIG` to initialize and use a standalone index.

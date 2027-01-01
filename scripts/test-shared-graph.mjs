@@ -137,25 +137,57 @@ function checkAmbiguous(output) {
   missingDefinition.assert(JSON.stringify(definitions) === JSON.stringify(ambiguous), {}, 'impact did not show both definitions');
 }
 
-function auditReadTrace(trace, label) {
-  const records = readFileSync(trace, 'utf8').trimEnd().split('\n').map(JSON.parse);
-  const accesses = records.flatMap(({ graphReads }) => graphReads).filter(({ database }) => database);
+function auditReadTrace(trace, label, baseDb) {
+  const records = existsSync(trace) ? readFileSync(trace, 'utf8').trimEnd().split('\n').map(JSON.parse) : [];
   const pages = records.flatMap(({ reads }) => reads);
-  baseOnly.assert(accesses.length > 0 && pages.length > 0, { subject: label }, 'No graph lookup observed');
   for (const record of records) {
-    for (const read of record.reads.filter(({ page }) => page > 1)) {
-      baseOnly.assert(read.database === record.base && read.name !== null, { subject: label }, `Wrong OpenRead database for ${record.sql}`);
+    for (const { table, database, file } of record.graphReads) {
+      baseOnly.assert(database === 'base' && file === baseDb, { subject: label, table, path: file ?? '' },
+        `Unexpected ${database}.${table} in ${file || '(in-memory or unknown)'}`);
     }
-    for (const { table, database } of record.graphReads.filter(({ database }) => database)) {
-      baseOnly.assert(database === 'base', { subject: label, table }, `Unexpected ${database}.${table}`);
+    for (const read of record.reads.filter(({ page }) => page > 1)) {
+      baseOnly.assert(read.database === 'base' && read.file === baseDb && read.name !== null,
+        { subject: label }, `Wrong OpenRead database for ${record.sql}`);
     }
   }
+  const graphTables = new Set(['nodes', 'edges', 'files', 'object_members', 'unresolved_refs']);
+  baseOnly.assert(pages.length > 0 && records.some(({ graphReads }) => graphReads.some(({ table }) => graphTables.has(table))),
+    { subject: label }, 'No graph lookup observed');
   return pages;
 }
 
-function checkReads(cli, freshA, freshB, shared, scratch, baseDb, dist) {
+function checkReads(cli, freshA, freshB, shared, scratch, baseDb, dist, plant) {
   const [name, file] = anchor;
-  const preload = fileURLToPath(new URL('./shared-graph/open-read.cjs', import.meta.url));
+  const tracer = fileURLToPath(new URL('./shared-graph/open-read.cjs', import.meta.url));
+  const observe = (trace) => {
+    // Keep the trace settings with the preload when a child changes graph mode.
+    const preload = `${trace}.cjs`;
+    writeFileSync(preload, `require(${JSON.stringify(tracer)})(${JSON.stringify(trace)}, ${JSON.stringify(baseDb)});\n`,
+      { flag: 'wx' });
+    return (options) => ({ ...options, env: { ...options.env,
+      NODE_OPTIONS: `--require=${JSON.stringify(preload)}`, CODEGRAPH_TEST_OPEN_READ: trace } });
+  };
+  const compareQuery = (result) => ({ ...result, stdout: removeNodeUpdatedAt(result.stdout) });
+  const secondConnection = () => {
+    const query = ['query', name, '--json'];
+    const trace = join(scratch, 'sql-second-connection.jsonl');
+    const observed = observe(trace);
+    const standalone = observed(shared);
+    delete standalone.env.CODEGRAPH_SHARED_CONFIG;
+    delete standalone.env.CODEGRAPH_TEST_OPEN_READ;
+    standalone.env.CODEGRAPH_DIR = freshA.env.CODEGRAPH_DIR;
+    const expected = run(cli, query, observed(shared));
+    const actual = run(cli, query, standalone);
+    equalBytes(compareQuery(expected), compareQuery(actual), 'standalone result substituted for shared query', scratch);
+    auditReadTrace(trace, 'standalone second connection', baseDb);
+  };
+  if (plant) {
+    secondConnection();
+  } else {
+    const failure = expectCheckFailure(secondConnection, 'WRONG_DATABASE', { check: baseOnly.check });
+    assert.equal(failure.detail.path, join(shared.cwd, freshA.env.CODEGRAPH_DIR, 'codegraph.db'));
+    console.log('WRONG_DATABASE rejected a separate standalone CLI query with matching output');
+  }
   const control = join(scratch, 'sql-shadowed.jsonl');
   const shadow = `
     const { DatabaseConnection } = require(process.argv[1]);
@@ -165,9 +197,8 @@ function checkReads(cli, freshA, freshB, shared, scratch, baseDb, dist) {
     db.prepare('SELECT * FROM nodes WHERE id = ?').get('fixture');
     connection.close();
   `;
-  run(process.execPath, ['--require', preload, '-e', shadow, join(dist, 'db/index.js'), baseDb],
-    { env: { ...shared.env, CODEGRAPH_TEST_OPEN_READ: control } });
-  expectCheckFailure(() => auditReadTrace(control, 'shadowed nodes'), 'WRONG_DATABASE', { check: baseOnly.check });
+  run(process.execPath, ['-e', shadow, join(dist, 'db/index.js'), baseDb], observe(control)(shared));
+  expectCheckFailure(() => auditReadTrace(control, 'shadowed nodes', baseDb), 'WRONG_DATABASE', { check: baseOnly.check });
   const cases = [
     [['files', '--format', 'flat'], (stdout) => assert(stdout.includes(file), 'files omitted the indexed source')],
     [['node', '--file', file, '--limit', '20'], (stdout) => assert(stdout.includes(name))],
@@ -194,16 +225,14 @@ function checkReads(cli, freshA, freshB, shared, scratch, baseDb, dist) {
     'BYTE_MISMATCH', { check: readBytes.check });
   for (const [args, inspect] of cases) {
     const label = args.join(' ');
-    const compare = (result) => args[0] === 'query' && args.includes('--json')
-      ? { ...result, stdout: removeNodeUpdatedAt(result.stdout) } : result;
+    const compare = args[0] === 'query' && args.includes('--json') ? compareQuery : (result) => result;
     const expected = run(cli, args, freshA);
     assert(expected.stdout.length, `${label} returned no stdout`);
     inspect?.(expected.stdout);
     equalBytes(compare(expected), compare(run(cli, args, freshB)), `fresh versus fresh: ${label}`, scratch);
     const trace = join(scratch, `sql-${cases.findIndex(([candidate]) => candidate === args)}.jsonl`);
-    const options = { ...shared, env: { ...shared.env, NODE_OPTIONS: `--require=${preload}`, CODEGRAPH_TEST_OPEN_READ: trace } };
-    equalBytes(compare(expected), compare(run(cli, args, options)), `shared versus fresh: ${label}`, scratch);
-    const pages = auditReadTrace(trace, label);
+    equalBytes(compare(expected), compare(run(cli, args, observe(trace)(shared))), `shared versus fresh: ${label}`, scratch);
+    const pages = auditReadTrace(trace, label, baseDb);
     console.log(`OpenRead ${label} ${pages.length} ${[...new Set(pages.map(({name}) => name).filter(Boolean))].sort().join(',')}`);
   }
   console.log(`Read parity: ${cases.length} CLI cases, including exact scores and both ambiguous definitions`);
@@ -336,9 +365,8 @@ function checkRefusal(cli, shared, scratch) {
   const before = run(cli, args, shared);
   try {
     writeFileSync(file, original.toString().replaceAll(anchor[0], 'changedAnchor'));
-    equalBytes(before, run(cli, args, shared), 'read before sync uses the last graph', scratch);
     const changedPath = anchor[1];
-    for (const command of [['sync'], args]) {
+    for (const command of [args, ['sync'], args]) {
       const refused = run(cli, command, shared, 1);
       assert(`${refused.stdout}${refused.stderr}`.includes('needs-rebase'));
       assert(`${refused.stdout}${refused.stderr}`.includes(changedPath));
@@ -353,6 +381,7 @@ function checkRefusal(cli, shared, scratch) {
 
 const { values } = parseArgs({ options: {
   cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' },
+  plant: { type: 'boolean' },
 } });
 assert(values.cli, 'Pass --cli with the source executable or release launcher');
 const cli = realpathSync(values.cli);
@@ -412,7 +441,7 @@ assert.equal(readFileSync(join(repoStore, 'newest'), 'utf8').trim(), s.generatio
 const base = join(repoStore, 'bases', s.generation);
 assert.equal(json(readFileSync(join(base, 'manifest.json'))).commit, commit);
 checkRows(dist, join(base, 'codegraph.db'), s, a, b, scratch);
-checkReads(cli, freshA, freshB, shared, scratch, join(base, 'codegraph.db'), dist);
+checkReads(cli, freshA, freshB, shared, scratch, join(base, 'codegraph.db'), dist, values.plant);
 checkRefusal(cli, shared, scratch);
 run(cli, ['uninit', '--force'], shared);
 assert(!existsSync(join(s.indexPath, 'shared-base.json')));

@@ -1,24 +1,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { makeGitignoreLocalOnly } from '../directory';
-import { replayInput } from './witnesses';
 import type { SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { firstDifferentInput, snapshot } from './snapshot';
 import { engineId, newest, openBase, readManifest, readSharedState, refusalPath, sharedStatePath,
-  SharedIndexError, type BaseManifest } from './store';
+  SharedIndexError, verifyInputs } from './store';
 
 import { reportWindow } from './phases';
-
-function verifyInputs(checkout: SharedCheckout, manifest: BaseManifest): void {
-  const changed = firstDifferentInput(manifest.extractionInputs, snapshot(checkout.root).inputs);
-  if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${changed}`);
-  for (const witness of manifest.resolutionInputs) {
-    if (!replayInput(checkout.root, witness)) {
-      throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.op.path || '.'}`);
-    }
-  }
-}
 
 function removeStateFile(filename: string): void {
   try {
@@ -52,7 +40,6 @@ function attach(checkout: SharedCheckout, initialize: boolean): string {
     try {
       reportWindow('attachment', 'initial-verification', 'start');
       const manifest = readManifest(checkout.repoDir, generation);
-      if (manifest.repo !== repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
       verifyInputs(checkout, manifest);
       reportWindow('attachment', 'initial-verification', 'end');
       if (initialize) makeGitignoreLocalOnly(checkout.root);

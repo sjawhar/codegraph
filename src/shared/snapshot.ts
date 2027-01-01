@@ -5,7 +5,7 @@ import { scanDirectory } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
 import { git } from './config';
 import { escapesRoot, isMissingPathError } from '../utils';
-import { SharedIndexError } from './store';
+import { SharedIndexError } from './errors';
 
 export type InputFile = [path: string, digest: string];
 
@@ -19,6 +19,10 @@ export function firstDifferentInput(base: readonly InputFile[], checkout: readon
     if (before[1] !== after[1]) return before[0];
   }
   return undefined;
+}
+
+export function sameSourceOrder(base: readonly string[], checkout: readonly string[]): boolean {
+  return base.length === checkout.length && base.every((file, index) => file === checkout[index]);
 }
 
 export interface Snapshot {

@@ -6,9 +6,12 @@ import { getCodeGraphDir } from '../directory';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import type { SharedCheckout } from './config';
+import { SharedIndexError, type SharedState } from './errors';
 import { ownedEntry, missing } from './files';
-import { isInputWitness, type InputWitness } from './witnesses';
-import type { InputFile } from './snapshot';
+import { isInputWitness, replayInput, type InputWitness } from './witnesses';
+import { firstDifferentInput, sameSourceOrder, snapshot, type InputFile } from './snapshot';
+
+export { SharedIndexError, type SharedState } from './errors';
 
 export const engine = {
   cli: CodeGraphPackageVersion,
@@ -16,6 +19,7 @@ export const engine = {
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
   resolutionInputs: 5,
+  sourceOrder: 1,
 };
 export const engineId = JSON.stringify(engine);
 
@@ -27,11 +31,10 @@ export interface BaseManifest {
   tree: string;
   engine: typeof engine;
   extractionInputs: InputFile[];
+  sourcePaths: string[];
   resolutionInputs: InputWitness[];
   files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
 }
-
-export type SharedState = 'ready' | 'not-initialized' | 'base-missing' | 'needs-rebase' | 'incompatible';
 
 export interface SharedIndex {
   mode: 'shared';
@@ -48,12 +51,6 @@ export const META = {
   generation: 'shared_generation',
   engine: 'shared_engine',
 };
-
-export class SharedIndexError extends Error {
-  constructor(readonly state: SharedState, readonly detail: string) {
-    super(`${state}: ${detail}`);
-  }
-}
 
 function generationName(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -86,8 +83,12 @@ function readBaseManifest(dir: string, generation: string): BaseManifest {
       Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && entry[0].length > 0 &&
       (index === 0 || inputs[index - 1]![0] < entry[0]) &&
       typeof entry[1] === 'string' && /^[\da-f]{64}$/.test(entry[1])) ||
-    !Array.isArray(value.files) || !value.files.length ||
-    !Array.isArray(value.resolutionInputs) || !value.resolutionInputs.every(isInputWitness)) {
+    !Array.isArray(value.files) || !value.files.length || !Array.isArray(value.resolutionInputs) ||
+    (JSON.stringify(value.engine) === engineId && (
+      !Array.isArray(value.sourcePaths) || !value.sourcePaths.length ||
+      !value.sourcePaths.every(file => typeof file === 'string' && file.length > 0) ||
+      !value.resolutionInputs.every(isInputWitness)
+    ))) {
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;
@@ -99,6 +100,21 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;
+}
+
+export function verifyInputs(checkout: SharedCheckout, manifest: BaseManifest): void {
+  if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
+  const current = snapshot(checkout.root);
+  const changed = firstDifferentInput(manifest.extractionInputs, current.inputs);
+  if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${changed}`);
+  if (!sameSourceOrder(manifest.sourcePaths, current.sourcePaths)) {
+    throw new SharedIndexError('needs-rebase', 'Source discovery order differs from the base');
+  }
+  for (const witness of manifest.resolutionInputs) {
+    if (!replayInput(checkout.root, witness)) {
+      throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.op.path || '.'}`);
+    }
+  }
 }
 
 export function openBase(repoDir: string, repo: string, generation: string, expectedEngine = engineId): DatabaseConnection {
@@ -183,6 +199,9 @@ export function openSharedIndex(checkout: SharedCheckout): { status: SharedIndex
       status.refusal = readRefusal(checkout);
       if (status.refusal) break;
       connection = openBase(repoDir, repo, generation);
+      // Verification during init/sync does not attest to edits made afterwards.
+      const manifest = readManifest(repoDir, generation);
+      verifyInputs(checkout, manifest);
       // A fresh reader must observe a verification that began while it opened.
       status.refusal = readRefusal(checkout);
       status.generation = readSharedState(checkout);

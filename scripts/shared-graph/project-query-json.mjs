@@ -1,8 +1,6 @@
 // `query --json` prints each result node's build time as `node.updatedAt`, so
-// two independent indexes of the same tree print different bytes. These
-// helpers remove exactly that member's bytes for standalone accounting and
-// offer comparisons. c-r2's raw stream comparison (`--part parity`) never uses
-// them: the fork CLI already omits the field there (decision 61).
+// two independent indexes of the same tree can print different bytes. Remove
+// exactly that member for fixture comparisons.
 import { isDeepStrictEqual } from 'node:util';
 import { CheckFailure } from './check-failure.mjs';
 
@@ -165,22 +163,4 @@ export function removeNodeUpdatedAt(stdout) {
     throw mismatch('removing node.updatedAt changed another value');
   }
   return projected;
-}
-
-/**
- * Standalone accounting of the fork against pristine 305cf0f4 only: the fork
- * omits `node.updatedAt` (decision 61) and every other byte must match.
- * @param {Buffer} fork
- * @param {Buffer} pristine
- */
-export function compareForkPatchedQueryJson(fork, pristine) {
-  for (const { index, stamp } of parseResults(fork)) {
-    if (stamp) throw new CheckFailure('FORK_PATCH_MISSING', { subject }, `fork result ${index} prints node.updatedAt`);
-  }
-  const expected = removeNodeUpdatedAt(pristine);
-  if (!fork.equals(expected)) {
-    let offset = 0;
-    while (offset < fork.length && fork[offset] === expected[offset]) offset++;
-    throw mismatch(`fork query --json differs from pristine without node.updatedAt at byte ${offset}`);
-  }
 }

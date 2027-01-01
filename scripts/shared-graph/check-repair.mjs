@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { tmpdir } from 'node:os';
-import { defineCheck, isCheckFailure } from './check-failure.mjs';
+import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 
 const absent = defineCheck('repair.false-refusal', 'FALSE_REFUSAL');
 const stale = defineCheck('repair.stale-read', 'STALE_READ');
@@ -208,20 +208,61 @@ function verifyRefusal(cli, scratch) {
   console.log(`B changed input, both verification kills and base publication kill ${fixture.root}`);
 }
 
-function standaloneOptIn(cli, scratch) {
+function standaloneOptIn(cli, scratch, plant) {
   assert(process.getuid?.() !== 0, 'UNKNOWN: mode-000 needs a non-root identity');
   const fixture = new Fixture('config-access', sourceFiles, cli, scratch);
-  const opts = { shared: false, env: { XDG_CONFIG_HOME: fixture.env.XDG_CONFIG_HOME } };
-  assert.equal(fixture.run(fixture.fresh, ['init', '--local-only', '--yes'], 'local-init', opts).status, 0);
+  const observer = fileURLToPath(new URL('./config-access.cjs', import.meta.url));
+  const plantedRead = fileURLToPath(new URL('./config-read-fault.cjs', import.meta.url));
   const query = ['query', 'staleAnchor', '--json'];
-  const before = fixture.run(fixture.fresh, query, 'before', opts);
-  assert.equal(JSON.parse(before.stdout)[0].node.name, 'staleAnchor');
+  const runStandalone = (args, label, withPlant = false) => {
+    const trace = join(fixture.root, `${label}-config.jsonl`);
+    const preloads = withPlant ? [observer, plantedRead] : [observer];
+    const env = {
+      XDG_CONFIG_HOME: fixture.env.XDG_CONFIG_HOME,
+      NODE_OPTIONS: preloads.map((preload) => `--require=${JSON.stringify(preload)}`).join(' '),
+      CODEGRAPH_TEST_CONFIG_ACCESS: JSON.stringify({ path: fixture.config, trace }),
+    };
+    const result = fixture.run(fixture.fresh, args, label, { shared: false, env });
+    assert(existsSync(trace), `UNKNOWN: no standalone filesystem trace for ${label}`);
+    const records = readFileSync(trace, 'utf8').trimEnd().split('\n').map(JSON.parse);
+    assert(records.some(({ ready }) => ready), `UNKNOWN: no filesystem observer for ${label}`);
+    return { result, attempt: records.find(({ method }) => method) };
+  };
+  const audit = ({ attempt }, label) => {
+    optin.assert(!attempt, { path: fixture.config },
+      attempt && `${label} attempted ${attempt.method} on the default shared configuration`);
+  };
+  const init = runStandalone(['init', '--local-only', '--yes'], 'local-init');
+  audit(init, 'Standalone init');
+  assert.equal(init.result.status, 0, init.result.stderr);
+  const before = runStandalone(query, 'before');
+  audit(before, 'Standalone query without a config file');
+  assert.equal(before.result.status, 0, before.result.stderr);
+  assert.equal(JSON.parse(before.result.stdout)[0].node.name, 'staleAnchor');
+  const unchanged = ({ result }) => {
+    optin.assert(result.status === 0 && result.stdout === before.result.stdout && result.stderr === before.result.stderr,
+      { path: fixture.config }, `Standalone read changed when XDG shared.json was unreadable (${result.status})`);
+  };
   fixture.configure();
   chmodSync(fixture.config, 0);
   try {
-    const after = fixture.run(fixture.fresh, query, 'after', opts);
-    optin.assert(after.status === 0 && after.stdout === before.stdout && after.stderr === before.stderr,
-      { path: fixture.config }, `Standalone read changed when XDG shared.json was unreadable (${after.status})`);
+    const control = () => {
+      const read = runStandalone(query, 'planted', true);
+      // The fault must return the usual CLI result for the I/O check to prove anything.
+      assert.equal(read.result.status, 0, read.result.stderr);
+      assert.equal(read.result.stdout, before.result.stdout);
+      assert.equal(read.result.stderr, before.result.stderr);
+      audit(read, 'Planted swallowed read');
+    };
+    if (plant) {
+      control();
+    } else {
+      expectCheckFailure(control, 'CONFIG_ACCESS', { check: optin.check });
+      console.log('CONFIG_ACCESS rejected a swallowed fs.readFileSync error with matching CLI output');
+    }
+    const after = runStandalone(query, 'after');
+    audit(after, 'Standalone query with an unreadable config file');
+    unchanged(after);
   } finally { chmodSync(fixture.config, 0o600); }
   console.log(`C standalone opt-in ${fixture.root}`);
 }
@@ -229,18 +270,21 @@ function standaloneOptIn(cli, scratch) {
 const { values } = parseArgs({ options: {
   class: { type: 'string' }, cli: { type: 'string' },
   scratch: { type: 'string' }, dist: { type: 'string' },
+  plant: { type: 'boolean' },
 } });
 try {
   const cli = resolve(values.cli);
-  const scratch = values.scratch ?? tmpdir();
+  const scratch = resolve(values.scratch ?? tmpdir());
+  assert(!values.plant || values.class === 'C' || values.class === 'E', '--plant applies to class C or E');
   switch (values.class) {
     case 'A': cargoTarget(cli, scratch); ignoredProjectFiles(cli, scratch); break;
     case 'B': verifyRefusal(cli, scratch); break;
-    case 'C': standaloneOptIn(cli, scratch); break;
+    case 'C': standaloneOptIn(cli, scratch, values.plant); break;
     case 'D':
     case 'E': {
       const args = ['--disable-warning=ExperimentalWarning', fixtureScript, '--cli', cli, '--scratch', scratch];
       if (values.dist) args.push('--dist', values.dist);
+      if (values.plant) args.push('--plant');
       const env = { ...process.env };
       let log;
       if (values.class === 'D') {

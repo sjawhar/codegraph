@@ -83,7 +83,7 @@ import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import type { IndexOptions } from '../index';
 import { isTestPath } from '../search/query-utils';
-import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
+import type { SharedCheckout } from '../shared/config';
 import type { SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
 
@@ -277,6 +277,7 @@ function sharedCheckout(location: string): SharedCheckout | null {
   if (!process.env.CODEGRAPH_SHARED_CONFIG) return null;
   const cached = sharedCheckouts.get(location);
   if (cached !== undefined) return cached;
+  const { sharedCheckout: findSharedCheckout } = require('../shared/config') as typeof import('../shared/config');
   const checkout = findSharedCheckout(location);
   sharedCheckouts.set(location, checkout);
   if (checkout) sharedCheckouts.set(checkout.root, checkout);

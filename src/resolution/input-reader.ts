@@ -235,9 +235,9 @@ export function createInputReader(root: string, record?: InputRecorder, options:
         return answer;
       },
       listEntries(directory, opts) {
-        const answer = listInputEntries(path.resolve(root, directory))
-          .filter(entry => includeEntry(entry.name))
-          .map(entry => ({ name: entry.name, directory: entry.isDirectory() }));
+        const entries = listInputEntries(path.resolve(root, directory));
+        const included = options.omitIndexState ? entries.filter(entry => includeEntry(entry.name)) : entries;
+        const answer = included.map(entry => ({ name: entry.name, directory: entry.isDirectory() }));
         if (record || options.observe) report({ op: 'list', path: describePath(directory), profile: opts?.profile ?? profile, entries: 'typed' }, answer);
         return answer;
       },

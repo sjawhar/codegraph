@@ -1,5 +1,3 @@
-import { attachImmutableBase } from '../shared/attachment';
-import { holdLock, ownedEntry } from '../shared/files';
 /**
  * Database Layer
  *
@@ -15,6 +13,8 @@ import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migr
 import { getCodeGraphDir, inspectCodeGraphRemovalSchema, statInode } from '../directory';
 import { loadNodeSqlite } from './node-sqlite';
 import { toDatabaseOpenError } from './open-error';
+import type * as SharedAttachment from '../shared/attachment';
+import type * as SharedFiles from '../shared/files';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 export { DatabaseOpenError } from './open-error';
@@ -252,6 +252,8 @@ export class DatabaseConnection {
 
   /** Open a sealed base on a connection whose main database starts empty. */
   static openShared(basePath: string): DatabaseConnection {
+    const { attachImmutableBase } = require('../shared/attachment') as typeof SharedAttachment;
+    const { holdLock, ownedEntry } = require('../shared/files') as typeof SharedFiles;
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
       ownedEntry(basePath);
@@ -703,7 +705,7 @@ export class DatabaseConnection {
   }
 
   /**
-   * The journal mode actually in effect (e.g. 'wal', 'delete').
+   * The journal mode of the index database (e.g. 'wal', 'delete').
    *
    * SQLite silently keeps the prior mode if WAL can't be enabled — e.g. on
    * filesystems without shared-memory support (some network/virtualized mounts,
@@ -713,7 +715,7 @@ export class DatabaseConnection {
    * writer; anything else ⇒ they can. See issue #238.
    */
   getJournalMode(): string {
-    const raw = this.db.pragma('journal_mode');
+    const raw = this.db.pragma(this.baseLease ? 'base.journal_mode' : 'journal_mode');
     const row = Array.isArray(raw) ? raw[0] : raw;
     const mode = row && typeof row === 'object'
       ? (row as Record<string, unknown>).journal_mode

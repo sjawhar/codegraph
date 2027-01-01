@@ -1,6 +1,3 @@
-import type { SharedBuildInputs } from './shared/witnesses';
-import { sharedCheckout, type SharedCheckout } from './shared/config';
-import { openSharedIndex, SharedIndexError, type SharedIndex } from './shared/store';
 /**
  * CodeGraph
  *
@@ -65,6 +62,19 @@ import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
+import type * as SharedConfig from './shared/config';
+import type * as SharedErrors from './shared/errors';
+import type * as SharedStore from './shared/store';
+import type { SharedBuildInputs } from './shared/witnesses';
+
+function rejectSharedCheckout(projectRoot: string): void {
+  if (!process.env.CODEGRAPH_SHARED_CONFIG) return;
+  const { sharedCheckout } = require('./shared/config') as typeof SharedConfig;
+  if (sharedCheckout(projectRoot)) {
+    const { SharedIndexError } = require('./shared/errors') as typeof SharedErrors;
+    throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
+  }
+}
 
 // Re-export types for consumers
 export * from './types';
@@ -488,9 +498,7 @@ export class CodeGraph {
   static async open(projectRoot: string, options: OpenOptions = {}): Promise<CodeGraph> {
     await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
-    if (sharedCheckout(resolvedRoot)) {
-      throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
-    }
+    rejectSharedCheckout(resolvedRoot);
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
@@ -610,9 +618,7 @@ export class CodeGraph {
     options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean; repairGitignore?: boolean } = {},
   ): CodeGraph {
     const resolvedRoot = path.resolve(projectRoot);
-    if (sharedCheckout(resolvedRoot)) {
-      throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
-    }
+    rejectSharedCheckout(resolvedRoot);
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
@@ -634,7 +640,8 @@ export class CodeGraph {
   }
 
   /** Open an attached base for a CLI read with the checkout's paths. */
-  static openShared(checkout: SharedCheckout): { status: SharedIndex; graph: CodeGraph | null } {
+  static openShared(checkout: SharedConfig.SharedCheckout): { status: SharedStore.SharedIndex; graph: CodeGraph | null } {
+    const { openSharedIndex } = require('./shared/store') as typeof SharedStore;
     const { status, connection } = openSharedIndex(checkout);
     if (!connection) return { status, graph: null };
     try {

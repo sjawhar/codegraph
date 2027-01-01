@@ -9,8 +9,8 @@ import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
 import { createInputReader } from '../resolution/input-reader';
 import { checkoutOrigin, git, readSharedConfig } from './config';
-import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
-import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
+import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
+import { admitSourceReads, firstDifferentInput, sameSourceOrder, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readReusableBase } from './store';
 import { collectInputWitnesses, replayInput } from './witnesses';
 import { reportWindow } from './phases';
@@ -25,7 +25,23 @@ function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
 }
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
-const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
+const BUILD_SOURCE_PREFIX = '.source-';
+const BUILD_SOURCE_NAME = /^\.source-[a-zA-Z0-9]{6}$/;
+
+function removeBuildSource(sourceClone: string, source: string): void {
+  let exists = true;
+  try { ownedEntry(source, true); }
+  catch (error) {
+    if (!missing(error)) throw error;
+    exists = false;
+  }
+  const entries = git(sourceClone, ['worktree', 'list', '--porcelain', '-z']).split('\0');
+  if (entries.includes(`worktree ${source}`)) {
+    git(sourceClone, ['worktree', 'remove', '--force', '--', source]);
+  } else if (exists) {
+    fs.rmSync(source, { recursive: true });
+  }
+}
 
 export async function buildBase(repo: string): Promise<BaseManifest> {
   const config = readSharedConfig();
@@ -43,6 +59,10 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     const ownerDir = path.join(hostDir, owner);
     const repoDir = path.join(ownerDir, name);
     for (const dir of [hostDir, ownerDir, repoDir]) ownedDirectory(dir);
+    const sourceParent = fs.realpathSync(repoDir);
+    for (const name of fs.readdirSync(sourceParent)) {
+      if (BUILD_SOURCE_NAME.test(name)) removeBuildSource(sourceClone, path.join(sourceParent, name));
+    }
     const remoteRef = `refs/remotes/origin/${defaultBranch}`;
     const localRef = `refs/heads/${defaultBranch}`;
     const refs = git(sourceClone, ['for-each-ref', '--format=%(refname)', remoteRef, localRef]).trim().split('\n');
@@ -54,45 +74,29 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       if (manifest?.commit === commit) return manifest;
     }
 
-    const source = path.join(repoDir, 'source');
     const bases = path.join(repoDir, 'bases');
     ownedDirectory(bases);
     removeAbandonedBuildDirs(bases, BUILD_STAGE_NAME);
-    if (!fs.existsSync(source)) {
-      git(sourceClone, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', source, commit]);
-    }
-    ownedEntry(source, true);
-    ownedEntry(path.join(source, '.git'));
-    const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-    const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-    if (gitDir !== sourceGitDir || checkoutOrigin(source) !== repo ||
-      fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
-      throw new Error(`Base source is not a worktree of the configured source clone: ${source}`);
-    }
-    // The store lock rules out a live publisher; only private build directories
-    // with their generated names are eligible for cleanup.
-    removeAbandonedBuildDirs(source, BUILD_STATE_NAME);
-    const statusArgs = ['status', '--porcelain=v1', '--untracked-files=normal', '-z'];
-    if (git(source, ['rev-parse', 'HEAD']).trim() !== commit && !git(source, statusArgs)) {
-      git(source, ['-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--quiet', '--no-overwrite-ignore', commit]);
-    }
-    if (git(source, ['rev-parse', 'HEAD']).trim() !== commit ||
-      git(source, ['ls-files', '-t', '-z']).split('\0').some((row) => row.startsWith('S ')) ||
-      git(source, statusArgs)) {
-      throw new Error(`Base source is not a clean, full worktree at ${commit}: ${source}`);
-    }
 
     const generation = randomUUID();
     const staged = fs.mkdtempSync(path.join(bases, '.building-'));
+    // A killed checkout never becomes the source for another build.
+    const source = fs.mkdtempSync(path.join(sourceParent, BUILD_SOURCE_PREFIX));
     const dirSetting = process.env.CODEGRAPH_DIR;
     process.env.CODEGRAPH_DIR = `.codegraph-build-${generation}`;
     const buildState = getCodeGraphDir(source);
     const workingDb = getDatabasePath(source);
-    let ownsBuildState = false;
     let releaseConfig: (() => void) | undefined;
     try {
+      git(sourceClone, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', source, commit]);
+      ownedEntry(source, true);
+      ownedEntry(path.join(source, '.git'));
+      if (git(source, ['rev-parse', 'HEAD']).trim() !== commit ||
+          git(source, ['ls-files', '-t', '-z']).split('\0').some((row) => row.startsWith('S ')) ||
+          git(source, ['status', '--porcelain=v1', '--untracked-files=normal', '-z'])) {
+        throw new Error(`Base source is not a clean, full worktree at ${commit}: ${source}`);
+      }
       fs.mkdirSync(buildState, { mode: 0o700 });
-      ownsBuildState = true;
       const recording = collectInputWitnesses();
       let configBytes: Buffer | undefined;
       const configText = createInputReader(source, (operation, answer) => {
@@ -137,8 +141,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       const after = snapshot(source);
       const changed = firstDifferentInput(before.inputs, after.inputs);
       if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
-      if (before.sourcePaths.length !== after.sourcePaths.length ||
-          before.sourcePaths.some((file, index) => file !== after.sourcePaths[index])) {
+      if (!sameSourceOrder(before.sourcePaths, after.sourcePaths)) {
         throw new Error('Source discovery order changed during the base build');
       }
       for (const witness of resolutionInputs) {
@@ -163,7 +166,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       } finally { db.close(); }
       const manifest: BaseManifest = {
         repo, generation, parent: null, commit, tree: git(source, ['rev-parse', 'HEAD^{tree}']).trim(), engine,
-        extractionInputs: after.inputs, resolutionInputs, files,
+        extractionInputs: after.inputs, sourcePaths: after.sourcePaths, resolutionInputs, files,
       };
       const database = path.join(staged, 'codegraph.db');
       fs.renameSync(workingDb, database);
@@ -182,7 +185,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       else process.env.CODEGRAPH_DIR = dirSetting;
       releaseConfig?.();
       fs.rmSync(staged, { recursive: true, force: true });
-      if (ownsBuildState) fs.rmSync(buildState, { recursive: true, force: true });
+      removeBuildSource(sourceClone, source);
     }
   } finally { release(); }
 }
