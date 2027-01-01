@@ -1,8 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import { BUNDLE_REFERENCE_ORDER_TABLES } from './replay-bundle-coordinates';
-import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder,
-} from './replay-dependency-schedule';
+import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder } from './replay-dependency-schedule';
 import { REPLACED_PARTITIONS } from './replay-derived-dependencies';
 import { REPLAY_FLOW_ORDER_KEY } from './replay-flow-output-order';
 import { REPLAY_DERIVED_REFERENCE_ORDER, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT,
@@ -41,20 +40,17 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 }
 
 /**
- * The tables whose seal guards a sealed prior overlay holds. `always`: every
- * overlay with dependency coverage guards them. `whenPresent`: in an overlay
- * with coverage, each creator of the table guards it in the transaction that
- * creates it, so it is guarded whenever it exists. `uncovered`: an exact
- * replay that sealed without coverage guards only these (its extraction), and
- * can leave other tables and the flow-order row unguarded. Exact replay and keyed
- * publication take the tables they guard through sealedTables and
- * createSealGuards, so neither can guard a table that this proof does not
- * check. Built on call: several of these modules import this one's callers.
+ * The tables whose seal guards a prior overlay with dependency coverage
+ * holds. `always`: every such overlay guards them. `whenPresent`: each
+ * creator of the table guards it in the transaction that creates it, so it is
+ * guarded whenever it exists. Exact replay and keyed publication take the
+ * tables they guard through sealedTables and createSealGuards, so neither can
+ * guard a table that this proof does not check. Built on call: several of
+ * these modules import this one's callers.
  */
-function priorSealedTables(): { always: readonly string[]; uncovered: readonly string[]; whenPresent: readonly string[] } {
+function priorSealedTables(): { always: readonly string[]; whenPresent: readonly string[] } {
   return {
     always: [DEPENDENCY_POSTINGS, ...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH],
-    uncovered: [DEPENDENCY_POSTINGS, ...DEPENDENCY_OVERLAY_EXTRACTION],
     whenPresent: [...BUNDLE_REFERENCE_ORDER_TABLES, DEFERRED_PRODUCERS, REPLAY_DERIVED_REFERENCE_ORDER,
       OVERLAY_POST_EXTRACT_NODES, REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT,
       OVERLAY_BASE_EDGE_ORDER, REPLACED_PARTITIONS, SYNTHESIS_PROPOSAL_REPLACEMENTS],
@@ -100,14 +96,12 @@ const SEAL_GUARD = /^CREATE TRIGGER \S+ AFTER (INSERT|UPDATE|DELETE) ON (\S+) BE
 
 /**
  * Every guard of the prior overlay's seal is on its table, unconditional for
- * a table: all three on each table that every overlay of its kind (`covered`
- * or not) guards, on each table of a covered overlay that is guarded whenever
- * it exists and does, and on each table that holds any guard at all; and the
- * three flow-order guards when any of them is there, or when a covered
- * overlay holds the flow-order row. A guard is read from its text, whatever
- * its name.
+ * a table: all three on each table that every overlay guards, on each table
+ * that is guarded whenever it exists and does, and on each table that holds
+ * any guard at all; and the three flow-order guards when the flow-order row
+ * or any of them is there. A guard is read from its text, whatever its name.
  */
-function priorSealGuardsHeld(db: SqliteDatabase, prior: PriorSchema, covered: boolean): boolean {
+function priorSealGuardsHeld(db: SqliteDatabase, prior: PriorSchema): boolean {
   const schema = db.prepare(`SELECT type, name, tbl_name AS "table", sql FROM ${prior}.sqlite_schema
     WHERE type IN ('table', 'trigger')`).all() as { type: string; name: string; table: string; sql: string | null }[];
   const tables = new Set(schema.filter(row => row.type === 'table').map(row => row.name));
@@ -117,12 +111,12 @@ function priorSealGuardsHeld(db: SqliteDatabase, prior: PriorSchema, covered: bo
     const guard = SEAL_GUARD.exec(stored(sql ?? ''));
     if (guard?.[2] === table) guarded.add(`${table}\0${guard[1]!.toUpperCase()}`);
   }
-  const { always, uncovered, whenPresent } = priorSealedTables();
-  const required = new Set([...covered ? [...always, ...whenPresent.filter(table => tables.has(table))] : uncovered,
+  const { always, whenPresent } = priorSealedTables();
+  const required = new Set([...always, ...whenPresent.filter(table => tables.has(table)),
     ...[...guarded].map(key => key.slice(0, key.indexOf('\0')))]);
   if (![...required].every(table => SEAL_OPERATIONS.every(operation => guarded.has(`${table}\0${operation}`)))) return false;
   const flow = flowOrderGuards();
-  const flowRow = covered && db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ?`).get(REPLAY_FLOW_ORDER_KEY);
+  const flowRow = db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ?`).get(REPLAY_FLOW_ORDER_KEY);
   return (!flowRow && !flow.some(({ name }) => triggers.has(name))) || flow.every(({ name, sql }) => {
     const trigger = triggers.get(name);
     return trigger?.table === 'project_metadata' && stored(trigger.sql ?? '') === stored(sql);
@@ -132,20 +126,15 @@ function priorSealGuardsHeld(db: SqliteDatabase, prior: PriorSchema, covered: bo
 /**
  * The prior overlay's seal holds: its dependency receipt is sealed and every
  * guard of the seal is on its table, so no write since the seal went
- * unrecorded. An overlay with dependency coverage must hold a seal. One
- * without coverage (an exact replay that sealed its extraction) is checked
- * while its seal row is there; without that row its seal vouches for nothing
- * (a Go patch publication in place removes it, and the Go patch has its own
- * receipt), and the dependency selection reads no row of it. Returns
- * false for an overlay without coverage whose seal row is not there.
+ * unrecorded. Returns false for an overlay without dependency coverage, which
+ * this proof cannot vouch for.
  */
 export function requireIntactPriorSeal(db: SqliteDatabase, prior: PriorSchema): boolean {
-  const covered = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
-    .get('table', DEPENDENCY_COVERAGE) !== undefined;
-  const receipt = dependencyReceipt(db, prior);
-  if (!covered && receipt !== 'sealed') return false;
-  requireIntact(receipt === 'sealed', 'damaged-prior-dependency-receipt');
-  requireIntact(priorSealGuardsHeld(db, prior, covered), 'damaged-prior-dependency-guard');
+  const coverage = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
+    .get('table', DEPENDENCY_COVERAGE);
+  if (!coverage) return false;
+  requireIntact(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
+  requireIntact(priorSealGuardsHeld(db, prior), 'damaged-prior-dependency-guard');
   return true;
 }
 
@@ -154,8 +143,8 @@ export function requireIntactPriorSeal(db: SqliteDatabase, prior: PriorSchema): 
  * receipt is sealed; the prior overlay's seal holds (requireIntactPriorSeal);
  * and the coverage row's source order is the digest of the source paths it
  * records (K1). Returns those source paths. Returns undefined for an overlay
- * without dependency coverage, whose rows this proof cannot vouch for, once
- * any seal it holds is proven to hold, and for a proven overlay that an in-place caller cannot patch because it is not in
+ * without dependency coverage, which this proof cannot vouch for, and for a
+ * proven overlay that an in-place caller cannot patch because it is not in
  * WAL mode. A staged first predecessor is not patched in place.
  */
 export function requireProvenPriorReceipts(
@@ -163,11 +152,7 @@ export function requireProvenPriorReceipts(
 ): readonly string[] | undefined {
   const coverage = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
     .get('table', DEPENDENCY_COVERAGE);
-  if (!coverage) {
-    // No row of it is proven here, but a seal it holds must hold: a dropped guard is damage.
-    requireIntactPriorSeal(db, prior);
-    return undefined;
-  }
+  if (!coverage) return undefined;
   requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
   requireIntactPriorSeal(db, prior);
   const row = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();

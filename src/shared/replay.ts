@@ -27,8 +27,7 @@ import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
 import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
 import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
-import { requireIntactPriorSeal, sealedTables } from './replay-predecessor-proof';
-import { IncompatibleOrDamaged } from './replay-refusals';
+import { sealedTables } from './replay-predecessor-proof';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
@@ -141,15 +140,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const baseDependencyReceipt = dependencyReceipt(db, 'base');
     if (!options.forceExactReplay && baseDependencyReceipt === 'damaged') {
       throw new UnprovedDependencyReplay('damaged-dependency-receipt');
-    }
-    // This replay reuses the prior overlay's extraction and reads its rows: a
-    // seal it holds must hold first, or the replay rebuilds exactly.
-    if (!options.forceExactReplay && options.previousOverlayPath) {
-      attachPriorOverlay(db, options.previousOverlayPath);
-      try { requireIntactPriorSeal(db, 'prior_overlay'); } catch (error) {
-        if (error instanceof IncompatibleOrDamaged) throw new UnprovedDependencyReplay(error.reason);
-        throw error;
-      } finally { db.exec('DETACH DATABASE prior_overlay'); }
     }
     let postExtractReferencesStreamed = false;
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) => {
