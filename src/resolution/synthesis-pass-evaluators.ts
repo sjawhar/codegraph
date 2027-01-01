@@ -17,6 +17,7 @@ import type { SynthesisChangedLookup } from '../shared/replay-bundle-synthesis';
 import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
 import type { DerivedRead } from '../shared/resolution-dependencies';
 import { captureCFnPtrSynthesis } from '../shared/scoped-c-fnptr-synthesis';
+import { fieldChannelSynthPassEvaluator } from '../shared/scoped-field-channel-synthesis';
 import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
 import { JSX_SYNTHESIS_PASS } from '../shared/scoped-jsx-synthesis';
@@ -28,7 +29,7 @@ import { reactJsxChildEdges, SYNTH_PASSES, type SynthPassDef } from './callback-
 import { CONST_ALIAS_PASS, constAliasEdges, constAliasReady } from './const-alias-synthesizer';
 import type { MaybeYield } from './cooperative-yield';
 import { EMITTER_PASS, eventEmitterEdges, type EventEmitterPartition } from './event-emitter-synthesizer';
-import { FIELD_CHANNEL_PASS, fieldChannelEdges, MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
+import { FIELD_CHANNEL_PASS, MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
 import { GO_FUNC_FIELD_PASS } from './go-func-field-synthesizer';
 import { IFACE_OVERRIDE_PASS, interfaceOverrideEdges } from './interface-override-synthesis';
@@ -329,14 +330,12 @@ async function capturePartitions(
 let ownCaptureTable: Readonly<Record<string, OwnCapture>> | undefined;
 
 /**
- * The capture code of the 12 passes that stored reads at base build before c3,
- * by pass name: c3's own evaluators. Built on first use, as every imported name
+ * The capture code of the passes that stored reads at base build before c3 and
+ * are not yet partitioners, by pass name: c3's own evaluators. Built on first use, as every imported name
  * here may still be loading when this module loads (the modules import each other).
  */
 export function ownSynthPassCaptures(): Readonly<Record<string, OwnCapture>> {
   return ownCaptureTable ??= Object.freeze({
-    [FIELD_CHANNEL_PASS]: async (env, open) => open
-      ? capturePartitions(capture => fieldChannelEdges(env.queries, env.ctx, env.onYield, capture), open, true) : noCapture(),
     [TIER_PASS]: async (env, open) => {
       const tier = await captureTierSynthesis(env.ctx, env.onYield, open);
       return { edges: open ? tier.edges : [], capture: { reads: readsOf(tier.derivedPartitions), proposals: tier.attempts.map(stored) } };
@@ -385,6 +384,20 @@ export function ownSynthPassCaptures(): Readonly<Record<string, OwnCapture>> {
   } satisfies Record<string, OwnCapture>);
 }
 
+let partitionedTable: Readonly<Record<string, SynthPassEvaluator>> | undefined;
+
+/**
+ * c3's partitioned evaluators, by pass name: a settler that became its pass's
+ * partitioner (design 3.5, "Existing settlers"). The base build stores such a pass
+ * as a scoped run stores it (`partitionerCapture`). Built on first use, as the
+ * modules it reads may still be loading when this module loads.
+ */
+export function partitionedSynthPassEvaluators(): Readonly<Record<string, SynthPassEvaluator>> {
+  return partitionedTable ??= Object.freeze({
+    [FIELD_CHANNEL_PASS]: fieldChannelSynthPassEvaluator(),
+  });
+}
+
 /** `evaluateAll` of the default evaluator: `pass.run` in `WHOLE_RUN_PARTITION`, proposals unordered in run order. */
 function evaluateWholeRun(pass: SynthPassDef): SynthPassEvaluator['evaluateAll'] {
   return async (view, emit, onYield) => {
@@ -407,26 +420,32 @@ export function defaultSynthPassEvaluator(pass: SynthPassDef): SynthPassEvaluato
 
 /**
  * One evaluator per pass, in registry order: the `tail` entry for the pass, else
- * its `own` capture, else the default evaluator. Throws when a pass is named both
- * in `tail` and in `own`, when `own` or `tail` names no registry pass, and when a
- * `tail` entry's `pass` is not its key.
+ * its `partitioned` evaluator, else its `own` capture, else the default evaluator.
+ * Throws when a pass is named in two of `tail`, `partitioned` and `own`, when one
+ * of them names no registry pass, and when a `tail` or `partitioned` entry's
+ * `pass` is not its key.
  */
 export function buildSynthPassEvaluators(
   passes: readonly SynthPassDef[],
   own: Readonly<Record<string, OwnCapture>>,
   tail: Readonly<Record<string, SynthPassEvaluator>>,
+  partitioned: Readonly<Record<string, SynthPassEvaluator>> = {},
 ): SynthPassEvaluator[] {
-  const both = Object.keys(tail).filter(name => Object.hasOwn(own, name));
+  const both = Object.keys(tail).filter(name => Object.hasOwn(own, name) || Object.hasOwn(partitioned, name));
   if (both.length) {
     throw new Error(`synthesis pass evaluators: ${both.join(', ')} named both in TAIL_EVALUATORS and in c3's own evaluators`);
   }
+  const twice = Object.keys(partitioned).filter(name => Object.hasOwn(own, name));
+  if (twice.length) throw new Error(`synthesis pass evaluators: ${twice.join(', ')} named both as a partitioned and as an own capture`);
   const names = new Set(passes.map(pass => pass.name));
-  const unknown = [...Object.keys(own), ...Object.keys(tail)].filter(name => !names.has(name));
+  const unknown = [...Object.keys(own), ...Object.keys(tail), ...Object.keys(partitioned)].filter(name => !names.has(name));
   if (unknown.length) throw new Error(`synthesis pass evaluators: ${unknown.join(', ')} not in SYNTH_PASSES`);
-  const misnamed = Object.entries(tail).filter(([name, evaluator]) => evaluator.pass !== name).map(([name]) => name);
-  if (misnamed.length) throw new Error(`synthesis pass evaluators: TAIL_EVALUATORS ${misnamed.join(', ')} hold another pass's evaluator`);
+  const misnamed = [...Object.entries(tail), ...Object.entries(partitioned)]
+    .filter(([name, evaluator]) => evaluator.pass !== name).map(([name]) => name);
+  if (misnamed.length) throw new Error(`synthesis pass evaluators: ${misnamed.join(', ')} hold another pass's evaluator`);
   return passes.map(pass => {
-    const replacement = Object.hasOwn(tail, pass.name) ? tail[pass.name] : undefined;
+    const replacement = Object.hasOwn(tail, pass.name) ? tail[pass.name]
+      : Object.hasOwn(partitioned, pass.name) ? partitioned[pass.name] : undefined;
     if (replacement) return replacement;
     const captureBase = Object.hasOwn(own, pass.name) ? own[pass.name] : undefined;
     if (!captureBase) return defaultSynthPassEvaluator(pass);
@@ -447,7 +466,8 @@ let registry: readonly SynthPassEvaluator[] | undefined;
  * the modules it reads import each other and may not have finished loading.
  */
 export function synthPassEvaluators(): readonly SynthPassEvaluator[] {
-  return registry ??= Object.freeze(buildSynthPassEvaluators(SYNTH_PASSES, ownSynthPassCaptures(), TAIL_EVALUATORS));
+  return registry ??= Object.freeze(buildSynthPassEvaluators(
+    SYNTH_PASSES, ownSynthPassCaptures(), TAIL_EVALUATORS, partitionedSynthPassEvaluators()));
 }
 
 /**

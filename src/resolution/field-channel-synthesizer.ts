@@ -10,9 +10,7 @@ import type { ResolutionContext } from './types';
 
 export const FIELD_CHANNEL_PASS = 'fieldEdges';
 export const FIELD_CHANNEL_BOUNDARY = 'callback-field-channel-v1';
-export const FIELD_CHANNEL_PAIR = 'proposal-pair';
 export const MAX_CALLBACKS_PER_CHANNEL = 40;
-export const FIELD_CHANNEL_RECEIPT = { partition: '', lookupKind: 'complete', lookupKey: '' } as const;
 
 const REGISTRAR_NAME = /^(on[A-Z]\w*|subscribe|addListener|addEventListener|register|watch|listen|addCallback)$/;
 const DISPATCHER_NAME = /(emit|trigger|notify|dispatch|fire|publish|flush)/i;
@@ -20,7 +18,7 @@ const KINDS = ['method', 'function'] as const;
 
 type FieldChannelQueries = Pick<QueryBuilder, 'getIncomingEdges' | 'getOutgoingEdges' | 'getNodeById'>;
 type FieldChannelContext = Pick<ResolutionContext, 'readFile'>;
-interface FieldChannelPartition extends DerivedPartitionUpdate {
+export interface FieldChannelPartition extends DerivedPartitionUpdate {
   proposals: readonly SynthesisProposal[];
 }
 type Capture = (partition: FieldChannelPartition) => void;
@@ -154,7 +152,6 @@ async function evaluateFieldChannels(
           };
           edges.push(edge);
           if (capture) {
-            reads.read(FIELD_CHANNEL_PAIR, JSON.stringify([edge.source, edge.target]));
             proposalsByFile.get(file)!.push({ pass: FIELD_CHANNEL_PASS, ordinal: added, edge, order: {
               partition: file, file, priority: registrar.kind === 'method' ? 0 : 1,
               offset: registrar.startLine, tie: registrar.id, ordinal: added,
@@ -179,12 +176,7 @@ export async function fieldChannelEdges(
   function* nodes(): IterableIterator<Node> {
     for (const kind of KINDS) yield* queries.iterateNodesByKind(kind);
   }
-  const edges = await evaluateFieldChannels(nodes(), queries, context, onYield, capture);
-  if (capture) {
-    const ready = { boundary: FIELD_CHANNEL_BOUNDARY, pass: FIELD_CHANNEL_PASS, ...FIELD_CHANNEL_RECEIPT };
-    capture({ ...ready, reads: [{ ...ready, empty: false }], proposals: [] });
-  }
-  return edges;
+  return evaluateFieldChannels(nodes(), queries, context, onYield, capture);
 }
 
 export async function fieldChannelFile(

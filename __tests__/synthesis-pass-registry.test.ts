@@ -50,6 +50,14 @@ test('a pass named both in TAIL_EVALUATORS and among c3\'s own evaluators fails 
   expect(() => evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, { 'no-such-pass': stand(free) })).toThrow(/not in SYNTH_PASSES/);
   expect(() => evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, { [others[1]!.name]: stand(free) }))
     .toThrow(/another pass's evaluator/);
+  // A partitioned evaluator (a settler that became a partitioner) is a c3 evaluator too.
+  const partitioned = evaluators.partitionedSynthPassEvaluators();
+  const [part] = Object.keys(partitioned);
+  expect(part, 'a partitioned c3 evaluator').toBeDefined();
+  expect(() => evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, { [part!]: stand(part!) }, partitioned))
+    .toThrow(new RegExp(`${part} named both in TAIL_EVALUATORS`));
+  expect(evaluators.buildSynthPassEvaluators(SYNTH_PASSES, own, {}, partitioned)[SYNTH_PASSES.findIndex(pass => pass.name === part)])
+    .toBe(partitioned[part!]);
 });
 
 test('the default evaluator records the whole run\'s reads in one partition and proposes its edges in run order', async () => {
