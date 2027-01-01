@@ -357,6 +357,14 @@ const scalaObject = (name: string, count: number) => `object ${name} {\n${Array.
   `  def thing${i}(x: String): String = ${i ? `thing${i - 1}(x)` : 'x'}\n`).join('')}}\n`;
 const typescriptProject = (count: number): Record<string, string> => Object.fromEntries(
   Array.from({ length: count }, (_, i) => [`lib/big${i}.ts`, typescriptFile(`big${i}_`, 3)]));
+// Growth test (c)'s angularRouteTable row: an Angular app whose route files are named `*.routes.ts`.
+// Express's detector read every file whose path holds `routes`, so each was a detection source.
+const angularRoutes = (name: string, page: string) => `import { Routes } from '@angular/router';\n\n` +
+  `export class ${page} {}\n\nexport const ${name}Routes: Routes = [\n  { path: '${name}', component: ${page} },\n];\n`;
+const angularProject = (count: number): Record<string, string> => ({
+  'package.json': '{"dependencies":{"@angular/core":"*","@angular/router":"*"}}\n',
+  ...Object.fromEntries(Array.from({ length: count }, (_, i) => [`src/app/pad${i}.routes.ts`, angularRoutes(`pad${i}`, `Pad${i}Page`)])),
+});
 
 /** Edits outside every detection input, each in a project with a detected framework. */
 const unrelated: Record<string, Case> = {
@@ -397,6 +405,14 @@ const unrelated: Record<string, Case> = {
     files: { ...background, 'lib/Big0.scala': scalaObject('Big0', 3), 'app/Solo.scala': scalaObject('Solo', 3) },
     change: { 'app/Solo.scala': scalaObject('Solo', 4) },
     absent: 'cics',
+  },
+  // Growth test (c)'s angularRouteTable edit (diagnostic Job c2l2-detect2-diag2, UID
+  // 7704acc8-414f-4c55-b906-d61211300796): a comment appended to a route file, which Express's
+  // detector read because its path holds `routes`. No file holds an Express marker.
+  Angular: {
+    files: { ...background, ...angularProject(3), 'src/app/edit.routes.ts': angularRoutes('edit', 'EditPage') },
+    change: { 'src/app/edit.routes.ts': `${angularRoutes('edit', 'EditPage')}/* edit 1 */\n` },
+    absent: 'express',
   },
 };
 
@@ -584,6 +600,13 @@ const triggers: Record<string, Case & { exit: string; adds?: string }> = {
     change: { 'src/NativeGeo.ts': turboModuleSpec },
     exit: 'changed-post-extract-scope', adds: 'react-native-bridge',
   },
+  // Express's detector read the files whose path holds `routes`, `controllers` or `middleware` for
+  // an Express marker; a route file that gains one adds Express.
+  'a route file that gains an Express marker': {
+    files: { ...background, 'src/routes/api.ts': 'export const api = 1;\n' },
+    change: { 'src/routes/api.ts': "import express from 'express';\n\nexport const api = express.Router();\n" },
+    exit: 'changed-post-extract-scope', adds: 'express',
+  },
   // A base built before the record: detection runs as today.
   'a base without the detection record': {
     files: { ...background, ...python, 'setup.py': setupPy('') }, change: { 'setup.py': setupPy('"django"') },
@@ -686,6 +709,24 @@ describe.runIf(process.platform === 'linux')('a TypeScript project without React
       expect(row.frameworks, `no React Native in the fixture at ${row.size} files`).not.toContain('react-native-bridge');
     }
     expect(rows.map(row => row.entries), '.ts entries in the detection record at 4, 16 and 64 files')
+      .toEqual(rows.map(() => rows[0]!.entries));
+  }, 240_000);
+});
+
+/**
+ * Angular without Express: Express's detector asks whether any file whose path
+ * holds `routes`, `controllers` or `middleware` carries an Express marker. The
+ * record must not hold each of those paths, or every keyed sync of a route
+ * file detects again (growth test (c)'s angularRouteTable row) and the record
+ * grows with the route files.
+ */
+describe.runIf(process.platform === 'linux')('an Angular project without Express', () => {
+  test('the detection record holds as many .routes.ts entries at 4, 16 and 64 files', async () => {
+    const rows = await recordGrowth(angularProject, '.routes.ts');
+    console.log(JSON.stringify({ check: 'angular-detection-record-growth', rows }));
+    expect(rows.map(row => row.indexed), 'the base indexes every route file').toEqual([4, 16, 64]);
+    for (const row of rows) expect(row.frameworks, `no Express in the fixture at ${row.size} files`).not.toContain('express');
+    expect(rows.map(row => row.entries), '.routes.ts entries in the detection record at 4, 16 and 64 files')
       .toEqual(rows.map(() => rows[0]!.entries));
   }, 240_000);
 });
