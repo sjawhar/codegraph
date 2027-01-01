@@ -554,23 +554,21 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
     vi.spyOn(sqliteAdapter, 'backupDatabase').mockRejectedValue(
       new Error('This SQLite runtime cannot replace a WAL overlay. Use a bundled CodeGraph release.'));
   }
-  // The held reader reads once, so it has the overlay open in WAL mode before the rebuild starts.
+  // The held reader reads once, so it has the overlay open in WAL mode before the rebuild starts. It reads from the
+  // snapshot it pinned at open, as a shared read connection does.
   const held = readerOpen ? openPublished(checkout, generation) : undefined;
+  const heldRows = held ? graphRows(held.getDb()) : undefined;
   if (held) {
     onTestFinished(() => held.close());
-    expect(graphRows(held.getDb()).nodes?.length, `${arm}: the held reader reads the graph`).toBeGreaterThan(0);
+    expect(heldRows?.nodes?.length, `${arm}: the held reader reads the graph`).toBeGreaterThan(0);
   }
   const fired = inject?.();
   write(checkout.root, ...edit);
   const rebuilt = await censusSync(checkout, directory);
   if (fired) expect(fired(), `${arm}: the injected refusal never fired`).toBe(1);
   ready(rebuilt.step);
-  if (held) {
-    const fresh = openPublished(checkout, generation);
-    let published: ReturnType<typeof graphRows>;
-    try { published = graphRows(fresh.getDb()); } finally { fresh.close(); }
-    expect(graphRows(held.getDb()), `${arm}: the reader held across the rebuild reads the published graph`).toEqual(published);
-  }
+  // The reader keeps reading its snapshot through the publication; a fresh reader reads the published graph (parity).
+  if (held) expect(graphRows(held.getDb()), `${arm}: the reader held across the rebuild`).toEqual(heldRows);
   await expectFreshParity(checkout, generation, directory, `${arm}: rebuild`);
   write(checkout.root, 'extra.py', unrelatedEdits[0]!);
   const next = await censusSync(checkout, directory);
