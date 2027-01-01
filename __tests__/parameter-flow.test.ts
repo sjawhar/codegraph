@@ -640,6 +640,24 @@ describe('a sync gives what a fresh index gives', () => {
     expect(addToCalls(synced)).toEqual(GUESSED);
   }, FRESH_TIMEOUT);
 
+  // A sync tells the pass which languages it changed by each file's language in the index, which honours
+  // codegraph.json's extension overrides (a new file's, as its extraction will store it): a file mapped to Ruby
+  // is a Ruby change. `.rb` is the control.
+  const THOR_AS_RUBY = { 'codegraph.json': JSON.stringify({ extensions: { '.thor': 'ruby' } }) };
+  const OTHER_CALLER = `class A\n  def run\n    Reference.new.add_to(OtherDefinition.new)\n  end\nend\n`;
+  it.each([
+    ['added', 'rb'], ['added', 'thor'], ['edited', 'rb'], ['edited', 'thor'], ['removed', 'rb'], ['removed', 'thor'],
+  ] as const)('a call site in a file codegraph.json maps to Ruby moves the flow when it is %s (.%s)', async (shape, extension) => {
+    const caller = `lib/caller.${extension}`;
+    const start = shape === 'added' ? { ...BASE, ...THOR_AS_RUBY } : { ...BASE, ...THOR_AS_RUBY, [caller]: OTHER_CALLER };
+    const { synced } = await converges(start, (root) => {
+      if (shape === 'added') write(root, { [caller]: OTHER_CALLER });
+      else if (shape === 'edited') write(root, { [caller]: 'class A\n  def run\n  end\nend\n' });
+      else fs.rmSync(path.join(root, caller));
+    });
+    expect(addToCalls(synced)).toEqual(shape === 'added' ? GUESSED : FLOWED);
+  }, FRESH_TIMEOUT);
+
   it('changing what the call site passes moves the edges', async () => {
     const { synced } = await converges(BASE, (root) => write(root, {
       'lib/tables.rb': TABLES.replace('Reference.new.add_to(self)', 'Reference.new.add_to(OtherDefinition.new)'),

@@ -41,6 +41,7 @@ import type { QueryBuilder } from '../db/queries';
 import type { Language, UnresolvedReference } from '../types';
 import type { ResolutionContext, ResolvedRef } from './types';
 import { detectLanguage } from '../extraction/grammars';
+import { loadExtensionOverrides } from '../project-config';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { rubyParameterFlow, type RubyFlowSources } from './ruby-parameter-flow';
 
@@ -509,14 +510,20 @@ export class FlowChange {
    */
   readonly settled: boolean;
 
-  constructor(private readonly queries: QueryBuilder) {
+  constructor(private readonly queries: QueryBuilder, private readonly rootDir?: string) {
     const state = queries.getMetadata('index_state');
     this.settled = state !== 'indexing' && state !== 'failed' && queries.getUnresolvedReferencesCount() === 0;
   }
 
-  /** Call with each file a sync is about to change or remove, while its rows are there to read. */
-  before(file: string): void {
-    const language = detectLanguage(file);
+  /**
+   * Call with each file a sync is about to change or remove, while its rows are there to read, and with a new
+   * file's content.
+   */
+  before(file: string, content?: string): void {
+    // The index's language, which honours codegraph.json's extension overrides as the keyed flow reads it; a new
+    // file's is the one its extraction will store.
+    const language = this.queries.getFileByPath(file)?.language ?? detectLanguage(file, content,
+      this.rootDir === undefined ? undefined : loadExtensionOverrides(this.rootDir), this.rootDir);
     if (!LANGUAGES.some((l) => l.language === language)) return;
     const flows = this.queries.parameterFlows;
     let changed = this.languages.get(language);

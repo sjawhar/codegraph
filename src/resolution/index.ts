@@ -4224,7 +4224,7 @@ export class ReferenceResolver {
 
   /** What a sync has to tell the parameter-flow pass of the files it changes. */
   trackParameterFlows(): FlowChange {
-    return new FlowChange(this.queries);
+    return new FlowChange(this.queries, this.projectRoot);
   }
 
   /**
