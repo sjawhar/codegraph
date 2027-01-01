@@ -27,6 +27,8 @@ const flowPass = 'ruby-parameter-flow';
 const writesPass = 'ruby-parameter-flow-writes';
 const inputPass = 'ruby-parameter-flow-input';
 const language = 'ruby';
+/** Every pass the flow planner writes at its boundary. */
+export const RUBY_FLOW_PASSES = [flowPass, writesPass, inputPass, outputPass] as const;
 
 /** One old or new ordinary call outcome, including failed calls and unchanged callers re-resolved by replay. */
 export interface SharedFlowCallInput {

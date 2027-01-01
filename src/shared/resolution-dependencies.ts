@@ -124,6 +124,19 @@ export function* seekDerivedReadsByLookup(
   }
 }
 
+/** List the partitions that hold reads in one boundary and pass of the named schema. */
+export function* listDerivedPartitions(
+  db: SqliteDatabase, schema: DependencySchema, boundary: string, pass: string,
+): IterableIterator<string> {
+  const prefix = encodeDerivedFields(boundary, pass);
+  let previous: string | undefined;
+  // Rows sort by key, and the length-prefixed field keeps each partition's rows together.
+  for (const { key } of derivedPostingRows(db, schema, DERIVED_PARTITION_POSTING_KIND, prefix)) {
+    const [partition] = decodeDerivedField(key, prefix.length);
+    if (partition !== previous) yield (previous = partition);
+  }
+}
+
 /** Read one partition's lookup memberships from the named schema. */
 export function* seekDerivedReadsByPartition(
   db: SqliteDatabase, schema: DependencySchema, boundary: string, pass: string, partition: string,

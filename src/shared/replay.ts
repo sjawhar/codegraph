@@ -26,8 +26,7 @@ import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
-import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
-import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
+import { prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { countSyncWork } from './sync-record';
 import { leaveKeyedRoute } from './edit-shape-exit';
 
@@ -280,6 +279,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         if (initialOrderEligible && canStream && !appended.length && postExtractUnchanged &&
             JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks) {
           captureInitialOrder = true;
+          // Ruby flow runs the base build's shared planner, so the overlay records its own flow receipts.
+          if (queries.hasFilesOfLanguage('ruby')) resolver.sharedFlowCapture = { db: logicalDb };
           // Every producer needs its exact outcome and reads to seed a predecessor.
           const feed = references.prepare(true);
           postExtractReferencesStreamed = feed !== undefined;
@@ -315,12 +316,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       dependencyCapture.flush();
       // Full synthesis can write a payload equal to a retired ordinary edge.
       // Its output still needs a producer receipt before it can seed keyed replay.
-      if (initialSynthesisEmpty && referenceBatchPopulation !== undefined) {
-        initialOrder = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation);
+      // A Ruby flow pass that failed kept no partitions, so the overlay cannot record its flow receipts.
+      const flow = resolver.sharedFlowCapture;
+      if (initialSynthesisEmpty && referenceBatchPopulation !== undefined && (!flow || flow.partitions)) {
+        initialOrder = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation, flow?.partitions);
       }
     }
-    // The seed orders no checkout with a Ruby file until b3: the overlay records why it has no keyed receipts.
-    const unordered = dependencyCapture !== undefined && hasRubyFile(db);
     sealReplay(logicalDb, work);
     if (dependencyCapture) {
       const initialTables = initialOrder?.publish();
@@ -334,10 +335,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         for (const table of DEPENDENCY_OVERLAY_OUTCOMES) db.exec(`DROP TABLE main.${table}`);
       }
       dependencyCapture.seal(tables);
-      if (!initialTables && unordered) {
-        db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
-          .run(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER, Date.now());
-      }
     }
     connection.endBulkNodeLoad();
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {

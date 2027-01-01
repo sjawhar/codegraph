@@ -89,6 +89,7 @@ import { safeJsonParse } from '../utils';
 import type { DeferredReferencePhase, ResolutionProducers } from '../shared/resolution-producers';
 import { INPUT_OPERATION_POSTING_KIND, writeDerivedReads, type ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
+import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
 import { planSharedParameterFlows } from '../shared/scoped-parameter-flow';
 import { EditShapeRefusal } from '../shared/edit-shape-exit';
 import { runScopedPostExtract } from '../shared/scoped-post-extract';
@@ -711,6 +712,11 @@ export class ReferenceResolver {
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
   baseDerivedDb?: SqliteDatabase;
+  /**
+   * An exact replay that seeds keyed receipts plans Ruby parameter flow as the base build
+   * does and keeps the flow partitions here, for the overlay to publish.
+   */
+  sharedFlowCapture?: { db: SqliteDatabase; partitions?: readonly DerivedPartitionUpdate[] };
   referenceDependencies?: {
     capture: ResolutionDependencyCapture;
     producer: (ref: UnresolvedRef) => number | undefined;
@@ -4230,7 +4236,8 @@ export class ReferenceResolver {
     let changed = 0;
     try {
       const flows = this.queries.parameterFlows;
-      const basePlan = this.baseDerivedDb && await planSharedParameterFlows(this.queries, this.context, this.baseDerivedDb);
+      const sharedDb = this.baseDerivedDb ?? this.sharedFlowCapture?.db;
+      const basePlan = sharedDb && await planSharedParameterFlows(this.queries, this.context, sharedDb);
       const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
       for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
@@ -4264,6 +4271,8 @@ export class ReferenceResolver {
           writeDerivedReads(this.baseDerivedDb, basePlan.partitions.slice(start, start + chunk).flatMap(update => update.reads));
           await maybeYield();
         }
+      } else if (basePlan && this.sharedFlowCapture) {
+        this.sharedFlowCapture.partitions = basePlan.partitions;
       }
     } catch (error) {
       if (this.baseDerivedDb) throw error;
