@@ -96,9 +96,12 @@ export function captureInitialSynthesis(db: SqliteDatabase): InitialSynthesisCap
       for (const [address, group] of new Map([...before, ...after])) {
         const next = after.get(address)?.proposals ?? [];
         if (proposalText(before.get(address)?.proposals ?? []) === proposalText(next)) continue;
-        // Keyed replay orders Go ownership proposals by their derived pair reads (replay-synthesis-proposals.ts
-        // withStructuralOrder); the capture stores none, so a changed partition cannot be replaced here.
-        if (group.pass === GO_OWNERSHIP_PASS) return { unsealed: 'unproved-initial-go-ownership-order' };
+        // Keyed replay keys Go ownership proposals by their ownership partition (replay-synthesis-proposals.ts
+        // withStructuralOrder). A capture that stores that order with each proposal groups and replaces the
+        // partition as keyed replay does; a bare edge is grouped by its pair and cannot be replaced here.
+        if (group.pass === GO_OWNERSHIP_PASS && [...before.get(address)?.proposals ?? [], ...next].some(proposal => !proposal.order)) {
+          return { unsealed: 'unproved-initial-go-ownership-order' };
+        }
         replacements.push({ pass: group.pass, partition: group.partition, proposals: next });
       }
       const owners = synthesisOwners(after, order);
