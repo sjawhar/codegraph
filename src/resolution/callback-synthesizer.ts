@@ -4547,7 +4547,7 @@ export function sidekiqDispatchFileEdges(file: string, ctx: ResolutionContext): 
 // arbitrary — above the cap the site is skipped entirely and the boundary
 // stays visibly dynamic (explore's boundary announcer covers it) instead of
 // silently truncated.
-const ERLANG_EXT = /\.(?:erl|hrl)$/;
+export const ERLANG_EXT = /\.(?:erl|hrl)$/;
 // `Var:fn(` — variable (capitalized) module, lowercase function, immediate
 // open-paren. The leading char class rejects `?MODULE:fn(` (macro), `a:b(`
 // (static remote call, already linked), and mid-word matches.
