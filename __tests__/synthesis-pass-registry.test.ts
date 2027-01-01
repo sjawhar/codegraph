@@ -7,11 +7,15 @@
  *   that pass's place (the control: the check does not refuse every tail entry).
  * - The default evaluator records a pass's reads in one partition, including the
  *   reads it makes after an `await`, and proposes the pass's edges in run order.
+ * - An evaluator with a partitioner stores its base capture as a scoped run
+ *   stores it (`partitionerCapture`): each proposal ordered by its partition, and
+ *   one pair read per partition and pair.
  */
 import { expect, test } from 'vitest';
 import { SYNTH_PASSES, type SynthPassDef } from '../src/resolution/callback-synthesizer';
 // A namespace import, so this file loads at a head without the registry and its tests fail for that reason.
 import * as evaluators from '../src/resolution/synthesis-pass-evaluators';
+import { SYNTH_PASS_PAIR_KIND } from '../src/shared/scoped-synthesis';
 import type { ResolutionContext } from '../src/resolution/types';
 import type { Edge } from '../src/types';
 
@@ -93,4 +97,47 @@ test('a gate\'s reads are the languages it asked, up to the first present one of
     .toEqual({ open: true, asked: [['rust', true], ['vue', false], ['typescript', true]] });
   expect(evaluators.recordSynthPassGate(gate, new Set(['typescript'])))
     .toEqual({ open: false, asked: [['rust', false]] });
+});
+
+test('an evaluator with a partitioner stores each proposal ordered by its partition, with one pair read per partition and pair', async () => {
+  registryExists();
+  const edge = (source: string, target: string): Edge => ({ source, target, kind: 'calls' });
+  // Two partitions; the pair (a, b) is proposed in both and twice in one of them. Emit order is not ordinal order.
+  const emits = [
+    { partition: 'p2', edge: edge('a', 'b'), ordinal: 2 },
+    { partition: 'p1', edge: edge('a', 'b'), ordinal: 0 },
+    { partition: 'p1', edge: edge('c', 'd'), ordinal: 1 },
+    { partition: 'p1', edge: edge('a', 'b'), ordinal: 3 },
+  ];
+  const base = evaluators.defaultSynthPassEvaluator({ name: 'plantedPartitioned', gate: () => true, run: async () => [] });
+  const partitioned: evaluators.SynthPassEvaluator = {
+    ...base,
+    evaluateAll: async (view, emit) => {
+      for (const { partition, edge: e, ordinal } of emits) {
+        view.reads.inPartition(partition, () => view.ctx.readFile(`${partition}.ts`));
+        emit({ partition, source: e.source, target: e.target, edge: e, ordered: true, ordinal });
+      }
+    },
+    partitioner: { candidates: () => [], evaluate: async () => undefined },
+  };
+  const ctx = { readFile: () => 'text' } as unknown as ResolutionContext;
+  const environment = { queries: {} as never, ctx, onYield: async () => undefined };
+  const run = await evaluators.runSynthPassEvaluator(partitioned, { ...environment, capture: true }, true);
+  const byOrdinal = [...emits].sort((a, b) => a.ordinal - b.ordinal);
+  expect(run.edges).toEqual(byOrdinal.map(e => e.edge));
+  expect(run.capture?.proposals).toEqual(byOrdinal.map(e => ({
+    edge: e.edge, order: { partition: e.partition, file: '', offset: 0, ordinal: e.ordinal },
+  })));
+  const reads = (run.capture?.reads ?? []).map(read => [read.partition, read.lookupKind, read.lookupKey]);
+  expect(reads.filter(([, kind]) => kind === SYNTH_PASS_PAIR_KIND).sort()).toEqual([
+    ['p1', SYNTH_PASS_PAIR_KIND, JSON.stringify(['a', 'b'])],
+    ['p1', SYNTH_PASS_PAIR_KIND, JSON.stringify(['c', 'd'])],
+    ['p2', SYNTH_PASS_PAIR_KIND, JSON.stringify(['a', 'b'])],
+  ]);
+  // The evaluator's own reads are kept beside the pair reads.
+  expect(reads.filter(([, kind]) => kind === 'source').sort()).toEqual([['p1', 'source', 'p1.ts'], ['p2', 'source', 'p2.ts']]);
+  // Control: the same evaluator with no partitioner keeps the default capture, proposals with no order.
+  const { partitioner: _partitioner, ...plain } = partitioned;
+  const unpartitioned = await evaluators.runSynthPassEvaluator(plain, { ...environment, capture: true }, true);
+  expect(unpartitioned.capture?.proposals).toEqual(byOrdinal.map(e => ({ edge: e.edge })));
 });
