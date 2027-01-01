@@ -54,12 +54,23 @@ function bytesRead(run: () => void): number {
   return rchar(after) - rchar(before) - Buffer.byteLength(before);
 }
 
+/** The rows a keyed sync's stage holds beside the base: the prior overlay's files and masks, this sync's touched files. */
+interface StageLayout {
+  /** Files the prior overlay indexed again since the base (`prior_overlay.files`). */
+  replaced: readonly string[];
+  /** Files the prior overlay removed since the base (`prior_overlay.mask_path`). */
+  removed: readonly string[];
+  /** Files this sync touched (`temp.dependency_touched_file`), each indexed now (`main.files`). */
+  touched: readonly string[];
+}
+const NO_CHANGES: StageLayout = { replaced: [], removed: [], touched: [] };
+
 /**
  * A keyed sync's stage (stageReplayContentClasses) as the patch runs it: `base` and `prior_overlay`
- * attached and `temp.dependency_touched_file` made, with no prior overlay file and no touched file.
- * `members` names each base file and its classes.
+ * attached and `temp.dependency_touched_file` made, holding `layout`'s rows. `members` names each base
+ * file and its classes.
  */
-function withStage<T>(members: Map<string, readonly string[]>, use: (db: SqliteDatabase) => T): T {
+function withStage<T>(members: Map<string, readonly string[]>, use: (db: SqliteDatabase) => T, layout = NO_CHANGES): T {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c-define-stage-'));
   try {
     const base = path.join(directory, 'base.db');
@@ -76,6 +87,8 @@ function withStage<T>(members: Map<string, readonly string[]>, use: (db: SqliteD
     const overlay = createDatabase(prior).db;
     try {
       overlay.exec('CREATE TABLE files (path TEXT PRIMARY KEY); CREATE TABLE mask_path (path TEXT PRIMARY KEY) WITHOUT ROWID');
+      for (const file of layout.replaced) overlay.prepare('INSERT INTO files VALUES (?)').run(file);
+      for (const file of layout.removed) overlay.prepare('INSERT INTO mask_path VALUES (?)').run(file);
       overlay.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } finally { overlay.close(); }
     const db = createDatabase(path.join(directory, 'stage.db')).db;
@@ -84,24 +97,46 @@ function withStage<T>(members: Map<string, readonly string[]>, use: (db: SqliteD
       db.prepare('ATTACH DATABASE ? AS base').run(base);
       db.prepare('ATTACH DATABASE ? AS prior_overlay').run(prior);
       db.exec('CREATE TEMP TABLE dependency_touched_file (path TEXT PRIMARY KEY) WITHOUT ROWID');
+      for (const file of layout.touched) {
+        db.prepare('INSERT INTO temp.dependency_touched_file VALUES (?)').run(file);
+        db.prepare('INSERT INTO main.files VALUES (?)').run(file);
+      }
       for (const schema of ['main', 'base', 'prior_overlay']) db.exec(`PRAGMA ${schema}.mmap_size = 0`);
       return use(db);
     } finally { db.close(); }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
+// A keyed sync's layout for the byte test: since the base, the prior overlay indexed 64 files again and
+// removed 16, and this sync touches 4. One base member of c-define:USE_X is in each table, and the stage
+// reads each of the three to leave it out, so every probe of the statement meets rows.
+const numbered = (count: number, name: (k: number) => string) => Array.from({ length: count }, (_, k) => name(k));
+const KEYED_LAYOUT: StageLayout = {
+  replaced: ['zz/replaced.h', ...numbered(64, k => `ov/r${k}.c`)],
+  removed: ['zz/removed.h', ...numbered(16, k => `ov/d${k}.c`)],
+  touched: ['zz/touched.h', ...numbered(4, k => `src/t${k}.c`)],
+};
+
 /**
  * The bytes a keyed sync's stage reads for the members of c-define:USE_X, over a base whose member table
- * holds `size` pad files that define 64 names each and zz/flags.h, which defines USE_X. The lookup runs on a
- * new connection (no page cached but the schema's and the stage's metadata row). `scan`: the control, the
- * statement the stage prepares on the member table made a scan of it.
+ * holds `size` pad files that define 64 names each and zz/flags.h, which defines USE_X, beside the rows of
+ * KEYED_LAYOUT. The lookup runs on a new connection (no page cached but the schema's and the stage's
+ * metadata row). `scan`: the control, the statement the stage prepares on the member table made a scan of it.
  */
 function stagedLookupBytes(size: number, scan = false): number {
-  const members = new Map<string, readonly string[]>([['zz/flags.h', contentClassesOfBytes('zz/flags.h', Buffer.from('#define USE_X 1\n'))]]);
+  const definesUseX = Buffer.from('#define USE_X 1\n');
+  const members = new Map<string, readonly string[]>([['zz/flags.h', contentClassesOfBytes('zz/flags.h', definesUseX)]]);
+  // Each file the layout names was in the base; its three zz/ headers defined USE_X there.
+  for (const file of [...KEYED_LAYOUT.replaced, ...KEYED_LAYOUT.removed, ...KEYED_LAYOUT.touched]) {
+    members.set(file, file.startsWith('zz/') ? contentClassesOfBytes(file, definesUseX) : []);
+  }
   for (let k = 0; k < size; k++) {
     const name = `pad/p${k}.h`;
     members.set(name, contentClassesOfBytes(name, Buffer.from(Array.from({ length: 64 }, (_, n) => `#define PAD_${k}_${n} 1\n`).join(''))));
   }
+  // The stage's answer: the base members no table names, and no changed file, which is in no class now.
+  const changed = new Set([...KEYED_LAYOUT.replaced, ...KEYED_LAYOUT.removed, ...KEYED_LAYOUT.touched]);
+  const expected = [...members].filter(([file, ids]) => ids.includes('c-define:USE_X') && !changed.has(file)).map(([file]) => file);
   return withStage(members, db => {
     if (scan) {
       const prepare = db.prepare.bind(db);
@@ -112,9 +147,10 @@ function stagedLookupBytes(size: number, scan = false): number {
     expect(stage, 'the stage reads the base rows').toBeDefined();
     let rows: readonly string[] | undefined;
     const bytes = bytesRead(() => { rows = stage!.members('c-define:USE_X'); });
-    expect(rows, `members of c-define:USE_X at ${size} files`).toEqual(['zz/flags.h']);
+    expect(expected, 'the base member no table names').toEqual(['zz/flags.h']);
+    expect(rows, `members of c-define:USE_X at ${size} files`).toEqual(expected);
     return bytes;
-  });
+  }, KEYED_LAYOUT);
 }
 
 describe('the c-define family (ruling 203)', () => {
