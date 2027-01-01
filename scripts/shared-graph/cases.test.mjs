@@ -664,6 +664,8 @@ test('a CLI command counts only when the fresh arm answered it: exit 0 with outp
     ['cycles exit 1 with no cycle', cycles, result(1, cyclesJson(0))],
     ['cycles exit 0 with two cycles', cycles, result(0, cyclesJson(2))],
     ['cycles exit 2 with two cycles', cycles, result(2, cyclesJson(2))],
+    ['cycles exit 0 with JSON that has no count', cycles, result(0, JSON.stringify({ error: 'no index' }))],
+    ['cycles exit 1 with a count its cycles do not hold', cycles, result(1, JSON.stringify({ count: 2, cycles: [] }))],
   ];
   const problems = [
     ...answered.filter(([, args, value]) => cliUnanswered(args, value) !== null).map(([what]) => `${what}: not an answer`),
