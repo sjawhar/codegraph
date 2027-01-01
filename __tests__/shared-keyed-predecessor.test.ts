@@ -439,6 +439,8 @@ interface ReceiptRebuild {
   refusedByKeyedReplay: boolean;
   /** The edit that reaches the refusal: [file, source]. Default: the provider gains new_action. */
   edit?: readonly [string, string];
+  /** The rebuild and the later syncs run as on a runtime without SQLite backup (after the damage). */
+  noBackup?: boolean;
 }
 
 // Repair plan D2 and 4.3 (ruling 136 §5): a predecessor whose receipt is damaged or has another format is rebuilt
@@ -490,6 +492,19 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
     damage: db => expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toMatchObject({ journal_mode: 'delete' }),
     reason: 'prior-overlay-not-wal', condition: 'engine-format', refusedByKeyedReplay: true,
   },
+  // B2Review LOW-2: node:sqlite has no backup in Node 22.13-22.15 and 23.0-23.7, which package.json `engines` admits
+  // (canBackupDatabase() read on each). There the same rebuild must also publish in WAL mode, or every later edit is
+  // rebuilt from the base again.
+  'non-WAL prior, no backup': {
+    damage: db => expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toMatchObject({ journal_mode: 'delete' }),
+    reason: 'prior-overlay-not-wal', condition: 'engine-format', refusedByKeyedReplay: true, noBackup: true,
+  },
+  // A rebuild that replaces a prior overlay in WAL mode (published where backup exists) on a runtime without backup.
+  'WAL prior, no backup': {
+    damage: db => withoutGuards(db, COVERAGE, () => expect(db.prepare(`UPDATE ${COVERAGE}
+      SET edge_order = edge_order + 1 WHERE version = 1`).run().changes).toBe(1)),
+    reason: 'damaged-predecessor-edge-order', condition: 'verified-corruption', refusedByKeyedReplay: true, noBackup: true,
+  },
   // HIGH-2 of the b2 review, the publication half (publishOverlay's catch): damage that refuses the keyed patch's
   // publication over the prior overlay. No real check at the publication's validate raises a typed refusal (the
   // dependency patch's own validate throws a plain Error), so the arm injects a damaged dependency receipt there, once.
@@ -517,9 +532,16 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
 };
 
 test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.3 receipt rebuild: %s', async arm => {
-  const { damage, inject, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)] } = RECEIPT_REBUILDS[arm]!;
+  const { damage, inject, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)], noBackup } =
+    RECEIPT_REBUILDS[arm]!;
   const { checkout, generation, directory } = await fixture(4, listener);
   if (damage) changeOverlay(checkout, damage);
+  if (noBackup) {
+    // As on such a runtime: no node:sqlite backup, so backupDatabase refuses with its own message.
+    vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
+    vi.spyOn(sqliteAdapter, 'backupDatabase').mockRejectedValue(
+      new Error('This SQLite runtime cannot replace a WAL overlay. Use a bundled CodeGraph release.'));
+  }
   const fired = inject?.();
   write(checkout.root, ...edit);
   const rebuilt = await censusSync(checkout, directory);
