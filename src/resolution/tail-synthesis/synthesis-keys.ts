@@ -10,7 +10,10 @@
  * imports this registry at load, and a cycle through `callback-synthesizer.ts`
  * breaks at module load.
  */
+import type { QueryBuilder } from '../../db/queries';
 import type { Node } from '../../types';
+import type { CapturedView } from '../synthesis-pass-evaluators';
+import type { ResolutionContext } from '../types';
 import { ROUTE_PREFIX_FAMILIES } from './route-prefix-keys';
 
 export const SYNTHESIS_KEY_KIND = 'synthesis-key';
@@ -55,4 +58,20 @@ export function touchedSynthesisKeys(rows: Iterable<Node>, paths: Iterable<strin
     }
   }
   return [...keys];
+}
+
+/** Post `synthesis-key` reads of `pass` in the active partition, for keys known after a look-up ran. */
+export function postSynthesisKeys(view: CapturedView, pass: string, familyKeys: Iterable<string>): void {
+  for (const key of familyKeys) view.reads.read(SYNTHESIS_KEY_KIND, synthesisKey(pass, key));
+}
+
+/**
+ * A reader's keyed look-up: post each family key as a `synthesis-key` read of the
+ * active partition, then run `lookup` with no read recorded. `lookup` uses index
+ * range or exact queries only; it never builds a table or scans a population.
+ */
+export function lookUpSynthesisKeys<T>(view: CapturedView, pass: string, familyKeys: Iterable<string>,
+  lookup: (queries: QueryBuilder, ctx: ResolutionContext) => T): T {
+  postSynthesisKeys(view, pass, familyKeys);
+  return view.reads.lookUp(() => lookup(view.queries, view.ctx));
 }

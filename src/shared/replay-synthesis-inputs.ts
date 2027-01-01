@@ -1,5 +1,6 @@
 import { rowToNode } from '../db/queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { SYNTHESIS_KEY_KIND, touchedSynthesisKeys } from '../resolution/tail-synthesis/synthesis-keys';
 import { LANGUAGES, type Node } from '../types';
 import { overlayNodeMasks } from './attachment';
 import type { BundleSynthesisInput, SynthesisChangedLookup } from './replay-bundle-synthesis';
@@ -51,7 +52,8 @@ export function bundleSynthesisInputs(
   const changedLookups: SynthesisChangedLookup[] = [];
   const address = (kind: string, key: string) => changedLookups.push({ kind, key });
   for (const [kind, key] of selection.changedLookups) address(kind, key);
-  for (const file of new Set([...changedFiles, ...inputPaths])) {
+  const changedPaths = new Set([...changedFiles, ...inputPaths]);
+  for (const file of changedPaths) {
     address('source', file);
     address('path-exists', file);
   }
@@ -68,6 +70,8 @@ export function bundleSynthesisInputs(
       address('graph-file', node.filePath);
     }
   }
+  // Ruling 216: the `synthesis-key` keys of every old and new row and every changed path.
+  for (const key of touchedSynthesisKeys(changedNodes, changedPaths)) address(SYNTHESIS_KEY_KIND, key);
 
   if (previousLanguages.has('go') || nextLanguages.has('go')) {
     const oldOrigin = db.prepare(`SELECT from_node_id FROM prior_overlay.raw_unresolved_refs
