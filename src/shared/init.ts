@@ -202,11 +202,11 @@ function verifyPublicationInputs(
 function verifyPublishedInputs(root: string, verified: Snapshot, witnesses: readonly InputWitness[]): void {
   if (!verified.changedSinceRead) throw new Error('Missing checkout observations for publication');
   try {
-    // Check the identities of files and directories that the last census saw.
-    // Repeating discovery or opening their contents would add another census.
+    verifyReplayWitnesses(root, witnesses);
+    // Recheck the listing and the observed inputs after the publication
+    // window, without hashing the source tree again.
     const changed = verified.changedSinceRead();
     if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay publication: ${changed}`);
-    verifyReplayWitnesses(root, witnesses);
   } catch (error) {
     if (error instanceof SharedIndexError) throw error;
     throw new SharedIndexError('needs-rebase', `Could not verify the checkout at publication: ${String(error)}`);

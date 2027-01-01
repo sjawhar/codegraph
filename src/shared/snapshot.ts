@@ -6,6 +6,7 @@ import { incompleteGitListingWarning, scanDirectory, tryGitFileListings, type Or
 import { isCodeGraphDataDir } from '../directory';
 import { hasMpegTsExtension, isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import { loadIncludeIgnoredPatterns, loadIncludePatterns } from '../project-config';
 import type { ManifestEvidence } from '../resolution/workspace-packages';
 import { escapesRoot, isMissingPathError } from '../utils';
 import { git } from './config';
@@ -40,6 +41,9 @@ const sourceScans = new WeakMap<readonly InputFile[], OrderedSourceScan>();
 type PathStamp = readonly [dev: number, ino: number, mode: number, size: number, mtimeMs: number, ctimeMs: number];
 
 function pathStamp(stat: fs.Stats | undefined): PathStamp | undefined {
+  // A directory input contributes its kind (or its link target), not its
+  // children's metadata. Keep its identity without rejecting ignored writes.
+  if (stat?.isDirectory()) return [stat.dev, stat.ino, fs.constants.S_IFDIR, 0, 0, 0];
   return stat && [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs];
 }
 
@@ -235,7 +239,7 @@ export function snapshot(root: string, priorTextRead?: PriorTextRead, options?: 
 function untrackedInputs(root: string): string[] {
   const args = ['--no-optional-locks', '-C', root, 'ls-files', '--others', '--exclude-standard', '-z'];
   const listing = spawnSync('git', args, {
-    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     env: { ...process.env, LC_ALL: 'C' },
   });
   if (listing.error) throw listing.error;
@@ -244,7 +248,21 @@ function untrackedInputs(root: string): string[] {
     const detail = warning || listing.stderr.trim() || `Git exit ${listing.status}`;
     throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${detail}`);
   }
+  if (listing.stdout && !listing.stdout.endsWith('\0')) throw new Error('Malformed Git untracked listing');
   return listing.stdout.split('\0');
+}
+
+function isUntrackedFile(file: string): boolean {
+  return file !== '' && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir);
+}
+
+function firstDifferentPath(previous: readonly string[], current: readonly string[]): string | undefined {
+  for (let i = 0; i < Math.max(previous.length, current.length); i++) {
+    const before = previous[i];
+    const after = current[i];
+    if (before !== after) return after !== undefined && !previous.includes(after) ? after : before;
+  }
+  return undefined;
 }
 
 function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead, trackChanges = false): Snapshot {
@@ -279,32 +297,22 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
     }
   }
   const untracked = listings?.untracked ?? untrackedInputs(root);
-  for (const file of untracked) {
-    if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
-  }
+  const untrackedFiles = untracked.filter(isUntrackedFile);
+  for (const file of untrackedFiles) entries.set(file, 'file');
   const skipStats: ScanSkipStats | undefined = indexed && { unsupportedByExtension: new Map() };
   let manifestEvidence: ManifestEvidence | undefined;
   let incomplete: string | undefined;
+  const scanListings = listings && { ...listings, staged: hasGitlink ? undefined : listings.staged };
   const sourcePaths = scanDirectory(root, undefined, skipStats, skipStats
     ? evidence => { manifestEvidence = evidence; }
     : undefined, relativePath => { incomplete ??= relativePath; },
-    listings && { ...listings, staged: hasGitlink ? undefined : listings.staged });
+    scanListings);
   if (incomplete !== undefined) {
     throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs at ${incomplete}`);
   }
   const scope = new Set(sourcePaths);
   for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
 
-  if (changes) {
-    const directories = new Set(['.']);
-    for (const file of entries.keys()) {
-      for (let directory = path.dirname(file); !directories.has(directory); directory = path.dirname(directory)) {
-        directories.add(directory);
-        const name = path.join(root, directory);
-        changes.record(name, directory, fs.statSync(name, { throwIfNoEntry: false }), true);
-      }
-    }
-  }
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
   const inputs: InputFile[] = [];
   const paths: string[] = [];
@@ -322,18 +330,41 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
   }
   const result = { inputs, blobs, paths, sourcePaths };
   if (!changes || !gitIndex) return result;
+  // Git emits embedded repositories as opaque directory entries. Explicit
+  // source includes can also admit files that the root listing never emits.
+  const canExpandScope = hasGitlink || untracked.some(file => file.endsWith('/')) ||
+    loadIncludePatterns(root).length > 0 || loadIncludeIgnoredPatterns(root).length > 0;
   return {
     ...result,
     changedSinceRead() {
+      // A directory with no listed children leaves no census record. Also, a
+      // file can arrive after Git listed its parent but before we hashed inputs.
+      // Relist once, with the same excludes and NUL-delimited paths, before
+      // rechecking the identities of the files and the Git index.
+      const listed = untrackedInputs(root);
+      const untrackedChange = firstDifferentPath(untrackedFiles, listed.filter(isUntrackedFile));
+      let scopeChange: string | undefined;
+      if (untrackedChange === undefined && (canExpandScope || listed.some(file => file.endsWith('/')))) {
+        let incompleteScope: string | undefined;
+        const currentScope = scanDirectory(root, undefined, undefined, undefined,
+          relativePath => { incompleteScope ??= relativePath; },
+          scanListings && { ...scanListings, untracked: listed });
+        if (incompleteScope !== undefined) {
+          throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs at ${incompleteScope}`);
+        }
+        scopeChange = firstDifferentPath(sourcePaths, currentScope);
+      }
       const changed = changes.changedPath();
       if (changed !== undefined) return changed;
       const currentStamp = pathStamp(fs.lstatSync(gitIndex, { throwIfNoEntry: false }));
-      if (!stampsDiffer(currentStamp, indexStamp)) return undefined;
-      // Git may refresh cached stat data without changing any staged path.
-      // Only reread the staged records when the index file itself changed.
-      const args = listings ? ['ls-files', '--stage', '-t', '-z'] : ['ls-files', '--stage', '-z'];
-      const original = listings ? `${staged.join('\0')}${staged.length ? '\0' : ''}` : staged.join('\0');
-      return git(root, args) === original ? undefined : 'Git index';
+      if (stampsDiffer(currentStamp, indexStamp)) {
+        // Git may refresh cached stat data without changing any staged path.
+        // Only reread the staged records when the index file itself changed.
+        const args = listings ? ['ls-files', '--stage', '-t', '-z'] : ['ls-files', '--stage', '-z'];
+        const original = listings ? `${staged.join('\0')}${staged.length ? '\0' : ''}` : staged.join('\0');
+        if (git(root, args) !== original) return 'Git index';
+      }
+      return untrackedChange ?? scopeChange;
     },
   };
 }

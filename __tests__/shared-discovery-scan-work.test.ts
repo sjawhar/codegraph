@@ -174,7 +174,7 @@ test('shared snapshot uses the effective configured exclude file for tracked and
   });
 });
 
-test.runIf(process.platform === 'linux')('dirty shared init and sync each read two independent Git censuses', async () => {
+test.runIf(process.platform === 'linux')('dirty shared init and sync each read two full Git censuses and one publication untracked listing', async () => {
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
   for (const name of ['GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_TEST_FSMONITOR', 'GIT_FSMONITOR_TEST',
     ...Object.keys(process.env).filter(name => name.startsWith('GIT_TRACE'))]) {
@@ -207,7 +207,7 @@ if [ "$1" = --no-optional-locks ] && [ "$2" = -C ] && [ "$3" = "$CODEGRAPH_TEST_
       else printf 'legacy-staged\\n'
       fi
       ;;
-    ls-files:--others) printf 'legacy-untracked\\n' ;;
+    ls-files:--others) printf 'untracked-only\\n' ;;
   esac >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
 elif [ "$1" = -C ] && [ "$2" = "$CODEGRAPH_TEST_SCAN_ROOT" ] && [ "$3" = config ] &&
      [ "$4" = --get ] && [ "$5" = core.excludesFile ]; then
@@ -226,7 +226,7 @@ exec "$CODEGRAPH_TEST_REAL_GIT" "$@"
 `, { mode: 0o755 });
   for (const [checkout, operation] of [[init, initShared], [sync, syncShared]] as const) {
     expect.soft(await traceGitLists(bin, checkout, () => operation(checkout), generation))
-      .toEqual(['combined', 'listing-config', 'excludes-config', 'excludes-config', 'combined', 'listing-config']);
+      .toEqual(['combined', 'listing-config', 'excludes-config', 'excludes-config', 'combined', 'listing-config', 'untracked-only']);
   }
 
   for (const checkout of [init, sync]) {
