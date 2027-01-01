@@ -107,11 +107,12 @@ describe('resolution file reads', () => {
     expect(wholeFile).toHaveBeenCalledTimes(1);
   });
 
-  describe('files wider than the node cache, on a first index (no SQLite statistics)', () => {
-    // A first index has run no ANALYZE, so SQLite plans each statement from its indexes' shapes
-    // alone. A statement it plans as a search of `nodes` by file_path alone, or as a scan of the
-    // table, reads every row of the file: a file-wide read. Each statement the queries run here is
-    // recorded and planned again (EXPLAIN QUERY PLAN) with its own parameters.
+  describe('files wider than the node cache, or than half of it', () => {
+    // On a first index (no SQLite statistics), as in every test here but one: SQLite has run no
+    // ANALYZE and plans each statement from its indexes' shapes alone. A statement it plans as a
+    // search of `nodes` by file_path alone, or as a scan of the table, reads every row of the file:
+    // a file-wide read. Each statement the queries run here is recorded and planned again (EXPLAIN
+    // QUERY PLAN) with its own parameters.
     const FILE_WIDE_PLAN = /^(?:SCAN nodes\b.*|SEARCH nodes USING (?:COVERING )?INDEX \S+ \(file_path=\?\))$/;
     let runs: Array<{ sql: string; params: unknown[] }>;
     let plan: (sql: string, params: unknown[]) => string[];
@@ -147,7 +148,7 @@ describe('resolution file reads', () => {
         /^\s*(?:SELECT|WITH)\b/i.test(sql) && plan(sql, params).some(detail => FILE_WIDE_PLAN.test(detail))).length;
     }
 
-    const wideFile = (filePath: string, prefix: string): Node[] => Array.from({ length: 65_537 }, (_, i): Node => ({
+    const wideFile = (filePath: string, prefix: string, width = 65_537): Node[] => Array.from({ length: width }, (_, i): Node => ({
       id: `${prefix}${i}`, kind: 'constant', name: `${prefix}${i}`, qualifiedName: `${prefix}${i}`, filePath,
       language: 'typescript', startLine: i + 1, endLine: i + 1, startColumn: 0, endColumn: 10, updatedAt: 0,
     }));
@@ -209,6 +210,82 @@ describe('resolution file reads', () => {
       const more = runs.length;
       for (let i = 200; i < 400; i++) round(i);
       expect(fileWideReads(more), 'file-wide reads for 200 more routes').toBe(0);
+    });
+
+    // Files of 32,769 to 65,536 nodes each fit the node cache alone, not two together: read in
+    // turn, each read pushed the other out, and the next read of it was the whole file again.
+    it('reads each of two 40,000-node files whole once when they are read in turn', () => {
+      cg.queries.insertNodes([...wideFile('a.ts', 'a', 40_000), ...wideFile('b.ts', 'b', 40_000)]);
+      const a = context.getNodesInFile('a.ts');
+      const b = context.getNodesInFile('b.ts');
+      const turns = runs.length;
+      for (let turn = 0; turn < 20; turn++) {
+        expect(context.getNodesInFile('a.ts')).toHaveLength(40_000);
+        expect(context.getNodesInFile('b.ts')).toHaveLength(40_000);
+      }
+      expect(fileWideReads(turns), 'file-wide reads over 20 more turns').toBe(0);
+      expect(context.getNodesInFile('a.ts')).toBe(a);
+      expect(context.getNodesInFile('b.ts')).toBe(b);
+    });
+
+    it('keeps a 40,000-node file asked by name and a 40,000-node file read whole, in turn', () => {
+      // The gate's codeigniter/routes shape with both files under the node cache's budget.
+      const routes = 'application/config/routes.php';
+      const controller = 'application/controllers/Big.php';
+      cg.queries.insertNodes([...wideFile(routes, 'r', 40_000), ...wideFile(controller, 'c', 40_000)]);
+      const wholeFile = vi.spyOn(cg.queries, 'getNodesByFile');
+      const round = (i: number): void => {
+        expect(idsNamed(routes, `r${i}`)).toEqual([`r${i}`]);
+        expect(context.getNodesInFile(controller)).toHaveLength(40_000);
+      };
+      for (let i = 0; i < 200; i++) round(i);
+      const more = runs.length;
+      const whole = wholeFile.mock.calls.length;
+      for (let i = 200; i < 400; i++) round(i);
+      expect({ wholeReads: wholeFile.mock.calls.length - whole, fileWideReads: fileWideReads(more) }, 'reads for 200 more routes')
+        .toEqual({ wholeReads: 0, fileWideReads: 0 });
+    });
+
+    describe('three wide files asked by name in turn', () => {
+      // Two are kept whole, so one of the three is always out, and is asked one query at a time.
+      const files = ['a.ts', 'b.ts', 'c.ts'];
+      /** The file of each whole-file read, in order. */
+      let wholeReads: string[];
+      const round = (i: number): void => {
+        for (const file of files) expect(idsNamed(file, `${file[0]}${i}`)).toEqual([`${file[0]}${i}`]);
+      };
+
+      beforeEach(() => {
+        cg.queries.insertNodes(files.flatMap(file => wideFile(file, file[0]!)));
+        wholeReads = [];
+        const read = cg.queries.getNodesByFile.bind(cg.queries);
+        vi.spyOn(cg.queries, 'getNodesByFile').mockImplementation((filePath: string) => {
+          wholeReads.push(filePath);
+          return read(filePath);
+        });
+      });
+
+      it('reads each whole a number of times that grows with the logarithm of its lookups, not with them', () => {
+        const rounds = 600;
+        for (let i = 0; i < rounds; i++) round(i);
+        expect(statistics(), 'SQLite statistics on nodes').toBe(0);
+        const most = Math.max(...files.map(file => wholeReads.filter(read => read === file).length));
+        expect(most, `whole-file reads of one file over ${rounds} lookups of it`).toBeLessThanOrEqual(Math.log2(rounds));
+      }, 120_000);
+
+      it('asks SQLite for each name of the file out of the kept ones once SQLite has statistics', () => {
+        // With statistics (every index after the first: runMaintenance's PRAGMA optimize) SQLite
+        // plans each of these queries as a search of the name's rows, not of the file's. Before wide
+        // files were kept, every name of a wide file was such a query, and nothing was read whole again.
+        const db = (cg.queries as unknown as { db: SqliteDatabase }).db;
+        db.prepare('ANALYZE').run();
+        cg.queries.rebind(db);
+        expect(statistics(), 'SQLite statistics on nodes').toBeGreaterThan(0);
+        for (let i = 0; i < 100; i++) round(i);
+        const whole = wholeReads.length;
+        for (let i = 100; i < 300; i++) round(i);
+        expect(wholeReads.length - whole, 'whole-file reads over 200 more rounds').toBe(0);
+      });
     });
 
     it('posts a name lookup served from a kept wide file for every reader, as its query posted it', () => {
