@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -836,4 +836,37 @@ test('the read audit reports UNKNOWN for an empty inventory or trace', () => {
   assert.equal(auditReads(noTrace).result, 'unknown');
   noTrace.subjectWithoutTrace = true;
   assert.throws(() => auditReads(noTrace), (error) => isCheckFailure(error, 'UNRECORDED_READ'));
+});
+
+test('the read audit is UNKNOWN, not a pass, when every recorded read lies outside the root or is excluded', () => {
+  const outside = auditFixture();
+  outside.inventory = outside.inventory.filter(({ path }) => !path.startsWith('/checkout/') || path.startsWith('/checkout/.codegraph/'));
+  outside.inventory.push({ kind: 'call', pid: 1, thread: 0, op: 'readFileSync', path: '/checkout/.codegraph/codegraph.db', threw: false },
+    { kind: 'call', pid: 1, thread: 0, op: 'statSync', path: '/checkout-other/src/a.ts', threw: false });
+  assert(outside.inventory.length >= 3);
+  const report = auditReads(outside);
+  assert.equal(report.result, 'unknown', JSON.stringify(report));
+  assert.equal(report.population, 0);
+  assert.equal(report.ignored.outside, 2);
+  assert.equal(report.ignored.excluded, 1);
+});
+
+test('the read audit keeps reads under the canonical path of a root named through a symlink', () => {
+  const dir = cell();
+  const real = join(dir, 'real');
+  const link = join(dir, 'link');
+  mkdirSync(join(real, 'src'), { recursive: true });
+  symlinkSync(real, link);
+  const call = (op, path, extra = {}) => ({ kind: 'call', pid: 1, thread: 0, op, path, threw: false, ...extra });
+  const input = (root, inventory) => ({ root, snapshot: { files: { 'src/a.ts': 'aa' } }, inventory, trace: [], manifest: [],
+    subjectWithoutTrace: true });
+  const tracked = call('readFileSync', join(link, 'src/a.ts'), { sha256: 'aa' });
+  assert.equal(auditReads(input(link, [tracked])).result, 'pass');
+  for (const root of [link, real]) {
+    for (const seeded of [join(real, '.env.seed'), join(link, '.env.seed')]) {
+      if (root === real && seeded.startsWith(link)) continue;
+      assert.throws(() => auditReads(input(root, [tracked, call('readFileSync', seeded)])), (error) =>
+        isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === '.env.seed', `root ${root}, read ${seeded}`);
+    }
+  }
 });
