@@ -1252,8 +1252,20 @@ function podWatch({ dir, role, step, exec, follow, pause, job, found, start = fa
   return watch;
 }
 
+// A Cloud Logging answer counts only when every marker of the pod begins a line of its entries' text, as
+// route-canary reads the entries (textPayload, jsonPayload.message, jsonPayload.log).
+function loggingMarked(answer, markers) {
+  const entries = parsedJson(answer);
+  if (!Array.isArray(entries)) return false;
+  const lines = entries.flatMap((entry) => [entry?.textPayload, entry?.jsonPayload?.message, entry?.jsonPayload?.log])
+    .filter((value) => typeof value === 'string').flatMap((value) => logLines(value));
+  return markers.every((marker) => lines.some((line) => line.startsWith(marker)));
+}
+
 // The canary check's sources (contract, Session side canary-check), all kept in <private>/canary.
-async function canarySources({ dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false }, early = [] }) {
+async function canarySources({
+  dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false }, early = [], logging = [10_000, 12], pause = sleep,
+}) {
   const out = path.join(dir, 'canary');
   fs.mkdirSync(out, { mode: 0o700 });
   const sources = [];
@@ -1295,11 +1307,19 @@ async function canarySources({ dir, session, exec, jobs, pods, route, storage, a
       const previous = kubectl(exec, pod.context, ['logs', pod.pod, '--all-containers=true', '--previous']);
       save(`${role}-pod-log-previous`, 'pod-log', previous.status === 0 ? previous.stdout : '', { marker: pod.markers });
     }
-    // JSON entries: route-canary's cloud-logging source is a JSON array of LogEntry objects.
-    const logging = exec('gcloud', ['logging', 'read',
+    // JSON entries: route-canary's cloud-logging source is a JSON array of LogEntry objects. A pod's lines reach
+    // Cloud Logging later than its log, so the read is made again, at most logging[1] reads logging[0] ms apart,
+    // until the pod's markers (its end marker too) are in the entries; the last read is the source, and a marker
+    // still missing after the bound is UNKNOWN (missing-marker).
+    const loggingRead = () => exec('gcloud', ['logging', 'read',
       `resource.type="k8s_container" AND resource.labels.namespace_name="builds" AND resource.labels.pod_name="${pod.pod}"`,
       '--project', LOGGING_PROJECT, '--freshness', '2d', '--order', 'asc', '--format', 'json']);
-    save(`${role}-cloud-logging`, 'cloud-logging', logging.status === 0 ? logging.stdout : '', { marker: pod.markers });
+    let read = loggingRead();
+    for (let reads = 1; reads < logging[1] && !loggingMarked(read, pod.markers); reads += 1) {
+      await pause(logging[0]);
+      read = loggingRead();
+    }
+    save(`${role}-cloud-logging`, 'cloud-logging', read.status === 0 ? read.stdout : '', { marker: pod.markers });
   }
   // D6: a list kubectl read with exit 0 may be empty (events expire after about an hour), but the events
   // source as a whole must show the reader worked: with no event read at all, every empty list is UNKNOWN.
@@ -1395,7 +1415,7 @@ async function run({
     ? ['agent-infra.cases.json', 'agent-infra cases needs its case list, agent-infra.cases.json, among the input files']
     : ['agent-infra.pins.json', 'agent-infra needs its pins file, agent-infra.pins.json, among the input files'];
   need(target !== 'agent-infra' || (files ?? []).some((file) => path.basename(file) === privateInput), 'run', missing);
-  const limits = { podCert: [10_000, 180], wait: [30_000, 960], collect: [5_000, 120], collectEnd: [5_000, 120], ...polls };
+  const limits = { podCert: [10_000, 180], wait: [30_000, 960], collect: [5_000, 120], collectEnd: [5_000, 120], logging: [10_000, 12], ...polls };
   const steps = [];
   const record = { route: ROUTE, run: runId, profile, target, mode, head, startedAt: now(), steps };
   const receipt = (name, value) => writeJson(path.join(session, name), value, 'wx');
@@ -1574,7 +1594,7 @@ async function run({
   }
   if (Object.keys(jobs).length > 0) {
     await step('canary-check', async () => {
-      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage, absent, early });
+      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage, absent, early, logging: limits.logging, pause });
       const answer = exec(process.execPath, [routeCanary, 'canary-check', '--canary-file', canary, '--sources', manifest, '--out', path.join(session, 'canary-verdict.json')]);
       record.canaryCheck = canaryLines(answer);
       need(record.canaryCheck.verdict === 'PASS', 'canary-check', `the canary check verdict is ${record.canaryCheck.verdict}`);

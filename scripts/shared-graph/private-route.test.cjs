@@ -1437,13 +1437,14 @@ async function sealObservations() {
 // podExit the pod's terminated exit code, streamExit the pod's `Harness exit:` number and streamStepFailed a
 // PRIVATE_STEP_FAILED word before it (harnessReceipt changes the authenticated receipt); observations: false packs
 // random bytes in place of the seal ledger the harness's own stages.mjs writes; summaryAnswer replaces the status on
-// the summary's stdout line. Review 7: summaryPlant puts the canary into the candidate summary file.
+// the summary's stdout line. Review 7: summaryPlant puts the canary into the candidate summary file. loggingLag
+// holds a pod's last line (its end marker) out of Cloud Logging for that many reads.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
   lag = false, streamCut = false, harnessRunsOnPoll = 1, removeAtRun = false, collectPod: makeCollectPod = true, stranger = false, completeDelay = 0,
   managerCondition = 'Complete', workerCondition = 'Complete', podExit = null, streamExit = 0, streamStepFailed = null,
-  observations = true, summaryAnswer = null, summaryPlant = false,
+  observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {},
 } = {}) {
   const port = await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
@@ -1451,7 +1452,7 @@ async function runWorld(storage, {
   const harnessJob = manager.jobs[0];
   const world = {
     calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null,
-    streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0,
+    streams: [], removed: [], finalLogs: {}, hold: lag, collectManager: null, polls: 0, loggingReads: {},
     observations: observations ? await sealObservations() : randomBytes(3000),
   };
   const terminate = (pod, exitCode) => {
@@ -1618,7 +1619,12 @@ async function runWorld(storage, {
     }
     if (command === 'gcloud') {
       call.kind = 'logging';
-      return cloudLogging(args, { [podName]: west.logs[podName] ?? world.finalLogs[podName], [collectPodName]: world.server?.run.stdout ?? '' });
+      const logs = { [podName]: west.logs[podName] ?? world.finalLogs[podName], [collectPodName]: world.server?.run.stdout ?? '' };
+      const pod = /resource\.labels\.pod_name="([^"]+)"/.exec(args[2] ?? '')?.[1];
+      world.loggingReads[pod] = (world.loggingReads[pod] ?? 0) + 1;
+      // loggingLag: the pod's last line (its end marker) is not in Cloud Logging for that pod's first reads.
+      if (world.loggingReads[pod] <= (loggingLag[pod] ?? 0)) logs[pod] = (logs[pod] ?? '').split('\n').filter(Boolean).slice(0, -1).map((line) => `${line}\n`).join('');
+      return cloudLogging(args, logs);
     }
     if (command !== 'kubectl') return { status: 127, stdout: '', stderr: 'not faked' };
     if (args[2] === 'delete') {
@@ -2103,6 +2109,19 @@ test('run releases the summary only after the canary check of the candidate in t
   assert.deepEqual([summary?.status, planted.record.status], ['failed', 'FAIL'], stepsOf(planted.record));
   assert.match(summary.detail, /canary check of the candidate summary is FAIL/);
   for (const [file, bytes] of treeBytes(planted.session)) assert.equal(bytes.includes(planted.world.canaryValue), false, file);
+}));
+
+// SessB's open question 1 (lead decision): Cloud Logging shows a pod's lines later than its log, so the canary check
+// reads it again, at most polls.logging rounds, until the pod's end marker is there; missing after that is UNKNOWN.
+test('run reads Cloud Logging again until the pod\'s end marker is in its entries, and no more often than the bound', () => withStorage(async (storage) => {
+  const late = await runCase(storage, { world: { loggingLag: { [collectPodName]: 2 } } });
+  assert.equal(late.record.status, 'PASS', stepsOf(late.record));
+  assert.deepEqual(late.world.loggingReads, { [podName]: 1, [collectPodName]: 3 });
+  assert.equal(verdictOf(late.session)['collect-cloud-logging'], 'READ');
+  const bounded = await runCase(storage, { world: { loggingLag: { [collectPodName]: 5 } }, polls: { logging: [1, 2] } });
+  assert.deepEqual(bounded.world.loggingReads, { [podName]: 1, [collectPodName]: 2 });
+  assert.deepEqual(bounded.record.canaryCheck.unknown, [{ source: 'collect-cloud-logging', reason: 'missing-marker' }]);
+  assert.equal(bounded.record.status, 'FAIL');
 }));
 
 test('run still deletes the input copy and runs the canary check when the harness pod gives no result', () => withStorage(async (storage) => {
