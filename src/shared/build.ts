@@ -331,7 +331,7 @@ async function indexGeneration(
               },
             };
           },
-          prepareBaseResolution: parent && delta ? db => {
+          prepareBaseResolution: parent && delta ? (db, targetFrameworks) => {
             if (!reuse) throw new Error('Base update did not capture its extraction reuse');
             // The scope's reads of the parent attach it under the same withdrawal guard as its reuse.
             attachImmutableBase(db, parent.database, parent.guard);
@@ -349,6 +349,7 @@ async function indexGeneration(
                   ...delta.inputDifferences.map(([file]) => file)])].sort(),
                 postExtractChanged: postExtract.changed,
                 inheritedInputs: parent.manifest.resolutionInputs,
+                targetFrameworks,
                 root: source,
               });
               // Retained references keep the parent's resolution, so they keep its resolver inputs too,

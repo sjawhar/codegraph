@@ -153,9 +153,11 @@ export interface IndexOptions {
    * A shared base update's scope (plan t3s): called after post-extract and
    * before the first resolver batch. References outside the scope take the
    * parent's outcome. Requires `captureReferenceWitnesses`, which keeps the
-   * resolver off its worker pool, where no replay runs.
+   * resolver off its worker pool, where no replay runs. `targetFrameworks` is
+   * the resolver's getDetectedFrameworks, detected over the target just before.
    */
-  prepareBaseResolution?: (db: SqliteDatabase) => { replay: BaseResolutionReplay; close: () => void };
+  prepareBaseResolution?: (db: SqliteDatabase, targetFrameworks: readonly string[]) =>
+    { replay: BaseResolutionReplay; close: () => void };
 }
 
 /**
@@ -904,7 +906,7 @@ export class CodeGraph {
             (progress) => options.onProgress?.(progress),
             (onProgress, onSynthesisProgress) => {
               this.resolver.resolutionProducers?.capturePostExtractReferences();
-              const prepared = options.prepareBaseResolution?.(this.db.getDb());
+              const prepared = options.prepareBaseResolution?.(this.db.getDb(), this.resolver.getDetectedFrameworks());
               if (prepared) {
                 closeBaseResolution = prepared.close;
                 this.resolver.baseResolutionReplay = prepared.replay;

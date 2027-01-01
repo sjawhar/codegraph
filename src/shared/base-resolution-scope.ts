@@ -125,6 +125,11 @@ export interface BaseResolutionChange {
   postExtractChanged: ReadonlySet<string>;
   /** The parent's witnessed resolver inputs. */
   inheritedInputs: readonly InputWitness[];
+  /**
+   * The target's resolving frameworks: getDetectedFrameworks of the resolver that detected over
+   * the target. The parent's come from its own project_metadata (parentBaseSelectionSource).
+   */
+  targetFrameworks: readonly string[];
   root: string;
 }
 
@@ -193,6 +198,7 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // 9a6282cd, Medium 5): its views, postings and node delta are built once.
   const source = parentBaseSelectionSource(db, {
     changedPaths: change.changedPaths, inputPaths: change.inputPaths, changedInputOperations: owned,
+    targetFrameworks: change.targetFrameworks,
   });
   // A reader is a raw reference or one a framework appended after extraction:
   // R9's parent base source keeps both live (ruling 190 item 6), and an
@@ -214,6 +220,8 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // One input's own change: its bundle if it is a changed source, its path and
   // its owned operations, with no other path's post-extract nodes or source
   // order (review of 9a6282cd, Medium 4: those are the other changes' readers).
+  // A changed framework set is the union's alone too: the target's set is read
+  // once for the whole tree, so no one input's row owns its `framework-set` readers.
   const inputChange = (file: string): ChangeSet => {
     const changed = sources.has(file);
     const readable = changed && source.postings.sealed && !source.postings.refusal;
@@ -224,6 +232,7 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
       changedInputOperations: ownedByPath.get(file) ?? [],
       sourceOrderChanged: false,
       postExtractChanges: [],
+      frameworks: { before: source.change.frameworks.after, after: source.change.frameworks.after },
       withdrawn: new Set(readable ? source.views.before.bundle(file).refs.map(ref => ref.id as ProducerId) : []),
     };
   };

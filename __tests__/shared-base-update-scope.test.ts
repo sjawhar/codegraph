@@ -436,6 +436,57 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     }
   }, 180_000);
 
+  test('re-resolves the readers of a language whose framework set the update changes (framework-set)', async () => {
+    // A registered TypeScript framework detects itself from tracked, non-source routing.rule, a read the
+    // snapshot's file digest covers (no witness, so nothing forces the project). In the parent it is off, so
+    // no framework resolves caller.ts's `route`: the reference posts ('framework-set', 'typescript') and not
+    // R9's catch-all `scope|project`. Turning it on changes the target's set, and only that contact reaches
+    // caller.ts. pyproject.toml changes too: its own row must not take the framework set's readers.
+    const framework: FrameworkResolver = {
+      name: 'framework-set-fixture',
+      languages: ['typescript'],
+      detect: context => context.readFile('routing.rule')?.trim() === 'on',
+      claimsReference: name => name === 'route',
+      resolve(ref, context) {
+        const target = ref.referenceName === 'route' ? context.getNodesByName('chosen')[0] : undefined;
+        return target ? { original: ref, targetNodeId: target.id, confidence: 1, resolvedBy: 'framework' } : null;
+      },
+    };
+    registerFrameworkResolver(framework);
+    try {
+      const repository = scopedRepository({
+        ...unrelatedFiles(), 'routing.rule': 'off\n',
+        'chosen.ts': 'export function chosen() { return 1; }\n',
+        'caller.ts': 'export function caller() { return route(); }\n',
+        'pyproject.toml': '[project]\nname = "tool"\n', 'tool.py': 'def run():\n    return helper()\n\ndef helper():\n    return 1\n',
+      });
+      const parent = await repository.build();
+      const callerEdges = (database: string) => readValue(database, db => db.prepare(`SELECT t.name FROM edges e
+        JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target WHERE s.name = 'caller' AND e.kind = 'calls'`).all());
+      const recordedFrameworks = (database: string) => readValue(database, db => JSON.parse(String(db.prepare(
+        "SELECT value FROM project_metadata WHERE key = 'resolver_frameworks_at_index'").get()?.value)) as string[]);
+      const callerKeys = (kind: string) => readValue(parent.database, db => postings(db, kind))
+        .filter(row => row.file === 'caller.ts').map(row => row.key);
+      expect(callerEdges(parent.database)).toEqual([]);
+      expect(recordedFrameworks(parent.database)).not.toContain(framework.name);
+      expect(callerKeys('framework-set')).toContain('typescript');
+      expect(callerKeys('scope')).toEqual([]);
+      repository.change({ 'routing.rule': 'on\n', 'pyproject.toml': '[project]\nname = "tool2"\n' });
+      const updated = await repository.update(parent);
+      expect(recordedFrameworks(updated.database)).toContain(framework.name);
+      await expectFreshGraph(repository, updated);
+      expect(callerEdges(updated.database)).toEqual([{ name: 'chosen' }]);
+      expect(updated.resolved).toContain('caller.ts');
+      expect(updated.manifest.resolutionScope?.expectedFiles).toContain('caller.ts');
+      const pyproject = updated.manifest.resolutionScope?.resolutionInputs.find(input => input.path === 'pyproject.toml');
+      expect(pyproject).toBeDefined();
+      expect(pyproject?.files).not.toContain('caller.ts');
+    } finally {
+      const resolvers = getAllFrameworkResolvers();
+      resolvers.splice(resolvers.indexOf(framework), 1);
+    }
+  }, 180_000);
+
   test('records an owned directory listing a new file changes as its own resolution input (round 2 Medium)', async () => {
     // A registered framework lists routes/ while it resolves caller.ts's `route`, an operation that
     // caller.ts's reference owns. A new routes/enabled/settings.rule changes that listing.
@@ -480,11 +531,11 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     }
   }, 180_000);
 
-  // Precision request to R9 (review of 35023b9a): src/shared/dependency-selection.ts:217 touches
-  // `alias-config` for every changed `.json` path, and c.ts posts that key for its alias import, so an edit to
-  // data.json that no resolver reads re-resolves c.ts. The update gives the selector every changed path (round 2
-  // High), so this stays red until R9 narrows that key to the configuration files the alias loader reads.
-  test.fails('R9 precision request, dependency-selection.ts:217 alias-config for any .json: an unread JSON data file selects no reader (Medium 11)', async () => {
+  // src/shared/dependency-selection.ts touched `alias-config` for every changed `.json` path, and c.ts posts that
+  // key for its alias import, so an edit to data.json that no resolver reads re-resolved c.ts (review of 35023b9a).
+  // The update gives the selector every changed path (round 2 High); R9's 29db3dadd touches the key only for a
+  // JSON file the parent resolution read, so this passes through R9's selection alone.
+  test('an unread JSON data file selects no reader (Medium 11)', async () => {
     const repository = scopedRepository({ ...aliasTree, 'data.json': '{"x":1}\n' });
     const parent = await repository.build();
     repository.change({ 'data.json': '{"x":2}\n' });
