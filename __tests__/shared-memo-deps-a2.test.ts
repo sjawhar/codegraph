@@ -8,6 +8,10 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // deletes its entry.
 // Parity with a fresh index of the target (plan 2.4), as `expectKeyedTargetParity` words it.
 const PUBLISHED_EDGES = /^published edges against a fresh index of the target: expected [\s\S]* to deeply equal /;
+// b1's strict mode (edit-shape-pending.json, closedBy c2) lets the Go unread-file exit
+// fall back instead of throwing, so the route check fails before the edges are compared.
+// c2 removes the `unproved-go-unread-file-change` exit (plan section 10, tenth change log; census row 8).
+const GO_UNREAD_ROUTE = /^sync replay routes \[\{"route":"fallback","reason":"unproved-go-unread-file-change"\}\]: expected \{ route: 'fallback', …\(\d+\) \} to deeply equal \{ route: 'keyed', reason: undefined \}/;
 const EXPECTED_RED: ExpectedRedTable = {
   'C++: a deleted overload made callable reaches the later caller': { pr: 'c1', reason: PUBLISHED_EDGES },
   "C++ CPP_DATA_MEMBERS: a fixture data member's new type reaches the later fixture body": { pr: 'c1', reason: PUBLISHED_EDGES },
@@ -52,7 +56,7 @@ const EXPECTED_RED: ExpectedRedTable = {
   'Go: a type whose file joins the package reaches the later embedding': { pr: 'c1', reason: PUBLISHED_EDGES },
   'Go: a module rename reaches the later dot-imported embedding': { pr: 'c1', reason: PUBLISHED_EDGES },
   'Go: a module rename reaches the later dot-imported composite literal': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'Go: an unread file removed from the package reaches the later call': { pr: 'c1', reason: PUBLISHED_EDGES },
+  'Go: an unread file removed from the package reaches the later call': { pr: 'c2', reason: GO_UNREAD_ROUTE },
   'Python: a factory change reaches a later builtin-named call on the same memoized local': { pr: 'c1', reason: PUBLISHED_EDGES },
   'Python: a factory change reaches a later local through the memoized factory type': { pr: 'c1', reason: PUBLISHED_EDGES },
   'Python: a factory change reaches a later chained call through the memoized factory type': { pr: 'c1', reason: PUBLISHED_EDGES },
