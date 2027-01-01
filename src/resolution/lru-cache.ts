@@ -61,6 +61,11 @@ export class LRUCache<K, V> {
     return this.store.has(key);
   }
 
+  /** The least recently used entry, which a `set` over the limit removes first. Reading it is not a use. */
+  oldestEntry(): [K, V] | undefined {
+    return this.oldest === null ? undefined : [this.oldest.key, this.oldest.value];
+  }
+
   set(key: K, value: V): void {
     const weight = this.budget?.measure(value) ?? 0;
     const entry = this.store.get(key);

@@ -419,9 +419,9 @@ describe('three wide files asked by name in turn', () => {
 
     it.each([[40_000, 65_537, 65_537], [40_000, 40_000, 65_537]])(
       'keeps three files of %i, %i and %i nodes read whole in turn, when one fits the node cache alone', (x, y, z) => {
-        // Two take the wide slots; the third, when it fits the node cache alone, waits there instead of
-        // pushing one of them out. Read in turn, each was read whole again at each turn (6b4b58dc: 40
-        // whole reads in 20 turns, the one slot's two files in turn).
+        // The two read last are kept in the wide slots, and the one they push out waits in the node
+        // cache when it fits there alone. With three in turn through the two slots, each was read whole
+        // again at each turn (752a7d5b: 60 whole reads in 20 turns; 6b4b58dc: 40, its one slot's two).
         cg.queries.insertNodes([...wideFile('x.ts', 'x', x), ...wideFile('y.ts', 'y', y), ...wideFile('z.ts', 'z', z)]);
         const wholeReads = countWholeReads(cg.queries);
         const turn = (): void => {

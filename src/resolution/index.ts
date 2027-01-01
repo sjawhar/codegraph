@@ -113,7 +113,7 @@ function frameworkNoop(framework: FrameworkResolver, ref: UnresolvedRef, context
   return framework === reactResolver && reactResolveIsNoop(ref, context);
 }
 
-/** How many names a file not kept whole is asked for one query at a time, before it is read whole (the first time: namedLookupsBeforeRead). */
+/** How many names a file not kept whole, and not known to be wide, is asked for one query at a time before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
 import { aliasConfigFields, loadProjectAliases, type AliasConfigReader, type AliasMap } from './path-aliases';
@@ -206,15 +206,19 @@ const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
  * How many wide files (more than WIDE_FILE_NODES nodes) are kept whole, beside the node cache: a file
  * being resolved and the one file its references read (a routes file and its controller), which a
  * single slot made read each other whole again in turn. Each is at most one source file's nodes
- * (MAX_SOURCE_FILE_SIZE_BYTES). Three or more wide files read whole in turn still read each other
- * whole again, as do three or more files of the node cache that together are more than its budget.
+ * (MAX_SOURCE_FILE_SIZE_BYTES). A file that a third pushes out of them goes to the node cache when it
+ * fits there alone (readFileNodes), so three files read in turn are all kept when one of them fits it.
+ * Three or more files too wide for the node cache, read whole in turn, still read each other whole
+ * again, as do three or more files of the node cache that together are more than its budget.
  */
 const WIDE_FILES_KEPT = 2;
 /**
- * A file of more nodes than this is kept among the wide files, never in the node cache. Any two files
+ * A file of more nodes than this is kept among the wide files, not in the node cache. Any two files
  * read in turn are then both kept: two of at most this many fit the node cache's budget together, and
  * a wider one has a slot of its own. With the whole budget as the line, two files of 32,769 to 65,536
  * nodes each fitted the node cache alone, not together, and each read of one pushed the other out.
+ * Out of the kept ones, a file this wide is never read whole for a name: it is asked for the name's
+ * rows alone (getNodesByNameInFile).
  */
 const WIDE_FILE_NODES = FILE_NODE_CACHE_BUDGET.max / WIDE_FILES_KEPT;
 
@@ -619,18 +623,20 @@ export class ReferenceResolver {
   private namedInFile = new WeakMap<Node[], Map<string, Node[]>>();
   /** How often each file not kept whole was asked for a name's nodes since the caches were cleared. */
   private namedLookups = new Map<string, number>();
-  /** How many times each wide file was read whole since the caches were cleared (namedLookupsBeforeRead). */
-  private wideReads = new Map<string, number>();
-  /** Whether SQLite plans a name lookup of a file as a search of the name's rows; asked once per cache window. */
-  private namedQuerySearchesName: boolean | undefined;
+  /**
+   * The files read whole since the caches were cleared whose nodes are more than WIDE_FILE_NODES. Out
+   * of the kept ones, such a file is asked for a name through the name index (getNodesByNameInFile),
+   * and read whole again only when asked for all of its nodes.
+   */
+  private wideFilePaths = new Set<string>();
   /**
    * The last WIDE_FILES_KEPT files read whole whose nodes are more than WIDE_FILE_NODES, by least
    * recent use. References are resolved file by file, and each one of a run can read the same wide
    * file: each of the 37,008 routes of a 1.2 MB CodeIgniter routes.php reads its controller of 74,018
    * nodes whole, and at 3.9 MB asks routes.php itself, wide too, for names. Kept, a file is read once,
    * and the indexes built on its array (namedInFile, nodesNamedLower, nodesUnder) serve every
-   * reference. Dropped, each whole read is the file again, and each name lookup is a query that, on a
-   * first index (no SQLite statistics), SQLite plans on the file index: every row of the file again.
+   * reference. Dropped, each whole read is the file again, and each name lookup is a search of the
+   * name's rows alone (wideFilePaths).
    */
   private wideFiles = new LRUCache<string, Node[]>(WIDE_FILES_KEPT);
   private fileCache: LRUCache<string, string | null>; // per-file content cache
@@ -1073,8 +1079,7 @@ export class ReferenceResolver {
     this.nodeCache.clear();
     this.namedLookups.clear();
     this.wideFiles.clear();
-    this.wideReads.clear();
-    this.namedQuerySearchesName = undefined;
+    this.wideFilePaths.clear();
     this.fileCache.clear();
     this.importMappingCache.clear();
     this.reExportCache.clear();
@@ -1238,33 +1243,24 @@ export class ReferenceResolver {
     return this.nodeCache.get(filePath) ?? this.wideFiles.get(filePath);
   }
 
-  /** Read a file's nodes whole and keep them: among the wide files when there are more than WIDE_FILE_NODES, else in nodeCache. */
+  /**
+   * Read a file's nodes whole and keep them: in nodeCache up to WIDE_FILE_NODES of them, else among
+   * the wide files. The wide file that makes way there, the one used least recently, goes to nodeCache
+   * when it fits there alone (nodeCache refuses a list over its budget): three files read in turn, one
+   * of which fits nodeCache, are then all kept.
+   */
   private readFileNodes(filePath: string): Node[] {
     const nodes = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
     if (nodes.length <= WIDE_FILE_NODES) {
       this.nodeCache.set(filePath, nodes);
-    } else {
-      this.wideFiles.set(filePath, nodes);
-      this.wideReads.set(filePath, (this.wideReads.get(filePath) ?? 0) + 1);
+      return nodes;
     }
+    this.wideFilePaths.add(filePath);
+    const pushed = this.wideFiles.size >= WIDE_FILES_KEPT ? this.wideFiles.oldestEntry() : undefined;
+    this.wideFiles.set(filePath, nodes);
+    if (pushed) this.nodeCache.set(pushed[0], pushed[1]);
     return nodes;
   }
-
-  /**
-   * How many of a file's names are asked one query at a time before it is read whole. A wide file
-   * read whole before, and since dropped from wideFiles by two others, is asked by query again. When
-   * SQLite plans that query as a search of the name's rows (it has statistics: every index after the
-   * first), it is not read whole again, as no wide file was before they were kept. When SQLite plans
-   * it on the file's rows (a first index), each query reads the file, so it is read whole again, after
-   * twice as many queries as the last time: its whole reads grow with the logarithm of its lookups.
-   */
-  private namedLookupsBeforeRead(filePath: string): number {
-    const reads = this.wideReads.get(filePath);
-    if (reads === undefined) return NAMED_LOOKUPS_BEFORE_READ;
-    this.namedQuerySearchesName ??= this.queries.searchesFileNodesByName();
-    return this.namedQuerySearchesName ? Infinity : NAMED_LOOKUPS_BEFORE_READ * 2 ** reads;
-  }
-
 
   /**
    * Create the resolution context
@@ -1332,12 +1328,19 @@ export class ReferenceResolver {
       getNodesInFileNamed: (filePath: string, name: string) => {
         let cached = this.keptFileNodes(filePath);
         if (cached === undefined) {
+          // A wide file out of the kept ones: the name's rows alone, whatever
+          // SQLite's statistics. Read whole again for a name, it pushed out
+          // another wide file that is read as often (three or more in turn),
+          // and without statistics each query of a file's rows was all of them.
+          if (this.wideFilePaths.has(filePath)) {
+            return withoutObjectDataMembers(this.queries.getNodesByNameInFile(filePath, name));
+          }
           // One name of a file is one query. A file asked for name after name
           // (the one being resolved, or a module half the project imports) is
           // read whole instead: each query went through all of the file's
           // rows, the square of them for a file whose every call asks.
           const count = this.namedLookups.get(filePath) ?? 0;
-          if (count < this.namedLookupsBeforeRead(filePath)) {
+          if (count < NAMED_LOOKUPS_BEFORE_READ) {
             this.namedLookups.set(filePath, count + 1);
             return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
           }
