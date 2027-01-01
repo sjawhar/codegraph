@@ -9,7 +9,10 @@
  * A read counts as answered only by its own exit contract (C2: `cycles`
  * exits 1 when it lists circular imports). The per-invocation sync record is
  * cross-checked against the preload observer, and a missing record is
- * UNKNOWN, never a pass (C4).
+ * UNKNOWN, never a pass (C4). An empty result (`[]`, an empty list, a
+ * not-found answer) is no answer (F10); reads the fresh index did not answer
+ * are UNKNOWN, never equal (F11); the comparison is on bytes and includes the
+ * signal (F12).
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -25,17 +28,38 @@ function scratch(): string {
   return directory;
 }
 
-interface Output { out: string; err?: string; status?: number }
+interface Output { out: string; err?: string; status?: number | null }
 /** One side's reads, as `runReads` returns them. */
-function side(root: string, outputs: Output[]) {
-  return { root, rows: outputs.map((output, i) => ({ i, args: READS[i]!.args, status: output.status ?? 0, signal: null, ms: 1,
-    stdout: Buffer.from(output.out), stderr: Buffer.from(output.err ?? '') })) };
+function side(root: string, outputs: Output[], reads: Array<{ args: string[] }> = READS) {
+  return { root, rows: outputs.map((output, i) => ({ i, args: reads[i]!.args, status: output.status === undefined ? 0 : output.status,
+    signal: null, ms: 1, stdout: Buffer.from(output.out), stderr: Buffer.from(output.err ?? '') })) };
 }
 
 const contextJson = (edges: Array<[string, string]>) => JSON.stringify({ query: 'q', nodes: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
   edges: edges.map(([source, target]) => ({ source, target, kind: 'calls' })) }, null, 2) + '\n';
 const exploreText = (lines: string[]) => ['**Exploration: q**', '', '**Relationships**', '', '**calls:**', ...lines.map(l => `- ${l}`), ''].join('\n');
 const CYCLES = JSON.stringify({ count: 1, cycles: [['src/a.ts', 'src/b.ts']] }, null, 2) + '\n';
+
+/**
+ * An answer to one codegraph-tree read, in the shape the CLI prints it
+ * (src/bin/codegraph.ts): `query` and `files` a bare array, `callers`,
+ * `callees`, `impact`, `affected` and `context` an object with its own list,
+ * `node` and `explore` text. `tag` makes answers of different states differ.
+ */
+function treeAnswer(args: string[], root: string, tag: unknown): Output {
+  const item = { name: args[1], filePath: `${root}/src/shared/init.ts`, tag };
+  const json = (value: unknown) => ({ out: `${JSON.stringify(value, null, 2)}\n` });
+  switch (args[0]) {
+    case 'query': case 'files': return json([item]);
+    case 'callers': return json({ symbol: args[1], callers: [item], total: 1 });
+    case 'callees': return json({ symbol: args[1], callees: [item], total: 1 });
+    case 'impact': return json({ symbol: args[1], nodeCount: 1, affected: [item] });
+    case 'affected': return json({ changedFiles: [args[1]], affectedTests: [item], totalDependentsTraversed: 1 });
+    case 'context': return json({ query: args[1], nodes: [item], edges: [] });
+    case 'cycles': return { out: CYCLES, status: 1 };
+    default: return { out: `**${args.slice(1).join(' ')}**\n${JSON.stringify(item)}\n` };
+  }
+}
 
 const READS = [
   ['context', 'q', '--format', 'json', '--no-code'],
@@ -54,6 +78,14 @@ function clean(root: string): Output[] {
 
 const SHARED_ROOT = '/work/run/checkout';
 const FRESH_ROOT = '/work/run/fresh';
+
+const TREE = cliCompare.CODEGRAPH_TREE_READS as Array<{ args: string[] }>;
+/** One side's answers to every codegraph-tree read (`cycles` exits 1: it lists a circular import); `change` plants outputs. */
+function treeSide(root: string, change: (outputs: Output[]) => void = () => {}) {
+  const outputs = TREE.map((spec, i) => treeAnswer(spec.args, root, i));
+  change(outputs);
+  return side(root, outputs, TREE);
+}
 
 function differenceOf(comparison: { state: string; differences: Array<{ args: string[]; fields: string[]; label?: string }> }, read: number) {
   return comparison.differences.find(d => d.args === READS[read]!.args);
@@ -96,10 +128,12 @@ describe('planted faults in the reads', () => {
     const planted = clean(FRESH_ROOT);
     planted[1] = { out: '', err: 'explore failed: database is locked\n', status: 1 };
     const comparison = cliCompare.compareReads(shared, side(FRESH_ROOT, planted), READS);
-    expect(comparison.state, 'a read that fails on one side must make the reads differ').toBe('differ');
+    expect(comparison.state, 'F11: a read the fresh index fails leaves parity UNKNOWN').toBe('UNKNOWN');
     expect(differenceOf(comparison, 1)?.fields, 'the failing read differs in status, stdout and stderr').toEqual(['status', 'out', 'err']);
     expect(differenceOf(comparison, 1)?.label, 'C3: a failing read is a content difference').toBe('content');
     expect(cliCompare.readsUseful(comparison, READS), 'C2: one failing fresh read makes the reads prove nothing').toBe(false);
+    const sharedFails = cliCompare.compareReads(side(SHARED_ROOT, planted), side(FRESH_ROOT, clean(FRESH_ROOT)), READS);
+    expect(sharedFails.state, 'a read only the shared side fails must make the reads differ').toBe('differ');
   });
 
   test('planted unnormalized root path', () => {
@@ -125,7 +159,8 @@ describe('planted faults in the reads', () => {
       fs.mkdirSync(path.join(directory, name));
       return path.join(directory, name);
     });
-    const reads = [['query', 'x'], ['fail', 'y']].map(args => cliCompare.readSpec(args));
+    // `fail` answers by its own exit contract, exit 3, as `cycles` answers with exit 1.
+    const reads = [cliCompare.readSpec(['query', 'x']), cliCompare.readSpec(['fail', 'y'], ({ status }: { status: number }) => status === 3)];
     const [one, two] = roots.map(cwd => cliCompare.runReads({ command: [process.execPath, cli], cwd: fs.realpathSync(cwd), reads }));
     expect(one.rows.map((row: { status: number }) => row.status)).toEqual([0, 3]);
     expect(one.rows[1].stderr.toString()).toContain('failed in');
@@ -141,16 +176,10 @@ describe('planted faults in the reads', () => {
 });
 
 describe('C2: a read is answered by its own exit contract', () => {
-  const tree = cliCompare.CODEGRAPH_TREE_READS as Array<{ args: string[] }>;
+  const tree = TREE;
   const cycles = tree.findIndex(spec => spec.args[0] === 'cycles');
   /** Every codegraph-tree read answered; `cycles` exits 1 because it lists a circular import. */
-  const answers = (root: string, change: (outputs: Output[]) => void = () => {}) => {
-    const outputs: Output[] = tree.map((spec, i) => ({ out: `${JSON.stringify({ read: spec.args, root, i })}\n` }));
-    outputs[cycles] = { out: CYCLES, status: 1 };
-    change(outputs);
-    return { root, rows: outputs.map((output, i) => ({ i, args: tree[i]!.args, status: output.status ?? 0, signal: null, ms: 1,
-      stdout: Buffer.from(output.out), stderr: Buffer.from(output.err ?? '') })) };
-  };
+  const answers = treeSide;
   const useful = (fresh: ReturnType<typeof answers>) =>
     cliCompare.readsUseful(cliCompare.compareReads(answers(SHARED_ROOT), fresh, tree), tree);
 
@@ -171,6 +200,115 @@ describe('C2: a read is answered by its own exit contract', () => {
     expect(useful(answers(FRESH_ROOT, o => { o[0] = { out: '', err: 'no index\n', status: 1 }; })),
       'C2: freshReadsUseful requires 0 failing reads').toBe(false);
     expect(useful(answers(FRESH_ROOT, o => { o[3] = { out: '' }; })), 'C2: an empty answer is a failing read').toBe(false);
+  });
+});
+
+describe('F10: an empty result is not an answer', () => {
+  const read = (command: string, file = false) => TREE.findIndex(spec => spec.args[0] === command && spec.args.includes('--file') === file);
+  /** readsUseful when one read gives `output` on both sides, as a read of a symbol or file the tree lacks does. */
+  const usefulWith = (index: number, output: Output) => {
+    const plant = (outputs: Output[]) => { outputs[index] = output; };
+    return cliCompare.readsUseful(cliCompare.compareReads(treeSide(SHARED_ROOT, plant), treeSide(FRESH_ROOT, plant), TREE), TREE);
+  };
+
+  test('F10: query answering [] is not useful', () => {
+    const query = read('query');
+    expect(query, 'the codegraph-tree reads keep a query --json').toBeGreaterThanOrEqual(0);
+    expect(usefulWith(query, treeAnswer(TREE[query]!.args, '/x', 'found')), 'a query that finds its symbol answers').toBe(true);
+    expect(usefulWith(query, { out: '[]\n' }), 'F10: query <absent symbol> --json prints [] and exits 0: no answer').toBe(false);
+    const result = cliCompare.verdict(evidence(dir => {
+      for (const state of ['shared-0', 'fresh-0', 'shared-a', 'fresh-a', 'shared-b', 'fresh-b', 'shared-r']) {
+        fs.writeFileSync(path.join(dir, 'reads', state, `${query}.out`), '[]\n');
+      }
+    }));
+    expect(result.checks.freshReadsUseful, 'F10: a query answering [] in every state proves nothing').toBe(false);
+    expect(result.pass).toBe(false);
+  });
+
+  test('F10: a JSON read listing nothing, or printing no JSON, is not useful', () => {
+    const cases: Array<[string, Output, string]> = [
+      ['callers', { out: JSON.stringify({ symbol: 's', callers: [], total: 0 }) }, 'callers of a symbol nothing calls lists none'],
+      ['callers', { out: 'ℹ Symbol "s" not found — did you mean: t?\n' }, 'callers of an absent symbol prints no JSON under --json'],
+      ['callees', { out: 'ℹ Symbol "s" not found\n' }, 'callees of an absent symbol prints no JSON under --json'],
+      ['impact', { out: JSON.stringify({ symbol: 's', nodeCount: 0, affected: [] }) }, 'impact that reaches nothing'],
+      ['affected', { out: JSON.stringify({ changedFiles: ['gone.ts'], affectedTests: [], totalDependentsTraversed: 0 }) },
+        'affected of a deleted file lists no test'],
+      ['files', { out: 'ℹ No files found matching the criteria.\n' }, 'files that match nothing print no JSON'],
+      ['files', { out: '[]\n' }, 'files listing none'],
+      ['context', { out: JSON.stringify({ query: 'q', nodes: [], edges: [] }) }, 'context that finds no symbol'],
+    ];
+    for (const [command, output, why] of cases) {
+      const index = read(command);
+      expect(index, `the codegraph-tree reads keep a ${command} --json read`).toBeGreaterThanOrEqual(0);
+      expect(usefulWith(index, treeAnswer(TREE[index]!.args, '/x', 'found')), `${command}: a listed answer answers`).toBe(true);
+      expect(usefulWith(index, output), `F10: ${why}`).toBe(false);
+    }
+  });
+
+  test('F10: node and explore answering not found are not useful', () => {
+    const node = read('node'), file = read('node', true), explore = read('explore');
+    expect(Math.min(node, file, explore), 'the codegraph-tree reads keep node, node --file and explore').toBeGreaterThanOrEqual(0);
+    expect(usefulWith(node, { out: 'Symbol "s" not found in the codebase\n' }), 'F10: node of an absent symbol').toBe(false);
+    expect(usefulWith(file, { out: 'No indexed file matches "src/gone.ts". Codegraph indexes source files.\n' }),
+      'F10: node --file of an absent file').toBe(false);
+    expect(usefulWith(explore, { out: 'No relevant code found for "s"\n' }), 'F10: explore that finds nothing').toBe(false);
+    expect(usefulWith(explore, { out: '**Exploration: s t**\n\nFound 3 symbols across 1 files.\n\n> **Not in the index:** `s`. '
+      + 'No indexed symbol, file, signature or comment uses this name\n' }), 'F10: explore naming a symbol the index has never seen').toBe(false);
+  });
+});
+
+describe('F11: reads the fresh index did not answer are UNKNOWN', () => {
+  test('F11: reads that all failed are UNKNOWN, not equal', () => {
+    const failed = (root: string) => treeSide(root, outputs => outputs.fill({ out: '', err: 'CodeGraph not initialized\n', status: 1 }));
+    const comparison = cliCompare.compareReads(failed(SHARED_ROOT), failed(FRESH_ROOT), TREE);
+    expect(comparison.state, 'F11: reads failing alike on both sides are byte-equal but prove nothing').toBe('UNKNOWN');
+    expect(cliCompare.describeDifferences(comparison)).toMatch(/^UNKNOWN: /);
+    const one = (root: string) => treeSide(root, outputs => { outputs[0] = { out: '', status: 1 }; });
+    expect(cliCompare.compareReads(one(SHARED_ROOT), one(FRESH_ROOT), TREE).state, 'F11: one read failing on both sides is UNKNOWN')
+      .toBe('UNKNOWN');
+    expect(cliCompare.compareReads(treeSide(SHARED_ROOT), treeSide(FRESH_ROOT), TREE).state, 'answered reads compare equal').toBe('equal');
+    expect(cliCompare.compareReads(one(SHARED_ROOT), treeSide(FRESH_ROOT), TREE).state, 'a read only the shared side fails differs')
+      .toBe('differ');
+  });
+});
+
+describe('F12: bytes, signal and spawn error', () => {
+  const reads = [cliCompare.readSpec(['node', 'a'])];
+  const row = (stdout: Buffer, extra: Record<string, unknown> = {}) =>
+    ({ i: 0, args: reads[0]!.args, status: 0, signal: null, ms: 1, stdout, stderr: Buffer.alloc(0), ...extra });
+
+  test('F12: outputs that differ only in invalid UTF-8 bytes differ', () => {
+    const shared = { root: SHARED_ROOT, rows: [row(Buffer.from([0x61, 0xff, 0x0a]))] };
+    const fresh = { root: FRESH_ROOT, rows: [row(Buffer.from([0x61, 0xfe, 0x0a]))] };
+    expect(shared.rows[0]!.stdout.toString('utf8'), 'fixture: both decode to the same text').toBe(fresh.rows[0]!.stdout.toString('utf8'));
+    const comparison = cliCompare.compareReads(shared, fresh, reads);
+    expect(comparison.state, 'F12: the comparison is byte for byte, not on decoded text').toBe('differ');
+    expect(comparison.differences[0]?.fields).toEqual(['out']);
+    expect(comparison.differences[0]?.label, 'F12: bytes that decode alike are a content difference').toBe('content');
+    expect(comparison.differences[0]?.firstStdoutDifference, 'the first difference is a byte offset').toBe(1);
+    // Each side's root is written as <ROOT> in the bytes, beside bytes that are not UTF-8.
+    const rooted = (root: string) => ({ root, rows: [row(Buffer.concat([Buffer.from(`${root}/src/a.ts `), Buffer.from([0xff, 0x0a])]))] });
+    expect(cliCompare.compareReads(rooted(SHARED_ROOT), rooted(FRESH_ROOT), reads).state, 'the root is replaced in the bytes').toBe('equal');
+  });
+
+  test('F12: a differing signal differs', () => {
+    // A read whose contract takes any output, so only the signal tells the two sides apart.
+    const anyOutput = [cliCompare.readSpec(['sleep', '9'], () => true)];
+    const killed = (root: string, signal: string) => ({ root, rows: [{ i: 0, args: anyOutput[0]!.args, status: null, signal, ms: 1,
+      stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }] });
+    const comparison = cliCompare.compareReads(killed(SHARED_ROOT, 'SIGKILL'), killed(FRESH_ROOT, 'SIGTERM'), anyOutput);
+    expect(comparison.state, 'F12: a read killed by another signal differs').toBe('differ');
+    expect(comparison.differences[0]?.fields).toEqual(['signal']);
+    expect(comparison.differences[0]?.label).toBe('content');
+    expect(cliCompare.compareReads(killed(SHARED_ROOT, 'SIGTERM'), killed(FRESH_ROOT, 'SIGTERM'), anyOutput).state).toBe('equal');
+  });
+
+  test('F12: the evidence layout keeps the signal and the spawn error', () => {
+    const directory = path.join(scratch(), 'reads');
+    cliCompare.writeReads(directory, { root: SHARED_ROOT, rows: [row(Buffer.alloc(0),
+      { status: null, signal: 'SIGTERM', error: 'spawnSync /x ETIMEDOUT' })] });
+    const loaded = cliCompare.loadReads(directory).rows[0];
+    expect([loaded.signal, loaded.error], 'F12: loadReads shows why a read did not answer').toEqual(['SIGTERM', 'spawnSync /x ETIMEDOUT']);
   });
 });
 
@@ -256,8 +394,7 @@ function evidence(plant: (dir: string) => void = () => {}): string {
   const cycles = tree.findIndex(spec => spec.args[0] === 'cycles');
   const writeState = (name: string, root: string, content: string) => cliCompare.writeReads(path.join(dir, 'reads', name), {
     root, rows: tree.map((spec, i) => ({ i, args: spec.args, status: i === cycles ? 1 : 0, signal: null, ms: 2,
-      stdout: Buffer.from(i === cycles ? CYCLES : `${JSON.stringify({ read: spec.args, content, at: `${root}/src` })}\n`),
-      stderr: Buffer.alloc(0) })) });
+      stdout: Buffer.from(treeAnswer(spec.args, root, content).out), stderr: Buffer.alloc(0) })) });
   for (const [state, content] of [['0', 'base'], ['a', 'edit A'], ['b', 'edit B']]) {
     writeState(`shared-${state}`, '/w/checkout', content!);
     writeState(`fresh-${state}`, `/w/fresh-${state}`, content!);
@@ -327,7 +464,8 @@ describe('the managed-flow verdict', () => {
       sharedIndex.index[0].status = 1;
       fs.writeFileSync(path.join(shared, 'index.json'), JSON.stringify(sharedIndex));
     }));
-    expect(result.checks.parityEditA, 'the same failure on both sides compares equal').toBe(true);
+    expect(String(result.checks.parityEditA), 'F11: the same failure on both sides is UNKNOWN, not parity').toMatch(/^UNKNOWN: /);
     expect(result.checks.freshReadsUseful, 'C2: a read failing on both sides proves nothing').toBe(false);
+    expect(result.pass).toBe(false);
   });
 });
