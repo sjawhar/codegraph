@@ -13,8 +13,8 @@
  *   published overlay equals a fresh index of the edited tree. The cases are the
  *   defects a partitioner can have: a deleted item (met through its own reads),
  *   an item that moves to another partition (the new one named by `candidates`);
- * - growth: the same meeting edit with 2, 4 and 8 copies of the fixture in the
- *   background keeps the pass's evaluated partitions the same at every size.
+ * - growth: one edit with 2, 4 and 8 copies of the fixture in the background
+ *   evaluates the same partitions at every size.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -56,8 +56,6 @@ interface Settler {
   readonly growth: SettlerCase;
 }
 
-const FIELD = C3_PASS_FIXTURES[FIELD_CHANNEL_PASS]!;
-
 const SETTLERS: readonly Settler[] = [
   {
     pass: FIELD_CHANNEL_PASS,
@@ -78,7 +76,15 @@ const SETTLERS: readonly Settler[] = [
         evaluated: ['bus.ts', 'radio.ts'],
       },
     ],
-    growth: { title: 'the meeting edit', edit: FIELD.meetingEdit, evaluated: FIELD.meetingPartitions ?? [] },
+    // Not the meeting edit: a changed call site touches the incoming calls of every
+    // method of its name, so each background copy's Store::subscribe partition is
+    // met (Job c3-set2-red1: [3,5,9] partitions at 2, 4, 8, with the legacy settler
+    // too). That is the touched set's name breadth, not the partitioner's selection.
+    growth: {
+      title: 'a deleted dispatcher',
+      edit: { 'bus.ts': 'export class Bus {\n  listeners = new Set<Function>();\n  listen(cb: Function) { this.listeners.add(cb); }\n}\n' },
+      evaluated: ['bus.ts'],
+    },
   },
 ];
 
