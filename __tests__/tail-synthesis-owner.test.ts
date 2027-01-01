@@ -35,3 +35,25 @@ describeTailPassCapture('flutterEdges', {
     ),
   },
 });
+
+describeTailPassCapture('arkuiStateEdges', {
+  creatingEdit: {
+    'entry/src/main/ets/pages/Other.ets': lines(
+      '@Entry',
+      '@Component',
+      'struct Other {',
+      '  @State flag: boolean = false;',
+      '',
+      '  flip(): void {',
+      '    this.flag = !this.flag;',
+      '  }',
+      '',
+      '  build() {',
+      '    Column() {',
+      '      Text(`${this.flag}`)',
+      '    }',
+      '  }',
+      '}',
+    ),
+  },
+});
