@@ -27,7 +27,11 @@ import { shapes } from './shared-scoped-sync-matrix-shapes';
 test.runIf(process.platform === 'linux')('S-k: a reader whose contender crosses a batch boundary is selected through the contender key', async () => {
   const shape = shapes.find(candidate => candidate.id === 'prerequisite-batch-boundary');
   if (!shape?.edits[0]) throw new Error('the matrix has no prerequisite-batch-boundary shape with an edit');
+  // Every ('scope','project') read is dropped, so the include is selected only through the
+  // keys it posts (Job b2l5-rd-sk-ctl-2: with the catch-all kept, a planner that had no
+  // contender batch still re-resolved the include).
   const run = await runReaderCase({ before: shape.initial, change: shape.edits[0] }, {
+    catchAll: 'removed',
     // Batches of the two references in the parent base, where the resolver wrote them.
     baseProbe: db => db.prepare(`SELECT r.reference_kind AS kind, p.batch AS batch FROM raw_unresolved_refs r
       JOIN resolution_reference_producers p ON p.raw_id = r.id
@@ -38,6 +42,7 @@ test.runIf(process.platform === 'linux')('S-k: a reader whose contender crosses 
   // 4999 and 5000); the fresh target index shows the reader's answer changed.
   expect(run.probes.base, 'parent batches of the contender (extends) and its reader (imports)')
     .toEqual([{ kind: 'extends', batch: 0 }, { kind: 'imports', batch: 0 }]);
+  expect(run.scopeProjectPostings, "('scope','project') postings in the base with the catch-all removed").toBe(0);
   expect(differing(run.parent.edges, run.target.edges).length + differing(run.parent.refs, run.target.refs).length,
     'the change alters a fresh index (the include loses its target)').toBeGreaterThan(0);
   expect(run.routes.length, `sync replay runs ${JSON.stringify(run.routes)}`).toBeGreaterThan(0);
