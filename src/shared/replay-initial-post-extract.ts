@@ -3,6 +3,7 @@ import type { UnresolvedReference } from '../types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 import { REFERENCE_FIELDS } from './replay-references';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { seekDerivedPartitions, seekDerivedReadsByPartition } from './resolution-dependencies';
 
 /**
@@ -107,9 +108,16 @@ function equalsBasePartition(db: SqliteDatabase, { boundary, pass, partition, re
     own.set(lookup, own.get(lookup) === true || empty);
   }
   let count = 0;
-  for (const { lookupKind, lookupKey, empty } of seekDerivedReadsByPartition(db, 'base', boundary, pass, partition)) {
-    if (own.get(JSON.stringify([lookupKind, lookupKey])) !== empty) return false;
-    count++;
+  try {
+    for (const { lookupKind, lookupKey, empty } of seekDerivedReadsByPartition(db, 'base', boundary, pass, partition)) {
+      if (own.get(JSON.stringify([lookupKind, lookupKey])) !== empty) return false;
+      count++;
+    }
+  } catch (error) {
+    // A base partition this engine cannot read equals none it writes: the overlay replaces it, so
+    // the exact rebuild still recovers from a damaged base posting.
+    if (error instanceof IncompatibleOrDamaged) return false;
+    throw error;
   }
   return count === own.size;
 }
