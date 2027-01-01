@@ -1646,7 +1646,12 @@ function openAnswerCorpus(): Promise<AnswerCorpus> {
       mutateWith(statements) {
         db.exec('SAVEPOINT answer_field');
         try {
+          // The statements may rename a node ID that other rows reference: check the
+          // references once they have all run, and refuse a rename that left one behind.
+          db.exec('PRAGMA defer_foreign_keys = ON');
           db.exec(statements);
+          const dangling = db.prepare('PRAGMA foreign_key_check').all();
+          if (dangling.length) throw new Error(`the mutation left references to no row: ${JSON.stringify(dangling.slice(0, 4))}`);
           return answers();
         } finally {
           db.exec('ROLLBACK TO answer_field; RELEASE answer_field');
@@ -1716,6 +1721,7 @@ describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () =>
     UPDATE edges SET source = source || '${MOVED}' WHERE source IN (SELECT id FROM nodes WHERE ${where});
     UPDATE edges SET target = target || '${MOVED}' WHERE target IN (SELECT id FROM nodes WHERE ${where});
     UPDATE unresolved_refs SET from_node_id = from_node_id || '${MOVED}' WHERE from_node_id IN (SELECT id FROM nodes WHERE ${where});
+    UPDATE object_members SET owner = owner || '${MOVED}' WHERE owner IN (SELECT id FROM nodes WHERE ${where});
     UPDATE nodes SET id = id || '${MOVED}', start_line = start_line + 7, end_line = end_line + 7,
       start_column = start_column + 3, end_column = end_column + 3 WHERE ${where};`;
   const sameAnswer = (answer: string) => answer.split(MOVED).join('');
