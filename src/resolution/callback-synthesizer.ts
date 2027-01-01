@@ -443,6 +443,93 @@ export function arkuiStateBuildStructEdges(structId: string, queries: QueryBuild
   return edges;
 }
 
+/**
+ * A channel pass's site (INFRA-6812 R9, D6, PR c4): one place in one file that
+ * joins a channel (an event type, a request type, a callback, a bucket). `key`
+ * names the channel; a channel pass keeps one partition per key.
+ */
+export interface ChannelSite {
+  key: string;
+  file: string;
+  offset: number;
+}
+
+/** One edge of a channel, with the file and offset of the site the pass's own order sorts it by. */
+export interface ChannelEdge {
+  edge: Edge;
+  file: string;
+  offset: number;
+}
+
+/** A channel's sites in one of its files, in the file's order. */
+export type ChannelSitesOf<S extends ChannelSite> = (file: string, key: string) => readonly S[];
+
+/**
+ * A channel pass over its whole domain: each file scanned once, its sites
+ * grouped by channel, then each channel's edges from that channel's files
+ * (in domain order), merged by {@link mergeChannelEdges}.
+ */
+async function channelPassEdges<S extends ChannelSite>(
+  files: readonly string[],
+  scan: (file: string) => readonly S[],
+  channel: (key: string, keyFiles: readonly string[], sitesOf: ChannelSitesOf<S>) => readonly ChannelEdge[],
+  onYield: MaybeYield,
+): Promise<Edge[]> {
+  const byFile = new Map<string, Map<string, S[]>>();
+  const keyFiles = new Map<string, string[]>();
+  let scanned = 0;
+  for (const file of files) {
+    if ((++scanned & 15) === 0) await onYield();
+    for (const site of scan(file)) {
+      let byKey = byFile.get(file);
+      if (!byKey) byFile.set(file, (byKey = new Map()));
+      const sites = byKey.get(site.key);
+      if (sites) sites.push(site);
+      else {
+        byKey.set(site.key, [site]);
+        const known = keyFiles.get(site.key);
+        if (known) known.push(file);
+        else keyFiles.set(site.key, [file]);
+      }
+    }
+  }
+  const sitesOf: ChannelSitesOf<S> = (file, key) => byFile.get(file)?.get(key) ?? [];
+  const channels: (readonly ChannelEdge[])[] = [];
+  for (const [key, inFiles] of keyFiles) {
+    if ((++scanned & 15) === 0) await onYield();
+    channels.push(channel(key, inFiles, sitesOf));
+  }
+  return mergeChannelEdges(files, channels);
+}
+
+/**
+ * Channel edges in the pass's own order: by the ordering site's file (in
+ * `files` order), then its offset; the sort is stable, so one site's edges keep
+ * their channel's order. The first edge of each (source, target) pair is kept,
+ * as the pass's run-wide `seen` set kept it.
+ */
+function mergeChannelEdges(files: readonly string[], channels: readonly (readonly ChannelEdge[])[]): Edge[] {
+  const rank = new Map<string, number>();
+  files.forEach((file, i) => rank.set(file, i));
+  const ordered: ChannelEdge[] = [];
+  for (const channel of channels) for (const e of channel) ordered.push(e);
+  ordered.sort((a, b) => rank.get(a.file)! - rank.get(b.file)! || a.offset - b.offset);
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  for (const { edge } of ordered) {
+    const pair = `${edge.source}>${edge.target}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    edges.push(edge);
+  }
+  return edges;
+}
+
+/** A channel's sites in `file`, from a fresh scan of that file. */
+function channelSitesOf<S extends ChannelSite>(scan: (file: string) => readonly S[]): ChannelSitesOf<S> {
+  return (file, key) => scan(file).filter((site) => site.key === key);
+}
+
 /** Emit/subscribe call sites of HarmonyOS's `@ohos.events.emitter` bus. */
 const ARKUI_EMITTER_CALL_RE = /\bemitter\s*\.\s*(emit|on|once)\s*\(\s*([A-Za-z_$][\w$.]*|\{[^)]{0,120}?\beventId\s*:\s*[^,}]+[^)]*?\})/g;
 
@@ -469,93 +556,123 @@ const ARKUI_EMITTER_FANOUT_CAP = 8;
  * so targeting that method keeps the chain connected.
  */
 async function arkuiEmitterEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scannedFiles = 0;
-  interface Site { nodeId: string; file: string; line: number }
-  // bucket key -> emit sites / handler sites
-  const emits = new Map<string, Site[]>();
-  const handlers = new Map<string, Site[]>();
+  const moduleDirs = arkuiEmitterModuleDirs(ctx);
+  return channelPassEdges(
+    arkuiEmitterDomain(ctx),
+    (file) => arkuiEmitterSites(file, ctx, moduleDirs),
+    (key, files, sitesOf) => arkuiEmitterBucketEdges(key, files, ctx, moduleDirs, sitesOf),
+    onYield,
+  );
+}
 
-  const moduleDirs = (() => {
-    const ws = ctx.getWorkspacePackages?.();
-    return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
-  })();
-  const moduleScopeOf = (file: string): string => {
+/** An emit, on or once site of the emitter bus, keyed by its bucket (`num:<file>:<id>` or `name:<scope>:<name>`). */
+export interface ArkuiEmitterSite extends ChannelSite {
+  verb: string;
+  nodeId: string;
+  line: number;
+}
+
+/** The `.ets` files arkuiEmitter reads, in path order: its domain. */
+export function arkuiEmitterDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.ets'));
+}
+
+/** The workspace module directories, longest first: the scope of a named bucket. A domain read. */
+export function arkuiEmitterModuleDirs(ctx: ResolutionContext): string[] {
+  const ws = ctx.getWorkspacePackages?.();
+  return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
+}
+
+/** arkuiEmitter's sites in one `.ets` file, each with its bucket key. */
+export function arkuiEmitterSites(file: string, ctx: ResolutionContext, moduleDirs: readonly string[]): ArkuiEmitterSite[] {
+  const sites: ArkuiEmitterSite[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !content.includes('emitter.')) return sites;
+  const moduleScope = (): string => {
     for (const dir of moduleDirs) {
       if (file === dir || file.startsWith(dir + '/')) return dir;
     }
     return '';
   };
+  const safe = stripCommentsForRegex(content, 'typescript');
+  const nodes = ctx.getNodesInFile(file)
+    .filter((n) => n.kind === 'method' || n.kind === 'function');
 
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.ets')) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('emitter.')) continue;
-    const safe = stripCommentsForRegex(content, 'typescript');
-    const nodes = ctx.getNodesInFile(file)
-      .filter((n) => n.kind === 'method' || n.kind === 'function');
+  ARKUI_EMITTER_CALL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ARKUI_EMITTER_CALL_RE.exec(safe))) {
+    const verb = m[1]!;
+    const arg = m[2]!.trim();
+    const line = lineOf(safe, m.index);
+    const encl = nodes
+      .filter((n) => n.startLine <= line && n.endLine >= line)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    if (!encl) continue;
 
-    ARKUI_EMITTER_CALL_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = ARKUI_EMITTER_CALL_RE.exec(safe))) {
-      const verb = m[1]!;
-      const arg = m[2]!.trim();
-      const line = lineOf(safe, m.index);
-      const encl = nodes
-        .filter((n) => n.startLine <= line && n.endLine >= line)
-        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-      if (!encl) continue;
-
-      // Recover the event key from the first argument.
-      let key: string | null = null;
-      const idLit = arg.startsWith('{') ? arg.match(/\beventId\s*:\s*([\w$.]+)/)?.[1] : undefined;
-      const token = idLit ?? arg;
-      if (token !== undefined) {
-        if (/^\d+$/.test(token)) {
-          key = `num:${file}:${token}`; // numeric: same-file only
-        } else if (token.includes('.')) {
-          key = `name:${moduleScopeOf(file)}:${token}`;
-        } else {
-          // Local variable — chase its same-file declaration one level:
-          // `let x = new EventsId(K)` / `const x = K`.
-          const declRe = new RegExp(
-            `\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*(?::[^=\\n]+)?=\\s*(?:new\\s+[\\w$.]+\\(\\s*([^)\\n]+?)\\s*\\)|([\\w$.]+))`
-          );
-          const decl = safe.match(declRe);
-          const inner = (decl?.[1] ?? decl?.[2])?.trim();
-          if (inner && /^\d+$/.test(inner)) key = `num:${file}:${inner}`;
-          else if (inner && /^[\w$.]+$/.test(inner)) key = `name:${moduleScopeOf(file)}:${inner}`;
-        }
-      }
-      if (!key) continue;
-
-      const site: Site = { nodeId: encl.id, file, line };
-      if (verb === 'emit') {
-        (emits.get(key) ?? emits.set(key, []).get(key)!).push(site);
+    // Recover the event key from the first argument.
+    let key: string | null = null;
+    const idLit = arg.startsWith('{') ? arg.match(/\beventId\s*:\s*([\w$.]+)/)?.[1] : undefined;
+    const token = idLit ?? arg;
+    if (token !== undefined) {
+      if (/^\d+$/.test(token)) {
+        key = `num:${file}:${token}`; // numeric: same-file only
+      } else if (token.includes('.')) {
+        key = `name:${moduleScope()}:${token}`;
       } else {
-        (handlers.get(key) ?? handlers.set(key, []).get(key)!).push(site);
+        // Local variable — chase its same-file declaration one level:
+        // `let x = new EventsId(K)` / `const x = K`.
+        const declRe = new RegExp(
+          `\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*(?::[^=\\n]+)?=\\s*(?:new\\s+[\\w$.]+\\(\\s*([^)\\n]+?)\\s*\\)|([\\w$.]+))`
+        );
+        const decl = safe.match(declRe);
+        const inner = (decl?.[1] ?? decl?.[2])?.trim();
+        if (inner && /^\d+$/.test(inner)) key = `num:${file}:${inner}`;
+        else if (inner && /^[\w$.]+$/.test(inner)) key = `name:${moduleScope()}:${inner}`;
       }
     }
+    if (!key) continue;
+    sites.push({ key, file, offset: m.index, verb, nodeId: encl.id, line });
   }
+  return sites;
+}
 
-  const edges: Edge[] = [];
+/**
+ * arkuiEmitter for one bucket: each emit site's method → each on/once site's
+ * method, from the bucket's sites in `files` (in path order). Ordered by the
+ * bucket's first emit site.
+ */
+export function arkuiEmitterBucketEdges(
+  key: string,
+  files: readonly string[],
+  ctx: ResolutionContext,
+  moduleDirs: readonly string[],
+  sitesOf: ChannelSitesOf<ArkuiEmitterSite> = channelSitesOf((file) => arkuiEmitterSites(file, ctx, moduleDirs)),
+): ChannelEdge[] {
+  const emitSites: ArkuiEmitterSite[] = [];
+  const handlerSites: ArkuiEmitterSite[] = [];
+  for (const file of new Set(files)) {
+    for (const site of sitesOf(file, key)) (site.verb === 'emit' ? emitSites : handlerSites).push(site);
+  }
+  const edges: ChannelEdge[] = [];
+  const first = emitSites[0];
+  if (!first || handlerSites.length === 0) return edges;
+  if (emitSites.length > ARKUI_EMITTER_FANOUT_CAP || handlerSites.length > ARKUI_EMITTER_FANOUT_CAP) return edges;
+  const eventLabel = key.slice(key.lastIndexOf(':') + 1);
   const seen = new Set<string>();
-  for (const [key, emitSites] of emits) {
-    const handlerSites = handlers.get(key);
-    if (!handlerSites) continue;
-    if (emitSites.length > ARKUI_EMITTER_FANOUT_CAP || handlerSites.length > ARKUI_EMITTER_FANOUT_CAP) continue;
-    const eventLabel = key.slice(key.lastIndexOf(':') + 1);
-    for (const e of emitSites) for (const h of handlerSites) {
-      if (e.nodeId === h.nodeId) continue;
-      const dedupe = `${e.nodeId}>${h.nodeId}`;
-      if (seen.has(dedupe)) continue;
-      seen.add(dedupe);
-      edges.push({
+  for (const e of emitSites) for (const h of handlerSites) {
+    if (e.nodeId === h.nodeId) continue;
+    const dedupe = `${e.nodeId}>${h.nodeId}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    edges.push({
+      edge: {
         source: e.nodeId, target: h.nodeId, kind: 'calls', line: e.line,
         provenance: 'heuristic',
         metadata: { synthesizedBy: 'arkui-emitter', event: eventLabel, registeredAt: `${h.file}:${h.line}` },
-      });
-    }
+      },
+      file: first.file,
+      offset: first.offset,
+    });
   }
   return edges;
 }
