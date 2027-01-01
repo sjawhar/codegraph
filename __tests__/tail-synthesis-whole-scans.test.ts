@@ -13,8 +13,8 @@
  * reads in an evaluator of its own and shows the counter can fail.
  */
 import { expect } from 'vitest';
-import type { CapturedView, SynthesisChange, SynthesisSelection } from '../src/resolution/synthesis-pass-evaluators';
-import { TAIL_SYNTH_PASS_BOUNDARY, TAIL_SYNTH_PASS_VERSION, type PartitionedEvaluator } from '../src/resolution/tail-synthesis/partitioned';
+import { SYNTH_PASS_BOUNDARY, type CapturedView, type SynthesisChange, type SynthesisSelection } from '../src/resolution/synthesis-pass-evaluators';
+import { TAIL_SYNTH_PASS_VERSION, type PartitionedEvaluator } from '../src/resolution/tail-synthesis/partitioned';
 import { countingWholeScans, takeTailWholeScans } from '../src/resolution/tail-synthesis/whole-scans';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 import { synthPassSplit } from './shared-synthesis-pass-fixtures';
@@ -136,7 +136,7 @@ test(MANIFEST_EDIT_ROW, async () => {
 function plantedEvaluator(pass: string, reads: (view: CapturedView) => void): PartitionedEvaluator {
   return countingWholeScans<PartitionedEvaluator>({
     pass,
-    boundary: TAIL_SYNTH_PASS_BOUNDARY,
+    boundary: SYNTH_PASS_BOUNDARY,
     version: TAIL_SYNTH_PASS_VERSION,
     domain: () => [],
     evaluateAll: async () => {},

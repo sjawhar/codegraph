@@ -10,8 +10,6 @@ import type { ChannelEdge, ChannelSite, ChannelSitesOf } from '../callback-synth
 import type { MaybeYield } from '../cooperative-yield';
 import { compareSynthesisPaths } from '../event-emitter-synthesizer';
 import {
-  DOMAIN_PARTITION,
-  RECEIPT_PARTITION,
   type CapturedView,
   type SynthesisChange,
   type SynthesisEmit,
@@ -19,28 +17,20 @@ import {
   type SynthPartitioner,
   type SynthPassEvaluator,
 } from '../synthesis-pass-evaluators';
+import { DEFAULT_SYNTH_PASS_VERSION, DOMAIN_PARTITION, RECEIPT_PARTITION, SYNTH_PASS_BOUNDARY } from '../synthesis-pass-constants';
 
 /**
- * The derived-read boundary of a c4 evaluator: the default evaluator's. It must
- * equal c3's `SYNTH_PASS_BOUNDARY` ('synthesis-pass-v1'); when c3's evaluator
- * registry lands, this becomes that import.
+ * The receipt version of every c4 evaluator: one above c3's default evaluator's
+ * (`DEFAULT_SYNTH_PASS_VERSION`), which runs a whole pass in one partition. A c4
+ * evaluator stores its reads per key, where a base the default evaluator built
+ * holds one partition for the whole pass, so a receipt at the default version must
+ * not open for a c4 evaluator: the version differs, the receipt refuses, and the
+ * base is rebuilt. A c4 evaluator's boundary is the default evaluator's,
+ * `SYNTH_PASS_BOUNDARY`. Both constants come from c3's leaf module, not from
+ * synthesis-pass-evaluators: that module imports `TAIL_EVALUATORS`, so the c4
+ * evaluators are built while it loads, before it has set its own constants.
  */
-export const TAIL_SYNTH_PASS_BOUNDARY = 'synthesis-pass-v1';
-
-/**
- * The receipt version of c3's default evaluator (`DEFAULT_SYNTH_PASS_VERSION`),
- * which runs a whole pass in one partition. It must equal c3's constant; when
- * c3's evaluator registry lands, this becomes that import.
- */
-export const DEFAULT_SYNTH_PASS_VERSION_STAND_IN = 1;
-
-/**
- * The receipt version of every c4 evaluator. A c4 evaluator stores its reads per
- * key, where a base the default evaluator built holds one partition for the whole
- * pass, so a receipt at the default version must not open for a c4 evaluator: the
- * version differs, the receipt refuses, and the base is rebuilt.
- */
-export const TAIL_SYNTH_PASS_VERSION = DEFAULT_SYNTH_PASS_VERSION_STAND_IN + 1;
+export const TAIL_SYNTH_PASS_VERSION = DEFAULT_SYNTH_PASS_VERSION + 1;
 
 /** Keys between two yields, as the legacy loops yield every 64 rows. */
 const KEYS_PER_YIELD = 64;
@@ -148,7 +138,7 @@ function domainKeys(pass: KeyedPass, view: CapturedView): string[] {
 export function partitionedEvaluator(pass: KeyedPass): PartitionedEvaluator {
   return {
     pass: pass.pass,
-    boundary: TAIL_SYNTH_PASS_BOUNDARY,
+    boundary: SYNTH_PASS_BOUNDARY,
     version: TAIL_SYNTH_PASS_VERSION,
     domain: (view) => domainKeys(pass, view),
     evaluateAll: (view, emit, onYield) => runKeys(pass, domainKeys(pass, view), view, emit, onYield),
@@ -225,7 +215,7 @@ function withTable<T>(pass: KeyedTablePass<T>, table: T): KeyedPass {
 export function partitionedTableEvaluator<T>(pass: KeyedTablePass<T>): PartitionedEvaluator {
   return {
     pass: pass.pass,
-    boundary: TAIL_SYNTH_PASS_BOUNDARY,
+    boundary: SYNTH_PASS_BOUNDARY,
     version: TAIL_SYNTH_PASS_VERSION,
     domain: (view) => tableDomainKeys(pass, view),
     evaluateAll: (view, emit, onYield) =>
@@ -411,7 +401,7 @@ export function channelEvaluator<S extends ChannelSite, P = undefined>(pass: Cha
     view.reads.inPartition(DOMAIN_PARTITION, () => pass.prepare?.(view) as P);
   return {
     pass: pass.pass,
-    boundary: TAIL_SYNTH_PASS_BOUNDARY,
+    boundary: SYNTH_PASS_BOUNDARY,
     version: TAIL_SYNTH_PASS_VERSION,
     channel: true,
     domain: (view) => [...drain(scanChannelDomain(channelRun(pass, view, prepareInDomain(view)))).keys()].map(keyOf),

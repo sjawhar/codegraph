@@ -25,10 +25,10 @@ import {
   type CppTemplateDomain,
   type CppTemplateKeyEdge,
 } from '../cpp-template-instantiations';
-import { DOMAIN_PARTITION, type CapturedView, type SynthesisEmit } from '../synthesis-pass-evaluators';
+import { DOMAIN_PARTITION, SYNTH_PASS_BOUNDARY } from '../synthesis-pass-constants';
+import type { CapturedView, SynthesisEmit } from '../synthesis-pass-evaluators';
 import {
   assertPartitionKey,
-  TAIL_SYNTH_PASS_BOUNDARY,
   TAIL_SYNTH_PASS_VERSION,
   type PartitionedEvaluator,
 } from './partitioned';
@@ -48,7 +48,7 @@ function emitEdge(emit: SynthesisEmit, key: string, { edge, position }: CppTempl
 
 const cppTemplateEvaluator: PartitionedEvaluator = {
   pass: PASS,
-  boundary: TAIL_SYNTH_PASS_BOUNDARY,
+  boundary: SYNTH_PASS_BOUNDARY,
   version: TAIL_SYNTH_PASS_VERSION,
   domain: (view) => [...domainOf(view).keys],
   async evaluateAll(view, emit, onYield) {

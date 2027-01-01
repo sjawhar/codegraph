@@ -33,10 +33,11 @@ import * as path from 'node:path';
 import { CodeGraph } from '../src';
 import type { QueryBuilder } from '../src/db/queries';
 import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
-import * as synthesisPassEvaluators from '../src/resolution/synthesis-pass-evaluators';
 import {
+  DEFAULT_SYNTH_PASS_VERSION,
   DOMAIN_PARTITION,
   RECEIPT_PARTITION,
+  SYNTH_PASS_BOUNDARY,
   type CapturedView,
   type SynthesisChange,
   type SynthesisProposalEmit,
@@ -45,12 +46,7 @@ import {
 import { captureQueries, UncapturedQueryError } from '../src/resolution/synthesis-queries';
 import { SynthesisReads } from '../src/resolution/synthesis-reads';
 import { TAIL_EVALUATORS } from '../src/resolution/tail-synthesis/evaluators';
-import {
-  DEFAULT_SYNTH_PASS_VERSION_STAND_IN,
-  TAIL_SYNTH_PASS_BOUNDARY,
-  TAIL_SYNTH_PASS_VERSION,
-  type PartitionedEvaluator,
-} from '../src/resolution/tail-synthesis/partitioned';
+import { TAIL_SYNTH_PASS_VERSION, type PartitionedEvaluator } from '../src/resolution/tail-synthesis/partitioned';
 import type { ResolutionContext } from '../src/resolution/types';
 import type { DerivedRead } from '../src/shared/resolution-dependencies';
 import type { Edge, Node } from '../src/types';
@@ -113,7 +109,7 @@ export function tailEvaluator(pass: string): PartitionedEvaluator {
 
 /** A view of `index` whose reads are recorded in a fresh `SynthesisReads`. */
 export function capturingView(index: FixtureIndex, pass: string): CapturedView {
-  const reads = new SynthesisReads(TAIL_SYNTH_PASS_BOUNDARY, pass);
+  const reads = new SynthesisReads(SYNTH_PASS_BOUNDARY, pass);
   return { reads, ctx: reads.context(index.ctx), queries: captureQueries(index.queries, reads) };
 }
 
@@ -236,12 +232,6 @@ export function createdKeys(evaluator: PartitionedEvaluator, before: FixtureInde
   return domainKeys(evaluator, after).filter((key) => !old.has(key));
 }
 
-/** c3's default evaluator version when c3 exports it, else the stand-in partitioned.ts declares. */
-export function defaultSynthPassVersion(): number {
-  const exported = (synthesisPassEvaluators as unknown as Record<string, unknown>).DEFAULT_SYNTH_PASS_VERSION;
-  return typeof exported === 'number' ? exported : DEFAULT_SYNTH_PASS_VERSION_STAND_IN;
-}
-
 export interface TailPassCaptureOptions {
   /** For 1d: an edit over the fixture that creates a key, for a pass whose meeting edit creates none. */
   readonly creatingEdit?: Files;
@@ -343,9 +333,9 @@ export function describeTailPassCapture(pass: string, options: TailPassCaptureOp
     test('its entry is a partitioned evaluator at the c4 version, not the default evaluator\'s', () => {
       const evaluator = tailEvaluator(pass);
       expect(evaluator.pass).toBe(pass);
-      expect(evaluator.boundary).toBe(TAIL_SYNTH_PASS_BOUNDARY);
+      expect(evaluator.boundary).toBe(SYNTH_PASS_BOUNDARY);
       expect(evaluator.version).toBe(TAIL_SYNTH_PASS_VERSION);
-      expect(evaluator.version).not.toBe(defaultSynthPassVersion());
+      expect(evaluator.version).not.toBe(DEFAULT_SYNTH_PASS_VERSION);
     });
 
     for (const name of ['base', 'meeting'] as const) {
