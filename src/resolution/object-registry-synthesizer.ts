@@ -1,25 +1,12 @@
-import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
-import type { DerivedRead } from '../shared/resolution-dependencies';
-import type { SynthesisProposal } from '../shared/synthesis-proposals';
 import type { Edge, Node } from '../types';
 import type { MaybeYield } from './cooperative-yield';
 import { stripCommentsForRegex } from './strip-comments';
 import { enclosingFn, makeLineAt } from './synth-utils';
-import { SynthesisReads } from './synthesis-reads';
+import type { SynthesisReads } from './synthesis-reads';
 import type { ResolutionContext } from './types';
 
 export const OBJECT_REGISTRY_PASS = 'registryEdges';
 export const OBJECT_REGISTRY_BOUNDARY = 'callback-object-registry';
-export const OBJECT_REGISTRY_PAIR = 'proposal-pair';
-export const OBJECT_REGISTRY_RECEIPT = {
-  boundary: OBJECT_REGISTRY_BOUNDARY, pass: OBJECT_REGISTRY_PASS,
-  partition: '', lookupKind: 'format', lookupKey: '1', empty: false,
-} as const satisfies DerivedRead;
-
-export interface ObjectRegistryPartition extends DerivedPartitionUpdate {
-  proposals: readonly SynthesisProposal[];
-}
-
 // A file assigns `this.commands = { [Cmd.ADD]: AddObjectCommand, ... }`, then
 // dispatches with `new this.commands[command](args).execute()`. Link the function
 // containing that call to each registered handler's callable entry.
@@ -109,7 +96,12 @@ function resolveRegistryHandler(ctx: ResolutionContext, name: string, wantedMeth
   return candidates.find(n => n.kind === 'method') ?? null;
 }
 
-function evaluateObjectRegistryFile(ctx: ResolutionContext, file: string, reads?: SynthesisReads): Edge[] {
+/**
+ * One file's proposals, in emission order: the same code for the full pass and a
+ * scoped re-run of the file's partition. `reads` records a handler name that
+ * resolves to nothing (a miss the capturing context cannot see).
+ */
+export function evaluateObjectRegistryFile(ctx: ResolutionContext, file: string, reads?: SynthesisReads): Edge[] {
   const content = ctx.readFile(file);
   if (!content || !/[\w$]\s*\[\s*[A-Za-z_$]/.test(content)) return [];
   // Minified bundles have many computed calls and single-letter object literals.
@@ -184,21 +176,8 @@ function evaluateObjectRegistryFile(ctx: ResolutionContext, file: string, reads?
   return edges;
 }
 
-/** Capture every lookup that can affect this file's ordered proposal stream. */
-export function objectRegistryFile(ctx: ResolutionContext, file: string): ObjectRegistryPartition {
-  const reads = new SynthesisReads(OBJECT_REGISTRY_BOUNDARY, OBJECT_REGISTRY_PASS);
-  const proposals = reads.inPartition(file, () => evaluateObjectRegistryFile(reads.context(ctx), file, reads)
-    .map((edge, ordinal): SynthesisProposal => {
-      reads.read(OBJECT_REGISTRY_PAIR, JSON.stringify([edge.source, edge.target]));
-      return { pass: OBJECT_REGISTRY_PASS, ordinal, edge, order: { partition: file, file, offset: 0, ordinal } };
-    }));
-  return { boundary: OBJECT_REGISTRY_BOUNDARY, pass: OBJECT_REGISTRY_PASS, partition: file, reads: reads.reads(file), proposals };
-}
-
 /** Full pass. getAllFiles is in SQLite BINARY path order, followed by each file's emission order. */
-export async function objectRegistryEdges(
-  ctx: ResolutionContext, onYield: MaybeYield, capture?: (partition: ObjectRegistryPartition) => void,
-): Promise<Edge[]> {
+export async function objectRegistryEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned = 0;
   const edges: Edge[] = [];
   for (const file of ctx.getAllFiles()) {
@@ -206,18 +185,7 @@ export async function objectRegistryEdges(
       const pause = onYield();
       if (pause) await pause;
     }
-    if (!isObjectRegistryFile(file)) continue;
-    if (capture) {
-      const partition = objectRegistryFile(ctx, file);
-      capture(partition);
-      for (const { edge } of partition.proposals) edges.push(edge);
-    } else {
-      for (const edge of evaluateObjectRegistryFile(ctx, file)) edges.push(edge);
-    }
+    if (isObjectRegistryFile(file)) for (const edge of evaluateObjectRegistryFile(ctx, file)) edges.push(edge);
   }
-  capture?.({
-    boundary: OBJECT_REGISTRY_BOUNDARY, pass: OBJECT_REGISTRY_PASS, partition: OBJECT_REGISTRY_RECEIPT.partition,
-    reads: [OBJECT_REGISTRY_RECEIPT], proposals: [],
-  });
   return edges;
 }

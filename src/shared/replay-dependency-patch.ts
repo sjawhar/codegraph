@@ -59,7 +59,6 @@ import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
 import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis';
 import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
 import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
-import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
 import { planScopedSynthesisAdmission } from './scoped-synthesis-admission';
 import { planScopedSynthesisMembership } from './scoped-synthesis-membership';
 import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
@@ -370,7 +369,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 ]),
                 isIndexedFile: file => queries.getFileByPath(file) !== null,
               });
-              const registry = await planScopedObjectRegistrySynthesis(provider);
               const goFuncField = await planScopedGoFuncFieldSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
               const jsx = await planScopedJsxSynthesis({
                 ...provider, previousJsxActive: hasJsFamily(inputs.previousLanguages), jsxActive,
@@ -387,7 +385,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 changedSourcePaths: changed,
               });
               work.cFnPtr = cFnPtr.work;
-              const writers = [registry, goFuncField, jsx, constAlias, vuex, cFnPtr];
+              const writers = [goFuncField, jsx, constAlias, vuex, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
                   await canRetainReactRouterSynthesis(provider)) {

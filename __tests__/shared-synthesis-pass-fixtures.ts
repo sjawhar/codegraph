@@ -214,7 +214,9 @@ export const C3_PASS_FIXTURES: Record<string, PassFixture> = {
       'manager.ts': "import { AddCommand, RemoveCommand } from './commands';\n\nconst Cmd = { ADD: 'add', REMOVE: 'remove' };\n\nclass CommandManager {\n  commands = {\n    [Cmd.ADD]: AddCommand,\n    [Cmd.REMOVE]: RemoveCommand,\n  };\n\n  executeCommand(command: string) {\n    return new this.commands[command]().execute();\n  }\n}\n",
     },
     edge: { source: 'executeCommand', target: 'execute', synthesizedBy: 'object-registry' },
-    meetingEdit: { 'manager.ts': "import { AddCommand, RemoveCommand } from './commands';\n\nconst Cmd = { ADD: 'add', REMOVE: 'remove' };\n\nclass CommandManager {\n  commands = {\n    [Cmd.ADD]: AddCommand,\n  };\n\n  executeCommand(command: string) {\n    return new this.commands[command]().execute();\n  }\n}\n" },
+    // The edit keeps two entries (REGISTRY_MIN_ENTRIES), so the pass's output after it is
+    // not empty: a re-run that evaluates nothing loses an edge a fresh index has.
+    meetingEdit: { 'manager.ts': "import { AddCommand } from './commands';\n\nconst Cmd = { ADD: 'add', REMOVE: 'remove' };\n\nclass UndoCommand { execute() { return 'undo'; } }\n\nclass CommandManager {\n  commands = {\n    [Cmd.ADD]: AddCommand,\n    [Cmd.REMOVE]: UndoCommand,\n  };\n\n  executeCommand(command: string) {\n    return new this.commands[command]().execute();\n  }\n}\n" },
     meetingPartitions: ['manager.ts'],
   },
   // rtk-query-synthesizer.test.ts: a generated hook onto its endpoint.

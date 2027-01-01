@@ -1,112 +1,75 @@
-import type { QueryBuilder } from '../db/queries';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import {
-  isObjectRegistryFile, objectRegistryFile, OBJECT_REGISTRY_BOUNDARY, OBJECT_REGISTRY_PAIR,
-  OBJECT_REGISTRY_PASS, OBJECT_REGISTRY_RECEIPT,
+  evaluateObjectRegistryFile, isObjectRegistryFile, OBJECT_REGISTRY_BOUNDARY, OBJECT_REGISTRY_PASS,
 } from '../resolution/object-registry-synthesizer';
-import type { ResolutionContext } from '../resolution/types';
-import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
-import type { ScopedSynthesisInput } from './scoped-synthesis';
-import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
+import type {
+  CapturedView, SynthesisChange, SynthesisEmit, SynthPassEvaluator,
+} from '../resolution/synthesis-pass-evaluators';
 
-interface ScopedObjectRegistryInput {
-  queries: Pick<QueryBuilder, 'getFileByPath'>;
-  context: ResolutionContext;
-  priorReads: ScopedSynthesisInput['prior'];
-  changedFiles: Iterable<string>;
-  changedLookups: ScopedSynthesisInput['changedLookups'];
-  activePasses: ReadonlySet<string>;
-  onYield: MaybeYield;
+/**
+ * The receipt version of registryEdges as a partitioner (INFRA-6812 R9, PR c3,
+ * D6). Version 1 was its own capture, with a format row and its own pair rows: a
+ * base sealed with it has no current receipt, so its next scoped sync refuses.
+ */
+export const OBJECT_REGISTRY_VERSION = 2;
+
+/**
+ * Evaluate the registry files of `files`, each in its own partition (the file
+ * path), in the order given. An edge is emitted in its file's partition, ordered
+ * by file and then by its place in the file, as the full pass orders it. A file
+ * outside the indexed set is evaluated to nothing (a deleted file's partition
+ * is replaced with no reads and no proposals).
+ */
+async function evaluateRegistryFiles(
+  files: Iterable<string>, view: CapturedView, emit: SynthesisEmit, onYield: MaybeYield, indexed: (file: string) => boolean,
+): Promise<void> {
+  let ordinal = 0;
+  let scanned = 0;
+  for (const file of files) {
+    if ((++scanned & 15) === 0) {
+      const pause = onYield();
+      if (pause) await pause;
+    }
+    if (!isObjectRegistryFile(file) || !indexed(file)) continue;
+    const edges = view.reads.inPartition(file, () => evaluateObjectRegistryFile(view.ctx, file, view.reads));
+    for (const [place, edge] of edges.entries()) {
+      emit({
+        partition: file, source: edge.source, target: edge.target, edge, ordered: true, ordinal: ordinal++,
+        order: { partition: file, file, offset: 0, ordinal: place },
+      });
+    }
+  }
 }
 
-interface RegistryUpdate {
-  source: string;
-  target: string;
-  pass: string;
-  proposals: SynthesisProposal[];
-}
-
-interface ScopedObjectRegistrySynthesis {
-  settledPasses: string[];
-  derivedPartitions: DerivedPartitionUpdate[];
-  proposalReplacements: SynthesisProposalReplacement[];
-  registryUpdates: RegistryUpdate[];
-}
-
-/** Re-evaluate a changed dispatcher file or one that read a changed graph key. */
-export async function planScopedObjectRegistrySynthesis(
-  input: ScopedObjectRegistryInput,
-): Promise<ScopedObjectRegistrySynthesis> {
-  const { priorReads, onYield } = input;
-  const boundary = OBJECT_REGISTRY_BOUNDARY;
-  const pass = OBJECT_REGISTRY_PASS;
-  const result: ScopedObjectRegistrySynthesis = {
-    settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [],
+/**
+ * registryEdges's evaluator: one partition per indexed JS/TS file. A file's
+ * proposals depend only on its own text and the names it resolves, so a scoped
+ * sync re-runs the files whose stored reads the edit meets (the shared lookup,
+ * every stored kind), plus each changed registry file (`candidates`: a file that
+ * is new, or whose source changed, or that was deleted). The file set is read
+ * with no partition active: every change to it is a changed file, which
+ * `candidates` names.
+ */
+export function objectRegistryEvaluator(): SynthPassEvaluator {
+  return {
+    pass: OBJECT_REGISTRY_PASS,
+    boundary: OBJECT_REGISTRY_BOUNDARY,
+    version: OBJECT_REGISTRY_VERSION,
+    async evaluateAll(view, emit, onYield) {
+      await evaluateRegistryFiles(view.ctx.getAllFiles(), view, emit, onYield, () => true);
+    },
+    partitioner: {
+      *candidates(change: SynthesisChange) {
+        for (const file of change.changedFiles) if (isObjectRegistryFile(file)) yield file;
+        for (const { kind, key } of change.touched) if (kind === 'source' && isObjectRegistryFile(key)) yield key;
+      },
+      async evaluate(selection, view, emit, onYield) {
+        // An on-disk file can be outside the indexed population. Use the linked
+        // view's keyed inventory, where a deletion and a re-add have opposite answers.
+        // The answer is read with no partition active: membership changes only with a changed file.
+        const indexed = (file: string) => view.queries.getFileByPath(file) !== null;
+        await evaluateRegistryFiles([...selection.partitions].sort(), view, emit, onYield, indexed);
+      },
+    },
   };
-  if (!input.activePasses.has(pass)) return result;
-  const [format, extra] = priorReads.byPartition(boundary, pass, OBJECT_REGISTRY_RECEIPT.partition);
-  if (!format || extra || format.lookupKind !== OBJECT_REGISTRY_RECEIPT.lookupKind ||
-      format.lookupKey !== OBJECT_REGISTRY_RECEIPT.lookupKey || format.empty) {
-    throw new Error('Cannot settle object registry synthesis without a compatible membership receipt');
-  }
-
-  const selected = new Set<string>();
-  for (const file of input.changedFiles) if (isObjectRegistryFile(file)) selected.add(file);
-  const lookedUp = new Set<string>();
-  for (const { kind, key } of input.changedLookups) {
-    if (kind === 'source' && isObjectRegistryFile(key)) selected.add(key);
-    if (kind !== 'name' && kind !== 'graph-file') continue;
-    const address = JSON.stringify([kind, key]);
-    if (lookedUp.has(address)) continue;
-    lookedUp.add(address);
-    for (const read of priorReads.byLookup(boundary, pass, kind, key)) selected.add(read.partition);
-    const pause = onYield();
-    if (pause) await pause;
-  }
-
-  const touched = new Map<string, RegistryUpdate>();
-  function touch(source: string, target: string): RegistryUpdate {
-    const key = JSON.stringify([source, target]);
-    let pair = touched.get(key);
-    if (!pair) {
-      pair = { source, target, pass, proposals: [] };
-      touched.set(key, pair);
-    }
-    return pair;
-  }
-
-  for (const file of selected) {
-    const pause = onYield();
-    if (pause) await pause;
-    if (!isObjectRegistryFile(file)) throw new Error('Invalid object registry file partition');
-    const previous = [...priorReads.byPartition(boundary, pass, file)];
-    for (const row of previous) {
-      if (row.lookupKind !== OBJECT_REGISTRY_PAIR) continue;
-      const pair: unknown = JSON.parse(row.lookupKey);
-      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || typeof pair[1] !== 'string' || row.empty) {
-        throw new Error('Invalid object registry proposal pair');
-      }
-      touch(pair[0], pair[1]);
-    }
-
-    // An on-disk file can be outside the indexed population. Use the linked
-    // view's keyed inventory, where a deletion and a re-add have opposite answers.
-    const current = input.queries.getFileByPath(file) ? objectRegistryFile(input.context, file) : undefined;
-    if (!current && previous.length === 0) continue;
-    if (current?.reads.some(row => row.lookupKind === 'source' && row.empty)) {
-      throw new Error(`Cannot read indexed object registry source ${file}`);
-    }
-    const proposals = current?.proposals ?? [];
-    result.derivedPartitions.push({ boundary, pass, partition: file, reads: current?.reads ?? [] });
-    result.proposalReplacements.push({ pass, partition: file, proposals });
-    for (const proposal of proposals) {
-      const { source, target } = proposal.edge;
-      touch(source, target).proposals.push(proposal);
-    }
-  }
-  // The source node belongs to exactly one file. Replacing its file's
-  // proposals supplies the whole pass at each old or new pair, including misses.
-  result.registryUpdates = [...touched.values()];
-  result.settledPasses.push(pass);
-  return result;
 }

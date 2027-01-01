@@ -22,6 +22,7 @@ import { reactRenderSettler } from '../shared/scoped-react-render-synthesis';
 import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import { createInterfaceOverrideCapture, interfaceOverrideSettler } from '../shared/scoped-interface-override';
 import { JSX_SYNTHESIS_PASS } from '../shared/scoped-jsx-synthesis';
+import { objectRegistryEvaluator } from '../shared/scoped-object-registry-synthesis';
 import { captureTierSynthesis, tierSettler } from '../shared/scoped-tier-synthesis';
 import {
   compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalOrder, type SynthesisProposalReplacement,
@@ -36,7 +37,7 @@ import { FIELD_CHANNEL_PASS, MAX_CALLBACKS_PER_CHANNEL } from './field-channel-s
 import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
 import { GO_FUNC_FIELD_PASS } from './go-func-field-synthesizer';
 import { IFACE_OVERRIDE_PASS, interfaceOverrideEdges } from './interface-override-synthesis';
-import { OBJECT_REGISTRY_PASS, objectRegistryEdges } from './object-registry-synthesizer';
+import { OBJECT_REGISTRY_PASS } from './object-registry-synthesizer';
 import { REACT_RENDER_PASS, reactRenderEdges } from './react-render-synthesizer';
 import { REACT_ROUTER_LINK_PASS, reactRouterLinkEdges } from './react-router-synthesizer';
 import { captureQueries } from './synthesis-queries';
@@ -404,8 +405,6 @@ export function ownSynthPassCaptures(): Readonly<Record<string, OwnCapture>> {
     [CONST_ALIAS_PASS]: async (env, open) => open
       ? capturePartitions(capture => constAliasEdges(env.queries, env.ctx, env.onYield, capture), open)
       : { edges: [], capture: { reads: readsOf([constAliasReady()]), proposals: [] } },
-    [OBJECT_REGISTRY_PASS]: async (env, open) => open
-      ? capturePartitions(capture => objectRegistryEdges(env.ctx, env.onYield, capture), open) : noCapture(),
     [VUEX_DISPATCH_PASS]: (env, open) => capturePartitions(capture =>
       vuexDispatchEdges(env.ctx, env.onYield, open ? { capture } : { active: false, capture }), open),
     [C_FN_PTR_PASS]: async (env, open) => {
@@ -454,6 +453,7 @@ let partitionedTable: Readonly<Record<string, SynthPassEvaluator>> | undefined;
 export function partitionedSynthPassEvaluators(): Readonly<Record<string, SynthPassEvaluator>> {
   return partitionedTable ??= Object.freeze({
     [FIELD_CHANNEL_PASS]: fieldChannelSynthPassEvaluator(),
+    [OBJECT_REGISTRY_PASS]: objectRegistryEvaluator(),
   });
 }
 

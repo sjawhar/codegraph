@@ -7,12 +7,15 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import {
   OBJECT_REGISTRY_BOUNDARY, OBJECT_REGISTRY_PASS,
 } from '../src/resolution/object-registry-synthesizer';
+import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
+import { synthPassEvaluators } from '../src/resolution/synthesis-pass-evaluators';
 import { attachImmutableBase } from '../src/shared/attachment';
-import { priorDerivedReads } from '../src/shared/replay-derived-dependencies';
+import { priorDerivedReads, publishDerivedPartitions } from '../src/shared/replay-derived-dependencies';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
-import { planScopedObjectRegistrySynthesis } from '../src/shared/scoped-object-registry-synthesis';
+import { activeSynthesisPasses, settleSynthesisPartitioners, synthesisActivityReads } from '../src/shared/scoped-synthesis';
+import { openSynthesisProposalReceipt } from '../src/shared/synthesis-proposals';
 
-it('revisits an unchanged registry with no prior edges when a handler name becomes callable', async () => {
+it('the registry driver revisits an unchanged registry with no prior edges when a handler name becomes callable', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-object-registry-'));
   const before = path.join(root, 'before');
   const after = path.join(root, 'after');
@@ -49,33 +52,38 @@ export function dispatch(key: string) {
     expect(JSON.parse(call.metadata)).toEqual({ synthesizedBy: 'object-registry', via: 'LateHandler', registeredAt: 'registry.ts:1' });
 
     attachImmutableBase(stage, getDatabasePath(before));
-    new ResolutionDependencyCapture(stage).seal();
-    const priorReads = priorDerivedReads(stage, 'main');
+    // An empty prior overlay, as the first sync after the base has.
+    const overlay = createDatabase(path.join(root, 'prior-overlay.db')).db;
+    const seal = new ResolutionDependencyCapture(overlay);
+    publishDerivedPartitions(overlay, [{ boundary: 'unrelated', pass: 'unrelated', partition: 'x', reads: [] }]);
+    seal.seal();
+    overlay.close();
+    stage.prepare('ATTACH DATABASE ? AS prior_overlay').run(path.join(root, 'prior-overlay.db'));
+    const priorReads = priorDerivedReads(stage);
     expect([...priorReads.byLookup(OBJECT_REGISTRY_BOUNDARY, OBJECT_REGISTRY_PASS, 'name', 'LateHandler')])
       .toMatchObject([{ partition: 'registry.ts', empty: true }]);
-    const input = {
-      queries: fresh['queries'],
-      context: fresh['resolver'].getResolutionContext(),
-      changedFiles: ['handler.ts'],
-      changedLookups: [{ kind: 'name', key: 'LateHandler' }],
-      activePasses: new Set([OBJECT_REGISTRY_PASS]),
-      onYield: () => undefined,
+    const receipt = openSynthesisProposalReceipt(stage, SYNTH_PASSES.map(({ name }) => name));
+    expect(receipt, 'the base opens its synthesis receipt').toBeDefined();
+    // The registry driver settles registryEdges: the shared lookup meets registry.ts's
+    // missed handler name, and handler.ts, a changed registry file, is a candidate.
+    const settle = async (touched: { kind: string; key: string }[]) => {
+      const change = { changedFiles: ['handler.ts'], changedNodes: [], touched };
+      const activity = activeSynthesisPasses(synthesisActivityReads(stage, priorReads), priorReads, change,
+        { previous: new Set(['typescript']), next: new Set(['typescript']) });
+      return settleSynthesisPartitioners({
+        queries: fresh!['queries'], context: fresh!['resolver'].getResolutionContext(), prior: priorReads,
+        seekProposals: receipt!.seek, change, activity, onYield: () => undefined,
+      }, synthPassEvaluators());
     };
-    const omitted = await planScopedObjectRegistrySynthesis({
-      ...input,
-      priorReads: {
-        ...priorReads,
-        byLookup(boundary, pass, kind, key) {
-          if (kind === 'name' && key === 'LateHandler') return [];
-          return priorReads.byLookup(boundary, pass, kind, key);
-        },
-      },
-    });
-    expect(omitted.registryUpdates).toEqual([]);
+    // Without the name lookup only handler.ts is evaluated, and no pair changes.
+    const omitted = await settle([{ kind: 'source', key: 'handler.ts' }]);
+    expect(omitted.work[OBJECT_REGISTRY_PASS]?.partitionsEvaluated).toEqual(['handler.ts']);
+    expect(omitted.registryUpdates.filter(({ pass }) => pass === OBJECT_REGISTRY_PASS)).toEqual([]);
 
-    const scoped = await planScopedObjectRegistrySynthesis({ ...input, priorReads });
-    expect(scoped.settledPasses).toEqual([OBJECT_REGISTRY_PASS]);
-    expect(scoped.registryUpdates).toEqual([{
+    const scoped = await settle([{ kind: 'source', key: 'handler.ts' }, { kind: 'name', key: 'LateHandler' }]);
+    expect(scoped.settledPasses).toContain(OBJECT_REGISTRY_PASS);
+    expect(scoped.work[OBJECT_REGISTRY_PASS]?.partitionsEvaluated).toEqual(['handler.ts', 'registry.ts']);
+    expect(scoped.registryUpdates.filter(({ pass }) => pass === OBJECT_REGISTRY_PASS)).toEqual([{
       source: call.source,
       target: call.target,
       pass: OBJECT_REGISTRY_PASS,
