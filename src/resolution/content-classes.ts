@@ -266,6 +266,12 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     id: 'dart-files',
     extensions: ['.dart'],
   },
+  {
+    // vbnet-receivers knownNamespaces: every `.vb` file, in any letter case, by its path alone.
+    id: 'vb-files',
+    extensions: ['.vb'],
+    ignoreCase: true,
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [

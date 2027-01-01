@@ -34,6 +34,7 @@
  * here runs for another language.
  */
 import type { Node } from '../types';
+import { contentClassMembers } from './content-classes';
 import { readInputMemo, unownedInputReads } from './input-reader';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef, VbProjectInfo } from './types';
 
@@ -828,7 +829,8 @@ function knownNamespaces(context: ResolutionContext): Set<string> {
       for (let i = 1; i <= segments.length; i++) known.add(segments.slice(0, i).join('.'));
     };
     for (const n of context.getNodesByKind('namespace')) if (n.language === 'vbnet') add(fullSegments(n, context));
-    for (const file of context.getAllFiles()) if (/\.vb$/i.test(file)) add(projectInfo(file, context).root);
+    // The `.vb` files are the vb-files class, whose paths alone decide it.
+    for (const file of contentClassMembers(context, 'vb-files')) add(projectInfo(file, context).root);
     return known;
   }));
 }
