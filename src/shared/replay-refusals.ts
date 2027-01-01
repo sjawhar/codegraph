@@ -42,6 +42,78 @@ const INTACT_REASONS = {
    * before they were recorded), and its source order is not the checkout's.
    */
   'unrecorded-predecessor-source-paths': 'receipt-format',
+  /** The base has no valid dependency schedule receipt, which every base build seals. */
+  'missing-base-dependency-schedule': 'receipt-format',
+  /** The base has no source-path receipt, which every base build writes. */
+  'missing-base-source-paths': 'receipt-format',
+  /** The base's raw reference files disagree with its own recorded source order. */
+  'damaged-base-reference-population': 'verified-corruption',
+  /** The prior overlay's input receipt has no root, or a row that is missing or does not match its digest. */
+  'damaged-overlay-input-receipt': 'verified-corruption',
+  /** The prior overlay has no readable resolver input witnesses, which every publication with a delta writes. */
+  'missing-replay-input-witnesses': 'receipt-format',
+  /** The prior overlay's bundle order receipt exists but some of its tables do not. */
+  'incomplete-bundle-reference-order': 'verified-corruption',
+  /** The prior overlay's bundle order receipt has another version, base extent or batch size. */
+  'incompatible-bundle-reference-order': 'receipt-format',
+  /** A sealed base or overlay lacks a table, index or column that its format has (SQLite "no such ..."). */
+  'damaged-sealed-schema': 'verified-corruption',
+  /**
+   * The base's synthesis proposal receipt has a version, registry or ICU stamp
+   * this engine does not read, or is an older receipt without scoped emitters,
+   * or the prior overlay's proposal replacements have another format.
+   */
+  'unproved-synthesis-proposal-receipt': 'receipt-format',
+  /** The base lacks the raw reference bundle index, which every shared base build creates with its raw facts. */
+  'missing-base-reference-bundle-index': 'engine-format',
+  /** The base has no hierarchy visibility marker posting, which its resolution seals before the dependency seal. */
+  'missing-hierarchy-visibility-receipt': 'receipt-format',
+  /** A stored source-order receipt (the base's source paths or a coverage row's) is not JSON of a duplicate-free path list. */
+  'invalid-source-order-receipt': 'verified-corruption',
+  /** The base's sealed reference schedule (batches, file runs, producers, framework postings) contradicts what its writer proved. */
+  'damaged-base-reference-schedule': 'verified-corruption',
+  /** The prior overlay's bundle reference order (runs, ranks, occurrences, tree nodes) contradicts its sealed rows' invariants. */
+  'damaged-predecessor-reference-order': 'verified-corruption',
+  /** The prior overlay has reference proof tables without the proof row that their writer inserts with them. */
+  'damaged-overlay-reference-proof': 'receipt-format',
+  /** A stored Ruby parameter-flow input, write or output order receipt has a shape its only writer never stores. */
+  'damaged-ruby-flow-receipt': 'verified-corruption',
+  /** A stored hierarchy visibility posting is not one a writer stores: a contribution (producer 0) whose key starts with a producer raw ID, or a reader (producer > 0). */
+  'damaged-hierarchy-visibility-receipt': 'verified-corruption',
+  /** The Go patch donor kept its proof or batch row after a write that its guard triggers clear them on. */
+  'damaged-go-donor-guard': 'verified-corruption',
+  /** The base lacks a table, index or column this engine reads (SQLite "no such ..." naming base.): an older base layout. */
+  'incompatible-base-schema': 'receipt-format',
+  /** The prior overlay's edge order receipt has no row, no winner or anchor table, or no reference order receipt; its seal writes them together. */
+  'damaged-edge-order-receipt': 'verified-corruption',
+  /** A stored synthesis proposal (a base receipt row or a prior replacement) is not the JSON its writer stores, or a base synthesis edge has none. */
+  'damaged-synthesis-proposal-receipt': 'verified-corruption',
+  /** A stored derived dependency posting key is not the five encoded fields its only writer stores. */
+  'damaged-derived-dependency-posting': 'verified-corruption',
+  /** A stored scoped synthesis read (base build or keyed publication) has a shape the pass's capture never writes. */
+  'damaged-synthesis-derived-read': 'verified-corruption',
+  /** A live predecessor reference has no settled producer outcome; the base schedule seal and every keyed bundle publication store one. */
+  'damaged-predecessor-reference-outcome': 'verified-corruption',
+  /** A prior overlay extraction receipt's reference range holds another file's reference; every writer keeps a file's references in its own range. */
+  'damaged-overlay-extraction-receipt': 'verified-corruption',
+  /** The base's version 1 dependency schedule sits beside deferred producers; its writer stores version 2 exactly when they exist. */
+  'damaged-base-deferred-schedule': 'verified-corruption',
+  /** The prior overlay's coverage table has no edge_order column: a row written before the edge order was recorded. */
+  'unrecorded-predecessor-edge-order': 'receipt-format',
+  /** The prior overlay's coverage row records a synthesis edge span other than its base's sealed span. */
+  'damaged-predecessor-synthesis-span': 'verified-corruption',
+  /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
+  'missing-prior-extraction-receipt': 'receipt-format',
+  /** The keyed route was given neither a prior overlay nor the base; with no overlay, the base is the predecessor. */
+  'missing-predecessor': 'missing-base',
+  /** The prior overlay has no dependency coverage table, which every publication route writes (repair plan D2). */
+  'missing-prior-dependency-coverage': 'receipt-format',
+  /** A published prior overlay is not in WAL mode, so this runtime cannot patch it in place. */
+  'prior-overlay-not-wal': 'engine-format',
+  /** Exact replay from the base read facts that disagree with a sealed receipt the bundle order seed checks. */
+  'unproved-initial-reference-order': 'verified-corruption',
+  /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
+  'missing-predecessor-bundle-order': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
@@ -51,6 +123,10 @@ const STABLE_REASONS = {
   'overlay-lock-unavailable': 'lock-failure',
   /** An I/O or SQLite error stopped the read of an input the sync requires. */
   'unreadable-required-input': 'unreadable-input',
+  /** The base file's identity (device, inode, size, times) changed between a patch's proof and its publication. */
+  'base-changed-during-sync': 'concurrent-change',
+  /** The keyed patch's predecessor lost its dependency seal between its proof and the publication. */
+  'predecessor-changed-during-sync': 'concurrent-change',
 } as const satisfies Record<string, StableCondition>;
 
 export type IntactReason = keyof typeof INTACT_REASONS;
@@ -79,6 +155,16 @@ export class RetryOrRefuse extends Error {
 /** Raise IncompatibleOrDamaged with `reason` unless `held` is truthy. */
 export function requireIntact(held: unknown, reason: IntactReason): asserts held {
   if (!held) throw new IncompatibleOrDamaged(reason);
+}
+
+/** Parse stored JSON that every writer stores as JSON.stringify output: text that is not JSON is damage. */
+export function parseIntact(text: string, reason: IntactReason): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw Object.assign(new IncompatibleOrDamaged(reason), { cause: error });
+    throw error;
+  }
 }
 
 /** Raise RetryOrRefuse with `reason` unless `held` is truthy. */

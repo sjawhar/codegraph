@@ -1,4 +1,5 @@
 import type { QueryBuilder } from '../db/queries';
+import { isStoredOverSourceLimit } from '../file-limits';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import {
   isObjectRegistryFile, objectRegistryFile, OBJECT_REGISTRY_BOUNDARY, OBJECT_REGISTRY_PAIR,
@@ -91,9 +92,13 @@ export async function planScopedObjectRegistrySynthesis(
 
     // An on-disk file can be outside the indexed population. Use the linked
     // view's keyed inventory, where a deletion and a re-add have opposite answers.
-    const current = input.queries.getFileByPath(file) ? objectRegistryFile(input.context, file) : undefined;
+    const indexed = input.queries.getFileByPath(file);
+    const current = indexed ? objectRegistryFile(input.context, file) : undefined;
     if (!current && previous.length === 0) continue;
-    if (current?.reads.some(row => row.lookupKind === 'source' && row.empty)) {
+    // A file over the source size limit reads as null here and in a full pass
+    // alike; any other indexed file that reads as null is damaged input.
+    const oversize = isStoredOverSourceLimit(indexed);
+    if (!oversize && current?.reads.some(row => row.lookupKind === 'source' && row.empty)) {
       throw new Error(`Cannot read indexed object registry source ${file}`);
     }
     const proposals = current?.proposals ?? [];

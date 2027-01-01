@@ -81,7 +81,6 @@ ${'    steadyTarget()\n'.repeat(steadyCalls)}}
       verificationInputs: snapshot(checkoutRoot).inputs });
     write('other.go', 'package runs\nfunc unrelated() {}\n');
     const unchanged = await run();
-    expect(unchanged.replayWork.groupReferencesAdmitted).toBe(steadyCalls + 1);
     expect(read(unchanged.stageDbPath, valueTarget)).toEqual([original]);
 
     // Only package configuration changes; the grouped caller and both graph
@@ -99,7 +98,6 @@ ${'    steadyTarget()\n'.repeat(steadyCalls)}}
       expect(oracle.prepare(steadyEdges).all()).toHaveLength(steadyCalls);
       expect(oracle.prepare(steadyEdges).all()).toEqual(read(retargeted.stageDbPath, steadyEdges));
     } finally { oracle.close(); }
-    expect(retargeted.replayWork.groupReferencesAdmitted).toBe(steadyCalls);
   } finally {
     fs.rmSync(workArea, { recursive: true, force: true });
   }

@@ -471,7 +471,7 @@ it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
       sql.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(unrelated);
       sql.prepare("UPDATE main.files SET content_hash = 'edited' WHERE path = ?").run(unrelated);
       sql.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(unrelated);
-      receipt.onFileStored!(unrelated, 'typescript', true);
+      receipt.onFileStored!(unrelated, 'typescript');
     } finally { extracted.close(); }
 
     const selectionDb = DatabaseConnection.initialize(path.join(root, 'selection.db'));
@@ -481,7 +481,10 @@ it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
       sql.prepare('ATTACH DATABASE ? AS extracted').run(extractionPath);
       const work = createReplayWork(true);
       seedReplay(sql, sources, new Set([unrelated]), new Set(), work, new ReplayGroupAdmission(work));
-      const selection = seekChangedReferenceDependencies(sql, [unrelated], false);
+      // The keyed route attaches its first predecessor, staged from the base, as prior_overlay.
+      sql.exec("ATTACH DATABASE ':memory:' AS prior_overlay; CREATE TABLE prior_overlay.mask_path (path TEXT PRIMARY KEY)");
+      const selection = seekChangedReferenceDependencies(sql, [unrelated], false,
+        { bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: 0 }, frameworks: [] });
       expect(selection).toMatchObject({ existingFiles: true, changedOccurrences: 0, producers: [] });
       expect(sql.prepare(`SELECT producer, kind, key, CASE WHEN kind = 'source' THEN empty END AS empty
         FROM base.resolution_dependency_posting

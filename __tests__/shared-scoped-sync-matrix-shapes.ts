@@ -1,9 +1,11 @@
 /**
  * The 15 edit shapes of ruling 136's fixture matrix (INFRA-6812, R9), ported
  * from the 02:47Z driver's `fixture-shapes.mjs` without change to sources,
- * edits or witnesses. `shared-scoped-sync-matrix.test.ts` runs each shape from
- * a clean base and from an existing overlay, through a first edit, a second
- * edit, and both reverts.
+ * edits or witnesses, and two shapes from the R9 review's findings B1 and B2
+ * (`called-function-body-edit`, `post-fallback-return`; repair plan 1.1,
+ * reviewer V2 condition 4). `shared-scoped-sync-matrix.test.ts` runs each
+ * shape from a clean base and from an existing overlay, through a first edit,
+ * a second edit, and both reverts.
  *
  * A shape gives its initial files, two edits (null deletes a file), the files
  * the edits must leave alone, and two witnesses with their expected value at
@@ -30,6 +32,27 @@ export interface MatrixShape {
   graphExpected: unknown[];
   /** The synthesized edge whose winning metadata changes; its endpoints must stay fixed. */
   winner?: (db: WitnessDb) => Row[];
+  /**
+   * Files the overlay predecessor's setup sync writes besides `overlay_anchor.py`.
+   * They stay through every step, so the edits meet links the prior overlay owns.
+   */
+  overlay?: Record<string, string>;
+  /**
+   * Damage to the predecessor overlay, made before the first step whose
+   * predecessor overlay holds the damaged record. That step must take the
+   * ruling 136 section 5 rebuild for a damaged predecessor, with `route` and a
+   * reason matching `reason`; every later step must be keyed again.
+   */
+  damage?: PredecessorDamage;
+}
+
+export interface PredecessorDamage {
+  /** The predecessor table whose column is dropped. */
+  table: string;
+  /** The dropped column. */
+  column: string;
+  route: string;
+  reason: RegExp;
 }
 
 export const bus = `type Handler = (p: unknown) => void;
@@ -172,6 +195,68 @@ const boundaryResult = ['hit', 'miss', 'hit'].map(state => ({
   hierarchy: ['VisibilityParent'], targets: state === 'hit' ? ['Boundary'] : [], failures: state === 'miss' ? ['failed'] : [],
 }));
 
+// Background for the two review shapes, as the R9 review controls build it
+// (`fixture` in shared-r9-review-controls.test.ts): unrelated Go calls that no
+// edit reaches. The overlay predecessor resolves them in its setup sync, as
+// the controls' established predecessor does.
+const goBackground: Record<string, string> = { 'go.mod': 'module example.com/background\n\ngo 1.22\n' };
+const goEstablished: Record<string, string> = {};
+for (let i = 0; i < 4; i++) {
+  goBackground[`background${i}.go`] = `package background\nfunc background${i}() { unrelatedTarget${i}() }\n`;
+  goEstablished[`established${i}.go`] = `package background\nfunc unrelatedTarget${i}() {}\n`;
+}
+
+// B1 (control `B1:`, review-controls-2): the edits change only the body of a
+// function that other files call. The base has one caller; the overlay
+// predecessor adds a second caller in its setup sync, so an edit meets an
+// incident link from the base and one from the prior overlay. A body edit
+// changes nothing a reader of the function sees: the witnesses show the
+// function and both calls resolved at every version, and the fixture's
+// source-delta check shows that the edit changed the file.
+const calleePath = 'callee.py';
+const calleeName = 'callee.called_target';
+const callee = (value: number) => `def called_target():\n    return ${value}\n`;
+const callers = (db: WitnessDb) => db.prepare(`SELECT s.name FROM edges e JOIN nodes s ON s.id=e.source
+  JOIN nodes t ON t.id=e.target WHERE e.kind='calls' AND t.file_path=? AND t.name='called_target' AND s.file_path=?
+  ORDER BY s.name`).all(calleePath, 'base_caller.py').map(r => r.name);
+const calleeFailures = (db: WitnessDb) => db.prepare(`SELECT status FROM unresolved_refs
+  WHERE reference_kind='calls' AND reference_name=? ORDER BY file_path`).all(calleeName).map(r => r.status);
+const calledFunctionBodyEdit: MatrixShape = {
+  id: 'called-function-body-edit',
+  initial: { ...goBackground, [calleePath]: callee(1),
+    'base_caller.py': 'import callee\n\ndef base_call():\n    return callee.called_target()\n' },
+  overlay: { ...goEstablished, 'overlay_caller.py': 'import callee\n\ndef overlay_call():\n    return callee.called_target()\n' },
+  edits: [{ [calleePath]: callee(2) }, { [calleePath]: callee(3) }],
+  unchanged: ['base_caller.py'],
+  ...keyed(db => ({ defined: functions(db, calleePath), calls: occurrences(db, 'base_caller.py', ['calls']) }),
+    Array(3).fill({ defined: ['called_target'], calls: [calleeName] }),
+    db => ({ callers: callers(db), failures: calleeFailures(db) }),
+    Array(3).fill({ callers: ['base_call'], failures: [] })),
+};
+
+// B2 (control `B2:`, post-fallback-keyed): the predecessor overlay loses the
+// record of its edge order, so one step must take the section 5 rebuild for a
+// damaged predecessor. The edits after that step are ordinary definition
+// edits that turn the reader's call into a hit and back into a miss; each must
+// be keyed. The TypeScript callback files are the control's.
+const postFallbackReturn: MatrixShape = {
+  id: 'post-fallback-return',
+  initial: { ...goBackground, [providerPath]: provider, 'reader.py': reader,
+    'listener.ts': 'function register(cb: () => void): void {}\nexport class Listener { run(): void { register(this.missing); } }\n',
+    'unrelated.ts': 'export class Noise { missing(): void {} }\n' },
+  overlay: goEstablished,
+  edits: [{ [providerPath]: `${provider}\n${action}` }, { [providerPath]: `${provider}\ndef alternate_action():\n    return 4\n` }],
+  unchanged: ['reader.py'],
+  ...keyed(db => functions(db, providerPath),
+    [['existing_action'], ['existing_action', 'new_action'], ['alternate_action', 'existing_action']],
+    db => disposition(db, 'reader.py'), [miss, hit, miss]),
+  // The damage removes the predecessor's record of its edge order. Ruling 136
+  // section 5 rebuilds from the base for a damaged predecessor, so the route
+  // is the fallback and its reason names the edge order that can no longer be
+  // proved; it is never an edit-shape exit.
+  damage: { table: 'resolution_dependency_schedule_coverage', column: 'edge_order', route: 'fallback', reason: /edge-order/ },
+};
+
 export const shapes: MatrixShape[] = [
   calls('reference-insertion', [[a], [a, b], [a, b, c]]),
   calls('reference-removal', [[a, b, c], [a, c], [c]]),
@@ -241,4 +326,6 @@ export const shapes: MatrixShape[] = [
     noGraphInput: true,
     ...keyed(db => files(db, 'package.json'), [[], [], []], db => functions(db, 'package.json'), [[], [], []]),
   },
+  calledFunctionBodyEdit,
+  postFallbackReturn,
 ];

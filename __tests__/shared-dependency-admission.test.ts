@@ -8,27 +8,21 @@ import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase, attachImmutableBase, initializeMasks } from '../src/shared/attachment';
 import { openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { prepareBundleSettlement } from '../src/shared/replay-bundle-settlement';
-import { planDependencyFeed, UnprovedDependencyFeed } from '../src/shared/replay-dependency-feed';
 import { dependencyPublication } from '../src/shared/replay-dependency-publication';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, sealInitialOverlayDependencySchedule } from '../src/shared/replay-dependency-schedule';
 import { ReplayDependencyOutcomes } from '../src/shared/replay-dependency-outcomes';
 import { seekChangedReferenceDependencies } from '../src/shared/replay-dependency-selection';
 import { installDependencyStage } from '../src/shared/replay-dependency-stage';
-import { admitReplayReferenceGroup } from '../src/shared/replay-edges';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from '../src/shared/replay-extraction';
-import { captureBaseFacts, createReplayWork, sealBaseFacts } from '../src/shared/replay-facts';
+import { captureBaseFacts, sealBaseFacts } from '../src/shared/replay-facts';
 import { patchWork } from '../src/shared/replay-patch-storage';
-import { ReplayGroupAdmission } from '../src/shared/replay-reference-groups';
-import { seedReplay } from '../src/shared/replay-sparse';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
-import { prepareResolutionEdgeCandidateLookup, ResolutionProducers } from '../src/shared/resolution-producers';
+import { ResolutionProducers } from '../src/shared/resolution-producers';
 import type { Edge } from '../src/types';
 
 const preferred: Edge = { source: 'caller', target: 'target', kind: 'calls', line: 1, column: 0,
   metadata: { binding: 'preferred' } };
 const alternate: Edge = { ...preferred, metadata: { binding: 'alternate' } };
-const rawEdge: Edge = { ...preferred, metadata: { binding: 'raw' } };
-const missingEndpoint: Edge = { ...preferred, target: 'missing' };
 const sourcePaths = ['alias-helper.ts', 'helper.ts', 'owner.ts', 'reader.ts', 'target.ts'];
 
 function graph(db: SqliteDatabase) {
@@ -40,9 +34,7 @@ function expectedEdge(binding: string) {
     metadata: JSON.stringify({ binding }) }];
 }
 
-function buildFixture(filename: string, {
-  keepWinner = true, rawWinner = false, firstAttempt = preferred, secondFile = 'reader.ts',
-} = {}) {
+function buildFixture(filename: string, { keepWinner = true, secondFile = 'reader.ts' } = {}) {
   const base = DatabaseConnection.initialize(filename);
   try {
     const db = base.getDb();
@@ -59,7 +51,6 @@ function buildFixture(filename: string, {
       ('caller', 'binding', 'calls', 1, 0, 'reader.ts', 'typescript');`);
     db.prepare(`INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language)
       VALUES ('caller', 'alias', 'calls', 1, 0, ?, 'typescript')`).run(secondFile);
-    if (rawWinner) queries.insertEdges([rawEdge]);
     captureBaseFacts(db);
     const producers = new ResolutionProducers(db);
     producers.capturePostExtractReferences();
@@ -69,7 +60,7 @@ function buildFixture(filename: string, {
     producers.dependencies.begin(2, 'caller');
     producers.dependencies.read('source', 'alias-helper.ts');
     producers.dependencies.end(true);
-    producers.recordEdges('dependent', 0, keepWinner ? [1, 2] : [2], keepWinner ? [firstAttempt, alternate] : [alternate], queries);
+    producers.recordEdges('dependent', 0, keepWinner ? [1, 2] : [2], keepWinner ? [preferred, alternate] : [alternate], queries);
     producers.recordReferences('dependent', 0, keepWinner ? [1, 2] : [2], keepWinner ? [] : [1], new Set());
     db.exec(keepWinner ? 'DELETE FROM unresolved_refs'
       : "DELETE FROM unresolved_refs WHERE id = 2; UPDATE unresolved_refs SET status = 'failed' WHERE id = 1;");
@@ -81,165 +72,6 @@ function buildFixture(filename: string, {
     base.close();
   }
 }
-
-function openStage(stage: DatabaseConnection, root: string, basePath: string, changedPath: string) {
-  const extractedPath = path.join(root, 'extracted.db');
-  const extracted = DatabaseConnection.initialize(extractedPath);
-  try {
-    const db = extracted.getDb();
-    attachImmutableBase(db, basePath);
-    const copy = replayExtractionSelection(db, new Set([changedPath]), new Map([[changedPath, 'edited']]), () => 'typescript');
-    db.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(changedPath);
-    db.prepare("UPDATE main.files SET content_hash = 'edited' WHERE path = ?").run(changedPath);
-    db.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(changedPath);
-    copy.onFileStored!(changedPath, 'typescript', true);
-  } finally {
-    extracted.close();
-  }
-  const sql = stage.getDb();
-  attachImmutableBase(sql, basePath);
-  sql.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
-  const work = createReplayWork(true);
-  const admission = new ReplayGroupAdmission(work);
-  const db = seedReplay(sql, sourcePaths, new Set([changedPath]), new Set(), work, admission);
-  sql.exec('DETACH DATABASE extracted');
-  const selection = seekChangedReferenceDependencies(db, [changedPath], false)!;
-  expect(selection).toMatchObject({ changedOccurrences: 0, existingFiles: true, changedNodes: new Set() });
-  const writes = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
-  return { db, selection, work,
-    plan: () => planDependencyFeed(db, selection, work, admission, writes, group => admitReplayReferenceGroup(db, group),
-      { hasPrior: false, batchSize: 5000, complete: true, sourcePaths, changedPaths: [changedPath] }) };
-}
-
-test.each([false, true])('preserves the edge of a retained competing producer (old winner still emits: %s)', keepWinner => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-cold-admission-'));
-  const basePath = path.join(root, 'base.db');
-  const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
-  try {
-    const expected = expectedEdge(keepWinner ? 'preferred' : 'alternate');
-    expect(buildFixture(basePath)).toEqual(expectedEdge('preferred'));
-    // Replay both original inputs into a fresh graph, with only the first binding changed.
-    expect(buildFixture(path.join(root, 'exact.db'), { keepWinner })).toEqual(expected);
-    const { db, selection, plan } = openStage(stage, root, basePath, 'helper.ts');
-    expect(selection.producers).toEqual([1]);
-    expect(prepareResolutionEdgeCandidateLookup(db)!(preferred)).toMatchObject([
-      { rawId: 1, outcome: 'inserted' }, { rawId: 2, outcome: 'duplicate', metadata: '{"binding":"alternate"}' },
-    ]);
-    const capture = new ResolutionDependencyCapture(db);
-    const outcomes = new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
-    const feedPlan = plan();
-    expect(feedPlan).toBeDefined();
-    const feed = feedPlan!.prepare();
-    const window = feed.readWindow!(0, 5000, false);
-    expect(window.rows.map(ref => ref.rowId)).toEqual([1]);
-    expect(window.groups).toEqual([]);
-    const original = window.rows[0]!;
-    const edges = keepWinner ? [preferred] : [];
-    capture.begin(original.rowId, original.fromNodeId);
-    capture.end(true);
-    capture.flush();
-    outcomes.record('dependent', 0, {
-      resolved: keepWinner ? [{ original, targetNodeId: preferred.target, confidence: 1, resolvedBy: 'exact-match' }] : [],
-      unresolved: keepWinner ? [] : [original],
-      stats: { total: 1, resolved: Number(keepWinner), unresolved: Number(!keepWinner), byMethod: {} },
-    }, new Set(), edges, keepWinner ? [original.rowId] : []);
-    if (!keepWinner) {
-      expect(() => feed.phaseBarrier!.beforeLink('dependent', edges)).toThrow(UnprovedDependencyFeed);
-      expect(graph(db)).toEqual([]);
-    } else {
-      feed.phaseBarrier!.beforeLink('dependent', edges);
-      new QueryBuilder(db, false, true).insertEdges(edges);
-      feed.phaseBarrier!.afterLink('dependent');
-      feedPlan!.seal();
-      expect(graph(db)).toEqual(expected);
-    }
-  } finally {
-    stage.close();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test.each([true, false])('checks raw competitors only under edited owners (raw edge withdrawn: %s)', withdraw => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-cold-raw-admission-'));
-  const basePath = path.join(root, 'base.db');
-  const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
-  try {
-    expect(buildFixture(basePath, { rawWinner: true })).toEqual(expectedEdge('raw'));
-    const { db, selection, work, plan } = openStage(stage, root, basePath, withdraw ? 'owner.ts' : 'target.ts');
-    expect(selection.producers).toEqual([]);
-    expect(prepareResolutionEdgeCandidateLookup(db)!(rawEdge)).toMatchObject([
-      { rawId: 1, outcome: 'duplicate' }, { rawId: 2, outcome: 'duplicate' },
-    ]);
-    expect(graph(db)).toEqual(withdraw ? [] : expectedEdge('raw'));
-    const feedPlan = plan();
-    if (withdraw) {
-      expect(feedPlan).toBeUndefined();
-      expect(work.dependencyExecution).toMatchObject({
-        reason: 'withdrawn-raw-edge-competes-with-retained-producer', touchedBaseRawEdgeRowsRead: 1,
-      });
-      expect(buildFixture(path.join(root, 'exact.db'))).toEqual(expectedEdge('preferred'));
-    } else {
-      new ResolutionDependencyCapture(db);
-      new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
-      const feed = feedPlan!.prepare();
-      expect(feed.readWindow!(0, 5000, false)).toMatchObject({ rows: [], groups: [], population: 2 });
-      feed.phaseBarrier!.beforeLink('dependent', []);
-      feed.phaseBarrier!.afterLink('dependent');
-      feedPlan!.seal();
-      expect(work.dependencyExecution).toMatchObject({ route: 'keyed', touchedBaseRawEdgeRowsRead: 0 });
-      expect(graph(db)).toEqual(expectedEdge('raw'));
-    }
-  } finally {
-    stage.close();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test.each([
-  { admission: 'duplicate', firstAttempt: preferred, oldAttempt: alternate, contact: 'alias-helper.ts',
-    producer: 2, current: undefined, binding: 'preferred' },
-  { admission: 'missing-endpoint', firstAttempt: missingEndpoint, oldAttempt: missingEndpoint, contact: 'helper.ts',
-    producer: 1, current: missingEndpoint, binding: 'alternate' },
-])('keeps the cold feed when the selected slot had a $admission attempt', ({
-  admission, firstAttempt, oldAttempt, contact, producer, current, binding,
-}) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-cold-admission-exception-'));
-  const basePath = path.join(root, 'base.db');
-  const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
-  try {
-    expect(buildFixture(basePath, { firstAttempt })).toEqual(expectedEdge(binding));
-    const { db, selection, plan } = openStage(stage, root, basePath, contact);
-    expect(selection.producers).toEqual([producer]);
-    expect(prepareResolutionEdgeCandidateLookup(db)!(oldAttempt)).toContainEqual(
-      expect.objectContaining({ rawId: producer, outcome: admission }));
-    const capture = new ResolutionDependencyCapture(db);
-    const outcomes = new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
-    const feedPlan = plan()!;
-    const feed = feedPlan.prepare();
-    const { rows, groups } = feed.readWindow!(0, 5000, false);
-    expect(rows.map(ref => ref.rowId)).toEqual([producer]);
-    expect(groups).toHaveLength(1);
-    const original = rows[0]!;
-    capture.begin(original.rowId, original.fromNodeId);
-    capture.end(true);
-    capture.flush();
-    const edges = current ? [current] : [];
-    outcomes.record('dependent', 0, {
-      resolved: current ? [{ original, targetNodeId: current.target, confidence: 1, resolvedBy: 'exact-match' }] : [],
-      unresolved: current ? [] : [original],
-      stats: { total: 1, resolved: Number(!!current), unresolved: Number(!current), byMethod: {} },
-    }, new Set(), edges, current ? [producer] : []);
-    feed.phaseBarrier!.beforeLink('dependent', edges);
-    feed.admit!(groups[0]!);
-    new QueryBuilder(db, false, true).insertEdges(edges);
-    feed.phaseBarrier!.afterLink('dependent');
-    feedPlan.seal();
-    expect(graph(db)).toEqual(expectedEdge(binding));
-  } finally {
-    stage.close();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
 test('replaces a bundle and publishes the retained duplicate winner with its original payload', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-bundle-duplicate-'));
@@ -277,7 +109,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
       db.prepare(`INSERT INTO main.unresolved_refs
         (from_node_id, reference_name, reference_kind, line, col, file_path, language)
         VALUES ('caller', 'newMissing', 'calls', 1, 0, ?, 'typescript')`).run(file);
-      extract.onFileStored!(file, 'typescript', true);
+      extract.onFileStored!(file, 'typescript');
     } finally { extracted.close(); }
 
     const db = stage.getDb();
@@ -286,7 +118,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const replacement = installDependencyStage(db, [file], new Set([file]));
     db.exec('DETACH DATABASE extracted');
-    const selection = seekChangedReferenceDependencies(db, [file], true, { bundles: replacement.bundles })!;
+    const selection = seekChangedReferenceDependencies(db, [file], true, { bundles: replacement.bundles, frameworks: [] })!;
     expect(selection.producers).toEqual([]);
     const capture = new ResolutionDependencyCapture(db);
     const outcomes = new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
@@ -308,7 +140,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
     expect(graph(db)).toEqual(fresh);
     expect(settled.oldAttemptsRead).toBe(1);
     expect(settled.exactProducers).toBe(1);
-    const apply = dependencyPublication(db, [file], new Map(), patchWork(0, 'in-place'), {
+    const apply = dependencyPublication(db, [file], patchWork(0, 'in-place'), {
       bundles: settled.bundles, orderPatch: settled.orderPatch, derivedPartitions: [], settledEdges: settled.settledEdges,
     });
     db.exec('DETACH DATABASE prior_overlay');

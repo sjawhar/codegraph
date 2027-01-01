@@ -8,6 +8,7 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import { buildBase } from '../src/shared/build';
 import { git, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
+import { RetryOrRefuse } from '../src/shared/replay-refusals';
 import * as snapshotOps from '../src/shared/snapshot';
 import { openSharedIndex } from '../src/shared/store';
 
@@ -340,7 +341,11 @@ it.runIf(process.platform !== 'win32').each(['{"exclude":["hidden/"],"webRoot":"
       }
       return captured;
     });
-    await expect(buildBase(shared.repository.repo)).rejects.toThrow('Source input changed before parsing or resolution: codegraph.json');
+    // Ruling 136 §5: the checkout changed during the build, which refuses and publishes nothing (B1Lead, tax8).
+    const refused = await buildBase(shared.repository.repo).then(() => undefined, (error: unknown) => error);
+    expect(refused).toBeInstanceOf(RetryOrRefuse);
+    expect(refused).toMatchObject({ reason: 'checkout-changed-during-sync', condition: 'concurrent-change',
+      cause: expect.objectContaining({ message: 'Source input changed before parsing or resolution: codegraph.json' }) });
     expect(captures).toBe(1);
     expect(fs.existsSync(path.join(shared.repoDir, 'newest'))).toBe(false);
   });

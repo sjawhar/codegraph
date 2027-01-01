@@ -84,9 +84,15 @@ export function verifyOverlayReferences(db: SqliteDatabase): void {
   if (duplicate) throw new Error('An overlay row duplicates a visible base row');
 }
 
-export function attachBase(db: SqliteDatabase, basePath: string): number | null {
+/**
+ * Attach the base and install the overlay's views. Without `publishedOrder`
+ * the views leave out the published logical order, and its receipts are not
+ * read: a sync opens an overlay whose receipts refused so, to rebuild it from
+ * the base (init.ts).
+ */
+export function attachBase(db: SqliteDatabase, basePath: string, publishedOrder = true): number | null {
   attachImmutableBase(db, basePath);
-  const order = openPublishedReplayLogicalOrder(db);
+  const order: ReturnType<typeof openPublishedReplayLogicalOrder> = publishedOrder ? openPublishedReplayLogicalOrder(db) : {};
   const value = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_DIFFERENCES_KEY)?.value;
   const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
   const differences = Number.isSafeInteger(count) ? count : null;

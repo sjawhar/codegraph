@@ -82,7 +82,8 @@ import {
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
-import type { SharedPhaseObserver } from '../shared/phases';
+import { harnessWholeGraphSynthesis, type SharedPhaseObserver } from '../shared/phases';
+import { countSyncWork, enterSyncResolve } from '../shared/sync-record';
 import type { BaseBuildProgress } from '../shared/base-build-progress';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
@@ -92,6 +93,7 @@ import type { DeferredReferencePhase, ResolutionProducers } from '../shared/reso
 import { INPUT_OPERATION_POSTING_KIND, writeDerivedReads, type ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
 import { planSharedParameterFlows } from '../shared/scoped-parameter-flow';
+import { EditShapeRefusal } from '../shared/edit-shape-exit';
 import { runScopedPostExtract } from '../shared/scoped-post-extract';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { observeResolutionContext } from './dependency-reads';
@@ -2009,6 +2011,7 @@ export class ReferenceResolver {
   }
 
   resolveOne(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    countSyncWork('resolveOneCalls');
     if (selectedView) {
       const context = this.observeDependencyView(selectedView);
       this.lastResolved = { ref, context };
@@ -3471,6 +3474,8 @@ export class ReferenceResolver {
   }
 
   private resolveOneTimed(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    // One exact resolution attempt per reference a resolution loop takes up.
+    countSyncWork('exactAttempts');
     if (!this.resolveProfile) return this.resolveOne(ref, selectedView);
     const t0 = process.hrtime.bigint();
     const result = this.resolveOne(ref, selectedView);
@@ -3670,6 +3675,17 @@ export class ReferenceResolver {
    * up resolved refs after each batch to avoid accumulating large arrays.
    */
   async resolveAndPersistBatched(
+    ...args: Parameters<ReferenceResolver['resolveBatchesAndSynthesize']>
+  ): Promise<ResolutionResult> {
+    // Ruling 191a counts the whole scans a sync makes while resolution runs.
+    const leave = enterSyncResolve();
+    try {
+      return await this.resolveBatchesAndSynthesize(...args);
+    } finally { leave(); }
+  }
+
+  /** resolveAndPersistBatched's work, inside its whole-scan window. */
+  async resolveBatchesAndSynthesize(
     onProgress?: (current: number, total: number) => void,
     batchSize: number = 5000,
     onSynthesisProgress?: (done: number, total: number) => void,
@@ -4268,6 +4284,7 @@ export class ReferenceResolver {
     const tSynth = Date.now();
     const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
+      if (synthesize) await this.runHarnessWholeGraphSynthesis();
       if (synthesize) aggregateStats.byMethod['callback-synthesis'] = referenceFeed?.settleSynthesis
         ? await referenceFeed.settleSynthesis(this.context) : await synthesizeCallbackEdges(
         this.queries,
@@ -4281,6 +4298,10 @@ export class ReferenceResolver {
     } catch (error) {
       this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
       if (referenceFeed?.settleSynthesis) throw error;
+      // A shared base build seals the synthesis proposal receipt last. A base
+      // published without it would rebuild every sync's overlay, reported as an
+      // older receipt format, so its synthesis is not optional (B1Lead decision D-c).
+      if (this.goFuncFieldSynthesis?.sealProposals) throw error;
       // synthesis is additive and optional; ignore failures
     }
     synthesis?.();
@@ -4326,7 +4347,8 @@ export class ReferenceResolver {
       const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
       for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
-          throw new Error('Resolved parameter flow requires rewriting references');
+          // Keyed replay cannot rewrite references a resolved parameter flow moves.
+          throw new EditShapeRefusal('unsupported-derived-reference-mutation');
         }
         flows.retargetCalls(
           retarget.flatMap((r) => (r.edgeId === undefined ? [] : [r.edgeId])),
@@ -4364,6 +4386,24 @@ export class ReferenceResolver {
     return changed;
   }
 
+  /**
+   * Test-only control of ruling 191a (CODEGRAPH_HARNESS_FAULT wholeGraphSynthesis):
+   * run the normal whole-graph synthesis inside this synthesis step, on a fresh
+   * resolver over a view of the same database that drops its writes, so the
+   * graph and the step's own captured reads stay as they were.
+   */
+  private async runHarnessWholeGraphSynthesis(): Promise<void> {
+    const calls = harnessWholeGraphSynthesis();
+    if (calls === 0) return;
+    const readOnly = new Proxy(this.queries, {
+      get: (target, key) => key === 'insertEdges' || key === 'replaceSynthesisInputs'
+        ? () => undefined : Reflect.get(target, key, target),
+    });
+    for (let i = 0; i < calls; i++) {
+      await synthesizeCallbackEdges(readOnly, new ReferenceResolver(this.projectRoot, readOnly).context);
+    }
+  }
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -4390,6 +4430,8 @@ export class ReferenceResolver {
    * project with no Python. `onRoots` receives the root set it digests.
    */
   getPythonRootFingerprint(discoveredPythonFiles?: readonly string[], onRoots?: (roots: PythonRoots) => void): string {
+    // A pass over the whole discovered Python list, or the whole index (M2).
+    if (!discoveredPythonFiles || discoveredPythonFiles.length > 0) countSyncWork('wholeProjectPythonFingerprints');
     const context = this.diskContext();
     if (discoveredPythonFiles) {
       // Disjoint claims on the same root keep the first reach. Match SQLite's BINARY path order.
@@ -6028,10 +6070,11 @@ export class ReferenceResolver {
       }), packageLocation === null);
     }
     if (packageLocation === null) return false;
-    // The cached answer also depends on the indexed directory and manifest population.
+    // The cached answer also depends on the indexed directory and manifest population. Every
+    // reader of the memoized names posts it, not only the one that fills the memo (ruling 190).
     observed?.observeDependency?.('source-order', '');
     observed?.observeDependency?.('declared-package', '');
-    if (!this.ownPackageNames) observed?.observeDependency?.('project-package-inventory', '');
+    observed?.observeDependency?.('project-package-inventory', '');
     const own = this.projectPackageNames();
     return !own.has(name) && (packageLocation === '' || !own.has(packageLocation));
   }

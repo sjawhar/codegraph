@@ -6,6 +6,7 @@ import type { BundleReferenceRanks } from './replay-bundle-coordinates';
 import { priorDerivedReads } from './replay-derived-dependencies';
 import type { AttemptRow, ReplayEdgeOwner } from './replay-edge-arbitration';
 import { openReplayFlowOutputOrder, readSharedFlowOutputOrders, REPLAY_FLOW_ORDER_KEY } from './replay-flow-output-order';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { decodeSourcePaths } from './replay-source-order';
 import { openSynthesisEdgeOrder, synthesisOwnerPhase } from './replay-synthesis-edge-order';
 import type { ReferencePhase, DeferredReferencePhase } from './resolution-producers';
@@ -275,7 +276,7 @@ export function openReplayEdgePositions(db: SqliteDatabase, ranks: Pick<BundleRe
 export function openPublishedReplayLogicalOrder(db: SqliteDatabase): ReplayLogicalOrder {
   const edgeReceipt = hasTable(db, REPLAY_EDGE_ORDER_RECEIPT);
   if (!hasTable(db, REFERENCE_RECEIPT)) {
-    if (edgeReceipt) throw new Error('Missing published reference order receipt');
+    if (edgeReceipt) throw new IncompatibleOrDamaged('damaged-edge-order-receipt');
     return {};
   }
   // Attachment is also on the ordinary read path. Load these readers only
@@ -283,9 +284,10 @@ export function openPublishedReplayLogicalOrder(db: SqliteDatabase): ReplayLogic
   const coordinates = replayOrderReaders();
   const version = db.prepare(`SELECT baseRaw, batchSize FROM main.${REFERENCE_RECEIPT} WHERE version = 1`)
     .get() as { baseRaw: number; batchSize: number } | undefined;
-  if (!version) throw new Error('Invalid published reference order receipt');
+  if (!version) throw new IncompatibleOrDamaged('incompatible-bundle-reference-order');
   const referenceOrder = coordinates.openBundleReferenceOrder(db, version.batchSize, 'main');
-  if (!referenceOrder) throw new Error('Invalid published reference order receipt');
+  // With the receipt row present, only a base without its dependency schedule opens no order.
+  if (!referenceOrder) throw new IncompatibleOrDamaged('missing-base-dependency-schedule');
   const referenceOrdinal = (id: number): number => referenceOrder.coordinate(Math.abs(id)).coordinate.rawOrdinal;
   const flowMetadata = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ? AND value = ?').get(REPLAY_FLOW_ORDER_KEY, '1');
   const effective = flowMetadata && priorDerivedReads(db, 'main');
@@ -297,10 +299,10 @@ export function openPublishedReplayLogicalOrder(db: SqliteDatabase): ReplayLogic
   };
   if (!edgeReceipt) return { referenceOrdinal, derivedReferences };
   if (!db.prepare(`SELECT 1 FROM main.${REPLAY_EDGE_ORDER_RECEIPT} WHERE version = 1`).get()) {
-    throw new Error('Invalid published edge order receipt');
+    throw new IncompatibleOrDamaged('damaged-edge-order-receipt');
   }
   if (![REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS].every(name => hasTable(db, name))) {
-    throw new Error('Incomplete published edge order receipt');
+    throw new IncompatibleOrDamaged('damaged-edge-order-receipt');
   }
 
   const coverage = hasTable(db, DEPENDENCY_COVERAGE) ?

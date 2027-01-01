@@ -35,7 +35,7 @@ const EXPECTED_RED: ExpectedRedTable = {
   'B1: stays keyed when a later edit changes the body of a function another file calls (base caller)': { pr: 'b2', reason: /^\[[\s\S]*?\{"route":\{"route":"fallback","reason":"unselected-incident-edge"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B1: stays keyed when a later edit changes the body of a function another file calls (overlay caller)': { pr: 'b2', reason: /^\[[\s\S]*?\{"route":\{"route":"fallback","reason":"unselected-incident-edge"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B4: stays keyed on a base whose React route table adds references': { pr: 'b3', reason: /^\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
-  'B6: stays keyed after an unindexed resolver manifest edit': { pr: 'b3', reason: /^\{"route":\{"route":"fallback","reason":"initial-exact-replay"[^{}]*\},[^{}]*"sparsePublicationFallback":"changed-inherited-resolver-input"\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B6: stays keyed after an unindexed resolver manifest edit': { pr: 'b3', reason: /^\{"route":\{"route":"fallback","reason":"changed-inherited-resolver-input"[^{}]*\},[^{}]*"sparsePublicationFallback":"changed-inherited-resolver-input"\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a java file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: springEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a ruby file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: sidekiqEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a cpp file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: cppEdges, cppTemplateEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
@@ -158,7 +158,7 @@ async function observeSync(checkout: SharedCheckout) {
   } finally { resolve.mockRestore(); observed.mockRestore(); }
 }
 
-/** Drops the predecessor's edge-order column, so the next sync must fall back once (`unproved-predecessor-edge-order`). */
+/** Drops the predecessor's edge-order column, so the next sync must rebuild once (`unrecorded-predecessor-edge-order`). */
 function damagePredecessorEdgeOrder(checkout: SharedCheckout): void {
   const filename = overlayPath(checkout);
   const mode = fs.statSync(filename).mode & 0o777;
@@ -203,7 +203,7 @@ test.runIf(process.platform === 'linux')('B2: returns to keyed sync on the next 
       rawReferencesVisited: result.replayWork.rawReferencesVisited, receipts: keyedReceipts(checkout, generation) });
   }
   console.log(`R9_REVIEW_POST_FALLBACK ${JSON.stringify({ repairRoute, afterRepair, steps })}`);
-  expect(repairRoute).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+  expect(repairRoute).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
   for (const step of steps) expect(step.route, JSON.stringify(step)).toMatchObject({ route: 'keyed' });
 }, 120_000);
 
@@ -241,7 +241,7 @@ test.runIf(process.platform === 'linux')('B1 and B2: returns to keyed sync on la
     for (const step of arm.steps) expect(step.route, evidence).toMatchObject({ route: 'keyed' });
   }
   for (const arm of arms.filter(arm => arm.damaged)) {
-    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
   }
   for (const arm of arms.filter(arm => arm.damaged)) {
     for (const step of arm.steps.slice(1)) expect(step.route, evidence).toMatchObject({ route: 'keyed' });

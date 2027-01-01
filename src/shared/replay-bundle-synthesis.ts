@@ -14,7 +14,7 @@ import type { SynthesisWork } from './replay-facts';
 import type { ResolutionContext } from '../resolution/types';
 import type { Node } from '../types';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
-import { requirePatch } from './replay-patch-proof';
+import { requireIntact } from './replay-refusals';
 import { openPriorSynthesisProposals, type PriorSynthesisProposals } from './replay-synthesis-proposals';
 import type { ScopedConstAliasWork } from './scoped-const-alias-synthesis';
 import {
@@ -124,7 +124,9 @@ export async function settleBundleSynthesis(
   db: SqliteDatabase, queries: QueryBuilder, context: ResolutionContext, input: BundleSynthesisInput,
 ): Promise<BundleSynthesisResult> {
   const prior = openBundleSynthesisPredecessor(db, input.previousContext);
-  requirePatch(prior, 'unproved-synthesis-proposal-receipt');
+  // Undefined: a proposal receipt format this engine does not read (ruling 136 §5). The
+  // seals were proven before this step, and a failed read throws instead.
+  requireIntact(prior, 'unproved-synthesis-proposal-receipt');
   const priorReads = priorDerivedReads(db);
   const remaining = new Set(activeUnscopedSynthesisPasses(input.previousLanguages, input.nextLanguages));
   const initiallyActive = new Set(remaining);

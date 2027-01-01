@@ -7,15 +7,17 @@ import { replayInput } from '../resolution/input-reader';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
+import { leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
+import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
-import { replayOverlay, verifyReplayWitnesses } from './replay';
+import { PriorOverlayRefused, replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
-import type { PatchPublication } from './replay-patch';
+import type { PatchPublication } from './replay-patch-storage';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
+import { noteSyncReach, noteSyncRoute, startSyncRecord } from './sync-record';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
   SharedIndexError, type BaseManifest } from './store';
@@ -57,7 +59,12 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   ownedDirectory(local);
   const unlock = holdCheckoutLock(overlay);
   try {
-    if (hasOverlay(overlay)) return await syncLocked(checkout, overlay);
+    if (hasOverlay(overlay)) {
+      // Another init published the overlay first, so this one syncs it: a
+      // shared sync, with the sync scope and record `syncShared` opens.
+      const finishRecord = startSyncRecord();
+      try { return await syncLocked(checkout, overlay); } finally { finishRecord(); }
+    }
     const finish = holdLock(lease, 'shared');
     try {
       makeGitignoreLocalOnly(checkout.root);
@@ -112,6 +119,8 @@ interface PriorOverlay {
   db: SqliteDatabase;
   hasDelta: boolean;
   walPageSize?: number;
+  /** The reason the overlay's receipts refused its open: it is no donor, and the sync rebuilds it from the base. */
+  rebuild?: string;
 }
 
 function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefined {
@@ -124,6 +133,25 @@ function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefine
     // An unreadable receipt cannot prove that inherited resolution still holds.
   }
   return undefined;
+}
+
+/**
+ * The reason this sync cannot replay keyed from its predecessor, routed as an
+ * exit (D1): a damaged receipt rebuilds, an unreadable one refuses, a changed
+ * inherited resolver input is an edit shape (D5 resolver-inputs closes it).
+ */
+function keyedReplayFallback(
+  root: string, receipt: OverlayInputReceipt, inherited: readonly InputWitness[] | undefined,
+): string | undefined {
+  if (receipt.refusal || !inherited) {
+    // Every publication with a delta writes its witnesses (writePublication).
+    const refusal = receipt.refusal ?? new IncompatibleOrDamaged('missing-replay-input-witnesses');
+    if (leaveKeyedRoute(refusal).kind === 'RetryOrRefuse') throw refusal;
+    return refusal.reason;
+  }
+  if (inherited.every(witness => replayInput(root, witness))) return undefined;
+  noteEditShapeExit('changed-inherited-resolver-input');
+  return 'changed-inherited-resolver-input';
 }
 
 function witnessKey({ op, digest }: InputWitness): string {
@@ -148,8 +176,7 @@ function writePublication(
     throw new SharedIndexError('incompatible', 'Base database does not match its manifest');
   }
   if (!receipt) {
-    db.prepare('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata WHERE key <> ?')
-      .run(GO_FUNC_FIELD_PROPOSALS_KEY);
+    db.exec('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata');
   }
   const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
   const now = Date.now();
@@ -194,12 +221,12 @@ function verifyPublicationInputs(
 
 function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean {
   try {
-    // Keep the overlay only when the predecessor proof that keyed replay and
-    // the Go patch also use accepts it: sealed receipts, every seal guard, K1.
+    // Keep the overlay only when the predecessor proof that keyed replay also
+    // uses accepts it: sealed receipts, every seal guard, K1.
     // Keeping writes nothing, so a proven overlay is kept in any journal mode;
     // WAL is what in-place keyed publication needs, not a property of the rows.
     readProvenBaseSchedule(db);
-    if (!requireProvenPriorReceipts(db, 'main', { inPlace: false, sourcePaths: paths })) return false;
+    requireProvenPriorReceipts(db, 'main', { inPlace: false, sourcePaths: paths });
     return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
   } catch {
@@ -213,12 +240,13 @@ async function publishOverlay(
   checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
   prior?: PriorOverlay,
   sparsePublicationFallback?: string,
+  rebuildReason?: string,
 ): Promise<void> {
   const { manifest, delta, replay } = prepared;
   // A re-entry after an unproved patch verifies again before it publishes.
   if (sparsePublicationFallback !== undefined) reportVerificationWindow('initial-verification', null, 'start');
   const stopDiscovery = startSharedPhase('overlay-input-discovery');
-  const donor = prior?.hasDelta && sparsePublicationFallback === undefined ? prior.db : undefined;
+  const donor = prior?.hasDelta && sparsePublicationFallback === undefined && prior.rebuild === undefined ? prior.db : undefined;
   const receipt = replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, donor);
   if (receipt) stopDiscovery(undefined, {
     baseInputs: manifest.extractionInputs.length,
@@ -230,9 +258,8 @@ async function publishOverlay(
   });
   const priorWitnesses = receipt && (donor ? readReplayInputWitnesses(donor) : []);
   const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
-  const fallback = sparsePublicationFallback ?? (inherited === undefined ? 'missing-replay-input-witnesses'
-    : inherited && !inherited.every(witness => replayInput(checkout.root, witness))
-      ? 'changed-inherited-resolver-input' : undefined);
+  const fallback = sparsePublicationFallback ?? prior?.rebuild ??
+    (receipt ? keyedReplayFallback(checkout.root, receipt, inherited || undefined) : undefined);
   // The base-relative delta stays nonempty after publishing an edit. Skip
   // replay only when the prior receipt proves the checkout is already current.
   if (receipt && donor && receipt.discovery?.paths.length === 0 && fallback === undefined &&
@@ -241,12 +268,14 @@ async function publishOverlay(
     verifyReplayWitnesses(checkout.root, inherited);
     reportVerificationWindow('initial-verification', null, 'end');
     endVerification(overlay);
+    noteSyncRoute('unchanged');
     return;
   }
   const local = path.dirname(overlay);
   const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
   let publication: PatchPublication | undefined;
-  let failedPatch: string;
+  let failedPatch: string | undefined;
+  let refusedPrior: string | undefined;
   try {
     fs.writeFileSync(path.join(staged, STAGING_OWNER), path.basename(overlay), { flag: 'wx', mode: 0o600 });
     let stagedDb = path.join(staged, 'overlay.db');
@@ -260,11 +289,14 @@ async function publishOverlay(
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
         reuseSourceScan: true,
         previousOverlayPath: prior?.hasDelta ? overlay : undefined,
-        basePredecessor: prior?.hasDelta === false ? manifest.resolutionInputs : undefined,
+        // With no published delta (a clean overlay, or none yet on a first init) the keyed route
+        // starts from the base that already exists.
+        basePredecessor: prior?.hasDelta ? undefined : manifest.resolutionInputs,
         publicationPageSize: prior?.walPageSize,
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
         ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
+        ...(rebuildReason === undefined ? {} : { rebuildReason }),
       });
       stagedDb = result.stageDbPath;
       // Patch paths can be relative to the predecessor. Keep the prepared
@@ -274,6 +306,7 @@ async function publishOverlay(
         ? mergeReplayWitnesses(inherited, result.witnesses) : result.witnesses;
       replayPaths = result.sourcePaths;
       publication = result.publication;
+      noteSyncReach(result.replayWork.rawReferencesVisited, result.replayWork.rawReferencePopulation);
     }
     reportVerificationWindow('initial-verification', null, 'end');
     const stop = startSharedPhase('publication');
@@ -309,6 +342,7 @@ async function publishOverlay(
           reportVerificationWindow('publication', 'wal', 'start', 'commit');
         }, { immediate: true })();
         reportVerificationWindow('publication', 'wal', 'end', 'commit');
+        noteSyncRoute('keyed');
       } finally { db.close(); }
       return;
     }
@@ -378,12 +412,24 @@ async function publishOverlay(
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
     reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
+    if (publication) noteSyncRoute('keyed');
     return;
   } catch (error) {
     publication?.discardSnapshots();
-    if (!publication || !(error instanceof UnprovedOverlayPatch) || sparsePublicationFallback !== undefined) throw error;
-    failedPatch = error.message;
+    if (error instanceof PriorOverlayRefused && prior?.hasDelta) refusedPrior = error.reason;
+    else {
+      // A publication refusal re-enters with exact replay, the rebuild from the base: an
+      // unproved patch, or damage (IncompatibleOrDamaged, ruling 136 §5). The transaction
+      // has rolled the rows back. A RetryOrRefuse refuses in syncShared; any other error
+      // is a defect (M5).
+      const rebuilds = error instanceof UnprovedOverlayPatch || error instanceof IncompatibleOrDamaged;
+      if (!publication || !rebuilds || sparsePublicationFallback !== undefined) throw error;
+      failedPatch = leaveKeyedRoute(error).reason;
+    }
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+  // Nothing was published: rebuild from the base as a checkout with no published delta does,
+  // on the keyed route, so the new overlay is a keyed predecessor (ruling 136 section 5).
+  if (refusedPrior !== undefined) return publishOverlay(checkout, overlay, base, prepared, { ...prior!, hasDelta: false }, undefined, refusedPrior);
   // The private-swap route verifies its inputs again: refuse fresh reads first.
   // A first init has no published overlay for a reader to see.
   if (prior) beginVerification(overlay, prepared.manifest.generation);
@@ -415,18 +461,22 @@ function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean):
 }
 
 export async function syncShared(checkout: SharedCheckout): Promise<string> {
-  const overlay = overlayPath(checkout);
+  // Ruling 191a: one record per invocation, written on success and on failure.
+  const finishRecord = startSyncRecord();
   try {
-    ownedEntry(path.dirname(overlay), true);
-    ownedEntry(overlay);
-  } catch (error) {
-    if (!missing(error)) throw error;
-    const { status, connection } = openSharedIndex(checkout, 'verify');
-    if (!connection) throw readFailure(status);
-    connection.close();
-  }
-  const unlock = holdCheckoutLock(overlay);
-  try { return await syncLocked(checkout, overlay); } finally { unlock(); }
+    const overlay = overlayPath(checkout);
+    try {
+      ownedEntry(path.dirname(overlay), true);
+      ownedEntry(overlay);
+    } catch (error) {
+      if (!missing(error)) throw error;
+      const { status, connection } = openSharedIndex(checkout, 'verify');
+      if (!connection) throw readFailure(status);
+      connection.close();
+    }
+    const unlock = holdCheckoutLock(overlay);
+    try { return await syncLocked(checkout, overlay); } finally { unlock(); }
+  } finally { finishRecord(); }
 }
 
 function holdCheckoutLock(overlay: string): () => void {
@@ -468,6 +518,25 @@ function removeOverlay(overlay: string): void {
   } finally { release(); }
 }
 
+/**
+ * Open the published overlay for a sync (B1Lead decision D-b). A refusal its
+ * receipts raise on the open (attachBase, openPublishedReplayLogicalOrder) is
+ * an exit at sync start: the sync reopens the overlay without its published
+ * order, and rebuilds it from the base as it does for a damaged prior overlay
+ * on the keyed route, or refuses an unreadable one (syncLocked). Any other
+ * error propagates (M5).
+ */
+function openForSync(checkout: SharedCheckout): ReturnType<typeof openSharedIndex> & {
+  refused?: { exit: KeyedRouteExit; error: unknown };
+} {
+  try {
+    return openSharedIndex(checkout, 'verify');
+  } catch (error) {
+    const exit = leaveKeyedRoute(error);
+    return { ...openSharedIndex(checkout, 'rebuild'), refused: { exit, error } };
+  }
+}
+
 async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<string> {
   if (overlaySidecars(overlay).includes(`${overlay}-journal`) && hasOverlay(overlay)) {
     // A killed refusal transaction can leave SQLite needing a rollback.
@@ -478,7 +547,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(META.generation);
     } finally { db.close(); }
   }
-  const { status, connection } = openSharedIndex(checkout, 'verify');
+  const { status, connection, refused } = openForSync(checkout);
   if (!connection) throw readFailure(status);
   const { generation } = status;
   if (generation === null) {
@@ -492,15 +561,18 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       // Fresh readers refuse from here until every input check has passed.
       // The generation is the attached pair's, already validated above.
       beginVerification(overlay, generation);
+      // An overlay whose receipts could not be read refuses below, as any unreadable input does.
+      if (refused?.exit.kind === 'RetryOrRefuse') throw refused.error;
       reportVerificationWindow('initial-verification', null, 'start');
       const prepared = prepareOverlay(checkout, generation, base);
       const db = connection.getDb();
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
-      if (prepared.replay || hasDelta) {
+      const rebuild = refused?.exit.reason;
+      if (prepared.replay || hasDelta || rebuild !== undefined) {
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
-        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
+        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize, rebuild });
         return generation;
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
@@ -511,11 +583,22 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
     if (error instanceof SharedIndexError && error.state === 'needs-rebase') {
       persistRefusal(checkout, overlay, generation, error.detail);
     }
+    if (error instanceof RetryOrRefuse) {
+      // Ruling 136 §5 (B1Lead decision 2): a sync that cannot read or hold its
+      // inputs publishes nothing; it refuses as a changed checkout does, and the
+      // existing overlay stays. The record says `refused:<reason>`.
+      leaveKeyedRoute(error);
+      const cause = error.cause instanceof Error ? `: ${error.cause.message}` : '';
+      const detail = `Sync refused (${error.reason})${cause}`;
+      persistRefusal(checkout, overlay, generation, detail);
+      throw new SharedIndexError('needs-rebase', detail);
+    }
     throw error;
   }
   reportVerificationWindow('initial-verification', null, 'end');
   if (storedRefusal) writeRefusal(overlay, null);
   endVerification(overlay);
+  noteSyncRoute('unchanged');
   return generation;
 }
 

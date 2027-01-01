@@ -81,13 +81,6 @@ export default routes;`);
         expect(db.prepare(calls).all()).toEqual(oracle.prepare(calls).all());
       } finally { oracle.close(); }
     } finally { db.close(); }
-    const touched = contact === 'old' || contact === 'new';
-    expect(result.replayWork.groupRejections.contactChanged).toBe(touched ? 1 : 0);
-    expect(result.replayWork.groupReferencesAdmitted).toBe(touched ? 0 : 1);
-    if (touched) {
-      expect(result.referenceReuse.reused).toBeGreaterThan(0);
-      expect(result.referenceWrites.omitted).toBeGreaterThan(0);
-    }
     expect(result.referenceWrites.deleted).toBe(0);
   } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
 });

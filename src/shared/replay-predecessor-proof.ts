@@ -1,5 +1,5 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
+import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readProvenBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder } from './replay-dependency-schedule';
 import { requirePatch } from './replay-patch-proof';
 import { requireIntact } from './replay-refusals';
@@ -8,9 +8,9 @@ import { dependencyReceipt, dependencySealTriggers } from './resolution-dependen
 import { DEFERRED_PRODUCERS } from './resolution-producers';
 
 // Every route that keeps a prior overlay's rows calls this module first: the
-// unchanged-sync shortcut, keyed replay and the Go patch. A check added here
-// applies to all of them. Damage raises IncompatibleOrDamaged with a reason
-// that names the failed check, and the caller rebuilds from the base.
+// unchanged-sync shortcut and keyed replay. A check added here applies to both.
+// Damage raises IncompatibleOrDamaged with a reason that names the failed
+// check, and the caller rebuilds from the base.
 
 type PriorSchema = 'main' | 'prior_overlay';
 
@@ -21,33 +21,48 @@ export interface PriorProofOptions {
   sourcePaths: readonly string[];
 }
 
+/**
+ * Exact replay records this key in an overlay it publishes without keyed receipts, with the
+ * reason the order seed could not seal (repair plan D2: the seed seals or ends in a typed
+ * class). One reason is a checkout with a Ruby file (`hasRubyFile` in
+ * replay-initial-reference-order.ts), which waits for b3 (ruby-flow). The next edit names the
+ * recorded reason as an edit-shape exit and rebuilds from the base.
+ */
+export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
+export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
+
 /** Read the attached base's schedule. A version 1 schedule with deferred producers proves nothing. */
 export function readProvenBaseSchedule(db: SqliteDatabase) {
   const schedule = readBaseDependencySchedule(db);
   if (schedule?.version === 1 && db.prepare(`SELECT 1 FROM base.sqlite_schema
     WHERE type = 'table' AND name = ?`).get(DEFERRED_PRODUCERS)) {
-    requirePatch(!db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} LIMIT 1`).get(),
-      'unproved-base-deferred-schedule');
+    // The writer stores version 2 exactly when deferred producers exist, and a trigger on
+    // them deletes the schedule row on any later write: version 1 beside them is damage.
+    requireIntact(!db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} LIMIT 1`).get(),
+      'damaged-base-deferred-schedule');
   }
   return schedule;
 }
 
 /**
- * Prove a prior overlay before its rows are kept. The base's and the prior
- * overlay's dependency receipts are sealed; every trigger that `seal` creates
- * on a keyed predecessor is on its table, so no write since the seal went
- * unrecorded; and the coverage row's source order is the digest of the source
- * paths it records (K1). Returns those source paths. Returns undefined for an
- * overlay without dependency coverage, which this proof cannot vouch for, and
- * for a proven overlay that an in-place caller cannot patch because it is not
- * in WAL mode. A staged first predecessor is not patched in place.
+ * Prove a prior overlay before its rows are kept. Every publication route writes
+ * dependency coverage (repair plan D2), so an overlay without it has an older
+ * receipt format. The base's and the prior overlay's dependency receipts are
+ * sealed; every trigger that `seal` creates on a keyed predecessor is on its table,
+ * so no write since the seal went unrecorded; and the coverage row's source order
+ * is the digest of the source paths it records (K1). Returns those source paths.
+ * An in-place caller patches the overlay through its WAL transport, so a proven
+ * overlay that is not in WAL mode has an engine format it cannot patch. A staged
+ * first predecessor is not patched in place.
  */
 export function requireProvenPriorReceipts(
   db: SqliteDatabase, prior: PriorSchema, { inPlace, sourcePaths }: PriorProofOptions,
-): readonly string[] | undefined {
-  const coverage = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
-    .get('table', DEPENDENCY_COVERAGE);
-  if (!coverage) return undefined;
+): readonly string[] {
+  const unordered: unknown = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
+    db.prepare(`SELECT value FROM ${prior}.project_metadata WHERE key = ?`).get(UNORDERED_PREDECESSOR_KEY)?.value;
+  requirePatch(typeof unordered !== 'string', String(unordered));
+  requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
+    .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
   requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
   requireIntact(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
   const triggers = new Set(db.prepare(`SELECT name, tbl_name FROM ${prior}.sqlite_schema WHERE type = 'trigger'`).all()
@@ -57,7 +72,7 @@ export function requireProvenPriorReceipts(
   const row = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
   requireIntact(row, 'damaged-prior-dependency-receipt');
   const paths = provenSourcePaths(row, sourcePaths);
-  if (inPlace && db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode !== 'wal') return undefined;
+  requireIntact(!inPlace || db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode === 'wal', 'prior-overlay-not-wal');
   return paths;
 }
 
@@ -82,21 +97,27 @@ function provenSourcePaths(row: { source_order?: unknown; source_paths?: unknown
  * record the edge order that the overlay stores.
  */
 export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) {
-  // Exact replay can still check each retained extraction proof independently.
-  requirePatch(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema
-    WHERE type = 'table' AND name = 'raw_files'`).get(), 'unproved-predecessor-raw-files');
+  // requireProvenPriorReceipts, which every caller runs first, required a seal trigger on raw_files: a miss is a defect.
+  if (!db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'raw_files'`).get()) {
+    throw new Error('A proven predecessor has no raw_files table');
+  }
   // A sealed suffix can supply positions, but the staged feed must also
   // expose and mask those occurrences before it can resolve their readers.
   requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
     'unproved-post-extract-reference-delta');
   const columns = new Set(db.prepare(`PRAGMA ${prior}.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
   requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
-  requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
+  // Every coverage writer of this engine creates the column (sealInitialOverlayDependencySchedule).
+  requireIntact(columns.has('edge_order'), 'unrecorded-predecessor-edge-order');
   const graph = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
-  const synthesis = readBaseSynthesisEdgeSpan(db);
-  requirePatch(graph?.edge_closure === 1 &&
-    (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
-    (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
+  // Read before edge_closure: a predecessor staged from a base whose sealed span is damaged stores 0 (F9).
+  const synthesis = readProvenBaseSynthesisEdgeSpan(db);
+  // The writer stores edge_closure 0 when it cannot close the derived edges: an edit shape.
+  requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
+  // The row records the span of the base it was sealed over, and a base does not change after
+  // its seal: a different span is damage.
+  requireIntact((graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
+    (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'damaged-predecessor-synthesis-span');
   const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
   requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
   return graph;

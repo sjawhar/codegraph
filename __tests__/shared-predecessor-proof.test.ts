@@ -18,8 +18,8 @@ import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared
 // damaged overlay with an IncompatibleOrDamaged reason that names the failed
 // check, and then rebuild from the base:
 // - the unchanged-sync shortcut (no edit),
-// - keyed replay (an edit),
-// - tryPatchOverlay, the Go patch (a rename of one plain Go file).
+// - keyed replay (an edit), on a WAL overlay and on a non-WAL overlay.
+// (The Go patch, tryPatchOverlay, was a third route; repair plan D2 deleted it.)
 // The damage rows are generated from the triggers that seal created in the
 // fixture's own database, not from a list in this file.
 
@@ -382,32 +382,31 @@ test.runIf(process.platform === 'linux')('predecessor proof: shortcut and keyed 
     'keyed: dependency_mask_node_delete dropped': 'equal' });
 }, 900_000);
 
-test.runIf(process.platform === 'linux')('predecessor proof: Go patch route', async () => {
+// A covered non-WAL overlay: the proof refuses each damage row with its reason before the
+// keyed route's WAL check, and an intact one is refused only because keyed replay patches in
+// place through WAL (prior-overlay-not-wal). Each refusal rebuilds from the base.
+test.runIf(process.platform === 'linux')('predecessor proof: keyed replay on a non-WAL overlay', async () => {
   const { checkout, directory, triggers } = await nonWalFixture();
   const overlay = overlayPath(checkout);
   const restore = keepPristine(checkout, directory);
   const cells: Record<string, string> = {};
   const expected: Record<string, string> = {};
   const damage: Record<string, { written: number; sealed: boolean }> = {};
-  const refused = (reason: string) => `patch ${reason}, fallback ${reason}`;
-  const attempt = async (name: string, apply: () => void) => {
+  const attempt = async (name: string, apply: () => void, want: string) => {
     restore();
     apply();
     const revert = renameProvider(checkout.root);
     try { cells[name] = outcome(await observeSync(checkout)); } finally { revert(); }
+    expected[name] = want;
   };
 
-  await attempt('intact', () => undefined);
+  await attempt('intact', () => undefined, 'fallback prior-overlay-not-wal');
   for (const trigger of triggers) {
-    await attempt(`${trigger.name} dropped`, () => { damage[trigger.name] = dropGuardAndWrite(overlay, trigger); });
-    expected[`${trigger.name} dropped`] = refused(GUARD);
+    await attempt(`${trigger.name} dropped`, () => { damage[trigger.name] = dropGuardAndWrite(overlay, trigger); },
+      `fallback ${GUARD}`);
   }
-  await attempt('K1 source paths', () => breakSourceOrder(overlay));
-  expected['K1 source paths'] = refused(SOURCE_ORDER);
+  await attempt('K1 source paths', () => breakSourceOrder(overlay), `fallback ${SOURCE_ORDER}`);
   console.log(JSON.stringify({ check: 'predecessor-proof-cells', overlay: 'non-wal', triggers: triggers.length, damage, cells }));
-  // The proof does not refuse the intact donor; the Go patch decides by its own receipt.
-  expect(cells.intact).not.toMatch(/damaged|unproved-predecessor|unrecorded-predecessor/);
-  delete cells.intact;
   expect(Object.values(damage).every(({ sealed }) => sealed), JSON.stringify(damage)).toBe(true);
   expect(cells).toEqual(expected);
 }, 900_000);
@@ -417,19 +416,25 @@ test.runIf(process.platform === 'linux')('M8: unchanged sync keeps a covered non
   const restore = keepPristine(checkout, directory);
   const unchanged = outcome(await observeSync(checkout));
   const kept = await parity(checkout, directory, generation, 'non-WAL overlay after an unchanged sync');
-  // The other two routes on the same overlay, recorded for the report: keyed
-  // replay patches in place only through WAL, and the Go patch has no donor proof.
+  // Two edits on the same overlay: keyed replay patches in place only through
+  // WAL (prior-overlay-not-wal), and the Go patch is deleted (D2). The prior is
+  // covered, so each edit rebuilds it from the base (finding F10: the old
+  // builder failed on it with a UNIQUE constraint on resolution_dependency_posting).
   restore();
   write(checkout.root, 'provider.go', `${goProvider}func otherTarget() {}\n`);
   const edited = outcome(await observeSync(checkout));
+  const editedParity = await parity(checkout, directory, generation, 'non-WAL overlay after an edit');
   write(checkout.root, 'provider.go', goProvider);
   restore();
   const revert = renameProvider(checkout.root);
   const renamed = outcome(await observeSync(checkout));
   revert();
-  console.log(JSON.stringify({ check: 'predecessor-proof-m8', unchanged, kept, edited, renamed }));
+  console.log(JSON.stringify({ check: 'predecessor-proof-m8', unchanged, kept, edited, editedParity, renamed }));
   expect(unchanged, 'an unchanged sync of a covered non-WAL overlay').toBe('kept');
   expect(kept).toBe('equal');
+  expect(edited, 'an edit of a covered non-WAL overlay').toBe('fallback prior-overlay-not-wal');
+  expect(editedParity, 'the overlay after that edit').toBe('equal');
+  expect(renamed, 'a rename on a covered non-WAL overlay').toBe('fallback prior-overlay-not-wal');
 }, 300_000);
 
 const SPAN_SUBSTITUTE = `ALTER TABLE synthesis_edge_span RENAME TO former_synthesis_edge_span;
@@ -439,11 +444,11 @@ const SPAN_SUBSTITUTE = `ALTER TABLE synthesis_edge_span RENAME TO former_synthe
 // green since 39a206ad, kept green through the proof refactor.
 test.runIf(process.platform === 'linux').each([
   { scenario: 'intact', reason: null, mutation: null, spans: 1 },
-  { scenario: 'truncated', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'truncated', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1', spans: 1 },
-  { scenario: 'unreadable', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'unreadable', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)', spans: 2 },
-  { scenario: 'substituted', reason: 'unproved-predecessor-derived-output', mutation: SPAN_SUBSTITUTE, spans: 1 },
+  { scenario: 'substituted', reason: 'damaged-predecessor-synthesis-span', mutation: SPAN_SUBSTITUTE, spans: 1 },
   { scenario: 'proposal', reason: null, mutation: 'UPDATE synthesis_proposal_receipt SET version = 999', spans: 1 },
 ] as const)('T4 no-edit row ($scenario)', async ({ scenario, reason, mutation, spans }) => {
   const { checkout, generation, directory, base } = await sharedFixture(synthesisFiles);
@@ -456,8 +461,15 @@ test.runIf(process.platform === 'linux').each([
       expect(db.prepare('SELECT count(*) AS n FROM synthesis_edge_span').get().n).toBe(spans);
     });
   }
+  const record = path.join(directory, 't4-record.json');
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
   const measured = await observeSync(checkout);
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
   expect(outcome(measured), scenario).toBe(reason === null ? 'kept' : `fallback ${reason}`);
+  // A mutated base span is damage: the sync rebuilds from the base (ruling 136 §5).
+  if (reason !== null) {
+    expect(JSON.parse(fs.readFileSync(record, 'utf8')), scenario).toMatchObject({ route: `rebuild:${reason}`, reason });
+  }
   await expectFresh(checkout, directory, generation, `${scenario} after an unchanged sync`);
 }, 120_000);
 
@@ -475,10 +487,17 @@ test.runIf(process.platform === 'linux')('proposal receipt pin', async () => {
   expect(outcome(await observeSync(checkout)), 'unchanged sync').toBe('kept');
   await expectFresh(checkout, directory, generation, 'kept overlay');
   write(checkout.root, readerPath, reader('alternate_action'));
+  // The base's proposal receipt has a version this engine does not read: a
+  // receipt-format incompatibility (ruling 136 §5), so the refusal is typed
+  // IncompatibleOrDamaged and the sync rebuilds. Only that class gives the
+  // record route rebuild:<reason>; an edit-shape exit gives edit-shape-fallback
+  // (and throws under strict mode).
+  const record = path.join(directory, 'next-edit-record.json');
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
   const edited = await observeSync(checkout);
-  // Part a pins the reason string only. Part b1 (repair plan 1.1, the
-  // replay-refusals.ts row) retypes this refusal site and tightens this
-  // assertion to the typed class (ruling 136 §5: IncompatibleOrDamaged).
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
   expect(outcome(edited), 'next edit').toBe('fallback unproved-synthesis-proposal-receipt');
+  expect(JSON.parse(fs.readFileSync(record, 'utf8')), 'next edit record').toMatchObject({
+    route: 'rebuild:unproved-synthesis-proposal-receipt', reason: 'unproved-synthesis-proposal-receipt' });
   await expectFresh(checkout, directory, generation, 'rebuilt overlay');
 }, 120_000);

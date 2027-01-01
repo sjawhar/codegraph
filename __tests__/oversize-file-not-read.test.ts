@@ -35,9 +35,10 @@ describe('oversize files are stat-gated, never read (#1910)', () => {
       expect(cg.getNodesInFile('blob.ts').filter(n => n.kind !== 'file')).toEqual([]);
       // Change detection agrees with what was stored: nothing pending.
       expect(cg.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
-      // A same-size rewrite is not a change (nothing about it is indexed)...
+      // A same-size rewrite is a change: the row keeps only the size, but Go's
+      // resolver reads such a file's bytes, so a moved mtime has to be looked at...
       fs.writeFileSync(path.join(dir, 'blob.ts'), big(MAX_SOURCE_FILE_SIZE_BYTES + 1, 0xfe));
-      expect(cg.getChangedFiles().modified).toEqual([]);
+      expect(cg.getChangedFiles().modified).toEqual(['blob.ts']);
       // ...crossing the limit is: the file becomes ordinary source.
       fs.writeFileSync(path.join(dir, 'blob.ts'), 'export const gamma = 3;\n');
       expect(cg.getChangedFiles().modified).toEqual(['blob.ts']);

@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -13,6 +13,18 @@ import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as initialReferenceOrder from '../src/shared/replay-initial-reference-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+const EXPECTED_RED: ExpectedRedTable = {
+  // Repair plan D2 limit: the bundle order seed orders no checkout with a Ruby file, so the rebuild
+  // that publishes this fixture's first edit has no keyed receipts and the next edit is rebuilt too.
+  // b3 (ruby-flow) makes the Ruby flow keyed and flips this pin to keyed (plan 1.3 PR b3).
+  'does not publish a stage that could not retarget a parameter flow': {
+    pr: 'b3', reason: /"reason":"unsupported-ruby-reference-order"/,
+  },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 const repo = 'github.com/example/dependency-execution';
 const readerPath = 'reader.py';
@@ -502,16 +514,22 @@ test.runIf(process.platform === 'linux').each(['base schedule version', 'predece
 
     write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 2\n`);
     const actualPhases = fs.mkdtempSync(path.join(directory, 'unproved-phases-'));
+    const record = path.join(directory, 'unproved-record.json');
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
-    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+    const measured = await observeSync(checkout).finally(() => {
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined);
+      vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+    });
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
     const latest = openPublished(checkout, generation);
     try { await expectFresh(checkout.root, directory, latest.getDb(), actualPhases); }
     finally { latest.close(); }
-    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
-      route: 'fallback',
-      reason: baseChanged ? 'unproved-base-deferred-schedule' : 'unproved-predecessor-edge-order',
-    });
+    // Each fault is injected above, so the keyed route leaves with IncompatibleOrDamaged and
+    // the sync rebuilds from the base (ruling 136 §5).
+    const reason = baseChanged ? 'damaged-base-deferred-schedule' : 'unrecorded-predecessor-edge-order';
+    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({ route: 'fallback', reason });
+    expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({ route: `rebuild:${reason}`, reason });
   }, 60_000);
 
 test.runIf(process.platform === 'linux')('replays the first edit using the base as predecessor', async () => {
@@ -831,19 +849,19 @@ test.runIf(process.platform === 'linux')('stamps competing Python import roots i
 
 test.runIf(process.platform === 'linux').each([
   { scenario: 'intact', reason: null, mutation: null },
-  { scenario: 'truncated', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'truncated', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1' },
-  { scenario: 'missing after publication', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'missing after publication', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
-  { scenario: 'missing span without a source edit', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'missing span without a source edit', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
   { scenario: 'masked after publication', reason: 'damaged-prior-dependency-guard', mutation: null },
   { scenario: 'masked without a source edit', reason: 'damaged-prior-dependency-guard', mutation: null },
-  { scenario: 'unreadable receipt', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'unreadable receipt', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)' },
   { scenario: 'incompatible proposal receipt', reason: 'unproved-synthesis-proposal-receipt',
     mutation: 'UPDATE synthesis_proposal_receipt SET version = 999' },
-  { scenario: 'substituted receipt', reason: 'unproved-predecessor-derived-output', mutation: null },
+  { scenario: 'substituted receipt', reason: 'damaged-predecessor-synthesis-span', mutation: null },
   { scenario: 'changed output', reason: null, mutation: null },
   { scenario: 'appended reference edge', reason: null, mutation: null },
 ] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
@@ -917,14 +935,27 @@ test.runIf(process.platform === 'linux').each([
       write(checkout.root, 'methods.go', 'package background\n\nfunc (*Alpha) First() {}\nfunc (*Beta) Second() {}\n');
     }
     const actualPhases = fs.mkdtempSync(path.join(directory, 'synthesis-barrier-'));
+    const record = path.join(directory, 'synthesis-barrier-record.json');
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
-    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+    const measured = await observeSync(checkout).finally(() => {
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined);
+      vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+    });
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
     expect(measured.runs).toHaveLength(1);
     const execution = dependencyExecution(measured.runs[0]!.result);
     expect(execution, execution?.reason).toMatchObject(reason === null
       ? { route: 'keyed', donorBytes: 0 }
       : { route: 'fallback', reason });
+    // Every row with a reason injects damage above, and the sync rebuilds from the base (ruling 136 §5).
+    // Three rows (truncated, unreadable and substituted receipt) edit from the base itself: the
+    // predecessor staged from the damaged base computes edge_closure 0, which its writer also stores
+    // for a healthy edit it cannot close. The proof reads the base's own seal record first, so the
+    // damage is refused as damage, not as that edit shape (finding F9).
+    if (reason !== null) {
+      expect(JSON.parse(fs.readFileSync(record, 'utf8')), 'sync record').toMatchObject({ route: `rebuild:${reason}`, reason });
+    }
     if (reason === null) expect(execution!.exactAttempts).toBeGreaterThan(0);
     for (const [i, phase] of phases.entries()) {
       const db = createDatabase(path.join(actualPhases, phase), { readOnly: true }).db;
@@ -1076,8 +1107,11 @@ test.runIf(process.platform === 'linux')('preserves raw order when the first edi
   finally { latest.close(); }
 });
 
-test.runIf(process.platform === 'linux')('replays the first edit when an optional base slot index is unavailable', async () => {
-  const { checkout, generation, directory, base } = await fixture(0, false, {}, 'clean');
+// S-e (repair plan 1.3 D3): the raw reference bundle index is not optional. Every base this engine seals
+// has it; on a base without it the keyed route refuses and the exact rebuild cannot order bundles, so
+// the sync refuses as an incompatible base and publishes nothing.
+test.runIf(process.platform === 'linux')('refuses the first edit when the base lacks the raw reference bundle index', async () => {
+  const { checkout, generation, base } = await fixture(0, false, {}, 'clean');
   const mode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, mode | 0o200);
   try {
@@ -1092,14 +1126,19 @@ test.runIf(process.platform === 'linux')('replays the first edit when an optiona
 
   write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.existing_action'));
   const measured = await observeSync(checkout);
-  if (measured.outcome.kind === 'refused') throw measured.outcome.error;
-  expect(dependencyExecution(measured.runs[0]!.result)).toMatchObject({ route: 'fallback' });
-  const latest = openPublished(checkout, generation);
-  try {
-    await expectFresh(checkout.root, directory, latest.getDb(), undefined, [
-      { name: 'existing_action', path: providerPath, kind: 'function' },
-    ]);
-  } finally { latest.close(); }
+  const published = measured.outcome.kind === 'refused' ? null : (() => {
+    const latest = openPublished(checkout, generation);
+    try {
+      return latest.getDb().prepare(`SELECT name FROM sqlite_schema WHERE type = 'table'
+        AND name IN ('overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage') ORDER BY name`).all();
+    } finally { latest.close(); }
+  })();
+  expect(measured.outcome.kind, `the sync published on a base without the bundle index: ${JSON.stringify({ published,
+    route: measured.runs.map(run => dependencyExecution(run.result)) })}`).toBe('refused');
+  const error = measured.outcome.kind === 'refused' ? measured.outcome.error : undefined;
+  expect(error).toBeInstanceOf(SharedIndexError);
+  expect((error as SharedIndexError).state).toBe('needs-rebase');
+  expect((error as Error).message).toMatch(/The base cannot be rebuilt from \(missing-base-reference-bundle-index\)/);
 });
 
 test.runIf(process.platform === 'linux')('rechecks inherited resolver inputs before reusing a clean base', async () => {
@@ -1209,7 +1248,8 @@ end
     const latest = openPublished(checkout, generation);
     try { expect(targets(latest.getDb())).toEqual([{ name: 'TableDefinition::column' }]); }
     finally { latest.close(); }
-    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
+    const route = dependencyExecution(measured.runs.at(-1)!.result);
+    expect(route, JSON.stringify(route)).toMatchObject({
       route: 'fallback', reason: 'unsupported-derived-reference-mutation',
     });
   } finally { previous.close(); }
@@ -1259,7 +1299,9 @@ test.runIf(process.platform === 'linux').each([
   expect(measured.outcome.generation).toBe(generation);
   const result = measured.runs.at(-1)?.result;
   expect(result, 'an explicit exact fallback must publish a replay receipt').toBeDefined();
-  expect(dependencyExecution(result!)).toMatchObject({ route: 'fallback', reason: expect.stringMatching(/\S/) });
+  // A base whose sealed dependency postings were changed is damaged (ruling 136 section 5): the sync rebuilds
+  // from the base and names that reason, never another fallback.
+  expect(dependencyExecution(result!)).toMatchObject({ route: 'fallback', reason: 'damaged-dependency-receipt' });
   expect(measured.attempts).toContainEqual({ path: readerPath, name: callName, kind: 'calls' });
   const latest = openPublished(checkout, generation);
   const worker = CodeGraph.openSync(checkout.root, { readOnly: true });

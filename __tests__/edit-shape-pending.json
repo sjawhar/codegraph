@@ -1,0 +1,344 @@
+[
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-affected-execution.test.ts",
+    "testName": "matches fresh edge order when an inherited caller is untracked without a byte change",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-checkout.test.ts",
+    "testName": "a configured checkout cannot use or create a standalone index",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "changed-post-extract-scope",
+    "testFile": "__tests__/shared-config-edit-metadata.test.ts",
+    "testName": "a go.mod-only edit: published project_metadata equals a fresh index framework-module clean keyed: every project_metadata reader answer equals a fresh index",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "changed-post-extract-scope",
+    "testFile": "__tests__/shared-config-edit-metadata.test.ts",
+    "testName": "a go.mod-only edit: published project_metadata equals a fresh index framework-module overlay keyed: every project_metadata reader answer equals a fresh index",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: sidekiqEdges",
+    "testFile": "__tests__/shared-dependency-execution.test.ts",
+    "testName": "does not publish a stage that could not retarget a parameter flow",
+    "closedBy": "c4"
+  },
+  {
+    "reason": "unsupported-ruby-reference-order",
+    "testFile": "__tests__/shared-dependency-execution.test.ts",
+    "testName": "does not publish a stage that could not retarget a parameter flow",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "changed-inherited-resolver-input",
+    "testFile": "__tests__/shared-dependency-execution.test.ts",
+    "testName": "rechecks inherited resolver inputs before reusing a clean base",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unselected-incident-edge",
+    "testFile": "__tests__/shared-graph-harness-codes.test.ts",
+    "testName": "(hooks)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "changed-inherited-resolver-input",
+    "testFile": "__tests__/shared-input-witness.test.ts",
+    "testName": "syncs an in-scope untracked source addition that satisfies a former missing-path read",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: flutterEdges",
+    "testFile": "__tests__/shared-memo-dependencies.test.ts",
+    "testName": "memoized Dart package reads a pubspec rename reaches a later reader through the keyed patch",
+    "closedBy": "c4"
+  },
+  {
+    "reason": "unproved-go-unread-file-change",
+    "testFile": "__tests__/shared-memo-deps-a2.test.ts",
+    "testName": "memoized Go name-matcher reads (a2 go) Go: an unread file removed from the package reaches the later call",
+    "closedBy": "c2"
+  },
+  {
+    "reason": "changed-inherited-resolver-input",
+    "testFile": "__tests__/shared-memo-deps-c.test.ts",
+    "testName": "group C memoized resolver reads refusal: C++ include search from an established overlay is forced to exact replay",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "changed-inherited-resolver-input",
+    "testFile": "__tests__/shared-memo-deps-c.test.ts",
+    "testName": "group C memoized resolver reads refusal: C++ include search from the base is forced to exact replay",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: rnXPlatEdges, cppTemplateEdges",
+    "testFile": "__tests__/shared-memo-deps-c.test.ts",
+    "testName": "group C memoized resolver reads refusal: the C++ template argument pass falls back",
+    "closedBy": "c4"
+  },
+  {
+    "reason": "unproved-go-unread-file-change",
+    "testFile": "__tests__/shared-oversize-sync.test.ts",
+    "testName": "a shared sync of a file over the source limit oversize: a removed Go file over the limit",
+    "closedBy": "c2"
+  },
+  {
+    "reason": "unproved-go-unread-file-change",
+    "testFile": "__tests__/shared-oversize-sync.test.ts",
+    "testName": "a shared sync of a file over the source limit oversize: a same-size Go rewrite",
+    "closedBy": "c2"
+  },
+  {
+    "reason": "unproved-go-unread-file-change",
+    "testFile": "__tests__/shared-oversize-sync.test.ts",
+    "testName": "a shared sync of a file over the source limit oversize: an added Go file over the limit",
+    "closedBy": "c2"
+  },
+  {
+    "reason": "unproved-go-unread-file-change",
+    "testFile": "__tests__/shared-oversize-sync.test.ts",
+    "testName": "a shared sync of a file over the source limit oversize: an oversized Go file rewritten to another size",
+    "closedBy": "c2"
+  },
+  {
+    "reason": "missing-donor-proof",
+    "testFile": "__tests__/shared-predecessor-proof.test.ts",
+    "testName": "M8: unchanged sync keeps a covered non-WAL overlay",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-predecessor-proof.test.ts",
+    "testName": "M8: unchanged sync keeps a covered non-WAL overlay",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B1 and B2: returns to keyed sync on later edits after an exact fallback with a prior overlay",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unselected-incident-edge",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B1 and B2: returns to keyed sync on later edits after an exact fallback with a prior overlay",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B1: stays keyed when a later edit changes the body of a function another file calls (base caller)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unselected-incident-edge",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B1: stays keyed when a later edit changes the body of a function another file calls (base caller)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B1: stays keyed when a later edit changes the body of a function another file calls (overlay caller)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unselected-incident-edge",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B1: stays keyed when a later edit changes the body of a function another file calls (overlay caller)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B2: returns to keyed sync on the next edit after an exact fallback with a prior overlay",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-post-extract-reference-delta",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B4: stays keyed on a base whose React route table adds references",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B4: stays keyed on a base whose React route table adds references",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-synthesis-passes: cppEdges, cppTemplateEdges",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B5: stays keyed on an unrelated edit in a project with a cpp file",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: springEdges",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B5: stays keyed on an unrelated edit in a project with a java file",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: sidekiqEdges",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B5: stays keyed on an unrelated edit in a project with a ruby file",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: vueEdges",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B5: stays keyed on an unrelated edit in a project with a vue file",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "changed-inherited-resolver-input",
+    "testFile": "__tests__/shared-r9-review-controls.test.ts",
+    "testName": "B6: stays keyed after an unindexed resolver manifest edit",
+    "closedBy": "b3"
+  },
+  {
+    "reason": "unproved-synthesis-passes: reactRouterLinkEdges",
+    "testFile": "__tests__/shared-react-router-synthesis.test.ts",
+    "testName": "publishes ordered React Router links through keyed sync after an unrelated Go edit",
+    "closedBy": "c3"
+  },
+  {
+    "reason": "unselected-incident-edge",
+    "testFile": "__tests__/shared-reader-edge-order.test.ts",
+    "testName": "(hooks)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix-readers.test.ts",
+    "testName": "file-addition from a clean predecessor: readers (T9) file-addition clean first: context JSON matches a fresh index (T9)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix-readers.test.ts",
+    "testName": "file-addition from a overlay predecessor: readers (T9) file-addition overlay before: context JSON matches a fresh index (T9)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix-readers.test.ts",
+    "testName": "file-deletion from a clean predecessor: readers (T9) file-deletion clean first: context JSON matches a fresh index (T9)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix-readers.test.ts",
+    "testName": "file-deletion from a overlay predecessor: readers (T9) file-deletion overlay before: context JSON matches a fresh index (T9)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix-readers.test.ts",
+    "testName": "unindexed-manifest-edit from a clean predecessor: readers (T9) unindexed-manifest-edit clean first: context JSON matches a fresh index (T9)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix-readers.test.ts",
+    "testName": "unindexed-manifest-edit from a overlay predecessor: readers (T9) unindexed-manifest-edit overlay before: context JSON matches a fresh index (T9)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix.test.ts",
+    "testName": "file-addition from a clean predecessor file-addition clean first: parity with a fresh index",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix.test.ts",
+    "testName": "file-addition from a overlay predecessor file-addition overlay before: parity with a fresh index",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix.test.ts",
+    "testName": "file-deletion from a clean predecessor file-deletion clean first: parity with a fresh index",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix.test.ts",
+    "testName": "file-deletion from a overlay predecessor file-deletion overlay before: parity with a fresh index",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix.test.ts",
+    "testName": "unindexed-manifest-edit from a clean predecessor unindexed-manifest-edit clean first: parity with a fresh index",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-scoped-sync-matrix.test.ts",
+    "testName": "unindexed-manifest-edit from a overlay predecessor unindexed-manifest-edit overlay before: parity with a fresh index",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-standalone-order.test.ts",
+    "testName": "(hooks)",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-sync-record.test.ts",
+    "testName": "the record names each exit route and lets the first exit decide",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unselected-incident-edge",
+    "testFile": "__tests__/shared-sync-record.test.ts",
+    "testName": "the record names each exit route and lets the first exit decide",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
+    "testName": "drops phase reuse when a retained method lookup row changes",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
+    "testName": "settles the fresh graph without the sealed 'calls' proof",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
+    "testName": "settles the fresh graph without the sealed 'edge payload' proof",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
+    "testName": "settles the fresh graph without the sealed 'extends' proof",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "unproved-prior-overlay",
+    "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
+    "testName": "settles the fresh graph without the sealed 'posting index' proof",
+    "closedBy": "b2"
+  },
+  {
+    "reason": "empty-base-reference-population",
+    "testFile": "__tests__/shared-verification-pending.test.ts",
+    "testName": "a sync after a stopped writer finishes verification and clears the pending record",
+    "closedBy": "b2"
+  }
+]

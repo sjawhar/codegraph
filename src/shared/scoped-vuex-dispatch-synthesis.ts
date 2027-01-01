@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import type { QueryBuilder } from '../db/queries';
+import { isStoredOverSourceLimit } from '../file-limits';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import { compareSynthesisPaths } from '../resolution/event-emitter-synthesizer';
 import type { ResolutionContext } from '../resolution/types';
@@ -127,9 +128,11 @@ export async function planScopedVuexDispatchSynthesis(input: ScopedVuexDispatchI
     const cached = sourceCache.get(file);
     if (cached !== undefined) return cached;
     let source: string | null = null;
-    if (input.queries.getFileByPath(file)) {
+    const row = input.queries.getFileByPath(file);
+    if (row) {
       source = input.context.readFile(file);
-      if (source === null) throw new Error(`Cannot read indexed Vuex source ${file}`);
+      // A file over the source size limit reads as null here, and the full pass skips it.
+      if (source === null && !isStoredOverSourceLimit(row)) throw new Error(`Cannot read indexed Vuex source ${file}`);
     }
     sourceCache.set(file, source);
     return source;

@@ -80,8 +80,9 @@ import { objectRegistryEdges, OBJECT_REGISTRY_PASS } from './object-registry-syn
 import { declaredComponent, exportedComponent, lazyValueModules, wrappedComponentName } from './frameworks/react';
 import { jsxCode } from './jsx-code';
 import { isTestPath } from '../search/query-utils';
-import { withoutLongRuns } from '../file-limits';
+import { isStoredOverSourceLimit, withoutLongRuns } from '../file-limits';
 import { nodesNamed } from './nodes-around';
+import { countSyncWork } from '../shared/sync-record';
 
 export { MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 const EVENT_FANOUT_CAP = 6; // skip events with more handlers/dispatchers than this (too generic without type info)
@@ -2178,7 +2179,7 @@ export async function reactJsxChildEdges(
     const hasTags = content?.includes('</') || content?.includes('/>');
     const wraps = !!content && WRAPPER_CALL_RE.test(content);
     if (!content || (!hasTags && !wraps)) {
-      if (scope?.files && content === null) throw new Error(`Cannot read indexed JSX source ${file}`);
+      if (scope?.files && content === null && !scope.oversize?.has(file)) throw new Error(`Cannot read indexed JSX source ${file}`);
       if (scope && (scope.files || content === null)) {
         const boundary = JSX_SYNTHESIS_BOUNDARY;
         const pass = JSX_SYNTHESIS_PASS;
@@ -4852,6 +4853,7 @@ export async function synthesizeCallbackEdges(
   whilePoolBusy?: () => void,
   goSynthesis?: GoFuncFieldSynthesis
 ): Promise<number> {
+  countSyncWork('wholeGraphSynthesisCalls');
   // Each sub-pass below is a whole-graph scan, and there are ~30 of them, all
   // running synchronously on the indexer's main thread. Their AGGREGATE can run
   // for well over a minute on a large repo — long enough for the #850 liveness
@@ -4964,7 +4966,6 @@ export async function synthesizeCallbackEdges(
     passesDone++;
     emit(passesDone);
   };
-  let publishGo: (() => void) | undefined;
   let goFuncFieldProof: GoFuncFieldProof | undefined;
   const emitterPartitions: EventEmitterPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
   let tier: TierSynthesisSeal | undefined;
@@ -5007,16 +5008,7 @@ export async function synthesizeCallbackEdges(
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
     const t0 = Date.now();
-    if (pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.reuse) {
-      const reused = await goSynthesis.reuse(queries, ctx, yieldToLoop);
-      if (reused !== undefined) {
-        passEdges[i] = reused;
-        await yieldToLoop();
-        markPass(pass.name, Date.now() - t0);
-        return;
-      }
-    }
-    const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.seal ? new GoFuncFieldCapture() : undefined;
+    const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.sealProposals ? new GoFuncFieldCapture() : undefined;
     let edges: Edge[];
     if (pass.name === EMITTER_PASS && emitterPartitions) {
       edges = await eventEmitterEdges(queries, ctx, yieldToLoop, partition => emitterPartitions.push(partition));
@@ -5053,10 +5045,7 @@ export async function synthesizeCallbackEdges(
     }
     passEdges[i] = edges;
     const proof = capture?.proof();
-    if (proof) {
-      goFuncFieldProof = proof;
-      publishGo = goSynthesis?.seal?.(edges, proof);
-    }
+    if (proof) goFuncFieldProof = proof;
     await yieldToLoop();
     markPass(pass.name, Date.now() - t0);
   };
@@ -5090,7 +5079,9 @@ export async function synthesizeCallbackEdges(
     const found = new Set<string>();
     for (const file of ctx.getAllFiles()) {
       const content = ctx.readFile(file);
-      admission?.observeFile(file, content);
+      // A file over the source size limit reads as null by design, and every pass
+      // reads it as no content: admit it as an empty file, not as an unread one.
+      admission?.observeFile(file, content ?? (isStoredOverSourceLimit(queries.getFileByPath(file)) ? '' : null));
       if (content !== null) {
         const input = evaluateSynthesisInput(file, content);
         for (const member of input.members) found.add(member);
@@ -5120,6 +5111,10 @@ export async function synthesizeCallbackEdges(
         markPass(pass.name, out.ms);
       } catch (err) {
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
+          // A shared base build seals the proposal receipt from every pass. A
+          // skipped pass would publish the base without it, and every sync would
+          // rebuild its overlay, so the build fails instead (B1Lead, tax8 item C).
+          if (goSynthesis?.sealProposals) throw err;
           // Worker died at a scale where the main-thread retry is a process
           // OOM risk: skip the pass, keep the index alive, and say so.
           allPassesCompleted = false;
@@ -5186,9 +5181,6 @@ export async function synthesizeCallbackEdges(
     await foldIfOver();
   }
   queries.replaceSynthesisInputs(inputs ?? await collectInputs());
-  // The sealed sequence comes from the Go slot before duplicate or mock
-  // filtering. Store it only after this synthesis run completes.
-  publishGo?.();
   if (allPassesCompleted) completeEdgeSpan?.();
   // passEdges still holds every proposal in registry order. A skipped worker
   // failure cannot certify that its slot would have been empty.

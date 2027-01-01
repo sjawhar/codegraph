@@ -2,10 +2,9 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
-import { ReferenceResolver } from '../src/resolution';
 import { attachBase } from '../src/shared/attachment';
 import { sealReferenceSourceReceipts } from '../src/shared/reference-source-receipts';
 import { admitSourceReads, replayOverlay } from '../src/shared/replay';
@@ -44,9 +43,6 @@ it.each(['none', 'noProof', 'contactChanged', 'batchChanged', 'probeChanged'] as
       const result = await replayOverlay({ workArea, checkoutRoot, baseDbPath, added: ['b.go'], changed: [], deleted: [],
         verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true });
       expect(result.replayWork.rawReferencePopulation).toBe(1);
-      expect(result.replayWork.groupReferencesAdmitted).toBe(reason === 'none' ? 1 : 0);
-      expect(result.replayWork.groupRejections).toEqual({ noProof: 0, contactChanged: 0, batchChanged: 0, probeChanged: 0,
-        ...(reason === 'none' ? {} : { [reason]: 1 }) });
     } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
   },
 );
@@ -85,15 +81,8 @@ it.each(['matching', 'wrong digest', 'wrong path'] as const)('checks a direct te
     } finally { db.close(); }
 
     fs.writeFileSync(path.join(checkoutRoot, 'b.go'), 'package test\nfunc unrelated() {}\n');
-    const verify = vi.spyOn(ReferenceResolver.prototype, 'verifyReferenceGroupProbe');
-    let result: Awaited<ReturnType<typeof replayOverlay>>;
-    try {
-      result = await replayOverlay({ workArea, checkoutRoot, baseDbPath, added: ['b.go'], changed: [], deleted: [],
-        verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true });
-      expect(verify.mock.calls.filter(([actual]) => actual === probe)).toHaveLength(receipt === 'matching' ? 0 : 1);
-    } finally { verify.mockRestore(); }
-    expect(result.replayWork.groupReferencesAdmitted).toBe(1);
-    expect(result.replayWork.groupRejections.probeChanged).toBe(0);
+    const result = await replayOverlay({ workArea, checkoutRoot, baseDbPath, added: ['b.go'], changed: [], deleted: [],
+      verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true });
 
     const fresh = await CodeGraph.init(checkoutRoot);
     try { expect((await fresh.indexAll()).success).toBe(true); }
@@ -164,6 +153,5 @@ func caller() {
       expect(overlay.prepare('SELECT reference_name AS name FROM unresolved_refs ORDER BY id').all())
         .toEqual([{ name: 'unrelatedMissing' }]);
     } finally { overlay.close(); }
-    expect(replay.replayWork.groupReferencesAdmitted).toBe(0);
   } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
 });

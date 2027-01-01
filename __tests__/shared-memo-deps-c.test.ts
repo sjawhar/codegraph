@@ -66,15 +66,17 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
   // includer. Every search probe of a header that does not exist is an
   // external `kind` witness, so adding include/util.h fails an inherited
   // witness and the sync is forced to exact replay before any keyed attempt.
+  // Repair plan D2: a forced exact replay runs the exact oracle and makes no
+  // keyed attempt, so the change sync's own route names the refusal.
   test('refusal: C++ include search from an established overlay is forced to exact replay', async () => {
-    const { run, attempts } = await patchAttempts(cppTwoIncluders, { established: true, disabledPasses: CPP_PASSES_OFF });
-    expect(attempts.at(-1)).toEqual({ forced: true, reason: 'changed-inherited-resolver-input', prior: true });
+    const { run } = await patchAttempts(cppTwoIncluders, { established: true, disabledPasses: CPP_PASSES_OFF });
+    expect(run.routes).toEqual([{ route: 'fallback', reason: 'changed-inherited-resolver-input' }]);
     expect(run.synced).toEqual(run.target);
   }, 180_000);
 
   test('refusal: C++ include search from the base is forced to exact replay', async () => {
-    const { run, attempts } = await patchAttempts(cppTwoIncluders, { disabledPasses: CPP_PASSES_OFF });
-    expect(attempts.at(-1)).toEqual({ forced: true, reason: 'changed-inherited-resolver-input', prior: false });
+    const { run } = await patchAttempts(cppTwoIncluders, { disabledPasses: CPP_PASSES_OFF });
+    expect(run.routes).toEqual([{ route: 'fallback', reason: 'changed-inherited-resolver-input' }]);
     expect(run.synced).toEqual(run.target);
   }, 180_000);
 

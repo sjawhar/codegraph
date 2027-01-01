@@ -3,7 +3,9 @@ import type { GoFuncFieldProof } from '../resolution/go-func-field-inputs';
 import { EDGE_KINDS, type Edge } from '../types';
 import type { GoImplementsPartition } from '../resolution/go-implements-synthesis';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
+import { asUnreadableInput } from './edit-shape-exit';
 import { startSharedPhase } from './phases';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { stageGoFuncFieldDependencies } from './synthesis-dependencies';
 import { writeDerivedReads, type DerivedRead } from './resolution-dependencies';
 import { compareSynthesisPaths, EMITTER_PASS, type EventEmitterPartition, type EventEmitterProposalOrder } from '../resolution/event-emitter-synthesizer';
@@ -85,103 +87,100 @@ export async function sealSynthesisProposals(
   run: SynthesisRun,
   betweenBatches: () => Promise<void>,
 ): Promise<void> {
+  // A failed seal fails the base build (B1Lead decision D-c): a base built without
+  // its receipt would rebuild on every sync, reported as an older receipt format
+  // (replay-bundle-synthesis.ts).
   const finish = startSharedPhase('synthesis-proposal-seal');
   let proposals = 0;
-  let sealed = false;
-  try {
-    const emitterPartitions = run.emitterPartitions;
-    function* memberships(): IterableIterator<DerivedRead> {
-      for (const partition of emitterPartitions ?? []) yield* partition.reads;
-      for (const partition of run.tier?.derivedPartitions ?? []) yield* partition.reads;
-      for (const reads of run.goOwnershipReads ?? []) yield* reads;
-      for (const partition of run.goImplementsPartitions ?? []) yield* partition.reads;
-      for (const ordered of run.orderedPasses?.values() ?? []) {
-        for (const partition of ordered.derivedPartitions) yield* partition.reads;
-      }
-      yield* run.admissionReads ?? [];
-      yield* run.inputMembershipReads ?? [];
+  const emitterPartitions = run.emitterPartitions;
+  function* memberships(): IterableIterator<DerivedRead> {
+    for (const partition of emitterPartitions ?? []) yield* partition.reads;
+    for (const partition of run.tier?.derivedPartitions ?? []) yield* partition.reads;
+    for (const reads of run.goOwnershipReads ?? []) yield* reads;
+    for (const partition of run.goImplementsPartitions ?? []) yield* partition.reads;
+    for (const ordered of run.orderedPasses?.values() ?? []) {
+      for (const partition of ordered.derivedPartitions) yield* partition.reads;
     }
-    let batch: DerivedRead[] = [];
-    for (const read of memberships()) {
-      batch.push(read);
-      if (batch.length < BATCH_SIZE) continue;
-      writeDerivedReads(db, batch);
-      batch = [];
-      await betweenBatches();
-    }
-    if (batch.length) {
-      writeDerivedReads(db, batch);
-      await betweenBatches();
-    }
-    type StoredProposal = { edge: Edge; order?: SynthesisProposalOrder };
-    function* candidates(pass: PassOutput): IterableIterator<StoredProposal> {
-      const ordered = run.orderedPasses?.get(pass.name);
-      if (pass.name === EMITTER_PASS && emitterPartitions) {
-        for (const partition of emitterPartitions) yield* partition.proposals;
-      } else if (pass.name === TIER_PASS && run.tier) {
-        yield* run.tier.attempts;
-      } else if (pass.name === GO_STRUCTURAL_PASSES[1] && run.goImplementsPartitions) {
-        for (const partition of run.goImplementsPartitions) yield* partition.proposals;
-      } else if (ordered) {
-        yield* ordered.attempts;
-      } else {
-        for (const edge of pass.edges) yield { edge };
-      }
-    }
-    for (const [table, passes] of [
-      ['synthesis_proposals', run.passes.map(candidates)],
-      ['synthesis_go_structural', [
-        candidates({ name: GO_STRUCTURAL_PASSES[0], edges: run.goMethodContains }),
-        candidates({ name: GO_STRUCTURAL_PASSES[1], edges: run.goImplements }),
-      ]],
-    ] as const) {
-      db.exec(`CREATE TABLE main.${table} (
-        pair_key TEXT NOT NULL, pass_index INTEGER NOT NULL, ordinal INTEGER NOT NULL, edge TEXT NOT NULL,
-        PRIMARY KEY (pair_key, pass_index, ordinal)
-      ) STRICT, WITHOUT ROWID`);
-      const insert = db.prepare(`INSERT INTO main.${table} VALUES (?, ?, ?, ?)`);
-      const writeBatch = db.transaction((batch: readonly StoredProposal[], pass: number, start: number) => {
-        for (const [i, { edge, order }] of batch.entries()) {
-          insert.run(synthesisProposalKey(edge.source, edge.target), pass, start + i, JSON.stringify(order ? { edge, order } : edge));
-        }
-        proposals += batch.length;
-      });
-      for (const [pass, entries] of passes.entries()) {
-        let batch: StoredProposal[] = [];
-        let start = 0;
-        for (const proposal of entries) {
-          batch.push(proposal);
-          if (batch.length < BATCH_SIZE) continue;
-          writeBatch(batch, pass, start);
-          start += batch.length;
-          batch = [];
-          await betweenBatches();
-        }
-        if (batch.length) {
-          writeBatch(batch, pass, start);
-          await betweenBatches();
-        }
-      }
-    }
-    const sealGoDependencies = run.goFuncFieldProof &&
-      await stageGoFuncFieldDependencies(db, run.goFuncFieldProof, betweenBatches);
-    // The base database is fresh and private. A reader may trust a miss only
-    // after this final transaction seals both completely written tables.
-    db.transaction(() => {
-      db.exec(`CREATE TABLE main.synthesis_proposal_receipt (version INTEGER NOT NULL, registry TEXT NOT NULL, icu TEXT NOT NULL) STRICT;
-        ${['synthesis_proposals', 'synthesis_go_structural'].flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(op =>
-          `CREATE TRIGGER ${table}_invalidate_${op.toLowerCase()} AFTER ${op} ON ${table}
-            BEGIN DELETE FROM synthesis_proposal_receipt; END;`)).join('\n')}`);
-      db.prepare('INSERT INTO main.synthesis_proposal_receipt VALUES (?, ?, ?)')
-        .run(emitterPartitions ? (run.tier ? SCOPED_TIER_VERSION : SCOPED_EMITTER_VERSION) : LEGACY_VERSION,
-          JSON.stringify(run.passes.map(pass => pass.name)), process.versions.icu ?? '');
-      sealGoDependencies?.();
-    })();
-    sealed = true;
-  } catch {
-    // A failed optional receipt leaves the synthesized graph usable.
+    yield* run.admissionReads ?? [];
+    yield* run.inputMembershipReads ?? [];
   }
-  finish(undefined, { proposals, sealed: Number(sealed) });
+  let batch: DerivedRead[] = [];
+  for (const read of memberships()) {
+    batch.push(read);
+    if (batch.length < BATCH_SIZE) continue;
+    writeDerivedReads(db, batch);
+    batch = [];
+    await betweenBatches();
+  }
+  if (batch.length) {
+    writeDerivedReads(db, batch);
+    await betweenBatches();
+  }
+  type StoredProposal = { edge: Edge; order?: SynthesisProposalOrder };
+  function* candidates(pass: PassOutput): IterableIterator<StoredProposal> {
+    const ordered = run.orderedPasses?.get(pass.name);
+    if (pass.name === EMITTER_PASS && emitterPartitions) {
+      for (const partition of emitterPartitions) yield* partition.proposals;
+    } else if (pass.name === TIER_PASS && run.tier) {
+      yield* run.tier.attempts;
+    } else if (pass.name === GO_STRUCTURAL_PASSES[1] && run.goImplementsPartitions) {
+      for (const partition of run.goImplementsPartitions) yield* partition.proposals;
+    } else if (ordered) {
+      yield* ordered.attempts;
+    } else {
+      for (const edge of pass.edges) yield { edge };
+    }
+  }
+  for (const [table, passes] of [
+    ['synthesis_proposals', run.passes.map(candidates)],
+    ['synthesis_go_structural', [
+      candidates({ name: GO_STRUCTURAL_PASSES[0], edges: run.goMethodContains }),
+      candidates({ name: GO_STRUCTURAL_PASSES[1], edges: run.goImplements }),
+    ]],
+  ] as const) {
+    db.exec(`CREATE TABLE main.${table} (
+      pair_key TEXT NOT NULL, pass_index INTEGER NOT NULL, ordinal INTEGER NOT NULL, edge TEXT NOT NULL,
+      PRIMARY KEY (pair_key, pass_index, ordinal)
+    ) STRICT, WITHOUT ROWID`);
+    const insert = db.prepare(`INSERT INTO main.${table} VALUES (?, ?, ?, ?)`);
+    const writeBatch = db.transaction((batch: readonly StoredProposal[], pass: number, start: number) => {
+      for (const [i, { edge, order }] of batch.entries()) {
+        insert.run(synthesisProposalKey(edge.source, edge.target), pass, start + i, JSON.stringify(order ? { edge, order } : edge));
+      }
+      proposals += batch.length;
+    });
+    for (const [pass, entries] of passes.entries()) {
+      let batch: StoredProposal[] = [];
+      let start = 0;
+      for (const proposal of entries) {
+        batch.push(proposal);
+        if (batch.length < BATCH_SIZE) continue;
+        writeBatch(batch, pass, start);
+        start += batch.length;
+        batch = [];
+        await betweenBatches();
+      }
+      if (batch.length) {
+        writeBatch(batch, pass, start);
+        await betweenBatches();
+      }
+    }
+  }
+  const sealGoDependencies = run.goFuncFieldProof &&
+    await stageGoFuncFieldDependencies(db, run.goFuncFieldProof, betweenBatches);
+  // The base database is fresh and private. A reader may trust a miss only
+  // after this final transaction seals both completely written tables.
+  db.transaction(() => {
+    db.exec(`CREATE TABLE main.synthesis_proposal_receipt (version INTEGER NOT NULL, registry TEXT NOT NULL, icu TEXT NOT NULL) STRICT;
+      ${['synthesis_proposals', 'synthesis_go_structural'].flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(op =>
+        `CREATE TRIGGER ${table}_invalidate_${op.toLowerCase()} AFTER ${op} ON ${table}
+          BEGIN DELETE FROM synthesis_proposal_receipt; END;`)).join('\n')}`);
+    db.prepare('INSERT INTO main.synthesis_proposal_receipt VALUES (?, ?, ?)')
+      .run(emitterPartitions ? (run.tier ? SCOPED_TIER_VERSION : SCOPED_EMITTER_VERSION) : LEGACY_VERSION,
+        JSON.stringify(run.passes.map(pass => pass.name)), process.versions.icu ?? '');
+    sealGoDependencies?.();
+  })();
+  finish(undefined, { proposals });
 }
 
 function isProposalEdge(value: unknown): value is Edge {
@@ -258,8 +257,14 @@ export function openSynthesisProposalReceipt(
             proposals.push(proposal);
           }
           return proposals;
-        } catch {
-          return undefined;
+        } catch (error) {
+          // A pair read that fails proves nothing about the pair (B1Lead decision D-c):
+          // a busy or unreadable read refuses the sync, a schema error in the sealed
+          // receipt is damage, and any other error is a defect (M5). Only the open
+          // reads around an older receipt format (the outer catch). A payload
+          // that is not JSON is damage: the seal stores JSON.stringify output.
+          if (error instanceof SyntaxError) throw Object.assign(new IncompatibleOrDamaged('damaged-synthesis-proposal-receipt'), { cause: error });
+          throw asUnreadableInput(error);
         }
       };
     };
@@ -269,8 +274,13 @@ export function openSynthesisProposalReceipt(
       seek: prepareSeek('synthesis_proposals', registry),
       seekGoStructural: prepareSeek('synthesis_go_structural', GO_STRUCTURAL_PASSES),
     };
-  } catch {
-    // Compatible older bases and interrupted seals have no usable receipt.
-    return undefined;
+  } catch (error) {
+    // Compatible older bases and interrupted seals have no usable receipt: a
+    // SQLite schema error ("no such table", index or column) is a format read
+    // around. A busy or unreadable read refuses the sync, and any other error
+    // is a defect (M5); neither is a receipt format.
+    const typed = asUnreadableInput(error);
+    if (typed !== error && typed instanceof IncompatibleOrDamaged) return undefined;
+    throw typed;
   }
 }

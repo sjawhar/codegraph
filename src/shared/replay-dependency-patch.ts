@@ -7,6 +7,7 @@ import { QueryBuilder } from '../db/queries';
 import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
+import { isStoredOverSourceLimit } from '../file-limits';
 import { ReferenceResolver } from '../resolution';
 import { getAllFrameworkResolvers } from '../resolution/frameworks';
 import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
@@ -28,9 +29,8 @@ import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
 import { prepareBundleSettlement, type BundleSettlement } from './replay-bundle-settlement';
 import { settleBundleSynthesis, type BundleSynthesisResult } from './replay-bundle-synthesis';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
-import { planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
+import { UnprovedDependencyFeed } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
-import { stageGoReferenceReceipts, type StagedGoReferenceReceipts } from './replay-dependency-go-receipts';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
@@ -44,11 +44,10 @@ import { planHierarchyVisibility, type HierarchyVisibilityPlan } from './replay-
 import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openReplayDerivedReferenceOrder,
   openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
 import { createReplayWork } from './replay-facts';
-import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
+import { patchWork, requirePatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
-import { IncompatibleOrDamaged } from './replay-refusals';
+import { requireIntact } from './replay-refusals';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
-import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { bundleSynthesisInputs } from './replay-synthesis-inputs';
@@ -70,12 +69,15 @@ import { planScopedTierSynthesis } from './scoped-tier-synthesis';
 import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
+import { asUnreadableInput, EditShapeRefusal, noteEditShapeExit } from './edit-shape-exit';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 
 const BATCH_SIZE = 5000;
 
 export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
-  constructor(reason: string, readonly verifiedExtractionPath?: string, readonly verifiedPriorExtractionPath?: string) { super(reason); }
+  constructor(reason: string, readonly verifiedExtractionPath?: string, cause?: unknown) {
+    super(reason, { cause });
+  }
 }
 
 function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
@@ -114,15 +116,21 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
     initializeMasks(db);
     seedReplayExtraction(db, 'main');
     try {
-      if (matchingBaseReferencePopulation(db, paths) === undefined) return false;
+      // The base's raw reference files disagree with its own source order. A base with no
+      // references proves its empty population there (repair plan 2.5 row 1).
+      requireIntact(matchingBaseReferencePopulation(db, paths) !== undefined, 'damaged-base-reference-population');
       const capture = new ResolutionDependencyCapture(db);
       new ReplayDependencyOutcomes(db, () => undefined, () => false);
       sealInitialOverlayDependencySchedule(db, paths);
       capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
-      return db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete';
-    } catch {
-      // An unreadable optional schedule cannot establish a keyed predecessor.
-      return false;
+      // A private database in this sync's own directory: a journal that does not settle is a defect.
+      if (db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not seal the first keyed predecessor in rollback-journal mode');
+      }
+      return true;
+    } catch (error) {
+      // An unreadable schedule refuses the sync; a refusal or a defect propagates (M5).
+      throw asUnreadableInput(error);
     }
   } finally { connection.close(); }
 }
@@ -130,9 +138,15 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
 /** Settle the affected occurrences against a private stage with no donor copy. */
 export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay | undefined> {
   const { checkoutRoot, baseDbPath, previousOverlayPath, discovery, verificationInputs } = options;
-  if (options.forceExactReplay || (!previousOverlayPath && !options.basePredecessor) || !discovery) return undefined;
-  const scan = options.reuseSourceScan && authorizedSourceScan(checkoutRoot, verificationInputs);
-  if (!scan) return undefined;
+  // A sync always supplies discovery and the source scan (init.ts); a caller
+  // without them does not ask for keyed replay. A sync whose discovery could
+  // not be read was refused or rebuilt where the read failed.
+  if (options.forceExactReplay || !discovery || !options.reuseSourceScan) return undefined;
+  // A sync always names its predecessor (publishOverlay passes the base when no overlay
+  // exists), so only a missing base is left here.
+  requireIntact(previousOverlayPath || options.basePredecessor, 'missing-predecessor');
+  const scan = authorizedSourceScan(checkoutRoot, verificationInputs);
+  if (!scan) throw new Error('Keyed replay has no source scan authorized for its verification inputs');
   const inputPaths = discovery.paths;
   const offsets = new Map(scan.paths.map((file, order) => [file, order]));
   const directory = fs.mkdtempSync(path.join(options.workArea, '.dependency-'));
@@ -145,21 +159,30 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   const snapshots: string[] = [];
   const discardSnapshots = () => { for (const filename of snapshots) fs.unlinkSync(filename); };
   let verifiedExtractionPath: string | undefined;
-  let verifiedPriorExtractionPath: string | undefined;
   try {
     attachImmutableBase(db, baseDbPath);
     const schedule = readProvenBaseSchedule(db);
-    if (fromBase && (!schedule || !stageBasePredecessor(predecessor, baseDbPath,
-        readBaseSourcePaths(db) ?? scan.paths, options.publicationPageSize))) return undefined;
+    if (fromBase) {
+      // The base build seals both receipts; a base without them has an older format.
+      requireIntact(schedule, 'missing-base-dependency-schedule');
+      const baseSourcePaths = readBaseSourcePaths(db);
+      requireIntact(baseSourcePaths, 'missing-base-source-paths');
+      if (!stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize)) return undefined;
+    }
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
-    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
+    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) {
+      noteEditShapeExit('changed-base-predecessor-input');
+      return undefined;
+    }
     attachPriorOverlay(db, predecessor);
+    // Every publication route seals these receipts, so a predecessor without them is damaged or older.
     const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
-    if (!previousPaths) return undefined;
-    verifiedPriorExtractionPath = previousOverlayPath;
-    const graph = readProvenPriorCoverage(db, 'prior_overlay');
+    readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
+        AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
+    const indexedSize = db.prepare(`SELECT size FROM prior_overlay.files WHERE path = @path
+      UNION ALL SELECT size FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
     const previousSources = new Set(previousPaths);
@@ -180,6 +203,25 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const changed = [...extractedFiles, ...[...candidates].filter(file =>
       !indexedReplacements.has(file) && alreadyIndexed.get({ path: file }))];
     const moved = movedSourcePaths(previousPaths, offsets, new Set(changed));
+    // Bundle replacement is the only edit route (ruling 136 item 1, S-e). A prior overlay
+    // without the bundle reference order, or a base without the raw reference bundle index,
+    // has an older receipt format. A staged first predecessor uses the base's order.
+    requireIntact(fromBase || db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
+      .get(BUNDLE_REFERENCE_ORDER_TABLES[3]), 'missing-predecessor-bundle-order');
+    requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
+    const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
+    const publication = patchWork(0, fromBase ? 'new' : 'in-place');
+    if (!inputPaths.length && !changed.length && !moved.size) {
+      // The unchanged route: the proven predecessor is current, so the publication changes no graph row.
+      work.dependencyExecution = { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
+      if (fromBase) db.exec('DETACH DATABASE prior_overlay');
+      return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: [], sourcePaths: scan.paths,
+        witnesses: [...inheritedInputs], referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
+        referenceWrites: { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 }, replayWork: work,
+        publication: { kind: 'patched', ...(fromBase ? {} : { apply: () => undefined }), validate(candidate) {
+          requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
+        }, discardSnapshots, work: publication } };
+    }
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
     const touchedClasses = contentClassReader(checkoutRoot, verify);
     const detection = reusableDetection(db, fromBase, {
@@ -189,16 +231,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       // Only a source indexed now is a member; one that left was a source detection read, or unused.
       classesOf: file => offsets.has(file) ? touchedClasses(file) : [],
     });
-    const hasBundleOrder = db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
-      .get(BUNDLE_REFERENCE_ORDER_TABLES[3]);
-    // An older aligned overlay must first acquire an order receipt.
-    const useBundles = !!hasBundleOrder || (fromBase && !!schedule);
-    if (useBundles) requirePatch(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
-    if (!useBundles && (moved.size || changed.length !== inputPaths.length ||
-        changed.some(file => !indexedReplacements.has(file) || !alreadyIndexed.get({ path: file })))) return undefined;
-    if (!inputPaths.length && !changed.length && !moved.size) return undefined;
-    const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
-    const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (filename, phase) => {
       fs.closeSync(fs.openSync(filename, 'wx'));
@@ -228,37 +260,38 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           },
         });
         if (inputError !== undefined) throw inputError;
-        requirePatch(result.success && result.filesErrored === 0 && result.filesIndexed === extractedFiles.length, 'unproved-touched-extraction');
+        // A file over the source limit is stored with no facts and counts as
+        // skipped; the stage still proves each touched file's receipt.
+        requirePatch(result.success && result.filesErrored === 0 &&
+          result.filesIndexed + result.filesSkipped === extractedFiles.length, 'unproved-touched-extraction');
+      }
+      // This sync's own private extraction database: a journal that does not settle is a defect.
+      if (extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not seal the keyed extraction database in rollback-journal mode');
       }
       // The kinds trigger: a row of a kind the resolver's detection read, written by this
       // sync's extraction or held by a changed or removed file in the predecessor graph.
       const kinds = detection.resolver?.kinds ?? [];
       if (kinds.length && (extracted.getDb().prepare(`SELECT 1 FROM nodes WHERE kind IN (${kinds.map(() => '?').join(', ')})
         LIMIT 1`).get(...kinds) || predecessorHasKinds(db, changed, kinds))) detection.resolver = null;
-      requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
       verifiedExtractionPath = extractedPath;
+      // Go's resolver reads the bytes of a package file stored over the source
+      // limit to tell whether a type declares a method (`witnessGoUnreadMethod`)
+      // and posts no dependency on them yet (plan 2.4: c2), so no keyed patch can
+      // select the calls a change to such a file moves. Until it does, a change
+      // that stores or drops such a file takes the edit-shape fallback.
+      const storedSize = extracted.getDb().prepare('SELECT size FROM files WHERE path = ?');
+      requirePatch(!changed.some(file => file.endsWith('.go') && !file.endsWith('_test.go') && (
+        isStoredOverSourceLimit(storedSize.get(file) as { size: number } | undefined) ||
+        isStoredOverSourceLimit(indexedSize.get({ path: file }) as { size: number } | undefined))),
+      'unproved-go-unread-file-change');
     } finally { extracted.close(); }
     phases?.enter('seed-replay');
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
-    const stage = installDependencyStage(db, changed, useBundles ? indexedReplacements : undefined);
+    const stage = installDependencyStage(db, changed, indexedReplacements);
     db.exec('DETACH DATABASE extracted');
     const contentClassesOf = contentClassReader(checkoutRoot, verify);
     const writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
-    let plan: DependencyFeedPlan | undefined;
-    let goReceipts: StagedGoReferenceReceipts | undefined;
-    if (!stage.bundles) {
-      const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true, contentClassesOf });
-      requirePatch(selection, 'missing-touched-dependency-reads');
-      requirePatch(selection.alignedSlots, 'changed-dependency-slot-shape');
-      work.dependencySelection = selection;
-      plan = planDependencyFeed(db, selection, work, new ReplayGroupAdmission(work), writes, () => {
-        throw new UnprovedDependencyFeed('in-place-dependency-carry');
-      }, { hasPrior: true, batchSize: BATCH_SIZE, complete: selection.existingFiles,
-        sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
-      requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
-      stage.select(plan.previous, selection.alignedSlots);
-      goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
-    }
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     if (detection.resolver) resolver.useDetection(detection.resolver);
@@ -280,21 +313,15 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       pythonRoots = stageReplayPythonRoots(db, fromBase ? 'base' : 'prior_overlay');
       if (pythonRoots) resolver.setReplayPythonRoots(pythonRoots);
     };
-    const rootsStagedFirst = !rootInputChanged && (stage.bundles
-      ? !enteredOrLeft.some(file => file.endsWith('.py'))
-      : !!work.dependencySelection && !touchesRoots(work.dependencySelection));
+    const rootsStagedFirst = !rootInputChanged && !enteredOrLeft.some(file => file.endsWith('.py'));
     if (rootsStagedFirst) stagePythonRoots();
-    if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
-      captureDeferred: !!stage.bundles,
+      captureDeferred: true,
       outcomes: new ReplayDependencyOutcomes(db, producer, () => false),
-      rejectDerivedReplay: (phase, cause) => {
-        if (cause instanceof UnprovedOverlayPatch) throw cause;
-        throw new UnprovedDependencyFeed(phase === 'parameter-flow'
-          ? 'unsupported-derived-reference-mutation' : 'failed-derived-edge-synthesis', { cause });
-      },
+      // A refusal keeps its own reason and site; any other error is a defect (M5).
+      rejectDerivedReplay: (_phase, cause) => { throw cause; },
     };
     const frameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const bundleRun: { settlement?: BundleSettlement; visibility?: HierarchyVisibilityPlan } = {};
@@ -304,40 +331,34 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     let flowWrites: ReplayFlowWrites | undefined;
     let flowOrder: ReturnType<typeof openReplayFlowOutputOrder> | undefined;
     let postExtract: ScopedPostExtractResult | undefined;
-    const ranks = stage.bundles && bundleCoordinates(db, stage.bundles, offsets, BATCH_SIZE, moved);
-    if (ranks) {
-      initializeReplayDerivedReferenceOrder(db);
-      installReplayLogicalOrder(db, {
-        referenceOrdinal: id => ranks.coordinate(Math.abs(id)).coordinate.rawOrdinal,
-        derivedReferences: {
-          position: openReplayDerivedReferenceOrder(db, ranks.orderPatch.after.baseRaw, ['main', 'prior_overlay'],
-            id => flowOrder?.reference(id)),
-          rawTotal: ranks.totals.raw,
+    const ranks = bundleCoordinates(db, stage.bundles, offsets, BATCH_SIZE, moved);
+    initializeReplayDerivedReferenceOrder(db);
+    installReplayLogicalOrder(db, {
+      referenceOrdinal: id => ranks.coordinate(Math.abs(id)).coordinate.rawOrdinal,
+      derivedReferences: {
+        position: openReplayDerivedReferenceOrder(db, ranks.orderPatch.after.baseRaw, ['main', 'prior_overlay'],
+          id => flowOrder?.reference(id)),
+        rawTotal: ranks.totals.raw,
+      },
+      edgePosition: openReplayEdgePositions(db, ranks, {
+        schemas: ['prior_overlay'], sourcePositions: offsets,
+        owner: id => {
+          const flowOwner = flowWrites?.insertedEdges.get(id);
+          if (flowOwner) return flowOwner === 'parameter-flow' ? undefined : flowOwner;
+          return bundleRun.settlement?.edgeOwners.get(id) ?? stage.rawEdgeOwner(id);
         },
-        edgePosition: openReplayEdgePositions(db, ranks, {
-          schemas: ['prior_overlay'], sourcePositions: offsets,
-          owner: id => {
-            const flowOwner = flowWrites?.insertedEdges.get(id);
-            if (flowOwner) return flowOwner === 'parameter-flow' ? undefined : flowOwner;
-            return bundleRun.settlement?.edgeOwners.get(id) ?? stage.rawEdgeOwner(id);
-          },
-          flow: id => flowOrder?.edge(id),
-        }),
-      });
-    }
+        flow: id => flowOrder?.edge(id),
+      }),
+    });
     phases?.checkpoint('raw');
     const finish = startSharedPhase('reference-replay');
     await resolver.resolveFullIndex(undefined, (resolve, link, feed) =>
       resolver.resolveAndPersistBatched(resolve, BATCH_SIZE, link, undefined, true, feed, writes), undefined, phases,
     (canStream, appended, postExtractUnchanged) => {
-      if (!ranks && resolver.hasPostExtractFrameworkHooks()) {
-        requirePatch(graph.raw_node_closure === 1, 'unproved-predecessor-post-extract-graph');
-      }
       requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
-      if (!stage.bundles || !ranks) return plan?.prepare();
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
-        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, contentClassesOf,
+        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
@@ -373,6 +394,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               });
               const admission = await planScopedSynthesisAdmission({
                 ...provider,
+                // A file over the source size limit reads as null by design, and every pass reads
+                // it as no content: admit it as an empty file, as the base capture does.
+                context: {
+                  getNodesInFile: file => provider.context.getNodesInFile(file),
+                  readFile: file => provider.context.readFile(file) ??
+                    (isStoredOverSourceLimit(queries.getFileByPath(file)) ? '' : null),
+                },
                 changedFiles: new Set([
                   ...provider.changedFiles, ...provider.changedNodes.map(node => node.filePath),
                   ...provider.changedLookups.filter(({ kind }) => kind === 'graph-file' || kind === 'source').map(({ key }) => key),
@@ -466,7 +494,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         exactAttempts: bundle.exactProducers, donorBytes: 0,
       };
       return bundle.feed;
-    }, ranks ? (active, context, invalidate) => {
+    }, (active, context, invalidate) => {
       if (!active.some(framework => framework.postExtract || framework.crossFileNodes)) return;
       requirePatch(typeof frameworks === 'string', 'unproved-predecessor-frameworks');
       postExtract = runScopedPostExtract(active, context, {
@@ -498,24 +526,21 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         },
       });
       derivedPartitions.push(...postExtract.updates);
-    } : undefined);
-    plan?.seal();
+    });
     const bundle = bundleRun.settlement;
-    requirePatch(!ranks || bundle, 'missing-bundle-settlement');
+    requirePatch(bundle, 'missing-bundle-settlement');
     const stats = work.dependencyExecution;
     requirePatch(stats, 'missing-dependency-execution');
-    if (bundle) {
-      capture.flush();
-      work.sealEdgesVisited = bundle.arbitration.candidateRows;
-      stats.producerVisits = stats.exactAttempts = bundle.exactProducers;
-      work.rawReferencesVisited = bundle.exactProducers;
-    }
+    capture.flush();
+    work.sealEdgesVisited = bundle.arbitration.candidateRows;
+    stats.producerVisits = stats.exactAttempts = bundle.exactProducers;
+    work.rawReferencesVisited = bundle.exactProducers;
     finish(undefined, { dependencyProducerVisits: stats.producerVisits, dependencyPostingReads: stats.postingReads,
       dependencyExactAttempts: stats.exactAttempts, dependencyDonorBytes: stats.donorBytes,
-      ...(bundle ? { referenceOrderRowsRead: bundle.orderWork.indexRowsRead, referenceOrderRowsWritten: bundle.orderWork.indexRowsWritten,
-        referenceOrderBaseFileSeeks: bundle.orderWork.baseFileSeeks, referenceCutAllocationSeeks: bundle.orderWork.cutAllocationSeeks,
-        referenceCutOffsetProbes: bundle.orderWork.cutOffsetProbes,
-        edgeCandidateRows: bundle.arbitration.candidateRows, previousAttemptsRead: bundle.oldAttemptsRead } : {}),
+      referenceOrderRowsRead: bundle.orderWork.indexRowsRead, referenceOrderRowsWritten: bundle.orderWork.indexRowsWritten,
+      referenceOrderBaseFileSeeks: bundle.orderWork.baseFileSeeks, referenceCutAllocationSeeks: bundle.orderWork.cutAllocationSeeks,
+      referenceCutOffsetProbes: bundle.orderWork.cutOffsetProbes,
+      edgeCandidateRows: bundle.arbitration.candidateRows, previousAttemptsRead: bundle.oldAttemptsRead,
       ...(postExtract ? { postExtractVisits: postExtract.visits, postExtractPostingRows: postExtract.postingReads,
         postExtractDetectorVisits: postExtract.detectorVisits } : {}),
       ...(bundleRun.visibility ? {
@@ -549,8 +574,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
       pythonFiles, scan.paths, pythonFingerprint);
     if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
-    const owners = new Map(bundle?.edgeOwners);
-    const settledEdges = new Set(bundle?.settledEdges);
+    const owners = new Map(bundle.edgeOwners);
+    const settledEdges = new Set(bundle.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();
     for (const id of flowWrites?.removedEdgeIds ?? []) {
       owners.delete(id);
@@ -561,8 +586,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       if (owner === 'parameter-flow') derivedFlowEdges?.add(id);
       else owners.set(id, owner);
     }
-    const applyGraph = dependencyPublication(db, changed, plan?.previous ?? new Map(), publication, bundle && {
+    const apply = dependencyPublication(db, changed, publication, {
       bundles: bundle.bundles, orderPatch: bundle.orderPatch, settledEdges, derivedPartitions,
+      touchedKeys: work.dependencySelection?.changedLookups,
       synthesisProposals: synthesisSettlement?.proposalReplacements,
       synthesisInputUpdates,
       referenceHighWaterMark: flowWrites?.highWaterMark,
@@ -573,11 +599,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         (fromBase || !!db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
           .get(REPLAY_EDGE_ORDER_RECEIPT)) },
     });
-    const applyGoReceipts = goReceipts?.seal();
-    const apply: typeof applyGraph = candidate => {
-      applyGraph(candidate);
-      applyGoReceipts?.(new PatchRows(candidate, publication));
-    };
     const witnesses = [...inheritedInputs, ...checks.observed()];
     publication.source.witnesses = witnesses.length;
     publication.source.filePathVisits = scan.paths.length;
@@ -595,14 +616,17 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       referenceReuse: { reused: 0, invalidated: 0, resolved: stats.exactAttempts, lineInputsDigested: 0 },
       referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', ...(fromBase ? {} : { apply }), validate(candidate) {
-        requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
-        if (bundle) requirePatch(openBundleReferenceOrder(candidate, BATCH_SIZE, 'main'), 'unsealed-published-bundle-order');
+        // This sync wrote the candidate under the writer lock: a lost seal or order receipt is a defect.
+        if (dependencyReceipt(candidate, 'main') !== 'sealed') throw new Error('The patched overlay lost its dependency seal');
+        if (!openBundleReferenceOrder(candidate, BATCH_SIZE, 'main')) {
+          throw new Error('The patched overlay lost its bundle order receipt');
+        }
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();
-    if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedDependencyFeed ||
-        error instanceof IncompatibleOrDamaged) {
-      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, verifiedPriorExtractionPath);
+    // replayOverlay routes an edit-shape refusal; a typed refusal or a defect passes unchanged.
+    if (error instanceof EditShapeRefusal) {
+      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, error);
     }
     throw error;
   } finally { connection.close(); }

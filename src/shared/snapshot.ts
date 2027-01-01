@@ -9,6 +9,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import type { ManifestEvidence } from '../resolution/workspace-packages';
 import { escapesRoot, isMissingPathError } from '../utils';
 import { git } from './config';
+import { RetryOrRefuse } from './replay-refusals';
 import { SharedIndexError, type BaseManifest } from './store';
 
 export type InputFile = readonly [path: string, digest: string];
@@ -116,8 +117,9 @@ export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta
     else if (!prior && size !== undefined) delta.added.push(file);
     else if (candidates.get(file)) {
       if (!prior) delta.nonIndexed.push(file);
-      // Oversize source contributes only its size marker, not parser bytes.
-      else if (size !== prior.size || size <= MAX_SOURCE_FILE_SIZE_BYTES) delta.changed.push(file);
+      // An oversized file's row holds only its size, but a resolver can read
+      // its bytes (Go's unread-file witness), so a same-size rewrite is a change.
+      else delta.changed.push(file);
     }
   }
   return delta;
@@ -178,7 +180,9 @@ export function verifySourceReads(root: string, admitted: ReadonlyMap<string, st
     if (!flags.some((inScope) => expected === (bytes === null
       ? snapshotFileDigest(root, file, inScope, expectedSize)
       : digestSnapshotFile(bytes, inScope, target)))) {
-      throw new Error(`Source input changed before parsing or resolution: ${file}`);
+      // Ruling 136 §5: the checkout changed during the sync, which refuses and publishes nothing.
+      throw Object.assign(new RetryOrRefuse('checkout-changed-during-sync'),
+        { cause: new Error(`Source input changed before parsing or resolution: ${file}`) });
     }
     return true;
   };
@@ -283,7 +287,9 @@ function confirmSnapshotText(
 ): string {
   if (priorBytes !== undefined &&
       (regular ? priorBytes === null || digestSnapshotFile(priorBytes, indexed, link) !== digest : priorBytes !== null)) {
-    throw new Error(`Source input changed before parsing or resolution: ${file}`);
+    // The same concurrent change as verifySourceReads (ruling 136 §5).
+    throw Object.assign(new RetryOrRefuse('checkout-changed-during-sync'),
+      { cause: new Error(`Source input changed before parsing or resolution: ${file}`) });
   }
   return digest;
 }

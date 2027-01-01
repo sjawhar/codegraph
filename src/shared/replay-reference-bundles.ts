@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { requirePatch } from './replay-patch-storage';
+import { requireIntact } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 
 const REFERENCE_HIGH_WATER_MARK = 'overlay_reference_high_water_mark';
@@ -67,7 +68,7 @@ export function replaceReferenceBundles(db: SqliteDatabase, paths: readonly stri
       const row = receipt.get(path);
       if (!row) return;
       const found = refs.all(row.unresolved_refs_after, row.unresolved_refs_through) as RawReference[];
-      requirePatch(found.every(ref => ref.file_path === path), 'wrong-file-in-reference-bundle');
+      requireIntact(found.every(ref => ref.file_path === path), 'damaged-overlay-extraction-receipt');
       return found;
     };
   }

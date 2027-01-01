@@ -4,6 +4,7 @@ import { readReactReferenceOrder, type ReactOrderedReference } from '../resoluti
 import { DEPENDENCY_BATCHES, DEPENDENCY_COVERAGE, DEPENDENCY_FILES, DEPENDENCY_SCHEDULE,
   readBaseSynthesisEdgeSpan, synthesisSpanKey } from './replay-base-schedule';
 import { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL } from './replay-storage-names';
+import { REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import { columns, PREREQUISITE_REFERENCES } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { FRAMEWORK_REFERENCE_ORDER_POSTING, isFrameworkReferenceCoordinate } from './replay-reference-order';
@@ -57,8 +58,12 @@ function inheritsRawNodes(db: SqliteDatabase): boolean {
   ) LIMIT 1`).get();
 }
 
-/** Certify the source order and edge closure before the first keyed update. */
-export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
+/**
+ * Certify the source order and edge closure before the first keyed update. An exact replay seed
+ * that wrote synthesis receipts (replay-initial-synthesis.ts) names the temp table of base
+ * synthesized edges its receipts account for; its synthesized overlay edges carry a winner row.
+ */
+export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[], seededSynthesis?: string): void {
   db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
       version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL, edge_order INTEGER NOT NULL,
       source_paths TEXT NOT NULL,
@@ -81,18 +86,19 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
     CREATE INDEX main.dependency_overlay_attempt_visibility ON resolution_edge_attempts(kind)
       WHERE kind IN ('extends', 'implements');`);
   const synthesis = readBaseSynthesisEdgeSpan(db);
+  const unexplained = (id: string) => seededSynthesis ? `AND NOT EXISTS (SELECT 1 FROM temp.${seededSynthesis} x WHERE x.id = ${id})` : '';
   const extraBaseEdges = synthesis ? db.prepare(`SELECT 1 FROM main.mask_edge m
-    WHERE m.base_id > @after AND m.base_id <= @through
+    WHERE m.base_id > @after AND m.base_id <= @through ${unexplained('m.base_id')}
     UNION ALL SELECT 1 FROM main.mask_node m
       CROSS JOIN base.edges e ON e.source = m.node_id
-      WHERE e.id > @after AND e.id <= @through
+      WHERE e.id > @after AND e.id <= @through ${unexplained('e.id')}
     UNION ALL SELECT 1 FROM main.mask_node m
       CROSS JOIN base.edges e ON e.target = m.node_id
-      WHERE e.id > @after AND e.id <= @through
+      WHERE e.id > @after AND e.id <= @through ${unexplained('e.id')}
     UNION ALL SELECT 1 FROM main.edges e CROSS JOIN base.edges b INDEXED BY idx_edges_identity
       ON b.source = e.source AND b.target = e.target AND b.kind = e.kind
         AND ifnull(b.line, -1) = ifnull(e.line, -1) AND ifnull(b.col, -1) = ifnull(e.col, -1)
-      WHERE b.id > @after AND b.id <= @through LIMIT 1`).get(synthesis)
+      WHERE b.id > @after AND b.id <= @through ${unexplained('b.id')} LIMIT 1`).get(synthesis)
     : db.prepare(`SELECT 1 FROM base.raw_edge_other_final f
       WHERE NOT EXISTS (SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
         WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 1`).get();
@@ -103,7 +109,9 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
   const extraOverlayEdges = db.prepare(`SELECT 1 FROM main.edges e
     WHERE NOT EXISTS (SELECT 1 FROM main.raw_edges r WHERE ${same('r')})
       AND NOT EXISTS (SELECT 1 FROM main.resolution_edge_attempts a WHERE ${same('a')})
-      AND NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${same('b')}) LIMIT 1`).get();
+      AND NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${same('b')})
+      ${seededSynthesis ? `AND NOT EXISTS (SELECT 1 FROM main.${REPLAY_EDGE_ORDER_WINNERS} w
+        WHERE w.edge_id = e.id AND w.phase = 'synthesis')` : ''} LIMIT 1`).get();
   const deferred = db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE version = 2`).get();
   const hiddenDeferred = deferred && db.prepare(`SELECT 1 FROM main.mask_ref m
       CROSS JOIN base.${DEFERRED_PRODUCERS} d ON d.raw_id = m.base_id
