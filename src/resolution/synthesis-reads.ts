@@ -1,11 +1,22 @@
-import type { DerivedRead } from '../shared/resolution-dependencies';
-import { observeInputText } from './input-reader';
+import type { DerivedRead, HierarchyReadKind } from '../shared/resolution-dependencies';
+import { observeResolutionContext, type ObservedContextMethod, type ResolutionReadCapture } from './dependency-reads';
 import type { ResolutionContext } from './types';
 
 type Read = [kind: string, key: string, empty: boolean];
 
+/**
+ * The context members the observer answers itself instead of observing a call
+ * (dependency-reads.ts `ViewAnswered`). A plain view copies them by name, since the
+ * resolver's context may lack them; the type fails to compile when the observer
+ * answers one more.
+ */
+const OBSERVER_ANSWERED: Readonly<Record<Exclude<keyof ResolutionContext, ObservedContextMethod>, true>> = {
+  input: true, observeDependency: true, captureDependencyMemo: true, replayDependencyMemo: true,
+  getPythonModuleLayout: true, getDeclarationFiles: true, observePythonLookup: true, isOutOfRepoImport: true,
+};
+
 /** A lookup made while computing a memo is also a read of every partition that uses it. */
-export class SynthesisReads {
+export class SynthesisReads implements ResolutionReadCapture {
   private readonly partitions = new Map<string, Map<string, Read>>();
   private readonly memoReads = new WeakMap<object, Map<string, Map<string, Read>>>();
   private active?: Map<string, Read>;
@@ -27,10 +38,23 @@ export class SynthesisReads {
     try { return run(); } finally { this.active = parent; }
   }
 
+  /** True while a partition, or a memo fill outside every partition, records reads. */
+  get recording(): boolean {
+    return this.active !== undefined;
+  }
+
   read(kind: string, key: string, empty = false): void {
     if (!this.active) return;
     const address = JSON.stringify([kind, key]);
     if (empty || !this.active.has(address)) this.active.set(address, [kind, key, empty]);
+  }
+
+  /**
+   * A hierarchy read. Synthesis stores the lookup alone: its derived reads hold no
+   * visibility role, which the resolver's capture adds for its producers.
+   */
+  readHierarchy(kind: HierarchyReadKind, key: string, empty: boolean): void {
+    this.read(kind, key, empty);
   }
 
   /**
@@ -85,41 +109,21 @@ export class SynthesisReads {
     ));
   }
 
+  /**
+   * The context a pass reads through: every ResolutionContext member is keyed as
+   * the resolver's reads are (resolution/dependency-reads.ts), or fails loudly.
+   * The view is a plain object, not the observer's proxy: passes assign members on
+   * their view (vuex, react-router, const-alias), and an assignment through the
+   * proxy would land on the resolver's own context.
+   */
   context(context: ResolutionContext): ResolutionContext {
     if (!this.enabled) return context;
-    const bind = <A extends unknown[], T>(kind: string, read: (...args: A) => T, key: (...args: A) => string) =>
-      (...args: A): T => {
-        const answer = read(...args);
-        this.read(kind, key(...args), answer == null || answer === false || (Array.isArray(answer) && answer.length === 0));
-        return answer;
-      };
-    const first = (key: string) => key;
-    const global = () => '';
-    return {
-      ...context,
-      input: observeInputText(context.input, (file, answer) => this.read('source', file, answer === null)),
-      observeDependency: (kind, key, empty) => this.read(kind, key, empty),
-      captureDependencyMemo: (memo, key, read) => this.captureMemo(memo, key, read),
-      replayDependencyMemo: (memo, key) => this.replayMemo(memo, key),
-      getNodesInFile: bind('graph-file', context.getNodesInFile, first),
-      getNodesByName: bind('name', context.getNodesByName, first),
-      getNodeById: context.getNodeById && bind('node', context.getNodeById, first),
-      readFile: bind('source', context.readFile, first),
-      fileExists: bind('path-exists', context.fileExists, first),
-      isIndexedFile: context.isIndexedFile && bind('graph-file', context.isIndexedFile, first),
-      getAllFiles: bind('source-order', context.getAllFiles, global),
-      getImportMappings: bind('source', context.getImportMappings, first),
-      getReExports: context.getReExports && bind('source', context.getReExports, first),
-      getNearestAliases: context.getNearestAliases && bind('alias-config', context.getNearestAliases, global),
-      getProjectAliases: context.getProjectAliases && bind('alias-config', context.getProjectAliases, global),
-      getWorkspacePackages: context.getWorkspacePackages && bind('workspace-set', context.getWorkspacePackages, global),
-      isDeclaredPackage: context.isDeclaredPackage && bind('declared-package', context.isDeclaredPackage, global),
-      getSuperclassNodes: context.getSuperclassNodes && (id => {
-        const parents = context.getSuperclassNodes!(id);
-        this.read('extends', id, parents.length === 0);
-        for (const parent of parents) this.read('node', parent.id);
-        return parents;
-      }),
-    };
+    const observed = observeResolutionContext(context, this);
+    const view: Record<string, unknown> = { ...observed };
+    for (const member of Object.keys(OBSERVER_ANSWERED) as Array<keyof typeof OBSERVER_ANSWERED>) {
+      const answer = observed[member];
+      if (answer !== undefined) view[member] = answer;
+    }
+    return view as unknown as ResolutionContext;
   }
 }
