@@ -515,37 +515,51 @@ async function collect({
   const tunnel = await forward({ context: found.context, pod: found.pod, port });
   try {
     const response = await fetch(`${tunnel.url}/results.p7m`);
+    // No bytes read: no readback happened, so nothing is deleted.
     need(response.ok, 'collect', `the collect pod answered HTTP ${response.status} for results.p7m`);
-    const read = await saveBody(response, envelope);
-    need(read.size === result.size && read.sha256 === result.sha256, 'collect',
-      'the sha256 of the served ciphertext differs from RESULT_OBJECT and the SERVING line');
-    decrypt(envelope, path.join(dir, 'collector.pem'), path.join(dir, 'collector.key'), tar, 'collect-decrypt');
-
-    const entries = extract(tar, unverified, 'collect');
-    const receipt = readJson(path.join(unverified, 'receipt.json'), 'collect');
-    const identity = { route: ROUTE, run, head, target, mode, pod, podUid };
-    for (const [key, value] of Object.entries(identity)) {
-      need(receipt[key] === value, 'collect', `receipt.json names another ${key}`);
-    }
     const pinned = { object: record.object, generation: record.generation, sha256: record.sha256, plainSha256: record.plainSha256 };
-    const input = receipt.input;
-    need(input !== null && typeof input === 'object' && Object.keys(input).length === 4
-      && Object.keys(pinned).every((key) => Object.hasOwn(input, key) && input[key] === pinned[key]), 'collect',
-    'receipt.json input differs from the staged input record');
-    need(Number.isInteger(receipt.harnessExit), 'collect', 'receipt.json harnessExit is not an integer');
-    need(receipt.failedStep === null || STEPS.includes(receipt.failedStep), 'collect', 'receipt.json failedStep is not a pod step');
-    const files = receipt.files;
-    const members = entries.map((entry) => entry.name).filter((name) => name !== 'receipt.json');
-    need(files !== null && typeof files === 'object' && Object.keys(files).length === members.length, 'collect',
-      'receipt.json files differ from the archive members');
-    for (const name of members) {
-      const digest = await digestFile(path.join(unverified, name));
-      need(Object.hasOwn(files, name) && files[name]?.size === digest.size && files[name]?.sha256 === digest.sha256, 'collect',
-        `receipt.json files differ from the archive member ${name}`);
-    }
-    fs.renameSync(unverified, results);
+    // The authenticated readback. D2: a refusal here (digest, OID, decrypt or receipt) keeps no plaintext and
+    // still has the collect pod delete that generation and prove 404; the run fails on the refusal.
+    let read = null;
+    let receipt = null;
+    let entries = [];
+    let refusal = null;
+    try {
+      read = await saveBody(response, envelope);
+      need(read.size === result.size && read.sha256 === result.sha256, 'collect',
+        'the sha256 of the served ciphertext differs from RESULT_OBJECT and the SERVING line');
+      decrypt(envelope, path.join(dir, 'collector.pem'), path.join(dir, 'collector.key'), tar, 'collect-decrypt');
 
-    // The authenticated readback is complete: delete that generation and prove 404.
+      entries = extract(tar, unverified, 'collect');
+      receipt = readJson(path.join(unverified, 'receipt.json'), 'collect');
+      const identity = { route: ROUTE, run, head, target, mode, pod, podUid };
+      for (const [key, value] of Object.entries(identity)) {
+        need(receipt[key] === value, 'collect', `receipt.json names another ${key}`);
+      }
+      const input = receipt.input;
+      need(input !== null && typeof input === 'object' && Object.keys(input).length === 4
+        && Object.keys(pinned).every((key) => Object.hasOwn(input, key) && input[key] === pinned[key]), 'collect',
+      'receipt.json input differs from the staged input record');
+      need(Number.isInteger(receipt.harnessExit), 'collect', 'receipt.json harnessExit is not an integer');
+      need(receipt.failedStep === null || STEPS.includes(receipt.failedStep), 'collect', 'receipt.json failedStep is not a pod step');
+      const files = receipt.files;
+      const members = entries.map((entry) => entry.name).filter((name) => name !== 'receipt.json');
+      need(files !== null && typeof files === 'object' && Object.keys(files).length === members.length, 'collect',
+        'receipt.json files differ from the archive members');
+      for (const name of members) {
+        const digest = await digestFile(path.join(unverified, name));
+        need(Object.hasOwn(files, name) && files[name]?.size === digest.size && files[name]?.sha256 === digest.sha256, 'collect',
+          `receipt.json files differ from the archive member ${name}`);
+      }
+      fs.renameSync(unverified, results);
+    } catch (error) {
+      if (!(error instanceof RouteError)) throw error;
+      refusal = error.message;
+      fs.rmSync(tar, { force: true });
+      fs.rmSync(unverified, { recursive: true, force: true });
+    }
+
+    // After the readback (authenticated or refused): delete that generation and prove 404.
     let reply = {};
     try {
       const answer = await fetch(`${tunnel.url}/delete`, {
@@ -567,11 +581,14 @@ async function collect({
     if (proven && line) status = 'ABSENT';
     else if (reply?.status === 403) status = 'UNKNOWN';
     else if (reply?.status >= 200 && reply?.status < 300) status = 'PRESENT';
+    const accepted = refusal === null;
     return {
-      pod, podUid, run, head, target, mode, sha256: read.sha256, size: read.size,
+      pod, podUid, run, head, target, mode, readback: accepted ? 'OK' : 'REFUSED', refusal,
+      sha256: read?.sha256 ?? null, size: read?.size ?? null,
       result: { object: gsUrl(result), generation: result.generation, size: result.size, sha256: result.sha256 },
       collectPod: found.pod, collectPodUid: found.podUid, context: found.context,
-      input: pinned, harnessExit: receipt.harnessExit, failedStep: receipt.failedStep, members: entries.map((e) => e.name),
+      input: pinned, harnessExit: accepted ? receipt.harnessExit : null, failedStep: accepted ? receipt.failedStep : null,
+      members: accepted ? entries.map((e) => e.name) : [],
       output: {
         object: gsUrl(result), generation: result.generation, status,
         http: Number.isInteger(reply?.status) ? reply.status : null, reason: typeof reply?.reason === 'string' ? reply.reason : null, line,
@@ -1225,6 +1242,7 @@ async function run({
         pods.collect = { context: value.context, pod: value.collectPod, markers: ['SERVING '] };
         receipt('collect.json', value);
         absent.output = value.output.status === 'ABSENT';
+        need(value.readback === 'OK', 'collect', `the readback was refused (${value.refusal}); the output generation is ${value.output.status}`);
         need(value.output.status === 'ABSENT', 'collect', `the output generation is ${value.output.status}, not proven absent`);
         return value;
       }
@@ -1335,9 +1353,13 @@ const commands = {
     });
     writeJson(path.join(session, 'collect.json'), collected, 'wx');
     const { output } = collected;
-    console.log(`COLLECTED ${collected.result.object} ${collected.result.generation} ${collected.sha256} harnessExit=${collected.harnessExit}`);
+    if (collected.readback === 'OK') {
+      console.log(`COLLECTED ${collected.result.object} ${collected.result.generation} ${collected.sha256} harnessExit=${collected.harnessExit}`);
+    } else {
+      console.log(`REFUSED ${collected.result.object} ${collected.result.generation}`);
+    }
     console.log(`CLEANUP ${output.object} ${output.generation} ${output.status} ${output.http ?? '-'}`);
-    return output.status === 'ABSENT' ? 0 : 1;
+    return collected.readback === 'OK' && output.status === 'ABSENT' ? 0 : 1;
   },
   async delete(argv) {
     const { values, positionals } = parse(argv, {

@@ -764,12 +764,27 @@ const withCollect = (options, fn) => withStorage(async (storage) => {
   }
 });
 
-// A refused readback leaves the ciphertext in place and never asks for a delete.
+// A refusal before the readback (the SERVING line differs from RESULT_OBJECT) leaves the ciphertext in place
+// and never asks for a delete: the collect pod may be serving another object.
 function assertKept(c, storage) {
   assert.equal(fs.existsSync(path.join(c.dir, 'results')), false);
   assert.equal(fs.existsSync(path.join(c.dir, 'results.tar')), false);
   assert.equal(storage.objects.has(c.key), true);
   assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false);
+}
+
+// D2: a REFUSED readback (digest, OID, decrypt or receipt) keeps no plaintext, still has the collect pod
+// delete the exact output generation, and proves 404 notFound with its DELETED line.
+async function assertRefusedThenDeleted(c, storage, result, reason) {
+  assert.equal(result.readback, 'REFUSED');
+  assert.match(result.refusal, reason);
+  for (const name of ['results', 'results.tar', 'results.unverified']) assert.equal(fs.existsSync(path.join(c.dir, name)), false, name);
+  assert.deepEqual(result.output, { object: `gs://${c.key}`, generation: c.generation, status: 'ABSENT', http: 404, reason: 'notFound', line: true });
+  assert.equal(storage.objects.has(c.key), false);
+  assert.deepEqual(storage.requests.filter((r) => r.method === 'DELETE').map((r) => r.query.ifGenerationMatch), [c.generation]);
+  assert.equal(await c.server.run.exited, 0);
+  assert.equal(c.server.run.stdout.split('\n')[1], `DELETED ${outputName} ${c.generation} 404`);
+  assert.equal(c.forwards.at(-1), 'stopped');
 }
 
 test('collect authenticates the served ciphertext, checks the receipt, then has that generation deleted with a 404 proof', () => withStorage(async (storage) => {
@@ -796,9 +811,8 @@ test('collect authenticates the served ciphertext, checks the receipt, then has 
 test('collect refuses plain EnvelopedData before decrypting', () => withCollect({ cipher: '-aes-256-cbc' }, async (c, storage) => {
   const lengthBytes = c.bytes[1] & 0x80 ? c.bytes[1] & 0x7f : 0;
   assert.deepEqual(c.bytes.subarray(2 + lengthBytes, 2 + lengthBytes + ENVELOPED_DATA_OID.length), ENVELOPED_DATA_OID);
-  await assert.rejects(lib().collect(c.args), /AuthEnvelopedData/);
-  assertKept(c, storage);
-  assert.equal(c.forwards.at(-1), 'stopped');
+  const result = await lib().collect(c.args);
+  await assertRefusedThenDeleted(c, storage, result, /AuthEnvelopedData/);
 }));
 
 test('collect refuses a ciphertext with one flipped byte (the GCM tag fails)', () => withCollect({
@@ -808,8 +822,7 @@ test('collect refuses a ciphertext with one flipped byte (the GCM tag fails)', (
     return copy;
   },
 }, async (c, storage) => {
-  await assert.rejects(lib().collect(c.args), /decrypt/);
-  assertKept(c, storage);
+  await assertRefusedThenDeleted(c, storage, await lib().collect(c.args), /decrypt/);
 }));
 
 test('collect refuses a sha256 that differs between RESULT_OBJECT, the SERVING line and the served bytes', async () => {
@@ -826,27 +839,20 @@ test('collect refuses a sha256 that differs between RESULT_OBJECT, the SERVING l
   await withCollect({}, async (c, storage) => {
     // The served file changes after the pod checked it: same size, other bytes.
     fs.writeFileSync(path.join(c.server.scratchRoot, 'collect', 'results.p7m'), randomBytes(c.bytes.length));
-    await assert.rejects(lib().collect(c.args), /sha256/);
-    assertKept(c, storage);
+    await assertRefusedThenDeleted(c, storage, await lib().collect(c.args), /sha256/);
     assert.equal(fs.existsSync(path.join(c.dir, 'results.p7m')), true);
   });
 });
 
 test('collect refuses a receipt that names another pod UID', () => withCollect({ receipt: pinnedReceipt({ podUid: otherUid }) }, async (c, storage) => {
-  await assert.rejects(lib().collect(c.args), /receipt/);
-  assert.equal(fs.existsSync(path.join(c.dir, 'results')), false);
-  assert.equal(storage.objects.has(c.key), true);
-  assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false);
+  await assertRefusedThenDeleted(c, storage, await lib().collect(c.args), /receipt/);
 }));
 
 test('collect refuses a receipt that names another input generation', () => {
   const receipt = pinnedReceipt();
   receipt.input = { ...receipt.input, generation: '1767225500000008' };
   return withCollect({ receipt }, async (c, storage) => {
-    await assert.rejects(lib().collect(c.args), /input/);
-    assert.equal(fs.existsSync(path.join(c.dir, 'results')), false);
-    assert.equal(storage.objects.has(c.key), true);
-    assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false);
+    await assertRefusedThenDeleted(c, storage, await lib().collect(c.args), /input/);
   });
 });
 
@@ -1078,7 +1084,7 @@ function cloudLogging(args, logs) {
 // openssl and tar on what stage uploaded), and the real collect Job script running
 // here once the collect Job is created. gcloud is faked; route-canary.cjs is the real CLI
 // and reads what the fake pods printed (their markers), Cloud Logging as JSON and their events.
-async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null } = {}) {
+async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {} } = {}) {
   const port = await freePort();
   const state = clusterState({ log: certLine(podKey().cert) });
   const { manager, west } = state.clusters;
@@ -1096,7 +1102,7 @@ async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'r
     const receipt = {
       route: ROUTE, run: RUN, head: HEAD, target: 'codegraph', mode: 'seal', pod: podName, podUid,
       input: { object: record.object, generation: record.generation, sha256: record.sha256, plainSha256: world.podPlainSha256 },
-      harnessExit: 0, failedStep: null,
+      harnessExit: 0, failedStep: null, ...harnessReceipt,
     };
     const { bytes } = podResults({ receipt, runLog: `harness printed ${world.canaryValue}\n`, cert: path.join(world.privateDir, 'collector.pem') });
     // A pod whose upload failed (PRIVATE_STEP_FAILED upload) made no output object.
@@ -1214,7 +1220,10 @@ async function runCase(storage, { world: options = {}, deleteJobs = false } = {}
       rehearsalFrom: '426559e2'.padEnd(40, '0'), deleteJobs, exec: world.exec, storage: storage.client(),
       forward: async () => ({ url: `http://127.0.0.1:${world.port}`, stop() {} }), pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
     });
-    if (world.server) assert.equal(await world.server.run.exitWithin(20_000), record.steps.some((s) => s.step === 'collect' && s.status === 'ok') ? 0 : 1);
+    // The collect pod exits 0 once it proved its generation deleted (also after a refused readback, D2).
+    const collected = path.join(session, 'collect.json');
+    const deleted = fs.existsSync(collected) && JSON.parse(fs.readFileSync(collected, 'utf8')).output?.status === 'ABSENT';
+    if (world.server) assert.equal(await world.server.run.exitWithin(20_000), deleted ? 0 : 1);
     return { world, data, session, record };
   } finally {
     await world.server?.run.stop();
@@ -1347,6 +1356,17 @@ test('run still deletes the input copy and runs the canary check when the harnes
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'result.json'), 'utf8')).privateStepFailed, ['upload']);
   assert.equal([...storage.objects.keys()].some((key) => key.includes('/in/') || key.startsWith('theorem-build-io/in/')), false);
   assert.equal(world.calls.some((c) => c.kind === 'create' && c.job === 'infra-6812-t2b-collect-'), false);
+}));
+
+test('run deletes the output generation after a refused readback, writes no summary, and fails (D2)', () => withStorage(async (storage) => {
+  const { world, record, session } = await runCase(storage, { world: { harnessReceipt: { podUid: otherUid } } });
+  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(8), [['collect', 'failed'], ['delete', 'ok'], ['canary-check', 'ok']]);
+  assert.equal(record.status, 'FAIL');
+  const collected = JSON.parse(fs.readFileSync(path.join(session, 'collect.json'), 'utf8'));
+  assert.deepEqual([collected.readback, collected.output.status, collected.output.http], ['REFUSED', 'ABSENT', 404]);
+  assert.equal(storage.objects.size, 0);
+  assert.equal(fs.existsSync(path.join(session, 'summary.json')), false);
+  assert.equal(fs.existsSync(path.join(world.privateDir, 'results')), false);
 }));
 
 test('run gives allowEmpty to a prefix listing only after that prefix\'s delete was proven (D3)', () => withStorage(async (storage) => {
