@@ -693,63 +693,97 @@ const ARKUI_ROUTER_RE = /\brouter\s*\.\s*(?:pushUrl|replaceUrl)\s*\(\s*\{[^)]{0,
  */
 async function arkuiRouterEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   const edges: Edge[] = [];
-  const seen = new Set<string>();
+  let scannedFiles = 0;
+  for (const file of arkuiRouterDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of arkuiRouterFileEdges(file, ctx)) edges.push(edge);
+  }
+  return edges;
+}
 
-  const allFiles = ctx.getAllFiles();
-  const moduleDirs = (() => {
-    const ws = ctx.getWorkspacePackages?.();
-    return ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
-  })();
-  const moduleScopeOf = (file: string): string => {
+/**
+ * The `.ets` files arkuiRoutes reads for `router.` calls, in the pass's order:
+ * its domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition
+ * per navigating file.
+ */
+export function arkuiRouterDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.ets'));
+}
+
+/**
+ * The indexed files whose path ends with `suffix` (`/src/main/ets/<url>.ets`),
+ * found by key: the file nodes named by the suffix's basename, in place of a
+ * match over every indexed path. Each file the extractor parsed has a file node
+ * named by its basename.
+ */
+function arkuiRouteTargetFiles(suffix: string, ctx: ResolutionContext): string[] {
+  const basename = suffix.slice(suffix.lastIndexOf('/') + 1);
+  const files = new Set<string>();
+  for (const n of ctx.getNodesByName(basename)) {
+    if (n.kind === 'file' && n.filePath.endsWith(suffix)) files.add(n.filePath);
+  }
+  return [...files];
+}
+
+/**
+ * arkuiRoutes for one navigating file: each literal `router.pushUrl/replaceUrl`
+ * url → the `@Entry` struct of the page it names. Every edge starts at a
+ * function of this file, so no other file can emit the same pair.
+ */
+export function arkuiRouterFileEdges(file: string, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const content = ctx.readFile(file);
+  if (!content || !content.includes('router.')) return edges;
+  const seen = new Set<string>();
+  let moduleDirs: string[] | null = null;
+  const moduleScopeOf = (candidate: string): string => {
+    if (moduleDirs === null) {
+      const ws = ctx.getWorkspacePackages?.();
+      moduleDirs = ws ? [...new Set(ws.byName.values())].sort((a, b) => b.length - a.length) : [];
+    }
     for (const dir of moduleDirs) {
-      if (file === dir || file.startsWith(dir + '/')) return dir;
+      if (candidate === dir || candidate.startsWith(dir + '/')) return dir;
     }
     return '';
   };
 
-  let scannedFiles = 0;
-  for (const file of allFiles) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.ets')) continue;
-    const content = ctx.readFile(file);
-    if (!content || !content.includes('router.')) continue;
-    const safe = stripCommentsForRegex(content, 'typescript');
-    const nodes = ctx.getNodesInFile(file)
-      .filter((n) => n.kind === 'method' || n.kind === 'function');
+  const safe = stripCommentsForRegex(content, 'typescript');
+  const nodes = ctx.getNodesInFile(file)
+    .filter((n) => n.kind === 'method' || n.kind === 'function');
 
-    ARKUI_ROUTER_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = ARKUI_ROUTER_RE.exec(safe))) {
-      const url = m[1]!;
-      const line = lineOf(safe, m.index);
-      const encl = nodes
-        .filter((n) => n.startLine <= line && n.endLine >= line)
-        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-      if (!encl) continue;
+  ARKUI_ROUTER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ARKUI_ROUTER_RE.exec(safe))) {
+    const url = m[1]!;
+    const line = lineOf(safe, m.index);
+    const encl = nodes
+      .filter((n) => n.startLine <= line && n.endLine >= line)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    if (!encl) continue;
 
-      const suffix = `/src/main/ets/${url}.ets`;
-      let candidates = allFiles.filter((f) => f.endsWith(suffix));
-      if (candidates.length > 1) {
-        const scope = moduleScopeOf(file);
-        const sameModule = candidates.filter((f) => moduleScopeOf(f) === scope);
-        if (sameModule.length > 0) candidates = sameModule;
-      }
-      if (candidates.length !== 1) continue; // ambiguous or unresolved — never guess
-
-      const page = ctx.getNodesInFile(candidates[0]!).find(
-        (n) => n.kind === 'struct' && (n.decorators ?? []).includes('Entry')
-      );
-      if (!page) continue;
-
-      const key = `${encl.id}>${page.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: encl.id, target: page.id, kind: 'calls', line,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'arkui-route', event: url, registeredAt: `${candidates[0]}:${page.startLine}` },
-      });
+    const suffix = `/src/main/ets/${url}.ets`;
+    let candidates = arkuiRouteTargetFiles(suffix, ctx);
+    if (candidates.length > 1) {
+      const scope = moduleScopeOf(file);
+      const sameModule = candidates.filter((f) => moduleScopeOf(f) === scope);
+      if (sameModule.length > 0) candidates = sameModule;
     }
+    if (candidates.length !== 1) continue; // ambiguous or unresolved — never guess
+    if (!ctx.fileExists(candidates[0]!)) continue;
+
+    const page = ctx.getNodesInFile(candidates[0]!).find(
+      (n) => n.kind === 'struct' && (n.decorators ?? []).includes('Entry')
+    );
+    if (!page) continue;
+
+    const key = `${encl.id}>${page.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({
+      source: encl.id, target: page.id, kind: 'calls', line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'arkui-route', event: url, registeredAt: `${candidates[0]}:${page.startLine}` },
+    });
   }
   return edges;
 }
