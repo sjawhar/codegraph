@@ -36722,7 +36722,7 @@ const TS_BASE_WALK_DEPTH = 10;
  * subclass's file names, as tsFieldThroughBases walks them).
  */
 function tsClassMethods(cls: Node, name: string, at: UnresolvedRef, context: ResolutionContext, depth: number): Node[] {
-  const own = context.getNodesInFile(cls.filePath).filter((n) =>
+  const own = nodesNamed(context, cls.filePath, name).filter((n) =>
     n.kind === 'method' && n.name === name && n.startLine >= cls.startLine && n.endLine <= cls.endLine &&
     n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === cls.name);
   if (own.length > 0 || depth >= TS_BASE_WALK_DEPTH) return own;
@@ -36827,7 +36827,7 @@ function tsNamedType(
  * incomplete.
  */
 function tsMethodUpChain(cls: Node, name: string, at: UnresolvedRef, context: ResolutionContext, depth = 0, instanceOnly = false): { method: Node | null; complete: boolean } {
-  const members = context.getNodesInFile(cls.filePath).filter((n) =>
+  const members = nodesNamed(context, cls.filePath, name).filter((n) =>
     n.name === name && n.startLine >= cls.startLine && n.endLine <= cls.endLine &&
     n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === cls.name &&
     // A call on an instance (`instanceOnly`) never reaches a static method: `edit.compose(other)` is the inherited one.
@@ -36875,7 +36875,7 @@ function tsPropertyOwner(typeName: string, file: string, name: string, at: Unres
 }
 
 function tsPropertyUpChain(cls: Node, name: string, at: UnresolvedRef, context: ResolutionContext, depth: number): Node | null {
-  const members = context.getNodesInFile(cls.filePath).filter((n) =>
+  const members = nodesNamed(context, cls.filePath, name).filter((n) =>
     n.name === name && n.startLine >= cls.startLine && n.endLine <= cls.endLine &&
     n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === cls.name);
   if (members.some((n) => n.kind === 'method')) return null;
