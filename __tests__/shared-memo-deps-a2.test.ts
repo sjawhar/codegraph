@@ -1366,12 +1366,12 @@ expectedRedTableTest(EXPECTED_RED);
       expectSecondReaderPostings(run, soliditySupersAdded, [['name', 'Mid']]);
     }, 120_000);
 
-    // CSHARP_FILE_BASENAMES (csharpFileBasenames): getAllFiles, memoized per context.
+    // CSHARP_FILE_BASENAMES (csharpFileBasenames): the csharp-files class, memoized per context.
     test('C#: an added file named after the receiver type reaches the later extension call', async () => {
       const run = await runMemoCase(csharpFileBasenames, csharpPasses);
       expectKeyedTargetParity(run);
-      // The added lib/Mailer.cs reaches its readers through the file list (source-order|, getAllFiles).
-      expectSecondReaderPostings(run, csharpFileBasenames, [['source-order', '']]);
+      // The added lib/Mailer.cs reaches its readers through the csharp-files class (content-class|csharp-files).
+      expectSecondReaderPostings(run, csharpFileBasenames, [['content-class', 'csharp-files']]);
     }, 120_000);
 
     // CSHARP_EXTENSION_METHODS (isCsharpExtensionMethod).

@@ -224,6 +224,11 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     needles: ['redirectTo'],
     matches: text => text.includes('redirectTo'),
   },
+  {
+    // name-matcher csharpFileBasenames: every `.cs` file, by its path alone.
+    id: 'csharp-files',
+    extensions: ['.cs'],
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [

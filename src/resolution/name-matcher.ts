@@ -31382,12 +31382,12 @@ function matchCsharpExtensionCall(receiverType: string, methodName: string, ref:
 
 const CSHARP_FILE_BASENAMES = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
-/** The names of the project's `.cs` files, `ILogger.cs`. */
+/** The names of the project's `.cs` files, `ILogger.cs`: the csharp-files class, whose paths alone decide it. */
 function csharpFileBasenames(context: ResolutionContext): Set<string> {
   let memo = CSHARP_FILE_BASENAMES.get(context);
   if (!memo) CSHARP_FILE_BASENAMES.set(context, (memo = new Map()));
   return readDependencyMemo(context, memo, '', () =>
-    new Set(context.getAllFiles().filter((f) => f.endsWith('.cs')).map((f) => path.posix.basename(f))));
+    new Set(contentClassMembers(context, 'csharp-files').map((f) => path.posix.basename(f))));
 }
 
 /**
