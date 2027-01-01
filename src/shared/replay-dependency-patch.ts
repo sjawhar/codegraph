@@ -62,7 +62,7 @@ import { planScopedTierSynthesis } from './scoped-tier-synthesis';
 import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
-import { asUnreadableInput, EditShapeRefusal, noteEditShapeExit } from './edit-shape-exit';
+import { asUnreadableInput, EditShapeRefusal } from './edit-shape-exit';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 
 const BATCH_SIZE = 5000;
@@ -102,7 +102,7 @@ function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
-function stageBasePredecessor(filename: string, base: string, paths: readonly string[], pageSize?: number): boolean {
+function stageBasePredecessor(filename: string, base: string, paths: readonly string[], pageSize?: number): void {
   const connection = DatabaseConnection.initialize(filename, { pageSize });
   try {
     const db = connection.getDb();
@@ -121,7 +121,6 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
       if (db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
         throw new Error('Could not seal the first keyed predecessor in rollback-journal mode');
       }
-      return true;
     } catch (error) {
       // An unreadable schedule refuses the sync; a refusal or a defect propagates (M5).
       throw asUnreadableInput(error);
@@ -130,12 +129,14 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
 }
 
 /** Settle the affected occurrences against a private stage with no donor copy. */
-export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay | undefined> {
+export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay> {
   const { checkoutRoot, baseDbPath, previousOverlayPath, discovery, verificationInputs } = options;
-  // A sync always supplies discovery and the source scan (init.ts); a caller
-  // without them does not ask for keyed replay. A sync whose discovery could
-  // not be read was refused or rebuilt where the read failed.
-  if (options.forceExactReplay || !discovery || !options.reuseSourceScan) return undefined;
+  // replayOverlay gives a caller without discovery or the source scan the exact oracle; a sync
+  // always supplies both (init.ts), and one whose discovery could not be read was refused or
+  // rebuilt where the read failed.
+  if (options.forceExactReplay || !discovery || !options.reuseSourceScan) {
+    throw new Error('The keyed route needs a sync\'s discovery and source scan');
+  }
   // A sync always names its predecessor (publishOverlay passes the base when no overlay
   // exists), so only a missing base is left here.
   requireIntact(previousOverlayPath || options.basePredecessor, 'missing-predecessor');
@@ -161,13 +162,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       requireIntact(schedule, 'missing-base-dependency-schedule');
       const baseSourcePaths = readBaseSourcePaths(db);
       requireIntact(baseSourcePaths, 'missing-base-source-paths');
-      if (!stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize)) return undefined;
+      stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize);
     }
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
-    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) {
-      noteEditShapeExit('changed-base-predecessor-input');
-      return undefined;
-    }
+    // A base resolver input that changed after the sync checked it (a concurrent edit).
+    requirePatch(baseInputsMatch(checkoutRoot, inheritedInputs), 'changed-base-predecessor-input');
     attachPriorOverlay(db, predecessor);
     // Every publication route seals these receipts, so a predecessor without them is damaged or older.
     const previousPaths = provePredecessor(() =>

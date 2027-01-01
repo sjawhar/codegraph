@@ -94,17 +94,16 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   countSyncWork('replayRuns');
   const { sparsePublicationFallback } = options;
   // Exact replay from the base: a rebuild a sync asked for, or the test oracle. A sync always
-  // names its predecessor (a published overlay or the base); only a caller outside a sync names
-  // neither, and it gets the oracle.
-  if (options.forceExactReplay || (!options.previousOverlayPath && !options.basePredecessor)) {
+  // names its predecessor (a published overlay or the base) and supplies discovery and the source
+  // scan; only a caller outside a sync lacks one of them, and it gets the oracle.
+  if (options.forceExactReplay || (!options.previousOverlayPath && !options.basePredecessor) ||
+    !options.discovery || !options.reuseSourceScan) {
     return buildReplayOverlay({ ...options, forceExactReplay: true }, { sparsePublicationFallback });
   }
   let refusal: { reason: string; verifiedExtractionPath?: string; error?: unknown };
   try {
     const keyed = await tryDependencyPatch(options);
-    if (keyed) return options.rebuildReason === undefined ? keyed : reportRebuild(keyed, options.rebuildReason);
-    // tryDependencyPatch noted the edit-shape exit at the condition that returned nothing.
-    refusal = { reason: 'unaligned-predecessor-edit' };
+    return options.rebuildReason === undefined ? keyed : reportRebuild(keyed, options.rebuildReason);
   } catch (raised) {
     // The rebuild from the base that meets the refusal which dropped the prior overlay raises that
     // one exit again: it is recorded once (B1Lead decision D-a).
