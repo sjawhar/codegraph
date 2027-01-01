@@ -1,7 +1,9 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { UnresolvedReference } from '../types';
+import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 import { REFERENCE_FIELDS } from './replay-references';
+import { seekDerivedPartitions } from './resolution-dependencies';
 
 /**
  * Repair plan D2, seal family 3: the exact replay seed's post-extract receipts.
@@ -67,4 +69,22 @@ export function installInitialReferenceOrder(db: SqliteDatabase): void {
       SELECT id, ${REFERENCE_FIELDS} FROM temp.replay_ref_input
       ${suffix ? `UNION ALL SELECT r.id, ${REFERENCE_FIELDS.split(', ').map(field => `r.${field}`).join(', ')}
         FROM temp.replay_post_extract_refs r CROSS JOIN temp.${FRAMEWORK_ORDER} f ON f.id = r.id` : ''};`);
+}
+
+/**
+ * The partitions the overlay publishes: the full evaluation's, and an empty one for
+ * each base partition of the same boundaries that the evaluation no longer writes
+ * (a deleted route file's). So a reader of the overlay sees the partitions a base
+ * build of the same tree has, not a base partition for a file that is gone.
+ */
+export function withRetiredBasePartitions(db: SqliteDatabase,
+  updates: readonly DerivedPartitionUpdate[]): DerivedPartitionUpdate[] {
+  const written = new Set(updates.map(({ boundary, pass, partition }) => JSON.stringify([boundary, pass, partition])));
+  const retired: DerivedPartitionUpdate[] = [];
+  for (const boundary of new Set(updates.map(update => update.boundary))) {
+    for (const { pass, partition } of seekDerivedPartitions(db, 'base', boundary)) {
+      if (!written.has(JSON.stringify([boundary, pass, partition]))) retired.push({ boundary, pass, partition, reads: [] });
+    }
+  }
+  return [...updates, ...retired];
 }
