@@ -1000,8 +1000,9 @@ test.runIf(process.platform === 'linux')('replaces the raw payload in an existin
   } finally { held.close(); }
 });
 
-test.runIf(process.platform === 'linux')('does not publish a stage that could not retarget a parameter flow', async () => {
-  const { checkout, generation } = await fixture(4, false, {
+test.runIf(process.platform === 'linux').each(['established', 'clean'] as const)(
+  'retargets Ruby parameter flow in keyed replay and restores it on revert (%s predecessor)', async predecessor => {
+  const { checkout, generation, directory } = await fixture(4, false, {
     'lib/reference.rb': `class Reference
   def add_to(table)
     table.column(:a)
@@ -1025,24 +1026,72 @@ end
 end
 `,
     'lib/mention.rb': "NOTE = 'add_to'\n",
-  });
+  }, predecessor);
   const targets = (db: SqliteDatabase) => db.prepare(`SELECT target.qualified_name AS name FROM edges e
     JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
     WHERE e.kind = 'calls' AND source.qualified_name = 'Reference::add_to'`).all();
   const previous = openPublished(checkout, generation);
   try {
     expect(targets(previous.getDb())).toEqual([{ name: 'Table::column' }]);
-    write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
-    const measured = await observeSync(checkout);
-    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
-    const latest = openPublished(checkout, generation);
-    try { expect(targets(latest.getDb())).toEqual([{ name: 'TableDefinition::column' }]); }
-    finally { latest.close(); }
-    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
-      route: 'fallback', reason: 'unsupported-derived-reference-mutation',
-    });
+    for (const [source, target] of [
+      ["NOTE = 'unrelated'\n", 'TableDefinition::column'],
+      ["NOTE = 'still_unrelated'\n", 'TableDefinition::column'],
+      ["NOTE = 'add_to'\n", 'Table::column'],
+    ] as const) {
+      write(checkout.root, 'lib/mention.rb', source);
+      // Keep a separate delta so the clean-base arm exercises a keyed revert of the Ruby file.
+      if (source.includes('still_unrelated')) write(checkout.root, 'background0.go',
+        'package background\nfunc background0() { unrelatedTarget0() }\n// Keep the overlay open.\n');
+      const actualPhases = fs.mkdtempSync(path.join(directory, 'ruby-flow-phases-'));
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+      const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+      if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+      expect(measured.runs).toHaveLength(1);
+      const { result } = measured.runs[0]!;
+      const execution = dependencyExecution(result);
+      expect(execution, JSON.stringify(execution)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+      expect(result.publication?.kind).toBe('patched');
+      if (!source.includes('still_unrelated')) {
+        expect(result.publication?.work.tables.edges?.written).toBeGreaterThan(0);
+        expect(measured.attempts).toEqual([]);
+      }
+      const latest = openPublished(checkout, generation);
+      try {
+        expect(targets(latest.getDb())).toEqual([{ name: target }]);
+        await expectFresh(checkout.root, directory, latest.getDb(), actualPhases, []);
+      } finally {
+        latest.close();
+        fs.rmSync(getDatabasePath(checkout.root), { force: true });
+      }
+      expect(targets(previous.getDb())).toEqual([{ name: 'Table::column' }]);
+    }
+    if (predecessor === 'established') {
+      write(checkout.root, 'lib/mention.rb', `class Job
+  include Sidekiq::Job
+  def perform
+  end
+end
+class Scheduler
+  def enqueue
+    Job.perform_async
+  end
+end
+`);
+      const measured = await observeSync(checkout);
+      if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+      expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
+        route: 'fallback', reason: 'unproved-synthesis-passes: sidekiqEdges',
+      });
+      const latest = openPublished(checkout, generation);
+      try {
+        expect(latest.getDb().prepare(`SELECT s.qualified_name AS source, t.qualified_name AS target FROM edges e
+          JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+          WHERE json_extract(e.metadata, '$.synthesizedBy') = 'sidekiq-dispatch'`).all())
+          .toEqual([{ source: 'Scheduler::enqueue', target: 'Job::perform' }]);
+      } finally { latest.close(); }
+    }
   } finally { previous.close(); }
-});
+}, 90_000);
 
 function deleteEmptyPosting(base: string): void {
   const fileMode = fs.statSync(base).mode & 0o777;

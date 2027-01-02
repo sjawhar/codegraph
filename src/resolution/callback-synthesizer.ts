@@ -57,7 +57,8 @@ import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges, TIER_PASS } from './tier-synthesizer';
 import { captureCFnPtrSynthesis } from '../shared/scoped-c-fnptr-synthesis';
 import { captureTierSynthesis, type TierSynthesisSeal } from '../shared/scoped-tier-synthesis';
-import { createSynthesisAdmissionCapture, GIN_DISPATCH_RE } from '../shared/scoped-synthesis-admission';
+import { createSynthesisAdmissionCapture, GIN_DISPATCH_RE, SIDEKIQ_DISPATCH_GATE,
+  SIDEKIQ_RB_EXT } from '../shared/scoped-synthesis-admission';
 import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
 import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import {
@@ -3991,7 +3992,6 @@ async function mediatrDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
 // a different shape and deliberately not matched, so an ActiveJob-only app yields 0.
 const SIDEKIQ_DISPATCH_RE = /([A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*)\s*\.\s*perform_(?:async|in|at)\b/g;
 const SIDEKIQ_WORKER_RE = /\binclude\s+Sidekiq::(?:Job|Worker)\b/;
-const SIDEKIQ_RB_EXT = /\.rb$/;
 const SIDEKIQ_FANOUT_CAP = 80;
 
 async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
@@ -4037,7 +4037,7 @@ async function sidekiqDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield)
     if ((++scannedFiles & 15) === 0) await onYield();
     if (!SIDEKIQ_RB_EXT.test(file)) continue;
     const content = ctx.readFile(file);
-    if (!content || !/\.perform_(?:async|in|at)\b/.test(content)) continue;
+    if (!content || !SIDEKIQ_DISPATCH_GATE.test(content)) continue;
     const safe = stripCommentsForRegex(content, 'ruby');
     const nodesInFile = ctx.getNodesInFile(file);
     SIDEKIQ_DISPATCH_RE.lastIndex = 0;
