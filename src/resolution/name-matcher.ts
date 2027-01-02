@@ -1502,6 +1502,46 @@ function readDependencyMemo<T>(context: ResolutionContext, memo: Map<string, T>,
   return answer;
 }
 
+/**
+ * Counts resolver batches (releaseReferenceMemos). The memos below fill an entry for each reference,
+ * for each function's lines and a name, or for each candidate: a resolve of every reference in a
+ * repository (a fresh index, the exact replay from the base) that kept them to its end kept something for
+ * each of its references (c-r6 ran out of the default heap on Legion's 4.13 million). References arrive
+ * file by file, so the entries one batch fills serve the rest of that batch and little after it.
+ */
+let referenceMemoBatch = 0;
+
+/** A per-context memo whose entries serve one resolver batch: see batchMemo. */
+class BatchMemo<T> extends Map<string, T> {
+  constructor(readonly batch: number) {
+    super();
+  }
+}
+
+/**
+ * The context's memo for this batch. One filled in an earlier batch is dropped whole, not cleared: the
+ * dependency capture keeps the reads behind each entry of a memo by the memo object
+ * (ResolutionDependencyCapture.memoReads), so those go with it, and no entry outlives its reads. The
+ * memo is keyed by whatever context the caller holds (the capture's observed view, a witness view), so
+ * the batch count drops it on its next use rather than a delete of one context.
+ */
+function batchMemo<T>(memos: WeakMap<ResolutionContext, BatchMemo<T>>, context: ResolutionContext): BatchMemo<T> {
+  let memo = memos.get(context);
+  if (memo?.batch !== referenceMemoBatch) memos.set(context, (memo = new BatchMemo<T>(referenceMemoBatch)));
+  return memo;
+}
+
+/**
+ * Start a resolver batch (ReferenceResolver.resolveBatchYielding): drop JS_FN_LOCAL_MEMO, JS_CODE_BINDS
+ * and LEXICAL_SCOPE_MEMO in every context on their next use. A refill in a later batch posts what a hit
+ * would: JS_CODE_BINDS reads nothing of the project, JS_FN_LOCAL_MEMO reads the reference's own node and
+ * file, which its producer posts anyway, and LEXICAL_SCOPE_MEMO posts the reads a hit replays.
+ * TARGET_LANGUAGE stays (capped): its hit skips a `node` read of the target, which a refill would post.
+ */
+export function releaseReferenceMemos(): void {
+  referenceMemoBatch++;
+}
+
 const PYTHON_NAME_SCANS = new WeakMap<ResolutionContext, Map<string, unknown>>();
 /** Per-file, per-name scans are shared by every ref in the file; cleared with the other memos on sync. */
 function pythonNameScan<T>(context: ResolutionContext, key: string, scan: () => T): T {
@@ -2326,7 +2366,7 @@ function scalaBlockOf(candidate: Node, context: ResolutionContext): { start: num
 }
 
 /** Per context: a candidate's scoping function body, or null when nothing scopes it. */
-const LEXICAL_SCOPE_MEMO = new WeakMap<ResolutionContext, Map<string, { start: number; end: number } | null>>();
+const LEXICAL_SCOPE_MEMO = new WeakMap<ResolutionContext, BatchMemo<{ start: number; end: number } | null>>();
 
 /**
  * The innermost function or method BODY that scopes a declaration, walking out
@@ -2336,11 +2376,7 @@ const LEXICAL_SCOPE_MEMO = new WeakMap<ResolutionContext, Map<string, { start: n
  * scoped by the function it sits in.
  */
 function lexicalScopeOf(candidate: Node, context: ResolutionContext): { start: number; end: number } | null {
-  let memo = LEXICAL_SCOPE_MEMO.get(context);
-  if (!memo) {
-    memo = new Map();
-    LEXICAL_SCOPE_MEMO.set(context, memo);
-  }
+  const memo = batchMemo(LEXICAL_SCOPE_MEMO, context);
   return readDependencyMemo(context, memo, candidate.id, () => lexicalScopeUncached(candidate, context));
 }
 
@@ -15749,7 +15785,7 @@ function isOutsideJsLocal(n: Node, ref: UnresolvedRef, context: ResolutionContex
   return scope !== null && !(n.filePath === ref.filePath && n.startLine >= scope.start && n.startLine <= scope.end);
 }
 
-const JS_FN_LOCAL_MEMO = new WeakMap<ResolutionContext, Map<string, { start: number; end: number } | null>>();
+const JS_FN_LOCAL_MEMO = new WeakMap<ResolutionContext, BatchMemo<{ start: number; end: number } | null>>();
 
 /**
  * The lines of the JS/TS function a reference sits in when that function binds
@@ -15761,8 +15797,7 @@ const JS_FN_LOCAL_MEMO = new WeakMap<ResolutionContext, Map<string, { start: num
  */
 function jsFunctionLocalScope(name: string, ref: UnresolvedRef, context: ResolutionContext): { start: number; end: number } | null {
   if (!JS_FAMILY.has(ref.language) || !/^[A-Za-z_$][\w$]*$/.test(name)) return null;
-  let memo = JS_FN_LOCAL_MEMO.get(context);
-  if (!memo) JS_FN_LOCAL_MEMO.set(context, (memo = new Map()));
+  const memo = batchMemo(JS_FN_LOCAL_MEMO, context);
   const key = `${ref.fromNodeId}\0${name}\0${ref.line}`;
   const hit = memo.get(key);
   if (hit !== undefined) return hit;
@@ -15809,7 +15844,7 @@ interface JsNameBinding {
  * function binds the name. Every function on the same lines has that code —
  * all of a minified script's do — so they share the answer (#2334).
  */
-const JS_CODE_BINDS = new WeakMap<ResolutionContext, Map<string, JsNameBinding>>();
+const JS_CODE_BINDS = new WeakMap<ResolutionContext, BatchMemo<JsNameBinding>>();
 
 /**
  * Whether the function's code in `filePath`, from its first line through
@@ -15829,8 +15864,7 @@ export function jsCodeBindsName(name: string, fn: Node, filePath: string, line: 
   const last = Math.min(line, fn.startLine - 1 + own.lineEnds.length) - fn.startLine;
   if (last < 0) return false;
   const end = own.lineEnds[last]!;
-  let memo = JS_CODE_BINDS.get(context);
-  if (!memo) JS_CODE_BINDS.set(context, (memo = new Map()));
+  const memo = batchMemo(JS_CODE_BINDS, context);
   const key = `${filePath}\0${fn.startLine}\0${fn.endLine}\0${name}`;
   let binding = memo.get(key);
   if (!binding) memo.set(key, (binding = jsNameBinding(own, name)));
