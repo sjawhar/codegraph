@@ -31,7 +31,8 @@
  *                                            per line appended (JSONL sidecar)
  */
 
-import { appendFileSync } from 'fs';
+import { appendFileSync, statSync } from 'fs';
+import { lockExploreSidecar } from '../shared/explore-sidecar';
 import type { ExploreProjectState } from './explore-session-state';
 
 /** How a file's source was rendered into the response. */
@@ -271,8 +272,19 @@ type Sink =
 export type ExploreDiagnosticWriter = (text: string, filename?: string) => void;
 
 const writeDiagnostic: ExploreDiagnosticWriter = (text, filename) => {
-  if (filename === undefined) process.stderr.write(text);
-  else appendFileSync(filename, text, 'utf-8');
+  if (filename === undefined) {
+    process.stderr.write(text);
+    return;
+  }
+  // The shared consumer stages regular files on Linux. Other sinks use direct append.
+  const lock = process.platform === 'linux' && statSync(filename, { throwIfNoEntry: false })?.isFile() !== false
+    ? lockExploreSidecar(filename)
+    : undefined;
+  try {
+    appendFileSync(lock?.target ?? filename, text, 'utf-8');
+  } finally {
+    lock?.unlock();
+  }
 };
 
 const OFF = new Set(['', '0', 'false', 'off', 'no']);
