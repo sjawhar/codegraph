@@ -623,6 +623,51 @@ test('pod-cert refuses a pod of another Job', () => {
   assert.throws(foreign.call, /multikueue/i);
 });
 
+// Review 5 (C, replaced UIDs): discovery adds to its caller's record each worker Job UID and pod UID it validated for the
+// manager Job, on a poll that finds no pod yet too, and never one it did not validate: a Job of the manager Job's name not
+// dispatched from the manager or running another build container, or a pod of another Job or running another build
+// container. Each of those is refused, and the record keeps what was validated before the refusal.
+test('findWorkerPod records each worker Job and pod UID it validated for its caller, and no other (review 5 C)', () => {
+  const discover = (state) => {
+    const validated = { workers: new Set(), pods: new Set() };
+    let outcome;
+    try {
+      const found = lib().findWorkerPod({ job: { name: jobName, uid: managerUid }, exec: execOf(state), validated });
+      outcome = found.ready ? 'ready' : found.reason;
+    } catch (error) {
+      outcome = error instanceof lib().RouteError ? error.message : `${error}`;
+    }
+    return [outcome, [...validated.workers], [...validated.pods]];
+  };
+  const centralUid = 'c3c3c3c3-2d2d-4e3e-8f4f-5a5a5a5a5a5a';
+  const strangerUid = '99999999-7777-4888-9999-000000000000';
+  const anotherContainer = { ...buildContainer, args: ['another script'] };
+  // A good worker Job through the first worker context (theorem-us-central1), then one with another build container (dispatch).
+  const twoClusters = clusterState();
+  const centralWorker = structuredClone(twoClusters.clusters.west.jobs[0]);
+  centralWorker.metadata.uid = centralUid;
+  twoClusters.clusters.central.jobs.push(centralWorker);
+  twoClusters.clusters.west.jobs[0].spec.template.spec.containers = [anotherContainer];
+  const anotherPod = workerPod();
+  anotherPod.spec.containers = [anotherContainer];
+  const cases = {
+    found: clusterState(),
+    'no pod yet': clusterState({ pods: [] }),
+    'another origin': clusterState({ workerLabels: { 'kueue.x-k8s.io/multikueue-origin': 'another-manager' } }),
+    'another build container after a good one': twoClusters,
+    'a pod of another Job': clusterState({ pods: [workerPod({ owner: strangerUid, label: strangerUid })] }),
+    'a pod of another build container': clusterState({ pods: [anotherPod] }),
+  };
+  assert.deepEqual(Object.fromEntries(Object.entries(cases).map(([label, state]) => [label, discover(state)])), {
+    found: ['ready', [workerUid], [podUid]],
+    'no pod yet': ['no pod yet', [workerUid], []],
+    'another origin': [`pod-cert: Job ${jobName} in context dispatch was not dispatched by MultiKueue from theorem-multikueue`, [], []],
+    'another build container after a good one': [`pod-cert: Job ${jobName} in context dispatch runs another build container`, [centralUid], []],
+    'a pod of another Job': [`pod-cert: pod ${podName} belongs to another Job`, [workerUid], []],
+    'a pod of another build container': [`pod-cert: pod ${podName} runs another build container`, [workerUid], []],
+  });
+});
+
 test('pod-cert refuses a certificate whose CN differs from the pod UID', () => {
   const wrong = selfSigned(keys, otherUid);
   const c = podCertCase(clusterState({ log: certLine(wrong.cert) }));
@@ -1604,6 +1649,12 @@ const collectName = 'infra-6812-t2b-collect-abcde';
 const collectManagerUid = '22222222-3333-4444-8555-666666666666';
 const collectWorkerUid = '33333333-4444-4555-8666-777777777777';
 const collectPodName = `${collectName}-q9z8w`;
+// Review 5 (C, replaced UIDs): the first worker Job and pod MultiKueue made for each route Job before it replaced them
+// (runWorld's replaced), apart from every other UID here.
+const replacedUids = {
+  harness: { worker: 'c1c1c1c1-2d2d-4e3e-8f4f-5a5a5a5a5a5a', pod: 'c1c1c1c1-3e3e-4f4f-8a5a-6b6b6b6b6b6b' },
+  collect: { worker: 'c2c2c2c2-2d2d-4e3e-8f4f-5a5a5a5a5a5a', pod: 'c2c2c2c2-3e3e-4f4f-8a5a-6b6b6b6b6b6b' },
+};
 
 // `gcloud logging read` as the real CLI answers it: `--format json` prints a JSON
 // array of LogEntry objects (one per container line, textPayload without the newline);
@@ -1696,6 +1747,13 @@ async function sealObservations() {
 // collect Job exists, then 'collect' for a collect Job's read and 'delete' for a harness Job's, and 'canary' after the
 // candidate summary's canary check; nth counts the reads of that role, object, shape and step so far, from 1.
 // world.planted lists each changed read with the UID that the changed object shows.
+// Review 5 (C, replaced UIDs): replaced[role] ('harness' or 'collect') is { worker, pod }: the first worker Job MultiKueue
+// made for that route Job (replacedUids[role].worker) stands in place of the world's own, with status worker ('active',
+// 'failed': a Failed condition, 'target': FailureTarget, 'counted': status.failed 1), and with pod ('evicted' or 'killed')
+// one pod (replacedUids[role].pod) that printed nothing, else none. Once discovery listed that route Job's pods, its next
+// manager Job read through the manager context (discovery's next poll begins with it) first finds that worker Job and pod
+// gone and the world's own in their place. world.replacedSeen[role] counts the worker context reads that answered with
+// that first worker Job.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
@@ -1704,6 +1762,7 @@ async function runWorld(storage, {
   observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {}, outputGone = false, collectPortTaken = false,
   collectPrints = null, deadline = 10_800, harnessRunsAtSeconds = 0, collectEnd = null, collectCondition = 'Complete',
   collectWorkerCondition = collectCondition, collectPodExit = null, collectSeen = 0, late = {}, phaseOnly = null, collectFlap = {}, readFault = null,
+  replaced = {},
 } = {}) {
   const holder = collectPortTaken ? await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -1730,6 +1789,55 @@ async function runWorld(storage, {
   const evict = (pod) => {
     pod.status = { phase: 'Failed', reason: 'Evicted', conditions: [{ type: 'Ready', status: 'False' }] };
   };
+  // replaced: MultiKueue's first worker Job of a route Job (and its pod, when given) in place of the world's own, until
+  // discovery's next poll after it listed the route Job's pods; see above.
+  world.replacedSeen = {};
+  const firstWorkers = {};
+  const firstDispatch = (role) => {
+    const given = replaced[role];
+    if (given === undefined) return;
+    const [name, ownWorkerUid, ownPodName] = role === 'harness' ? [jobName, workerUid, podName] : [collectName, collectWorkerUid, collectPodName];
+    const own = { job: west.jobs.find((job) => job.metadata.uid === ownWorkerUid), pod: west.pods.find((pod) => pod.metadata.name === ownPodName) };
+    const worker = structuredClone(own.job);
+    worker.metadata.uid = replacedUids[role].worker;
+    worker.status = {
+      active: { active: 1 }, failed: { conditions: [{ type: 'Failed', status: 'True' }] },
+      target: { active: 1, conditions: [{ type: 'FailureTarget', status: 'True' }] }, counted: { active: 0, failed: 1 },
+    }[given.worker];
+    const pod = given.pod ? workerPod({ name: `${name}-r1old`, uid: replacedUids[role].pod, owner: worker.metadata.uid, label: worker.metadata.uid }) : null;
+    if (pod) {
+      Object.assign(pod.metadata.labels, { 'job-name': name, 'batch.kubernetes.io/job-name': name });
+      pod.metadata.ownerReferences[0].name = name;
+      pod.status = given.pod === 'evicted' ? { phase: 'Failed', reason: 'Evicted', conditions: [{ type: 'Ready', status: 'False' }] }
+        : { phase: 'Failed', conditions: [{ type: 'Ready', status: 'False' }], containerStatuses: [{ name: 'build', restartCount: 0, state: { terminated: { exitCode: 137 } } }] };
+    }
+    west.jobs = [...west.jobs.filter((job) => job !== own.job), worker];
+    west.pods = [...west.pods.filter((p) => p !== own.pod), ...(pod ? [pod] : [])];
+    world.replacedSeen[role] = 0;
+    firstWorkers[role] = { name, own, worker, pod, listed: false };
+  };
+  // Before each call: after a pod list of a route Job with a first worker Job, its next manager Job read through the manager
+  // context replaces that worker Job and its pod with the world's own. (A poll reads the manager Job through that context
+  // twice: first as the manager, then among the worker contexts.)
+  const redispatch = (command, args) => {
+    const rest = command === 'kubectl' ? args.slice(4).join(' ') : '';
+    for (const first of Object.values(firstWorkers)) {
+      if (first.done) continue;
+      if (rest === `get pods -l job-name=${first.name} -o json`) first.listed = true;
+      if (!first.listed || args[1] !== 'theorem-multikueue' || rest !== `get job ${first.name} -o json`) continue;
+      first.done = true;
+      west.jobs = [...west.jobs.filter((job) => job !== first.worker), first.own.job];
+      west.pods = [...west.pods.filter((p) => p !== first.pod), ...(first.own.pod ? [first.own.pod] : [])];
+    }
+  };
+  // After each call: a worker context read that answered with a first worker Job.
+  const firstSeen = (command, args, answer) => {
+    if (command !== 'kubectl' || answer.status !== 0 || state.contexts[args[1]] === 'manager') return;
+    for (const [role, first] of Object.entries(firstWorkers)) {
+      if (args.slice(4).join(' ') === `get job ${first.name} -o json` && JSON.parse(answer.stdout).metadata?.uid === first.worker.metadata.uid) world.replacedSeen[role] += 1;
+    }
+  };
+  firstDispatch('harness');
   // The collect pod's log as kubectl shows it: the real server's stdout, with its final line replaced by collectEnd.
   const collectLog = () => {
     const text = world.server?.run.stdout;
@@ -1847,6 +1955,7 @@ async function runWorld(storage, {
     pod.metadata.labels['batch.kubernetes.io/job-name'] = collectName;
     pod.metadata.ownerReferences[0].name = collectName;
     west.pods.push(pod);
+    firstDispatch('collect');
   };
   // The Kubernetes events of each route object, as `kubectl get events -o json` lists them.
   const event = (kind, name, reason) => ({
@@ -1879,9 +1988,12 @@ async function runWorld(storage, {
         if (failure === 'worker' && worker) worker.status = { conditions: [{ type: 'Failed', status: 'True' }] };
       }
     }
+    redispatch(command, args);
     const answer = reply(command, args, options);
     world.flush();
-    return fault(command, args, flapped(command, args, answer));
+    const shown = fault(command, args, flapped(command, args, answer));
+    firstSeen(command, args, shown);
+    return shown;
   };
   // collectFlap: the first read of the ended collect worker Job or pod, by the session, shows the status given.
   const flapped = (command, args, answer) => {
@@ -3227,6 +3339,61 @@ test('a failure that any status read of a route manager Job, worker Job or pod s
       planted: harnessPlant('canary', 'dispatch', 'pod', 'pod', collectPodUid) },
     'foreign manager': { ...passed, planted: harnessPlant('canary', 'theorem-multikueue', 'manager', 'job', otherManagerUid) },
     'stranger pod': { ...passed, planted: harnessPlant('canary', 'dispatch', 'pod', 'pod', otherUid) },
+  });
+}));
+
+// Review 5 (C, replaced UIDs; D4): discovery polls until it finds the route Job's pod, and MultiKueue may replace the worker
+// Job between two polls. A worker Job that an earlier poll validated (no pod yet, or a pod that printed nothing) and saw
+// Failed (a Failed condition, FailureTarget or a failed pod counted), or a pod of it that poll saw failed, is the route
+// Job's failure although the next poll finds another worker Job whose pod runs to a good end: the harness's fails the
+// outcome and ends steps, the collect Job's the collect and ends steps, each naming its own role alone, and the Jobs are
+// kept. Controls: 'delayed' is the same first worker Job of each route Job, active, and its Jobs are deleted; 'stranger'
+// is a Job of the harness Job's name that discovery never validated (another UID, not dispatched from the manager, with
+// another build container) and a pod of its, each failed at the canary check's reads, and its Jobs are deleted too.
+test('a worker Job or pod that an earlier discovery poll validated and saw failed, before MultiKueue replaced it, is RUN FAIL and keeps the Jobs (review 5 C, D4)', () => withStorage(async (storage) => {
+  const strangerJobUid = '99999999-7777-4888-9999-000000000001';
+  const strangers = (read) => {
+    if (read.role !== 'harness' || read.step !== 'canary' || read.nth !== 1) return undefined;
+    if (read.object === 'pod') return evicted;
+    if (read.object !== 'worker') return undefined;
+    return (object) => {
+      object.metadata.labels = { 'kueue.x-k8s.io/multikueue-origin': 'another-manager' };
+      object.spec.template.spec.containers = [{ ...buildContainer, args: ['another script'] }];
+      jobStatus('Failed')(object);
+    };
+  };
+  const cases = {
+    delayed: { replaced: { harness: { worker: 'active' }, collect: { worker: 'active' } } },
+    'harness failed': { replaced: { harness: { worker: 'failed' } } },
+    'harness target': { replaced: { harness: { worker: 'target' } } },
+    'harness counted': { replaced: { harness: { worker: 'counted' } } },
+    'harness pod evicted': { replaced: { harness: { worker: 'active', pod: 'evicted' } } },
+    'harness pod killed': { replaced: { harness: { worker: 'active', pod: 'killed' } } },
+    'collect failed': { replaced: { collect: { worker: 'failed' } } },
+    'collect target': { replaced: { collect: { worker: 'target' } } },
+    'collect counted': { replaced: { collect: { worker: 'counted' } } },
+    stranger: { stranger: true, readFault: strangers },
+  };
+  const outcomes = {};
+  for (const [label, options] of Object.entries(cases)) {
+    const { world, result } = await faultRun(storage, options);
+    outcomes[label] = { ...result, seen: world.replacedSeen };
+  }
+  const harnessWorker = { ...keptBy('outcome', ['worker'], 'ends: the harness worker Job ended Failed'), planted: [], seen: { harness: 2 } };
+  const collectWorker = { ...keptBy('collect', [], 'ends: the collect worker Job ended Failed'), planted: [], seen: { collect: 2 } };
+  assert.deepEqual(outcomes, {
+    delayed: { ...passed, planted: [], seen: { harness: 2, collect: 2 } },
+    'harness failed': harnessWorker,
+    'harness target': harnessWorker,
+    'harness counted': harnessWorker,
+    'harness pod evicted': { ...keptBy('outcome', ['pod-phase'], 'ends: the harness pod\'s phase is Failed'), planted: [], seen: { harness: 2 } },
+    'harness pod killed': { ...keptBy('outcome', ['pod-exit', 'pod-phase'], 'ends: the harness pod\'s build container exited 137; the harness pod\'s phase is Failed'),
+      planted: [], seen: { harness: 2 } },
+    'collect failed': collectWorker,
+    'collect target': collectWorker,
+    'collect counted': collectWorker,
+    stranger: { ...passed, seen: {},
+      planted: [['canary', 'dispatch', 'pod', 'pod', 1, otherUid], ['canary', 'dispatch', 'worker', 'job', 1, strangerJobUid]] },
   });
 }));
 

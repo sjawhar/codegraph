@@ -556,7 +556,7 @@ function outputMembers(mode) {
 async function collect({
   privateDir, profile, run, repositoryId, expected, resultLine, collectJob, exec = defaultExec, contexts,
   forward = portForward, port = COLLECT_PORT, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  onPod = () => {},
+  onPod = () => {}, validated,
 }) {
   const dir = checkPrivateDir(privateDir);
   const route = profileRoute(profile, run, repositoryId);
@@ -574,7 +574,7 @@ async function collect({
     need(!fs.existsSync(file), 'collect', `${path.basename(file)} already exists in the private dir`);
   }
 
-  const found = findWorkerPod({ job: collectJob, exec, contexts, step: 'collect' });
+  const found = findWorkerPod({ job: collectJob, exec, contexts, step: 'collect', validated });
   if (!found.ready) throw notServing(found.reason);
   // D9: run starts the collect pod's log stream from the moment the pod is found.
   onPod(found);
@@ -804,8 +804,11 @@ function buildContainer(podSpec) {
 
 // The one pod that runs the manager Job's worker copy. Returns { ready: false } while
 // MultiKueue has not dispatched it or the pod does not exist yet; throws on anything
-// ambiguous or foreign.
-function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod-cert' }) {
+// ambiguous or foreign. Review 5 (C, D4): each worker Job UID and pod UID it validated
+// for the manager Job goes into the caller's `validated`, on any poll, also one that then
+// finds no pod or refuses; MultiKueue may replace them before a later poll, and run reads
+// the ends of them all (roleEnds). A Job or pod it did not validate never goes in.
+function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod-cert', validated = { workers: new Set(), pods: new Set() } }) {
   need(typeof job?.name === 'string' && /^[a-z0-9][a-z0-9.-]{0,62}$/.test(job.name) && UID.test(job.uid ?? ''), step,
     'give the manager Job name and UID');
   const manager = kubeJson(exec, MANAGER, ['get', 'job', job.name]);
@@ -827,6 +830,7 @@ function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod
     need(worker.metadata?.labels?.['kueue.x-k8s.io/multikueue-origin'] === MANAGER, step,
       `Job ${job.name} in context ${context} was not dispatched by MultiKueue from ${MANAGER}`);
     need(buildContainer(worker.spec?.template?.spec) === desired, step, `Job ${job.name} in context ${context} runs another build container`);
+    validated.workers.add(worker.metadata.uid);
     const entry = workers.get(worker.metadata.uid) ?? { worker, contexts: [] };
     entry.contexts.push(context);
     workers.set(worker.metadata.uid, entry);
@@ -848,6 +852,7 @@ function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod
         && controllers[0].uid === workerUid, step, `pod ${pod.metadata?.name} belongs to another Job`);
       need(pod.metadata.namespace === 'builds' && UID.test(pod.metadata.uid ?? '') && buildContainer(pod.spec) === desired, step,
         `pod ${pod.metadata.name} runs another build container`);
+      validated.pods.add(pod.metadata.uid);
       if (!pods.has(pod.metadata.uid)) pods.set(pod.metadata.uid, { pod, context });
     }
   }
@@ -859,8 +864,8 @@ function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod
 
 // Reads the pod's one INPUT_CERT line and writes its certificate to certFile when
 // the line names the pod and the certificate's CN is the pod UID.
-function podCert({ job, exec = defaultExec, contexts, certFile }) {
-  const found = findWorkerPod({ job, exec, contexts });
+function podCert({ job, exec = defaultExec, contexts, certFile, validated }) {
+  const found = findWorkerPod({ job, exec, contexts, validated });
   if (!found.ready) return found;
   const log = kubectl(exec, found.context, ['logs', found.pod, '-c', 'build']);
   if (log.status !== 0) return { ready: false, reason: 'the pod log cannot be read yet', unreachable: found.unreachable };
@@ -1298,11 +1303,20 @@ function observeReads(exec) {
   };
 }
 
-// The ends of one route Job: what every read showed of its manager Job (by the Job's UID) and, once its pod was found, of
-// its worker Job and its pod (by the UIDs discovery found them under).
-function roleEnds(observed, job, watch) {
-  const [manager, worker, pod] = [job?.uid, watch?.workerJobUid, watch?.podUid].map((uid) => observed.of(uid) ?? {});
-  return { manager: manager.end ?? null, worker: worker.end ?? null, podExit: pod.exit ?? null, podPhase: pod.phase ?? null };
+// The ends of one route Job: what every read showed of its manager Job (by the Job's UID) and of each worker Job and pod
+// that discovery validated for it (by their UIDs): the ones the watch found once its pod was found and, review 5 (C, D4),
+// the ones an earlier discovery poll validated before MultiKueue replaced them. A failure that any of them showed is the
+// end; else the watch's worker Job and pod give it (null before its pod was found).
+function roleEnds(observed, job, watch, validated = { workers: new Set(), pods: new Set() }) {
+  const end = (key, field, uids) => {
+    const shown = [...new Set(uids)].map((uid) => observed.of(uid)?.[field] ?? null);
+    return shown.find((value) => !END_PASS[key](value)) ?? shown[0];
+  };
+  const [workers, pods] = [[watch?.workerJobUid, ...validated.workers], [watch?.podUid, ...validated.pods]];
+  return {
+    manager: observed.of(job?.uid)?.end ?? null, worker: end('worker', 'end', workers),
+    podExit: end('podExit', 'exit', pods), podPhase: end('podPhase', 'phase', pods),
+  };
 }
 
 // Review 3 (D4): the signals of a harness run, each read from its own source, and the words of those that do not
@@ -1678,8 +1692,12 @@ async function run({
   const receipt = (name, value) => writeJson(path.join(session, name), value, 'wx');
   const jobs = {};
   const pods = {};
-  // A route Job's ends, from every read run made so far of its manager Job, worker Job and pod (by UID).
-  const endsOf = (role) => roleEnds(observed, jobs[role], pods[role]);
+  // Review 5 (C, D4): every worker Job UID and pod UID that discovery (pod-cert's, collect's) validated for each route Job,
+  // on any of its polls.
+  const validated = { harness: { workers: new Set(), pods: new Set() }, collect: { workers: new Set(), pods: new Set() } };
+  // A route Job's ends, from every read run made so far of its manager Job and of each worker Job and pod discovery validated
+  // for it (by UID).
+  const endsOf = (role) => roleEnds(observed, jobs[role], pods[role], validated[role]);
   // Which ciphertext generations were proven deleted (404 notFound): input copy, output object.
   const absent = { input: false, output: false };
   // D6: the harness Job's and pod's events read right after pod-cert, while fresh (events expire after about
@@ -1723,7 +1741,7 @@ async function run({
     const certFile = path.join(session, 'input.pem');
     const found = await step('pod-cert', async () => {
       for (let round = 0; round < limits.podCert[1]; round += 1) {
-        const answer = podCert({ job: jobs.harness, exec, certFile });
+        const answer = podCert({ job: jobs.harness, exec, certFile, validated: validated.harness });
         if (answer.ready) {
           // D9: the harness pod's log stream starts the moment pod-cert finds the pod.
           pods.harness = podWatch({ dir, role: 'harness', step: 'wait', exec, follow, pause, job: jobs.harness, found: answer, start: true });
@@ -1783,7 +1801,7 @@ async function run({
         try {
           value = await collect({
             privateDir: dir, profile, run: runId, repositoryId, expected: { head, target, mode, pod: found.pod, podUid: found.podUid },
-            resultLine: outcome.resultLine, collectJob: jobs.collect, exec, forward, pause, onPod,
+            resultLine: outcome.resultLine, collectJob: jobs.collect, exec, forward, pause, onPod, validated: validated.collect,
           });
         } catch (error) {
           if (!error?.notReady) throw error;
