@@ -28,7 +28,8 @@ export type SyncRoute =
   | 'unchanged'
   | `rebuild:${IntactReason}`
   | `refused:${StableReason}`
-  | 'edit-shape-fallback';
+  | 'edit-shape-fallback'
+  | 'failed';
 
 export type SyncWorkCounter =
   | 'replayRuns'
@@ -139,6 +140,17 @@ function exitToRoute(exit: SyncExit): SyncRoute {
 export function noteSyncExit(exit: SyncExit): void {
   if (!open || exitRoute) return;
   exitRoute = { route: exitToRoute(exit), reason: exit.reason };
+}
+
+/**
+ * Note that the sync failed with an error that no sink typed (INFRA-6812 F2): the record says
+ * `failed` with `reason`, a typed code (`syncFailureReason` in init.ts), so no failed sync is left
+ * with a null route and reason. An exit noted earlier keeps its route and reason; a failure
+ * outranks a route note, which is made only where the sync publishes.
+ */
+export function noteSyncFailure(reason: string): void {
+  if (!open || exitRoute) return;
+  exitRoute = { route: 'failed', reason };
 }
 
 /** Note where the keyed patch or the unchanged shortcut publishes. The first note stands. */

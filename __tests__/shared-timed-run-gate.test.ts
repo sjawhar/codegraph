@@ -203,6 +203,11 @@ const RULES: Rule[] = [
     change: setRecord(record => { record.route = 'refused:overlay-lock-unavailable'; record.reason = 'overlay-lock-unavailable'; }) },
   { name: 'an edit-shape fallback', state: 'FAIL', finding: 'edit-shape-fallback',
     change: setRecord(record => { record.route = 'edit-shape-fallback'; record.reason = 'unproved-overlay-patch'; }) },
+  // INFRA-6812 F2: a sync that failed with an error no sink typed records `failed` and a typed code.
+  { name: 'a failed sync with a typed code', state: 'FAIL', finding: 'failed',
+    change: setRecord(record => { record.route = 'failed'; record.reason = 'defect-TypeError'; }) },
+  { name: 'a failed sync without a reason', state: 'UNKNOWN', finding: 'schema-invalid: reason',
+    change: setRecord(record => { record.route = 'failed'; record.reason = null; }) },
   { name: 'the unchanged route on an edit sample', state: 'FAIL', finding: 'unchanged',
     change: setRecord(record => { record.route = 'unchanged'; }) },
   { name: 'one exact replay', state: 'FAIL', finding: 'exactReplays',
@@ -228,7 +233,7 @@ const RULES: Rule[] = [
 
 describe('timed-run gate: one row per rule', () => {
   it('holds every row it was written with', () => {
-    expect(RULES).toHaveLength(43);
+    expect(RULES).toHaveLength(45);
     expect(new Set(RULES.map(rule => rule.name)).size).toBe(RULES.length);
   });
 

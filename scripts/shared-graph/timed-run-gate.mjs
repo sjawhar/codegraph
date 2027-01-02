@@ -207,6 +207,8 @@ function invalidField(record) {
   if (reason !== null && !(typeof reason === 'string' && CODE.test(reason))) return 'reason';
   if (route === 'keyed' || route === 'unchanged') return reason === null ? undefined : 'reason';
   if (route === 'edit-shape-fallback') return reason === null ? 'reason' : undefined;
+  // A sync that failed with an error no sink typed names a typed code (INFRA-6812 F2); its route is not allowed.
+  if (route === 'failed') return reason === null ? 'reason' : undefined;
   const exit = typeof route === 'string' ? /^(?:rebuild|refused):(.+)$/.exec(route) : null;
   if (!exit || !CODE.test(exit[1])) return 'route';
   return reason === exit[1] ? undefined : 'reason';
