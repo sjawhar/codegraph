@@ -1218,41 +1218,91 @@ function resultRecord(ended, route, podUid) {
   return { ...fields, resultObject };
 }
 
-// Review 3 finding C (D4): the ends a route pod's watch saw of its worker Job and its pod, each check passing or not:
-// worker is Complete, Failed or null (no terminal condition read), podExit the build container's terminated exit code or
-// null, and podPhase the pod's phase or null, read apart from the exit (an evicted pod is Failed with no container exit).
-// An end that was not read is not a failure.
-const NO_END = Object.freeze({ worker: null, podExit: null, podPhase: null });
+// Review 3 finding C and review 4 finding C (D4): the ends the session read of a route Job's manager Job, its worker Job and
+// its pod, each check passing or not: manager and worker are Complete, Failed or null (no terminal condition read), podExit
+// the build container's exit code or null, and podPhase the pod's phase or null, read apart from the exit (an evicted pod is
+// Failed with no container exit). An end that was not read is not a failure.
+const jobPasses = (end) => end === null || end === 'Complete';
 const END_PASS = {
-  worker: (end) => end === null || end === 'Complete',
+  manager: jobPasses,
+  worker: jobPasses,
   podExit: (code) => code === null || code === 0,
   podPhase: (phase) => phase !== 'Failed',
 };
-const END_WORDS = { worker: 'worker', podExit: 'pod-exit', podPhase: 'pod-phase' };
+const POD_ENDS = ['worker', 'podExit', 'podPhase'];
+const END_WORDS = { manager: 'manager', worker: 'worker', podExit: 'pod-exit', podPhase: 'pod-phase' };
 const END_DETAIL = {
+  manager: (role) => `the ${role} manager Job ended Failed`,
   worker: (role) => `the ${role} worker Job ended Failed`,
   podExit: (role, code) => `the ${role} pod's build container exited ${code}`,
   podPhase: (role) => `the ${role} pod's phase is Failed`,
 };
 const POD_PHASES = ['Pending', 'Running', 'Succeeded', 'Failed', 'Unknown'];
-const endChecks = (ends) => Object.keys(END_PASS).map((key) => [END_WORDS[key], END_PASS[key](ends[key])]);
+const endChecks = (ends, keys = Object.keys(END_PASS)) => keys.map((key) => [END_WORDS[key], END_PASS[key](ends[key])]);
 const failedWords = (checks) => checks.filter(([, pass]) => !pass).map(([word]) => word);
 const endFailures = (ends) => failedWords(endChecks(ends));
 const endDetail = (role, ends) => Object.keys(END_PASS).filter((key) => !END_PASS[key](ends[key])).map((key) => END_DETAIL[key](role, ends[key])).join('; ');
 
-// One more kept read (by UID) of a watch's worker Job or pod, folded into what it saw before: a value a later read
+// What one read shows of a Job's end: Failed when a Failed or FailureTarget condition is True or the Job counts a failed pod
+// (backoffLimit 0: one failed pod fails the Job), whatever other condition it also shows; else Complete when Complete is
+// True; else null. (jobEnd is the terminal condition that the wait and the D11 check take; this is not it.)
+function jobEndSeen(job) {
+  const types = (job?.status?.conditions ?? []).filter((c) => c?.status === 'True').map((c) => c.type);
+  const failedPods = job?.status?.failed;
+  if (types.includes('Failed') || types.includes('FailureTarget') || (Number.isInteger(failedPods) && failedPods > 0)) return 'Failed';
+  return types.includes('Complete') ? 'Complete' : null;
+}
+
+// What one read shows of a pod's build container exit: a non-zero exit it shows now or from before a restart (lastState),
+// else the exit it shows now, else null.
+function podExitSeen(pod) {
+  const build = (pod?.status?.containerStatuses ?? []).find((c) => c?.name === 'build');
+  const [now, before] = [build?.state?.terminated?.exitCode, build?.lastState?.terminated?.exitCode].map((code) => (Number.isInteger(code) ? code : null));
+  return [now, before].find((code) => code !== null && code !== 0) ?? now;
+}
+
+// One more read of a Job or a pod (by UID) folded into what the reads of that UID before it showed: a value a later read
 // shows replaces an earlier one, except that it never replaces a failure, and a read that shows no value keeps the last.
-function foldEnd(seen, name, object) {
-  const fold = (key, now) => (!END_PASS[key](seen[key]) || now === null ? seen[key] : now);
-  if (name === 'worker-job') return { ...seen, worker: fold('worker', jobEnd(object)) };
-  if (name !== 'pod') return seen;
-  const terminated = (object?.status?.containerStatuses ?? []).find((c) => c.name === 'build')?.state?.terminated;
+const SEEN_PASS = { end: jobPasses, exit: END_PASS.podExit, phase: END_PASS.podPhase };
+function foldEnd(seen, object) {
+  const fold = (key, now) => (!SEEN_PASS[key](seen[key]) || now === null ? seen[key] : now);
+  if (seen.kind === 'Job') return { ...seen, end: fold('end', jobEndSeen(object)) };
   const phase = object?.status?.phase;
-  return {
-    ...seen,
-    podExit: fold('podExit', Number.isInteger(terminated?.exitCode) ? terminated.exitCode : null),
-    podPhase: fold('podPhase', POD_PHASES.includes(phase) ? phase : null),
+  return { ...seen, exit: fold('exit', podExitSeen(object)), phase: fold('phase', POD_PHASES.includes(phase) ? phase : null) };
+}
+
+// Review 4 finding C (D4): run reads a route object's status only with `kubectl get`, of a Job by name and of pods by name or
+// by their Job's label, in any step and through any context: pod-cert's and collect's discovery, their second reads of the
+// pod, the watch's polls, the D11 check and the canary check's final reads. observeReads wraps run's exec so that every
+// answer of one folds into one record per UID it shows (foldEnd), which roleEnds and then the collect, outcome and ends
+// steps read. An object of another UID is that object's evidence, never the route object's; an answer that failed, an
+// object of another kind and every other command (events, logs, create) are none.
+const READ_KINDS = { job: 'Job', pod: 'Pod', pods: 'Pod' };
+function observeReads(exec) {
+  const seen = new Map();
+  const observe = (kind, object) => {
+    const uid = object?.metadata?.uid;
+    if (!UID.test(uid ?? '') || (object.kind !== undefined && object.kind !== kind)) return;
+    seen.set(uid, foldEnd(seen.get(uid) ?? (kind === 'Job' ? { kind, end: null } : { kind, exit: null, phase: null }), object));
   };
+  return {
+    exec: (command, args, options) => {
+      const answer = exec(command, args, options);
+      const kind = command === 'kubectl' && args[0] === '--context' && args[2] === '-n' && args[4] === 'get' ? READ_KINDS[args[5]] : undefined;
+      const value = kind === undefined ? null : parsedJson(answer);
+      const objects = value?.kind === 'List' ? value.items : [value];
+      for (const object of Array.isArray(objects) ? objects : []) observe(kind, object);
+      return answer;
+    },
+    of: (uid) => seen.get(uid) ?? null,
+  };
+}
+
+// The ends of one route Job: what every read showed of its manager Job (by the Job's UID) and, once its pod was found, of
+// its worker Job and its pod (by the UIDs discovery found them under).
+function roleEnds(observed, job, watch) {
+  const [manager, worker, pod] = [job?.uid, watch?.workerJobUid, watch?.podUid].map((uid) => observed.of(uid) ?? {});
+  return { manager: manager.end ?? null, worker: worker.end ?? null, podExit: pod.exit ?? null, podPhase: pod.phase ?? null };
 }
 
 // Review 3 (D4): the signals of a harness run, each read from its own source, and the words of those that do not
@@ -1264,7 +1314,7 @@ function foldEnd(seen, name, object) {
 function runOutcome({ manager, worker, podExit, podPhase, streamExit, stepFailed, readback, receiptExit, receiptStep, summary }) {
   return failedWords([
     ['manager', manager === 'Complete'],
-    ...endChecks({ worker, podExit, podPhase }),
+    ...endChecks({ worker, podExit, podPhase }, POD_ENDS),
     ['stream-exit', streamExit === 0],
     ['step-failed', stepFailed === 0],
     ['readback', readback === 'OK'],
@@ -1311,8 +1361,8 @@ function containerState(pod) {
 // One route pod, watched from the moment it is found (D9): its log stream in <private>/logs/<role>-pod.log (a
 // follow again goes to <role>-pod.<n>.log and holds the whole log again), and the last successful read of the
 // manager Job, the worker Job and the pod object, each kept in <private>/logs/ (MultiKueue removes the worker
-// Job and its pod when the manager Job ends). Review 3 finding C: ends holds what every kept read of the worker Job
-// and the pod showed (foldEnd), so a later read never erases a failure that an earlier one showed.
+// Job and its pod when the manager Job ends). Review 4 finding C: its reads, as every status read run makes, fold into
+// run's record per UID (observeReads), so a later read never erases a failure that an earlier one showed.
 function podWatch({ dir, role, step, exec, follow, pause, job, found, start = false }) {
   const logs = path.join(dir, 'logs');
   fs.mkdirSync(logs, { mode: 0o700, recursive: true });
@@ -1322,7 +1372,7 @@ function podWatch({ dir, role, step, exec, follow, pause, job, found, start = fa
   const watch = {
     role, context: found.context, pod: found.pod, podUid: found.podUid, workerJobUid: found.workerJobUid,
     markers: role === 'harness' ? [`INPUT_CERT ${found.pod} ${found.podUid}`, marker] : [marker],
-    files: [], stream: null, managerEnd: null, managerGone: false, followedTerminated: false, stopped: false, ends: NO_END,
+    files: [], stream: null, managerEnd: null, managerGone: false, followedTerminated: false, stopped: false,
   };
   // A read kept only when it names the object of this watch (by UID); returns the object or null.
   watch.read = (name, context, args, uid) => {
@@ -1330,7 +1380,6 @@ function podWatch({ dir, role, step, exec, follow, pause, job, found, start = fa
     const value = parsedJson(answer);
     if (value?.metadata?.uid !== uid) return null;
     fs.writeFileSync(keptFile(name), answer.stdout, { mode: 0o600 });
-    watch.ends = foldEnd(watch.ends, name, value);
     return value;
   };
   watch.kept = (name) => (fs.existsSync(keptFile(name)) ? text(keptFile(name)) : null);
@@ -1594,9 +1643,13 @@ function inputReadOf(session) {
 async function run({
   privateDir, sessionDir: session, profile, run: runId, repositoryId, target, mode, head, archiveSha256, scratchGiB,
   template, files, canary, rehearsalFrom, control, deleteJobs = false,
-  exec = defaultExec, storage = createStorage(), forward = portForward, follow = followLog, pause = sleep, now = () => new Date().toISOString(),
+  exec: rawExec = defaultExec, storage = createStorage(), forward = portForward, follow = followLog, pause = sleep, now = () => new Date().toISOString(),
   polls = {}, clusterJob = path.join(__dirname, 'cluster-job.cjs'), routeCanary = path.join(__dirname, 'route-canary.cjs'),
 }) {
+  // Review 4 finding C (D4): every call run makes goes through this exec, so every status read of a route object, in any
+  // step, folds into one record per UID; endsOf reads a route Job's ends from it.
+  const observed = observeReads(rawExec);
+  const exec = observed.exec;
   leakControl(profile, control);
   const dir = checkPrivateDir(privateDir);
   need(typeof session === 'string' && fs.existsSync(session) && fs.lstatSync(session).isDirectory(), 'run', 'the session dir must exist');
@@ -1625,6 +1678,8 @@ async function run({
   const receipt = (name, value) => writeJson(path.join(session, name), value, 'wx');
   const jobs = {};
   const pods = {};
+  // A route Job's ends, from every read run made so far of its manager Job, worker Job and pod (by UID).
+  const endsOf = (role) => roleEnds(observed, jobs[role], pods[role]);
   // Which ciphertext generations were proven deleted (404 notFound): input copy, output object.
   const absent = { input: false, output: false };
   // D6: the harness Job's and pod's events read right after pod-cert, while fresh (events expire after about
@@ -1753,16 +1808,16 @@ async function run({
         need(value.output.status === 'ABSENT', 'collect', `the output generation is ${value.output.status}, not proven absent`);
         need(settled && pods.collect.complete() !== null, 'collect', 'the collect pod log stream ended without its COLLECT_EXIT line: UNKNOWN');
         // Review finding 5 (D4): an affirmative end. The stream holds exactly one end-marker line and it is COLLECT_EXIT 0
-        // (143 is SIGTERM, 1 a failure; anything else is malformed), and the collect Job did not end Failed (its
-        // backoffLimit is 0, so a failed pod fails the Job, and MultiKueue copies that to the manager Job).
+        // (143 is SIGTERM, 1 a failure; anything else is malformed).
         const ends = logLines(pods.collect.complete()).filter((line) => line.startsWith('COLLECT_EXIT'));
         need(ends.length === 1 && ends[0] === 'COLLECT_EXIT 0', 'collect', 'the collect pod log does not end with exactly one COLLECT_EXIT 0 line');
-        need(pods.collect.managerEnd !== 'Failed', 'collect', `Job ${jobs.collect.name} ended Failed`);
-        // Review 2 finding 3 and review 3 finding C (D4): every read the session kept of the collect worker Job and of
-        // its pod, each by UID, as the outcome step reads the harness's. A failure any of them showed (a worker Job Failed,
-        // a build container exit that is not 0, a pod phase Failed) fails the step; an end not read (MultiKueue removed the
-        // worker Job and the pod first) is not by itself a failure.
-        need(endFailures(pods.collect.ends).length === 0, 'collect', endDetail('collect', pods.collect.ends));
+        // Review 2 finding 3 and review 3 and 4 finding C (D4): every read run made of the collect manager Job, its worker Job
+        // and its pod, each by UID (discovery, the readiness read and the watch's polls), as the outcome step reads the
+        // harness's. A failure any of them showed (a Job Failed: its backoffLimit is 0, so a failed pod fails the Job, and
+        // MultiKueue copies that to the manager Job; a build container exit that is not 0; a pod phase Failed) fails the
+        // step; an end not read (MultiKueue removed the worker Job and the pod first) is not by itself a failure.
+        const seen = endsOf('collect');
+        need(endFailures(seen).length === 0, 'collect', endDetail('collect', seen));
         return value;
       }
       throw new RouteError('collect', 'the collect pod did not serve in time');
@@ -1817,10 +1872,11 @@ async function run({
       fs.copyFileSync(candidate, path.join(session, 'summary.json'), fs.constants.COPYFILE_EXCL);
     }).catch(() => {});
     await step('outcome', () => {
-      // Review 3 (D4): a harness run that failed is never RUN PASS; D4 then keeps its Jobs.
-      const seen = pods.harness?.ends ?? NO_END;
+      // Review 3 (D4): a harness run that failed is never RUN PASS; D4 then keeps its Jobs. Review 4 finding C: its Job, worker
+      // Job and pod signals are what every read run made of them so far showed (pod-cert, the wait, the D11 check), by UID.
+      const seen = endsOf('harness');
       const signals = {
-        manager: outcome.job, worker: seen.worker, podExit: seen.podExit, podPhase: seen.podPhase,
+        manager: seen.manager, worker: seen.worker, podExit: seen.podExit, podPhase: seen.podPhase,
         streamExit: outcome.harnessExit, stepFailed: outcome.privateStepFailed.length + outcome.otherStepFailed,
         readback: collected?.readback ?? null, receiptExit: collected?.harnessExit ?? null, receiptStep: collected ? collected.failedStep : null,
         summary: record.summary ?? null,
@@ -1836,12 +1892,14 @@ async function run({
       record.canaryCheck = canaryLines(answer);
       need(record.canaryCheck.verdict === 'PASS', 'canary-check', `the canary check verdict is ${record.canaryCheck.verdict}`);
     }).catch(() => {});
-    // Review 3 finding C (D4): the canary check made the session's last reads of each route pod's worker Job and pod. A
-    // failure that any read of them showed, those last reads too, is never RUN PASS, so --delete-jobs then keeps the Jobs.
+    // Review 3 and 4 finding C (D4): the canary check made the session's last reads of each route Job's manager Job, worker
+    // Job and pod. A failure that any read run made of them showed (discovery, the readiness read, the watch, the D11 check,
+    // those last reads too), each by UID, is never RUN PASS, so --delete-jobs then keeps the Jobs.
     await step('ends', () => {
-      record.ends = Object.fromEntries(Object.entries(pods).map(([role, watch]) => [role, { ...watch.ends, failed: endFailures(watch.ends) }]));
-      const failed = Object.entries(pods).filter(([, watch]) => endFailures(watch.ends).length > 0);
-      need(failed.length === 0, 'ends', failed.map(([role, watch]) => endDetail(role, watch.ends)).join('; '));
+      const ends = Object.fromEntries(Object.keys(jobs).map((role) => [role, endsOf(role)]));
+      record.ends = Object.fromEntries(Object.entries(ends).map(([role, seen]) => [role, { ...seen, failed: endFailures(seen) }]));
+      const failed = Object.entries(ends).filter(([, seen]) => endFailures(seen).length > 0);
+      need(failed.length === 0, 'ends', failed.map(([role, seen]) => endDetail(role, seen)).join('; '));
     }).catch(() => {});
     // D4: --delete-jobs deletes the Jobs only after a PASS verdict; after a FAIL their TTL removes them.
     const passed = steps.every((entry) => entry.status === 'ok') && steps.some((entry) => entry.step === 'canary-check');
@@ -2053,7 +2111,7 @@ module.exports = {
   ROUTE, AUTH_ENVELOPED_OID, STEPS, RouteError,
   profileRoute, checkPrivateDir, keygen, authEnveloped, encrypt, decrypt, tarEntries,
   createStorage, stage, collect, parseResultLine, deleteObjects, routeTarget, privateRepositoryId,
-  collectJob, findWorkerPod, podCert, portForward, followLog, run, runOutcome, runLines, canaryLines, main,
+  collectJob, findWorkerPod, podCert, portForward, followLog, run, runOutcome, observeReads, runLines, canaryLines, main,
 };
 
 if (require.main === module) {
