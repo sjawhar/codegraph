@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -55,7 +56,7 @@ const git = (cwd, ...args) => {
 // call that never resolves (unresolved_refs after linking) and an object literal
 // whose members are indexed by name (object_members_fts), as in the public
 // fixture of test-shared-graph.mjs.
-function fixture(root, { cycle = false, namesakes = 0, namesakeConstants = 0 } = {}) {
+function fixture(root, { cycle = false, namesakes = 0, namesakeConstants = 0, crowd = 0 } = {}) {
   const repo = join(root, 'fixture');
   mkdirSync(join(repo, 'src'), { recursive: true });
   git(root, 'init', '--quiet', '--initial-branch', 'main', repo);
@@ -87,6 +88,8 @@ function fixture(root, { cycle = false, namesakes = 0, namesakeConstants = 0 } =
   // Files listed before src/core.ts, each with a function, or a constant, of the name of its first function, `leaf`.
   for (let i = 0; i < namesakes; i++) write(`src/aaa-leaf-${i}.ts`, ['export function leaf() { return 1; }']);
   for (let i = 0; i < namesakeConstants; i++) write(`src/aab-leaf-${i}.ts`, [`export const leaf = ${i};`]);
+  // One file listed before src/core.ts of `crowd` functions leaf0, leaf1, ...: each name has `leaf` as its prefix.
+  if (crowd) write('src/aac-crowd.ts', Array.from({ length: crowd }, (_, i) => `export function leaf${i}() { return ${i}; }`));
   if (cycle) {
     // Two modules that import each other: a circular import the merge does not touch.
     write('src/ring-a.ts', ['import { ringB } from "./ring-b";', 'export function ringA(): number { return ringB() + 1; }']);
@@ -389,7 +392,8 @@ fi`);
 // listed before it each hold a function `leaf`, and 30 more a constant `leaf`; the CLI ranks each of them above the
 // selected node (their file names hold the name). The CLI's JSON query at its default limit lists 10 of them and
 // leaves the selected node out. The query the cli boundary compares must answer with the selected node, the same
-// command on both arms, so that identical bytes on both arms are parity.
+// command on both arms, so that identical bytes on both arms are parity. Its limit is the bound of 1,000 matches
+// (review 5), which the 61 functions named leaf are within.
 test('control 8: a JSON query for a name 60 other functions share answers with the selected node, and the cli boundary compares it', t => {
   const clis = releaseClis();
   const root = scratch(t);
@@ -405,7 +409,7 @@ test('control 8: a JSON query for a name 60 other functions share answers with t
   assert.equal(commands.length, 13, describe(run));
   const [query, args] = commands.find(([, argv]) => argv[0] === 'query' && argv.includes('--json')) ?? [];
   assert.notEqual(query, undefined, `the cli streams lack a JSON query\n${describe(run)}`);
-  assert.equal(args[1], 'leaf');
+  assert.deepEqual(args, ['query', 'leaf', '--json', '--kind', 'function', '--limit', '1000'], describe(run));
   assert.deepEqual(commands.find(([, argv]) => argv[0] === 'node' && argv[1] === 'leaf')?.[1], ['node', 'leaf', '--file', 'src/core.ts']);
   // The fresh answer holds the selected node (src/core.ts line 1) among all 61 functions named leaf.
   assert.equal(saved(query, 'fresh', 'status'), '0');
@@ -417,19 +421,66 @@ test('control 8: a JSON query for a name 60 other functions share answers with t
     for (const stream of ['stdout', 'stderr', 'status']) assert.equal(saved(i, 'fresh', stream), saved(i, 'shared', stream), `command ${i} ${stream}`);
   }
   // Controls, on the same fresh index: the CLI's default JSON query for the name lists 10 matches without the selected
-  // node, and so does the query at the case's limit without its kind, which the constants crowd.
+  // node, and the case's query at a limit of 60, one under the 61 functions named leaf, lists 60 without it: the
+  // answer holds the selected node because the limit covers every match of its kind.
   const fresh = args => spawnSync(clis.cli, args, { cwd: join(run.retained, 'case-1', 'checkout'), encoding: 'utf8',
     env: { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: root, CODEGRAPH_DIR: '.codegraph-fresh', CODEGRAPH_NO_DAEMON: '1',
       CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' } });
-  const limit = args[args.indexOf('--limit') + 1];
   for (const [what, argv, count] of [['the default query', ['query', 'leaf', '--json'], '10'],
-    ['the query without its kind', ['query', 'leaf', '--json', '--limit', limit], limit]]) {
+    ['the case\'s query at a limit of 60', ['query', 'leaf', '--json', '--kind', 'function', '--limit', '60'], '60']]) {
     const result = fresh(argv);
     assert.equal(result.status, 0, result.stderr);
     const nodes = JSON.parse(result.stdout).map(({ node }) => node);
     assert.equal(String(nodes.length), count, what);
     assert(!nodes.some(node => node.filePath === 'src/core.ts'), `${what} lists the selected node: the fixture is not crowded`);
     assert(result.stderr.includes(`truncated at ${count}`), what);
+  }
+});
+
+// Review 5 (unbounded query): the CLI's JSON query reads up to five times its limit in full-text rows and spreads
+// their scores into one Math.max call, which the release runtime refuses past about 125,000 arguments (exit 1,
+// "Maximum call stack size exceeded"); at e21f27f2 the case's limit was every node of the kind in the fresh index.
+// Here 1,001 functions leaf0 to leaf1000 crowd `leaf`, the changed file's first function, past the 1,000 matches the
+// case's query asks for at most: the case reads the next function of the changed file, branchLeaf, whose matches
+// its query lists in full, and every command reads that node.
+test('control 10: a name crowded past the query bound gives way to the next function of the changed file, and the JSON query stays bounded', t => {
+  const clis = releaseClis();
+  const root = scratch(t);
+  const fx = fixture(root, { crowd: 1001 });
+  const run = runCases(root, { ...clis, stockCli: null }, caseList(root, [{ label: 'crowded-past-bound', base: fx.base, merge: fx.merge }]), fx.repo);
+  const { record } = run;
+  assert(record, describe(run));
+  for (const name of boundaries) assert.equal(record.boundaries[name].state, 'PASS', `${name}: ${describe(run)}`);
+  const streams = join(run.retained, 'case-1', 'cli');
+  const saved = (i, side, stream) => readFileSync(join(streams, `${i}-${side}.${stream}`), 'utf8');
+  const commands = readdirSync(streams).map(file => /^([0-9]+)-fresh\.argv$/.exec(file)?.[1]).filter(Boolean).map(Number)
+    .map(i => [i, JSON.parse(saved(i, 'fresh', 'argv'))]);
+  assert.equal(commands.length, 13, describe(run));
+  const [query, args] = commands.find(([, argv]) => argv[0] === 'query' && argv.includes('--json')) ?? [];
+  assert.notEqual(query, undefined, `the cli streams lack a JSON query\n${describe(run)}`);
+  assert.deepEqual(args, ['query', 'branchLeaf', '--json', '--kind', 'function', '--limit', '1000'], describe(run));
+  assert.deepEqual(commands.find(([, argv]) => argv[0] === 'node' && argv[1] === 'branchLeaf')?.[1],
+    ['node', 'branchLeaf', '--file', 'src/core.ts'], describe(run));
+  // The fresh answer is branchLeaf of src/core.ts, line 2, alone, with nothing cut.
+  assert.equal(saved(query, 'fresh', 'status'), '0');
+  assert.equal(saved(query, 'fresh', 'stderr'), '');
+  assert.deepEqual(JSON.parse(saved(query, 'fresh', 'stdout')).map(({ node }) => [node.name, node.kind, node.filePath, node.startLine]),
+    [['branchLeaf', 'function', 'src/core.ts', 2]]);
+  for (const [i] of commands) {
+    for (const stream of ['stdout', 'stderr', 'status']) assert.equal(saved(i, 'fresh', stream), saved(i, 'shared', stream), `command ${i} ${stream}`);
+  }
+  // Controls, on the same fresh index: leaf's query at the bound lists 1,000 of its 1,002 matches and says it cut
+  // them; at e21f27f2's limit, the 1,024 functions of the index, it lists all 1,002: that answer grows with the crowd.
+  const fresh = argv => spawnSync(clis.cli, argv, { cwd: join(run.retained, 'case-1', 'checkout'), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    env: { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: root, CODEGRAPH_DIR: '.codegraph-fresh', CODEGRAPH_NO_DAEMON: '1',
+      CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' } });
+  for (const [what, argv, rows, cut] of [
+    ['leaf at the bound', ['query', 'leaf', '--json', '--kind', 'function', '--limit', '1000'], 1000, true],
+    ['leaf at every function of the index', ['query', 'leaf', '--json', '--kind', 'function', '--limit', '1024'], 1002, false]]) {
+    const result = fresh(argv);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).length, rows, what);
+    assert.equal(result.stderr.includes('Results truncated at 1000;'), cut, what);
   }
 });
 
@@ -999,6 +1050,63 @@ test('a JSON query counts only when its answer holds the node the case selected,
   ];
   if (typeof cliUnanswered(query, result(JSON.stringify([node({})]))) !== 'string') problems.push('no selected node: an answer');
   assert.deepEqual(problems, []);
+});
+
+// cases.mjs cliSymbol picks the node the cli boundary reads, and jsonQuery the JSON query for it. A node the case can
+// read is a function or method of a changed file whose name starts with a letter. Of those, in the order of the
+// changed files and then by line, it is the first whose full-text matches of its kind number at most the 1,000 the
+// query asks for (review 5: the query stays bounded), so that the query lists every match and with them the node;
+// else the first, whose bounded answer the exact-node check (cliUnanswered) judges. The CLI's full-text query takes
+// each word of the name as a prefix in a node's id, name, qualified name, docstring and signature, and drops the
+// words AND, OR, NOT and NEAR (src/db/queries.ts searchNodesFTS): a name of only those has no full-text query, no
+// count, and is passed over. Each database here is made with the release's own schema.
+test('the cli boundary reads the first changed function or method its bounded JSON query lists in full, else the first', async () => {
+  const { cliSymbol, jsonQuery } = await cases();
+  const schema = readFileSync(join(releaseClis().dist, 'db', 'schema.sql'), 'utf8');
+  // src/a.ts holds _hidden (line 1), crowded (line 2) and roomy (line 3), src/b.ts the method other (line 1), src/c.ts
+  // the method not (line 1) and the function next (line 2), and src/crowd.ts the crowd, each [kind, name, docstring].
+  const pick = (paths, crowd) => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schema);
+      const insert = db.prepare(`INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line,
+        start_column, end_column, docstring, updated_at) VALUES (?, ?, ?, ?, ?, 'typescript', ?, ?, 0, 1, ?, 1)`);
+      const add = (id, kind, name, file, line, docstring = null) => insert.run(id, kind, name, name, file, line, line, docstring);
+      add('function:a-hidden', 'function', '_hidden', 'src/a.ts', 1);
+      add('function:a-crowded', 'function', 'crowded', 'src/a.ts', 2);
+      add('function:a-roomy', 'function', 'roomy', 'src/a.ts', 3);
+      add('method:b-other', 'method', 'other', 'src/b.ts', 1);
+      add('method:c-not', 'method', 'not', 'src/c.ts', 1);
+      add('function:c-next', 'function', 'next', 'src/c.ts', 2);
+      crowd.forEach(([kind, name, docstring], i) => add(`crowd:${i}`, kind, name, 'src/crowd.ts', i + 1, docstring));
+      const symbol = cliSymbol(db, paths);
+      return symbol && { ...symbol };
+    } finally { db.close(); }
+  };
+  const many = (count, kind, name, docstring = null) => Array.from({ length: count }, (_, i) => [kind, name(i), docstring]);
+  const crowded = { id: 'function:a-crowded', name: 'crowded', kind: 'function', file: 'src/a.ts', line: 2 };
+  const roomy = { id: 'function:a-roomy', name: 'roomy', kind: 'function', file: 'src/a.ts', line: 3 };
+  const other = { id: 'method:b-other', name: 'other', kind: 'method', file: 'src/b.ts', line: 1 };
+  const next = { id: 'function:c-next', name: 'next', kind: 'function', file: 'src/c.ts', line: 2 };
+  const choices = [
+    ['no crowd: the first function by line whose name starts with a letter', ['src/a.ts'], [], crowded],
+    ['999 functions crowded0 to crowded998: 1,000 matches, at the bound', ['src/a.ts'], many(999, 'function', i => `crowded${i}`), crowded],
+    ['1,000 functions crowded0 to crowded999: 1,001 matches, past the bound', ['src/a.ts'], many(1000, 'function', i => `crowded${i}`), roomy],
+    ['1,000 functions whose docstring says crowded: past the bound', ['src/a.ts'], many(1000, 'function', i => `filler${i}`, 'crowded'), roomy],
+    ['1,000 constants crowded0 to crowded999: another kind, no crowd', ['src/a.ts'], many(1000, 'constant', i => `crowded${i}`), crowded],
+    ['both functions of the changed file past the bound: the first', ['src/a.ts'],
+      [...many(1000, 'function', i => `crowded${i}`), ...many(1000, 'function', i => `roomy${i}`)], crowded],
+    ['the changed files in their order: the method of the first', ['src/b.ts', 'src/a.ts'], [], other],
+    ['1,000 methods other0 to other999: the next changed file', ['src/b.ts', 'src/a.ts'], many(1000, 'method', i => `other${i}`), crowded],
+    ['the method not, a name with no full-text query: the next function', ['src/c.ts'], [], next],
+    ['no function or method in the changed files', ['src/none.ts'], [], undefined],
+  ];
+  const problems = choices.map(([what, paths, crowd, want]) => [what, pick(paths, crowd), want])
+    .filter(([, got, want]) => JSON.stringify(got) !== JSON.stringify(want))
+    .map(([what, got, want]) => `${what}: ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(jsonQuery(roomy), ['query', 'roomy', '--json', '--kind', 'function', '--limit', '1000']);
+  assert.deepEqual(jsonQuery(other), ['query', 'other', '--json', '--kind', 'method', '--limit', '1000']);
 });
 
 // Review 4 finding A: the timer (peak-rss.py) records how a sync ended as an exit status or as the signal that ended

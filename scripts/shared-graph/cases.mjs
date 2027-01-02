@@ -403,14 +403,58 @@ export function judgeSyncRecords({ gate, engineNamesRecord, verdict, controls = 
   return { state: 'PASS', reason: `every timed shared sync's record passed; the scorer rejected ${controls.map(({ name }) => name).join(', ')}`, ...scored };
 }
 
+// Review 5: the CLI's JSON query reads up to five times its limit, plus five, in
+// full-text rows and spreads their scores into one Math.max call (src/db/queries.ts
+// searchNodes, searchNodesFTS; the CLI asks for one more than --limit), which the
+// release runtime refuses past about 125,000 arguments. The cli boundary's query
+// asks for at most this many matches, so the CLI reads at most 5,005 rows whatever
+// the index holds.
+export const CLI_QUERY_LIMIT = 1000;
+
+// The CLI's full-text query for a name (src/db/queries.ts searchNodesFTS): each
+// word of it a prefix phrase, joined by OR. '' when the name holds no word the CLI
+// searches for (only AND, OR, NOT or NEAR): the CLI then runs no full-text query.
+function fullTextQuery(name) {
+  return name.replace(/::/g, ' ').replace(/['"*():^]/g, ' ').split(/\s+/)
+    .filter(term => term.length > 0 && !/^(AND|OR|NOT|NEAR)$/i.test(term)).map(term => `"${term}"*`).join(' OR ');
+}
+
+// The node the cli boundary reads, from the fresh index `database`: a function or
+// method of the changed files `paths` whose name starts with a letter, in the
+// order of `paths` and then by line. Of those, the first whose full-text matches
+// of its kind number at most CLI_QUERY_LIMIT, so that its JSON query (jsonQuery)
+// lists every match and with them the node; else the first, whose bounded answer
+// cliUnanswered judges. A name the CLI runs no full-text query for has no count
+// and is passed over. Returns { id, name, kind, file, line }, or undefined when
+// the changed files hold no such node.
+export function cliSymbol(database, paths) {
+  const named = database.prepare(`SELECT id, name, kind, file_path AS file, start_line AS line FROM nodes
+    WHERE kind IN ('function', 'method') AND name GLOB '[A-Za-z]*' AND file_path = ? ORDER BY start_line, id`);
+  const matches = database.prepare(`SELECT count(*) AS count FROM (SELECT 1 FROM nodes_fts
+    CROSS JOIN nodes ON nodes.rowid = nodes_fts.rowid WHERE nodes_fts MATCH ? AND nodes.kind = ? LIMIT ?)`);
+  const all = paths.flatMap(path => named.all(path));
+  const within = ({ name, kind }) => {
+    const query = fullTextQuery(name);
+    return query !== '' && matches.get(query, kind, CLI_QUERY_LIMIT + 1).count <= CLI_QUERY_LIMIT;
+  };
+  return all.find(within) ?? all[0];
+}
+
+// The JSON query the cli boundary runs on both arms for `symbol`: its name, of its
+// kind, up to CLI_QUERY_LIMIT matches (the CLI's default is 10, and a crowded name
+// has more namesakes than that). --json stays the third word.
+export function jsonQuery(symbol) {
+  return ['query', symbol.name, '--json', '--kind', symbol.kind, '--limit', String(CLI_QUERY_LIMIT)];
+}
+
 // Ruling 112: a CLI command's bytes are evidence only when the fresh arm answered
 // it. Every success path of the CLI exits 0 and prints its answer, a notice
 // included, on stdout; an error goes to stderr with exit 1 (src/bin/codegraph.ts
 // success, info, warn, error). One command's nonzero exit is its answer:
 // `cycles` "exits 1 when there are any" circular imports, and with --json its
 // stdout is then { count, cycles } with count > 0. The case reads the node it
-// queries from the fresh index, `symbol` ({ id, name, kind, file, line }), and
-// asks for every node of its kind (runCase, the cli boundary), so
+// queries from the fresh index, `symbol` ({ id, name, kind, file, line }, cliSymbol),
+// and asks for up to CLI_QUERY_LIMIT nodes of its kind (jsonQuery), so
 // `query <symbol> --json` answers only when its list of matches (each
 // { node, ...match }) holds that node, its id, name, kind, file and first line:
 // `[]`, or a node of that name with another id, file or line, is no answer there,
@@ -855,21 +899,16 @@ function runCase(ctx, entry, index) {
       ready();
       const expected = new DatabaseSync(freshDb, { readOnly: true });
       let symbol;
-      let kindCount;
       try {
         // The node's identity, so that the JSON query must return this node and not a namesake (cliUnanswered).
-        const named = expected.prepare(`SELECT id, name, kind, file_path AS file, start_line AS line FROM nodes
-          WHERE kind IN ('function', 'method') AND name GLOB '[A-Za-z]*' AND file_path = ? ORDER BY start_line, id LIMIT 1`);
-        symbol = edit.pullRequestPaths.map(path => named.get(path)).find(Boolean);
-        if (symbol) kindCount = expected.prepare('SELECT count(*) AS count FROM nodes WHERE kind = ?').get(symbol.kind).count;
+        symbol = cliSymbol(expected, edit.pullRequestPaths);
       } finally { expected.close(); }
       assert(symbol, 'UNKNOWN: no function or method in the changed files to read through the CLI');
-      const { name, file, kind } = symbol;
-      // The JSON query asks for the node's kind, up to as many matches as the fresh index holds nodes of that kind,
-      // so the CLI cannot cut its answer (its default is 10, and a crowded name has more namesakes than that):
-      // each match is a node of that kind. The same command runs on both arms.
-      const commands = [['files', '--format', 'flat'], ['cycles', '--json'], ['query', name],
-        ['query', name, '--json', '--kind', kind, '--limit', String(kindCount)],
+      const { name, file } = symbol;
+      // The JSON query asks for the node's kind, up to CLI_QUERY_LIMIT matches, which list every match of the node
+      // cliSymbol picks when its name is within that bound: each match is a node of that kind. The same command runs
+      // on both arms.
+      const commands = [['files', '--format', 'flat'], ['cycles', '--json'], ['query', name], jsonQuery(symbol),
         ['explore', name], ['context', name], ['node', name, '--file', file], ['node', '--file', file, '--limit', '20'],
         ...['callers', 'callees', 'impact', 'implementations'].map(action => [action, name, '--file', file]), ['affected', file, '--json']];
       const streams = join(dir, 'cli');
