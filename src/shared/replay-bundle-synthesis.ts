@@ -2,6 +2,7 @@ import type { QueryBuilder } from '../db/queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { SYNTH_PASSES } from '../resolution/callback-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
+import { C_FN_PTR_PASS } from '../resolution/c-fnptr-synthesizer';
 import { GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer';
 import { TIER_PASS } from '../resolution/tier-synthesizer';
 import { IFACE_OVERRIDE_PASS } from '../resolution/interface-override-synthesis';
@@ -164,7 +165,8 @@ export async function settleBundleSynthesis(
       const passAdmission = partition.boundary === SYNTHESIS_ADMISSION_BOUNDARY && registry.includes(partition.pass);
       const passiveProvider = !remaining.has(partition.pass) &&
         (partition.pass === IFACE_OVERRIDE_PASS || partition.pass === JSX_SYNTHESIS_PASS ||
-          partition.pass === VUEX_DISPATCH_PASS || (allowPassiveTierMembership && partition.pass === TIER_PASS));
+          partition.pass === VUEX_DISPATCH_PASS || partition.pass === C_FN_PTR_PASS ||
+          (allowPassiveTierMembership && partition.pass === TIER_PASS));
       if (!passes.has(partition.pass) && !passAdmission && !passiveProvider) {
         throw new Error('Synthesis provider wrote a partition in a pass it did not settle');
       }

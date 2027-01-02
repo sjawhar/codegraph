@@ -347,7 +347,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               const cFnPtr = await planScopedCFnPtrSynthesis({
                 ...provider, cFnPtrActive: inputs.nextLanguages.has('c') || inputs.nextLanguages.has('cpp'),
                 changedFilesFromBase: [...options.added, ...options.changed, ...options.deleted],
+                changedSourcePaths: changed,
               });
+              work.cFnPtr = cFnPtr.work;
               const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&

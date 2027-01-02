@@ -4999,6 +4999,9 @@ export async function synthesizeCallbackEdges(
   if (goSynthesis?.sealProposals && !has('vue', ...JS_FAMILY)) {
     await captureOrderedPass(VUEX_DISPATCH_PASS, capture => vuexDispatchEdges(ctx, yieldToLoop, { active: false, capture }));
   }
+  if (goSynthesis?.sealProposals && !has('c', 'cpp')) {
+    orderedPasses.set(C_FN_PTR_PASS, await captureCFnPtrSynthesis(queries, ctx, yieldToLoop, undefined, false));
+  }
   let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;

@@ -3,6 +3,7 @@ import {
   C_FN_PTR_PASS, cFnPointerDispatchEdges, cFnPtrNamedFunctions, isCFnPtrFile, isCFnPtrFunction, isCFnPtrStruct,
   type CFnPtrSynthesisCapture,
 } from '../resolution/c-fnptr-synthesizer';
+import { compareSynthesisPaths } from '../resolution/event-emitter-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import type { ResolutionContext } from '../resolution/types';
 import type { Edge, Node } from '../types';
@@ -10,15 +11,14 @@ import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import type { PriorSynthesisProposals } from './replay-synthesis-proposals';
 import type { DerivedRead } from './resolution-dependencies';
 import type { ScopedSynthesisInput } from './scoped-synthesis';
-import type { OrderedSynthesisPass } from './synthesis-proposals';
+import type { OrderedSynthesisPass, SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
 import { digestText } from './witnesses';
 
 const BOUNDARY = 'callback-after-go-implements';
 const FORMAT = 'c-fnptr-retention-v1';
 const INCLUDE_INPUTS = 'include-inputs';
 
-type FileNodes = Parameters<CFnPtrSynthesisCapture['fileNodes']>[0];
-type ReadKind = 'indexed-file' | 'source' | 'path-exists' | FileNodes | 'name';
+type FileNodes = 'structs' | 'functions';
 type Answer = readonly [fingerprint: string, empty: boolean];
 type Address = Readonly<{ kind: string; key: string }>;
 
@@ -52,60 +52,11 @@ function nameAnswer(nodes: readonly Node[]): Answer {
   return [digestText(JSON.stringify(nodes.map(n => [n.id, n.filePath]))), nodes.length === 0];
 }
 
-/** Record the reads during the cold evaluation and keep its original proposal order. */
-export async function captureCFnPtrSynthesis(
-  queries: QueryBuilder, context: ResolutionContext, onYield: MaybeYield, onFraction?: (fraction: number) => void,
-): Promise<OrderedSynthesisPass & { edges: Edge[] }> {
-  const files = new Set<string>();
-  const observed = new Map<string, { kind: ReadKind; key: string; answer: Answer }>();
-  let consistent = true;
-  function observe(kind: ReadKind, key: string, answer: Answer): void {
-    const address = JSON.stringify([kind, key]);
-    const previous = observed.get(address)?.answer;
-    if (previous === undefined) observed.set(address, { kind, key, answer });
-    else if (previous[0] !== answer[0] || previous[1] !== answer[1]) consistent = false;
-  }
-  const edges = await cFnPointerDispatchEdges(queries, context, onYield, onFraction, {
-    files(ordered) {
-      for (const [ordinal, file] of ordered.entries()) {
-        files.add(file);
-        observe('indexed-file', file, [String(ordinal), false]);
-      }
-    },
-    source: (file, text) => observe('source', file, sourceAnswer(text)),
-    exists: (file, exists) => observe('path-exists', file, existenceAnswer(exists)),
-    fileNodes: (kind, file, nodes) => observe(kind, file, fileNodesAnswer(kind, nodes)),
-    name: (name, candidates) => observe('name', name, nameAnswer(candidates)),
-  });
-  const attempts = edges.map((edge, ordinal) => ({ pass: C_FN_PTR_PASS, ordinal, edge }));
-  const grouped = new Map<string, DerivedRead[]>();
-  function add(partition: string, lookupKind: string, lookupKey: string, empty: boolean): void {
-    let reads = grouped.get(partition);
-    if (!reads) grouped.set(partition, reads = []);
-    reads.push({ boundary: BOUNDARY, pass: C_FN_PTR_PASS, partition, lookupKind, lookupKey, empty });
-  }
-  if (consistent) {
-    let externalReads = 0;
-    for (const { kind, key, answer: [value, empty] } of observed.values()) {
-      if (kind === 'name') add(namePartition(key), kind, value, empty);
-      else if (files.has(key)) add(filePartition(key), kind, value, empty);
-      else {
-        add(INCLUDE_INPUTS, kind, JSON.stringify([key, value]), empty);
-        externalReads++;
-      }
-    }
-    add('', FORMAT, String(externalReads), false);
-  }
-  const derivedPartitions = Array.from(grouped, ([partition, reads]) => ({
-    boundary: BOUNDARY, pass: C_FN_PTR_PASS, partition, reads,
-  }));
-  return { edges, attempts, derivedPartitions };
-}
 
 export interface ScopedCFnPtrSynthesisInput {
-  queries: Pick<QueryBuilder, 'getFileByPath'>;
-  context: Pick<ResolutionContext, 'readFile' | 'fileExists' | 'getNodesInFile' | 'getNodesByName'>;
-  prior: Pick<PriorSynthesisProposals, 'hasReplacement'>;
+  queries: QueryBuilder;
+  context: ResolutionContext;
+  prior: Pick<PriorSynthesisProposals, 'hasReplacement' | 'seek'>;
   priorReads: ScopedSynthesisInput['prior'];
   /** Complete changed path and node domains relative to the effective predecessor. */
   changedFiles: Iterable<string>;
@@ -116,22 +67,25 @@ export interface ScopedCFnPtrSynthesisInput {
   activePasses: ReadonlySet<string>;
   cFnPtrActive: boolean;
   onYield: MaybeYield;
+  /** Exact source paths changed since the effective predecessor, before source-order adjustments. */
+  changedSourcePaths?: Iterable<string>;
 }
 
 interface ScopedCFnPtrSynthesis {
   settledPasses: readonly string[];
   derivedPartitions: readonly DerivedPartitionUpdate[];
-  proposalReplacements: readonly [];
-  registryUpdates: readonly [];
+  proposalReplacements: readonly SynthesisProposalReplacement[];
+  registryUpdates: NonNullable<ScopedSynthesisInput['registryUpdates']>;
   unproved?: Address;
+  work?: CFnPtrReplayWork;
 }
 
 function sameAnswer(read: DerivedRead, [fingerprint, empty]: Answer): boolean {
   return read.lookupKey === fingerprint && read.empty === empty;
 }
 
-/** Keep inherited proposals when the complete delta and external probes prove every input equal. */
-export async function planScopedCFnPtrSynthesis(input: ScopedCFnPtrSynthesisInput): Promise<ScopedCFnPtrSynthesis> {
+/** A v1 receipt can still prove its original cold proposals unaffected. */
+async function retainLegacyCFnPtrSynthesis(input: ScopedCFnPtrSynthesisInput): Promise<ScopedCFnPtrSynthesis> {
   const { context, queries, priorReads, onYield } = input;
   const retained: ScopedCFnPtrSynthesis = {
     settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [],
@@ -217,4 +171,302 @@ export async function planScopedCFnPtrSynthesis(input: ScopedCFnPtrSynthesisInpu
     if (isCFnPtrFile(file)) return unproved('base-relative-file', file);
   }
   return { ...retained, settledPasses: [C_FN_PTR_PASS] };
+}
+
+const SCOPE = 'c-fnptr-file-scope-v2';
+const EXTERNAL = 'c-fnptr-external-probe-v2';
+const MEMBER = 'indexed-file';
+const PAIR = 'proposal-pair';
+const READ = 'table-read';
+const WRITE = 'table-write';
+const FORMAT_V2 = 'format';
+type ProbeKind = 'source' | 'path-exists';
+type FileReceipt = { reads: Map<string, DerivedRead>; proposals: SynthesisProposal[] };
+type Probe = { kind: ProbeKind; file: string; answer: Answer };
+
+export interface CFnPtrReplayWork {
+  evaluatedFiles: number;
+  evaluationRounds: number;
+  postingRows: number;
+  externalProbeRevalidations: number;
+  /** All eligible paths are affected when the C/C++ language gate flips. */
+  languageGateMembers: number;
+  proposalsReplaced: number;
+}
+
+function scopeMarker(active: boolean): DerivedPartitionUpdate {
+  return {
+    boundary: SCOPE, pass: C_FN_PTR_PASS, partition: '', reads: [{
+      boundary: SCOPE, pass: C_FN_PTR_PASS, partition: '', lookupKind: FORMAT_V2,
+      lookupKey: active ? 'active' : 'inactive', empty: false,
+    }],
+  };
+}
+
+function probePartition(key: string, probe?: Probe): DerivedPartitionUpdate {
+  const boundary = EXTERNAL;
+  const pass = C_FN_PTR_PASS;
+  const reads: DerivedRead[] = [];
+  if (probe) {
+    reads.push({ boundary, pass, partition: key, lookupKind: 'listed', lookupKey: '', empty: false },
+      { boundary, pass, partition: key, lookupKind: 'answer', lookupKey: probe.answer[0], empty: probe.answer[1] });
+  }
+  return { boundary, pass, partition: key, reads };
+}
+
+class CFnPtrReceipts implements CFnPtrSynthesisCapture {
+  readonly files = new Map<string, FileReceipt>();
+  readonly probes = new Map<string, Probe>();
+  readonly attempts: SynthesisProposal[] = [];
+
+  constructor(private readonly isIndexed: (file: string) => boolean) {}
+
+  private file(path: string): FileReceipt {
+    let receipt = this.files.get(path);
+    if (!receipt) {
+      receipt = { reads: new Map(), proposals: [] };
+      this.files.set(path, receipt);
+    }
+    return receipt;
+  }
+
+  post(partition: string, lookupKind: string, lookupKey: string, empty = false): void {
+    const rows = this.file(partition).reads;
+    const key = JSON.stringify([lookupKind, lookupKey]);
+    const previous = rows.get(key);
+    if (!previous || (previous.empty && !empty)) {
+      rows.set(key, { boundary: SCOPE, pass: C_FN_PTR_PASS, partition, lookupKind, lookupKey, empty });
+    }
+  }
+
+  input(owner: string, kind: ProbeKind | 'name', key: string, empty: boolean): void {
+    this.post(owner, kind, key, empty);
+  }
+
+  private probe(kind: ProbeKind, file: string, answer: Answer): void {
+    const key = JSON.stringify([kind, file]);
+    const prior = this.probes.get(key);
+    if (prior && (prior.answer[0] !== answer[0] || prior.answer[1] !== answer[1])) {
+      throw new Error('C function-pointer include changed during synthesis');
+    }
+    this.probes.set(key, { kind, file, answer });
+  }
+
+  source(file: string, text: string | null): void {
+    if (!this.isIndexed(file)) this.probe('source', file, sourceAnswer(text));
+  }
+
+  exists(file: string, exists: boolean): void {
+    if (!this.isIndexed(file)) this.probe('path-exists', file, existenceAnswer(exists));
+  }
+
+  table(owner: string, operation: 'read' | 'write', table: string, key: string, empty: boolean): void {
+    this.post(owner, operation === 'read' ? READ : WRITE, JSON.stringify([table, key]), empty);
+  }
+
+  edge(file: string, edge: Edge): void {
+    const { proposals } = this.file(file);
+    const ordinal = proposals.length;
+    const proposal = { pass: C_FN_PTR_PASS, ordinal, edge, order: { partition: file, file, offset: 0, ordinal } };
+    proposals.push(proposal);
+    this.attempts.push(proposal);
+    this.post(file, PAIR, JSON.stringify([edge.source, edge.target]));
+  }
+
+  partition(file: string): DerivedPartitionUpdate {
+    return { boundary: SCOPE, pass: C_FN_PTR_PASS, partition: file, reads: [...this.file(file).reads.values()] };
+  }
+}
+
+/** Cold and scoped runs share the evaluator and the per-file proposal order. */
+export async function captureCFnPtrSynthesis(
+  queries: QueryBuilder, context: ResolutionContext, onYield: MaybeYield, onFraction?: (fraction: number) => void,
+  active = true,
+): Promise<OrderedSynthesisPass & { edges: Edge[] }> {
+  const files = context.getAllFiles().filter(isCFnPtrFile);
+  const indexed = new Set(files);
+  const capture = new CFnPtrReceipts(file => indexed.has(file));
+  for (const file of files) capture.post(file, MEMBER, '');
+  const edges = active
+    ? await cFnPointerDispatchEdges(queries, context, onYield, onFraction, capture, {
+      files, isIndexed: file => indexed.has(file),
+    }) : [];
+  const derivedPartitions = [scopeMarker(active), ...files.map(file => capture.partition(file)),
+    ...Array.from(capture.probes, ([key, probe]) => probePartition(key, probe))];
+  return { edges, attempts: capture.attempts, derivedPartitions };
+}
+
+/**
+ * Expand from changed path and name answers to connected evaluator inputs. A read
+ * seeks writers. A write seeks both competing writers and readers, including
+ * misses. Evaluate again only if a new key connects another file. At closure all
+ * participating readers see every contributing file in its original phase order.
+ */
+export async function planScopedCFnPtrSynthesis(input: ScopedCFnPtrSynthesisInput): Promise<ScopedCFnPtrSynthesis> {
+  const { context, queries, prior, priorReads, onYield, cFnPtrActive } = input;
+  const marker = [...priorReads.byPartition(SCOPE, C_FN_PTR_PASS, '')];
+  if (!marker.length) return retainLegacyCFnPtrSynthesis(input);
+  const active = input.activePasses.has(C_FN_PTR_PASS);
+  const settledPasses = active ? [C_FN_PTR_PASS] : [];
+  const work: CFnPtrReplayWork = {
+    evaluatedFiles: 0, evaluationRounds: 0, postingRows: marker.length,
+    externalProbeRevalidations: 0, languageGateMembers: 0, proposalsReplaced: 0,
+  };
+  const derivedPartitions: DerivedPartitionUpdate[] = [];
+  const proposalReplacements: SynthesisProposalReplacement[] = [];
+  const registryUpdates: Array<{ source: string; target: string; pass: string; proposals: SynthesisProposal[] }> = [];
+  const settled = { settledPasses, derivedPartitions, proposalReplacements, registryUpdates, work };
+  const unproved = (kind: string, key: string) => ({
+    settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [], work, unproved: { kind, key },
+  });
+  const ready = marker[0]!;
+  if (marker.length !== 1 || ready.lookupKind !== FORMAT_V2 || ready.empty ||
+      (ready.lookupKey !== 'active' && ready.lookupKey !== 'inactive')) return unproved('receipt', SCOPE);
+
+  const selected = new Set<string>();
+  const examined = new Set<string>();
+  const seenLookups = new Set<string>();
+  const old = new Map<string, DerivedRead[]>();
+  const fileMembership = new Map<string, boolean>();
+  const isIndexed = (file: string): boolean => {
+    if (!isCFnPtrFile(file)) return false;
+    let result = fileMembership.get(file);
+    if (result === undefined) {
+      result = queries.getFileByPath(file) !== null;
+      fileMembership.set(file, result);
+    }
+    return result;
+  };
+  const postings = (boundary: string, kind: string, key: string) => {
+    const rows = [...priorReads.byLookup(boundary, C_FN_PTR_PASS, kind, key)];
+    work.postingRows += rows.length;
+    return rows;
+  };
+  const readPartition = (boundary: string, partition: string) => {
+    const rows = [...priorReads.byPartition(boundary, C_FN_PTR_PASS, partition)];
+    work.postingRows += rows.length;
+    return rows;
+  };
+  function select(kind: string, key: string): void {
+    const address = JSON.stringify([kind, key]);
+    if (seenLookups.has(address)) return;
+    seenLookups.add(address);
+    for (const { partition } of postings(SCOPE, kind, key)) selected.add(partition);
+  }
+  function expand(rows: Iterable<DerivedRead>): void {
+    for (const { lookupKind, lookupKey } of rows) {
+      if (lookupKind === READ || lookupKind === WRITE) select(WRITE, lookupKey);
+      if (lookupKind === WRITE) select(READ, lookupKey);
+    }
+  }
+
+  for (const file of input.changedSourcePaths ?? input.changedFiles) if (isCFnPtrFile(file)) selected.add(file);
+  for (const node of input.changedNodes) {
+    if (!isCFnPtrFile(node.filePath)) continue;
+    selected.add(node.filePath);
+    if (active && isCFnPtrFunction(node)) select('name', node.name);
+  }
+  if (active) for (const { kind, key } of input.changedLookups) {
+    if (kind === 'source' || kind === 'path-exists') select(kind, key);
+  }
+  if ((ready.lookupKey === 'active') !== cFnPtrActive) {
+    for (const { partition } of postings(SCOPE, MEMBER, '')) {
+      work.languageGateMembers++;
+      selected.add(partition);
+    }
+    derivedPartitions.push(scopeMarker(cFnPtrActive));
+  }
+
+  // Ignored/generated includes and absent paths are outside the indexed source
+  // delta. Revalidate these exact witnesses; never enumerate directory contents.
+  const previousProbes = new Map<string, Probe>();
+  if (active) for (const { partition } of postings(EXTERNAL, 'listed', '')) {
+    const [kind, file] = JSON.parse(partition) as [ProbeKind, string];
+    const before = readPartition(EXTERNAL, partition).find(row => row.lookupKind === 'answer');
+    if (!before || (kind !== 'source' && kind !== 'path-exists')) return unproved('receipt', EXTERNAL);
+    previousProbes.set(partition, { kind, file, answer: [before.lookupKey, before.empty] });
+    if (isIndexed(file)) {
+      select(kind, file);
+      continue;
+    }
+    const answer = kind === 'source' ? sourceAnswer(context.readFile(file)) : existenceAnswer(context.fileExists(file));
+    work.externalProbeRevalidations++;
+    if (!sameAnswer(before, answer)) select(kind, file);
+    await onYield();
+  }
+
+  let capture: CFnPtrReceipts;
+  for (;;) {
+    // Set iteration visits files discovered while expanding inherited postings.
+    for (const file of selected) {
+      if (examined.has(file)) continue;
+      examined.add(file);
+      const rows = readPartition(SCOPE, file);
+      old.set(file, rows);
+      if (cFnPtrActive) expand(rows);
+      await onYield();
+    }
+    const files = [...selected].filter(isIndexed).sort(compareSynthesisPaths);
+    capture = new CFnPtrReceipts(isIndexed);
+    for (const file of files) capture.post(file, MEMBER, '');
+    if (!cFnPtrActive || !files.length) break;
+    work.evaluationRounds++;
+    work.evaluatedFiles += files.length;
+    await cFnPointerDispatchEdges(queries, context, onYield, undefined, capture, { files, isIndexed });
+    for (const { reads } of capture.files.values()) expand(reads.values());
+    if (examined.size === selected.size) break;
+  }
+
+  const updatedProbes = new Set(capture.probes.keys());
+  for (const file of selected) {
+    const before = old.get(file)!;
+    const replacement = capture.partition(file);
+    const after = capture.files.get(file)!;
+    if (before.length !== replacement.reads.length || before.some(row =>
+      after.reads.get(JSON.stringify([row.lookupKind, row.lookupKey]))?.empty !== row.empty)) {
+      derivedPartitions.push(replacement);
+    }
+    const pairs = new Map<string, SynthesisProposal[]>();
+    for (const { lookupKind, lookupKey } of before) {
+      if (lookupKind === PAIR) pairs.set(lookupKey, []);
+      if (lookupKind === 'source' || lookupKind === 'path-exists') {
+        const key = JSON.stringify([lookupKind, lookupKey]);
+        if (previousProbes.has(key)) updatedProbes.add(key);
+      }
+    }
+    for (const proposal of after.proposals) {
+      const key = JSON.stringify([proposal.edge.source, proposal.edge.target]);
+      pairs.set(key, [proposal]);
+    }
+    let proposalsChanged = false;
+    for (const [key, proposals] of pairs) {
+      const [source, target] = JSON.parse(key) as [string, string];
+      const previous = prior.seek(source, target)?.filter(proposal => proposal.pass === C_FN_PTR_PASS);
+      if (!previous) return unproved('proposal', key);
+      // The cold receipt numbers table rows globally. Logical order is local
+      // to the file, so the row ordinal is irrelevant to this comparison.
+      if (previous.length === proposals.length && previous.every(({ edge, order }, i) =>
+        JSON.stringify([edge, order]) === JSON.stringify([proposals[i]!.edge, proposals[i]!.order]))) continue;
+      proposalsChanged = true;
+      registryUpdates.push({ source, target, pass: C_FN_PTR_PASS, proposals });
+    }
+    if (proposalsChanged) {
+      work.proposalsReplaced += after.proposals.length;
+      proposalReplacements.push({ pass: C_FN_PTR_PASS, partition: file, proposals: after.proposals });
+    }
+    await onYield();
+  }
+  for (const key of updatedProbes) {
+    const before = previousProbes.get(key);
+    const after = capture.probes.get(key);
+    if (after) {
+      if (!before || before.answer[0] !== after.answer[0] || before.answer[1] !== after.answer[1]) {
+        derivedPartitions.push(probePartition(key, after));
+      }
+    } else if (before && (isIndexed(before.file) ||
+      !postings(SCOPE, before.kind, before.file).some(({ partition }) => !selected.has(partition)))) {
+      derivedPartitions.push(probePartition(key));
+    }
+  }
+  return settled;
 }
