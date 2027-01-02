@@ -661,6 +661,7 @@ export class ReferenceResolver {
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private replayNodeName?: (name: string) => boolean;
+  private replayFoldedNodeName?: ReplayReferenceFeed['hasFoldedNodeName'];
   private cachesWarmed = false;
   // tsconfig/jsconfig path-alias map. `undefined` = not yet computed,
   // `null` = computed and absent. Treated as immutable for the
@@ -1061,6 +1062,7 @@ export class ReferenceResolver {
     this.knownLowerNames = null;
     this.knownFiles = null;
     this.replayNodeName = undefined;
+    this.replayFoldedNodeName = undefined;
     this.goModules = null;
     this.goPackageDirs.clear();
     this.cachesWarmed = false;
@@ -1677,17 +1679,16 @@ export class ReferenceResolver {
 
   /** `hasAnyPossibleMatch` for a language whose names ignore case: the name, or any `.`/`::`/`->` part of it. */
   private hasAnyPossibleMatchIgnoringCase(name: string): boolean {
-    if (!this.knownNames) {
-      if (!this.replayNodeName) return true;
-      this.knownNames = new Set(this.queries.getAllNodeNames());
-    }
-    if (!this.knownLowerNames || this.knownLowerNames.size === 0) {
-      this.knownLowerNames = new Set();
-      for (const known of this.knownNames) this.knownLowerNames.add(known.toLowerCase());
-    }
+    if (!this.knownNames && !this.replayNodeName) return true;
     const lower = name.toLowerCase();
     const known = (part: string) => {
-      const present = this.knownLowerNames!.has(part);
+      let present = this.knownLowerNames?.has(part) ?? this.replayFoldedNodeName?.(part);
+      if (present === undefined) {
+        this.knownNames ??= new Set(this.queries.getAllNodeNames());
+        this.knownLowerNames = new Set();
+        for (const name of this.knownNames) this.knownLowerNames.add(name.toLowerCase());
+        present = this.knownLowerNames.has(part);
+      }
       this.activeDependencyCapture?.read('folded-name', part, !present);
       return present;
     };
@@ -3621,6 +3622,7 @@ export class ReferenceResolver {
     let tLp = 0;
 
     this.replayNodeName = referenceFeed?.hasNodeName;
+    this.replayFoldedNodeName = referenceFeed?.hasFoldedNodeName;
     await this.warmCachesYielding(maybeYield);
 
     const total = referenceFeed?.total ?? this.queries.getUnresolvedReferencesCount();
