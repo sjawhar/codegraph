@@ -48,6 +48,7 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
+import { releaseReferenceMemos } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { contentClass, contentClassesOfBytes, contentFamilyOf, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
 import type { StagedContentClasses } from '../shared/content-class-stage';
@@ -3394,6 +3395,8 @@ export class ReferenceResolver {
     this.warmCaches();
     this.advanceSupertypeGeneration();
     this.referenceWitnesses?.beginBatch();
+    // A resolve of every reference holds nothing for each one past its batch (c-r6, INFRA-6812).
+    releaseReferenceMemos();
 
     const capture = this.resolutionProducers?.dependencies ?? this.referenceDependencies?.capture;
     const original = this.context;
