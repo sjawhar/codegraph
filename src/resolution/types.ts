@@ -352,8 +352,10 @@ export interface ResolutionContext {
    * importing file, breaks a tie between two modules declaring one path.
    * Used by the Go branch of resolution to tell in-project cross-package
    * imports from outside ones, and to find the package's files.
+   * `observe` receives each `go-module-layout` key (goModuleLayoutKeys) the
+   * answer depends on, with whether the answer is `null`, on every call.
    */
-  getGoPackageDir?(importPath: string, fromFile?: string): string | null;
+  getGoPackageDir?(importPath: string, fromFile?: string, observe?: (layout: string, empty: boolean) => void): string | null;
   /** Whether unread source in this Go package blocks a method-name guess. */
   goUnreadMethod?(typeName: string, methodName: string, packageDir: string): boolean;
   /**
