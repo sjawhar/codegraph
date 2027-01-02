@@ -243,7 +243,7 @@ test('sealed receipt parity compares derived memberships without a reference occ
   `);
   const counts = compare();
   assert.equal(counts.resolution_dependency_posting, 2);
-  assert.equal(counts['resolution_dependency_posting (producer 0)'], 2);
+  assert.equal(counts['resolution_dependency_posting (producer 0 or pseudo-producer)'], 2);
   published.db.exec("DELETE FROM resolution_dependency_posting WHERE kind = 'derived-partition'");
   assert.throws(compare, mismatch('rows.sealed-receipts', 'resolution_dependency_posting'));
   published.db.exec(`INSERT INTO resolution_dependency_posting VALUES
@@ -256,7 +256,7 @@ const operation = JSON.stringify(['kind', 'config.json', 'resolver']);
 const lookup = JSON.stringify(['supertype', 'b']);
 const contender = (producer, target = 'a') =>
   `${lookup}${unit}c${JSON.stringify([producer, 'b', target, 'extends', 1, 0])}`;
-const producerless = 'resolution_dependency_posting (producer 0)';
+const producerless = 'resolution_dependency_posting (producer 0 or pseudo-producer)';
 
 // Producer 0 marks a posting that no reference occurrence owns: a derived
 // membership (ruling 138), the hierarchy-visibility format marker and a
@@ -303,7 +303,7 @@ test('sealed receipt controls each fail the comparison of two bases with produce
   const { dir, path } = sealedFile(t, published);
   assert.deepEqual(checkSealedReceiptControls(fresh.db, path, [fresh.manifest, published.manifest], dir), [
     'planted producer-0 input-operation posting', 'changed producer-0 hierarchy-visibility marker',
-    'planted negative producer']);
+    'planted pseudo-producer input-operation posting', 'planted unknown negative producer']);
 });
 
 test('sealed receipt controls refuse a copy that differs before any control', t => {
@@ -360,7 +360,7 @@ test('sealed receipt parity follows a hierarchy-visibility contender across a ch
 });
 
 for (const [label, row, pattern] of [
-  ['negative producer', ['input-operation', operation, -1, 0], /invalid producer/],
+  ['unknown negative producer', ['input-operation', operation, -5, 0], /invalid producer/],
   ['negative producer of a reference posting', ['name', 'missing_new', -1, 1], /invalid producer/],
   ['reference posting without a producer', ['name', 'missing_new', 0, 1], /invalid producer/],
   ['hierarchy-visibility reader without a producer', ['hierarchy-visibility', `${lookup}${unit}d`, 0, 0], /invalid producer/],

@@ -299,18 +299,23 @@ const dependencyPostingRows = `(
 // membership (ruling 138); the hierarchy-visibility format marker '1' and each
 // prerequisite contender, keyed <lookup> U+001F 'c' <JSON [producer, source,
 // target, edge kind, line, column]> (ruling 142); and a resolver input
-// operation read outside any reference (sealBaseUnownedInputOperations). Every
-// other posting names its reference occurrence, as does a hierarchy reader.
+// operation read outside any reference (sealBaseUnownedInputOperations). A
+// pseudo-producer marks an input operation that no occurrence owns and that the
+// keyed route proves itself (src/shared/resolution-dependencies.ts): -1
+// framework detection, -2 go.mod layout, -3 synthesis inputs, -4 the Python
+// root set; the product posts no other kind under one. Every other posting
+// names its reference occurrence, as does a hierarchy reader.
 const derivedPostingKinds = "'derived-lookup', 'derived-partition'";
 const hierarchyKind = "'hierarchy-visibility'";
 const producerlessKinds = `${derivedPostingKinds}, ${hierarchyKind}, 'input-operation'`;
+const pseudoProducers = '-1, -2, -3, -4';
 const contenderMember = 'substr(key, instr(key, char(31)) + 2)';
 const isContender = `(kind = ${hierarchyKind} AND instr(key, char(31)) > 0
   AND substr(key, instr(key, char(31)) + 1, 1) = 'c')`;
 const validContender = `CASE WHEN json_valid(${contenderMember}) THEN json_type(${contenderMember}) = 'array'
   AND json_array_length(${contenderMember}) = 6 AND json_type(${contenderMember}, '$[0]') = 'integer'
   AND json_extract(${contenderMember}, '$[0]') > 0 ELSE 0 END`;
-const invalidProducer = `producer < 0
+const invalidProducer = `(producer < 0 AND NOT (kind = 'input-operation' AND producer IN (${pseudoProducers})))
   OR (producer = 0 AND kind NOT IN (${producerlessKinds}))
   OR (producer <> 0 AND kind IN (${derivedPostingKinds}))
   OR (kind = ${hierarchyKind} AND CASE
@@ -319,14 +324,15 @@ const invalidProducer = `producer < 0
     ELSE producer = 0 END)`;
 
 // A contender's member names its producer. Replace that physical ID with the
-// occurrence it refers to, as for an owned posting.
+// occurrence it refers to, as for an owned posting. A pseudo-producer is no
+// physical ID, so it is compared as it is.
 const producerlessPostingRows = `(
   WITH ${numberedDependencyInputs},
   zero AS (
-    SELECT kind, key, empty, CASE WHEN ${isContender} THEN ${contenderMember} END AS member
-    FROM main.resolution_dependency_posting WHERE producer = 0
+    SELECT kind, key, producer, empty, CASE WHEN ${isContender} THEN ${contenderMember} END AS member
+    FROM main.resolution_dependency_posting WHERE producer <= 0
   )
-  SELECT p.kind, p.empty, p.member IS NOT NULL AS bound,
+  SELECT p.kind, p.producer, p.empty, p.member IS NOT NULL AS bound,
     CASE WHEN p.member IS NULL THEN p.key ELSE substr(p.key, 1, instr(p.key, char(31))) || 'c' END AS key,
     CASE WHEN p.member IS NOT NULL THEN json_remove(p.member, '$[0]') END AS contender,
     ${occurrenceColumns}
@@ -376,14 +382,14 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
         `${label}: posting has no input occurrence`);
     } });
   counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedReceipts, mayBeEmpty);
-  // Every producer-0 posting, whatever its kind, is compared here.
+  // Every producer-0 or pseudo-producer posting, whatever its kind, is compared here.
   const producerless = db => stableRows(db, producerlessPostingRows,
-    ['kind', 'key', 'contender', 'empty', 'bound', ...occurrenceNames], ['candidates'], { observe(row) {
+    ['kind', 'key', 'producer', 'contender', 'empty', 'bound', ...occurrenceNames], ['candidates'], { observe(row) {
       sealedReceipts.assert(!row.bound || row.file_path !== null, { table: posting, subject: 'occurrence' },
         `${label}: hierarchy-visibility contender has no input occurrence`);
     } });
-  counts[`${posting} (producer 0)`] = compareRowStreams(producerless(expected), producerless(actual), posting, label,
-    sealedReceipts, true);
+  counts[`${posting} (producer 0 or pseudo-producer)`] = compareRowStreams(producerless(expected), producerless(actual),
+    posting, label, sealedReceipts, true);
   return counts;
 }
 
@@ -403,8 +409,10 @@ export function checkSealedReceiptControls(expected, actualPath, manifests, scra
       ('input-operation', '["receipt-control"]', 0, 0)`, undefined],
     ['changed producer-0 hierarchy-visibility marker', `UPDATE main.${posting} SET empty = 1
       WHERE kind = 'hierarchy-visibility' AND key = '1' AND producer = 0`, undefined],
-    ['planted negative producer', `INSERT INTO main.${posting} VALUES
-      ('input-operation', '["receipt-control"]', -1, 0)`, 'producer'],
+    ['planted pseudo-producer input-operation posting', `INSERT INTO main.${posting} VALUES
+      ('input-operation', '["receipt-control"]', -1, 0)`, undefined],
+    ['planted unknown negative producer', `INSERT INTO main.${posting} VALUES
+      ('input-operation', '["receipt-control"]', -5, 0)`, 'producer'],
   ];
   try {
     compareSealedReceipts(expected, db, manifests, 'unchanged copy of the selected base');
