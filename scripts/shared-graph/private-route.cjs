@@ -1488,7 +1488,11 @@ async function canarySources({
   // then one per route object now.
   const eventReads = [...early];
   for (const [role, job] of Object.entries(jobs)) {
-    save(`${role}-job`, 'k8s-object', kubectl(exec, MANAGER_CONTEXT, ['get', 'job', job.name, '-o', 'json']).stdout);
+    // The route Job's own source: a read that exited 0 (parsedJson is null for any other exit) and shows the route
+    // Job's UID. A read that failed, or that answered with another Job of that name, is no read of this Job: the
+    // source stays UNKNOWN (unreadable), so the canary check is UNKNOWN and the Jobs stay (D4).
+    const manager = kubectl(exec, MANAGER_CONTEXT, ['get', 'job', job.name, '-o', 'json']);
+    saveOrUnknown(`${role}-job`, 'k8s-object', parsedJson(manager)?.metadata?.uid === job.uid ? manager.stdout : null);
     eventReads.push([`${role}-job-events`, kubectl(exec, MANAGER_CONTEXT, eventsArgs(job.name))]);
     const pod = pods[role];
     if (!pod) {

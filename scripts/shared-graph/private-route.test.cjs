@@ -1746,7 +1746,9 @@ async function sealObservations() {
 // shape ('job', 'list' or 'pod'), context, step and nth. step is where run was: 'pod-cert' before stage, 'wait' until the
 // collect Job exists, then 'collect' for a collect Job's read and 'delete' for a harness Job's, and 'canary' after the
 // candidate summary's canary check; nth counts the reads of that role, object, shape and step so far, from 1.
-// world.planted lists each changed read with the UID that the changed object shows.
+// world.planted lists each changed read with the UID that the changed object shows. A change that returns
+// { status, stdout?, stderr? } makes that answer exit with that status (a read that failed), by default still printing
+// the object as changed.
 // Review 5 (C, replaced UIDs): replaced[role] ('harness' or 'collect') is { worker, pod }: the first worker Job MultiKueue
 // made for that route Job (replacedUids[role].worker) stands in place of the world's own, with status worker ('active',
 // 'failed': a Failed condition, 'target': FailureTarget, 'counted': status.failed 1), and with pod ('evicted' or 'killed')
@@ -2021,8 +2023,10 @@ async function runWorld(storage, {
     const body = JSON.parse(answer.stdout);
     const target = shape === 'list' ? body.items.find((item) => item.metadata.name === (role === 'harness' ? podName : collectPodName)) : body;
     if (target === undefined) return answer;
-    change(target);
+    const exit = change(target);
     world.planted.push({ ...read, uid: target.metadata.uid });
+    // A read that failed (readFault above): it exits with the change's status.
+    if (exit !== undefined) return { status: exit.status, stdout: exit.stdout ?? JSON.stringify(body), stderr: exit.stderr ?? '' };
     return ok(body);
   };
   const reply = (command, args, { input } = {}) => {
@@ -3231,7 +3235,9 @@ test('a failure that only the collect readiness read of the pod showed fails the
 // a build container that exited non-zero now or before a restart. A harness failure fails the outcome step (when it
 // precedes it) and the ends step, a collect failure the collect step (when it precedes it) and the ends step; each keeps
 // the Jobs. Controls: the clean run deletes them; a manager Job read as not terminal in the delete step, with a good pod;
-// a failed object of another UID under the route's names (the manager Job, MultiKueue's next pod) is not the route's.
+// a failed object of another UID under the route's names (the manager Job in the D11 check, MultiKueue's next pod at the
+// canary check) is not the route's. A Failed manager Job of another UID at the canary check is not the route's end
+// either, and it is no read of the route Job: that canary source is UNKNOWN, so the run is RUN FAIL and keeps the Jobs.
 test('a failure that any status read of a route manager Job, worker Job or pod showed, by its UID, is RUN FAIL and keeps the Jobs (review 4 finding C, D4)', () => withStorage(async (storage) => {
   const at = (role, object, shape, step, more = () => true) => (read) => read.role === role && read.object === object && read.shape === shape
     && read.step === step && more(read);
@@ -3268,6 +3274,7 @@ test('a failure that any status read of a route manager Job, worker Job or pod s
     'collect readiness restart': { collectSeen: 1, readFault: firstRead(at('collect', 'pod', 'pod', 'collect', (r) => r.nth === 2), restarted) },
     'collect canary pod phase': { late: { collect: 'clean' }, readFault: firstRead(at('collect', 'pod', 'pod', 'canary'), evicted) },
     'foreign manager': { readFault: firstRead(at('harness', 'manager', 'job', 'canary'), foreign) },
+    'delete foreign manager': { readFault: firstRead(at('harness', 'manager', 'job', 'delete'), foreign) },
     'stranger pod': { stranger: true, readFault: firstRead(at('harness', 'pod', 'pod', 'canary'), evicted) },
   };
   const outcomes = {};
@@ -3337,8 +3344,48 @@ test('a failure that any status read of a route manager Job, worker Job or pod s
       planted: [['collect', 'dispatch', 'pod', 'pod', 2, collectPodUid]] },
     'collect canary pod phase': { ...keptBy(null, [], 'ends: the collect pod\'s phase is Failed'),
       planted: harnessPlant('canary', 'dispatch', 'pod', 'pod', collectPodUid) },
-    'foreign manager': { ...passed, planted: harnessPlant('canary', 'theorem-multikueue', 'manager', 'job', otherManagerUid) },
+    'foreign manager': { ...passed, check: 'UNKNOWN', run: 'FAIL', kept: true, deleted: false,
+      planted: harnessPlant('canary', 'theorem-multikueue', 'manager', 'job', otherManagerUid) },
+    'delete foreign manager': { ...passed, planted: harnessPlant('delete', 'theorem-multikueue', 'manager', 'job', otherManagerUid) },
     'stranger pod': { ...passed, planted: harnessPlant('canary', 'dispatch', 'pod', 'pod', otherUid) },
+  });
+}));
+
+// Rulings 102/145 (the canary check is the instrument), D4: the canary check's source of each route Job (<role>-job) is its
+// read of that manager Job, saved only when the read exited 0 and shows the route Job's UID. A read that failed (it printed
+// the route Job and exited 1, or printed nothing) or that answered with another Job of that name is no read of the route
+// Job: the source is UNKNOWN (unreadable), the canary check is UNKNOWN, the run is not PASS and the Jobs stay. Control: the
+// clean run, whose sources are read, is RUN PASS and deletes them.
+test('the canary check takes a route Job\'s own source only from a read that exited 0 and shows that Job\'s UID, else UNKNOWN, and the Jobs stay (D4)', () => withStorage(async (storage) => {
+  const canaryRead = (role) => (read) => read.role === role && read.object === 'manager' && read.shape === 'job' && read.step === 'canary';
+  const otherJobUid = '55555555-6666-4777-8888-999999999999';
+  const another = (object) => { object.metadata.uid = otherJobUid; };
+  const exits = (stdout) => () => ({ status: 1, stdout, stderr: 'Unable to connect to the server: dial tcp: i/o timeout' });
+  const cases = {
+    clean: {},
+    'harness read failed': { readFault: firstRead(canaryRead('harness'), exits()) },
+    'harness read failed empty': { readFault: firstRead(canaryRead('harness'), exits('')) },
+    'harness another UID': { readFault: firstRead(canaryRead('harness'), another) },
+    'collect read failed': { readFault: firstRead(canaryRead('collect'), exits()) },
+    'collect another UID': { readFault: firstRead(canaryRead('collect'), another) },
+  };
+  const outcomes = {};
+  for (const [label, options] of Object.entries(cases)) {
+    const { world, record, result } = await faultRun(storage, options);
+    const saved = ['harness', 'collect'].map((role) => fs.existsSync(path.join(world.privateDir, 'canary', `${role}-job.txt`)));
+    outcomes[label] = { ...result, unknown: record.canaryCheck?.unknown ?? null, saved };
+  }
+  const unknownBy = (role, uid) => ({
+    ...passed, check: 'UNKNOWN', run: 'FAIL', kept: true, deleted: false, unknown: [{ source: `${role}-job`, reason: 'unreadable' }],
+    saved: [role !== 'harness', role !== 'collect'], planted: [['canary', 'theorem-multikueue', 'manager', 'job', 1, uid]],
+  });
+  assert.deepEqual(outcomes, {
+    clean: { ...passed, unknown: [], saved: [true, true], planted: [] },
+    'harness read failed': unknownBy('harness', managerUid),
+    'harness read failed empty': unknownBy('harness', managerUid),
+    'harness another UID': unknownBy('harness', otherJobUid),
+    'collect read failed': unknownBy('collect', collectManagerUid),
+    'collect another UID': unknownBy('collect', otherJobUid),
   });
 }));
 
