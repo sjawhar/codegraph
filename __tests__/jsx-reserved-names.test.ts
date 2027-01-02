@@ -341,8 +341,6 @@ describe('a file with reserved words as JSX names is read by both engines', () =
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-native-trace-'));
     const trace = path.join(dir, 'parse.log');
-    const previousTrace = process.env.CODEGRAPH_TRACE_PARSE;
-    process.env.CODEGRAPH_TRACE_PARSE = trace;
     const file = 'src/trace-fallback.jsx';
     try {
       fs.writeFileSync(trace, '');
@@ -370,8 +368,6 @@ describe('a file with reserved words as JSX names is read by both engines', () =
       expect(recovered.nodes.some(node => node.name === 'present')).toBe(true);
       expect(fs.readFileSync(trace, 'utf8')).toBe(`${file}\n${brokenFile}\n`);
     } finally {
-      if (previousTrace === undefined) delete process.env.CODEGRAPH_TRACE_PARSE;
-      else process.env.CODEGRAPH_TRACE_PARSE = previousTrace;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
