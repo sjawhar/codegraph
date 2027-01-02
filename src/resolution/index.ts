@@ -4567,6 +4567,11 @@ export class ReferenceResolver {
     for (const file of files) this.moduleConfigFiles.add(file);
   }
 
+  /** The module-config files this resolver read so far, project-relative (see `getModuleConfigSnapshot`). */
+  moduleConfigFilesRead(): string[] {
+    return [...this.moduleConfigFiles].map((file) => path.relative(this.projectRoot, file).replace(/\\/g, '/'));
+  }
+
   /**
    * The folders C# and VB.NET resolution read project files from, as listing
    * paths (see CSHARP_PROJECT_LISTING): the folder of every indexed file of

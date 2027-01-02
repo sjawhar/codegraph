@@ -75,6 +75,7 @@ import { asUnreadableInput, EditShapeRefusal } from './edit-shape-exit';
 import { ReplayInputChecks } from './witnesses';
 
 const BATCH_SIZE = 5000;
+const MODULE_CONFIG_KEY = 'module_config_snapshot';
 
 export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
   constructor(reason: string, readonly verifiedExtractionPath?: string, cause?: unknown) {
@@ -784,8 +785,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const pythonFingerprint = publishedRoots
       ? (pythonFiles.some(file => queries.getFileByPath(file) !== null) ? pythonRootsDigest(publishedRoots) : '')
       : resolver.getPythonRootFingerprint(pythonFiles, roots => { publishedRoots = roots; });
+    const moduleConfigs = (db.prepare(`SELECT value FROM ${fromBase ? 'base' : 'prior_overlay'}.project_metadata WHERE key = ?`)
+      .get(MODULE_CONFIG_KEY) as { value: string } | undefined)?.value ?? null;
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
-      pythonFiles, scan.paths, pythonFingerprint, scan.manifestEvidence);
+      pythonFiles, scan.paths, pythonFingerprint, scan.manifestEvidence, moduleConfigs);
     if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
     const retiredMetadataKeys = stampParameterFlowMetadata(db, queries, fromBase ? 'base' : 'prior_overlay', flowRecords, flowPlanned);
     // The metadata stamp reads resolver inputs too: flush their postings after it.

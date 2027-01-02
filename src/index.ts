@@ -1084,6 +1084,13 @@ export class CodeGraph {
      * the manifest stamp read '' where a fresh index of the tree stamps the walk.
      */
     manifestEvidence?: ManifestEvidence,
+    /**
+     * The module-config snapshot the predecessor publication holds (see
+     * `stampModuleConfigSnapshot`). A keyed replay resolves only what its edit
+     * reaches, so its resolver read only those producers' configs; the configs
+     * the rest of the graph was resolved by are the predecessor's.
+     */
+    moduleConfigs?: string | null,
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
     // A replay that extracted no file (a config-only edit) detected no
@@ -1091,7 +1098,7 @@ export class CodeGraph {
     // index of the same tree does, rather than leave the keys unwritten or
     // keep what the base or a prior overlay detected.
     graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates,
-      extraction.detectFrameworkNames(sourcePaths), true, pythonRootFingerprint, manifestEvidence);
+      extraction.detectFrameworkNames(sourcePaths), true, pythonRootFingerprint, manifestEvidence, moduleConfigs);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
@@ -1109,14 +1116,14 @@ export class CodeGraph {
     extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
     frameworkNames = extraction.getDetectedFrameworkNames(),
     sharedStage = process.env[RECORD_SHARED_INPUTS] === '1', pythonRootFingerprint?: string,
-    manifestEvidence?: ManifestEvidence,
+    manifestEvidence?: ManifestEvidence, moduleConfigs?: string | null,
   ): void {
     this.stampPythonRootFingerprint(pythonRootFingerprint ?? this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     const scanned = extraction.takeManifestEvidence();
     this.stampWorkspaceManifests(manifestEvidence ?? scanned);
-    this.stampModuleConfigSnapshot();
+    this.stampModuleConfigSnapshot(moduleConfigs);
     this.stampIndexedFrameworks(frameworkNames);
     this.stampAppGatedFrameworks(extraction.getAppGatedFrameworkNames());
     // Not advisory: a stage that kept its predecessor's record would hand the next sync a stale detection.
@@ -1159,10 +1166,14 @@ export class CodeGraph {
     } catch { /* metadata is advisory */ }
   }
 
-  /** Record the module-config files the index was resolved by, for a later sync to compare against (see sync). */
-  private stampModuleConfigSnapshot(): void {
+  /**
+   * Record the module-config files the index was resolved by, for a later sync to compare against (see sync).
+   * `previous`: the snapshot whose files are read again with this resolver's (see `getModuleConfigSnapshot`);
+   * by default the one this index holds.
+   */
+  private stampModuleConfigSnapshot(previous?: string | null): void {
     try {
-      const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
+      const stored = previous === undefined ? this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY) : previous;
       this.queries.setMetadata(MODULE_CONFIG_METADATA_KEY, JSON.stringify(this.resolver.getModuleConfigSnapshot(stored, true)));
     } catch { /* metadata is advisory */ }
   }

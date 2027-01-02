@@ -99,6 +99,9 @@ const EDITS: Record<string, (root: string) => void> = {
   'delete-guess': root => { git(root, ['rm', '-q', 'lib/guess.rb']); },
   // Removes every Ruby file: a fresh index writes no `parameter_flows` and no Ruby flow record.
   'delete-ruby': root => { git(root, ['rm', '-q', ...RUBY]); },
+  'delete-svc-main': root => { git(root, ['rm', '-q', 'svc/main.go']); },
+  'delete-web-app': root => { git(root, ['rm', '-q', 'web/app.ts']); },
+  'edit-web-relative': root => writeFiles(root, { 'web/app.ts': "import { util } from './src/util';\n\nexport function app(): number {\n  return util();\n}\n" }),
 };
 
 /** Each cell's syncs, in order; the last is keyed. An exact first sync leaves the predecessor the tester's fallback steps leave. */
@@ -112,6 +115,10 @@ const CELLS: Record<string, Array<[keyof typeof EDITS, Route]>> = {
   'keyed delete-guess': [['delete-guess', 'keyed']],
   'exact edit-ts, keyed delete-guess': [['edit-ts', 'exact'], ['delete-guess', 'keyed']],
   'exact delete-ruby, keyed edit-md': [['delete-ruby', 'exact'], ['edit-md', 'keyed']],
+  'keyed delete-svc-main': [['delete-svc-main', 'keyed']],
+  'keyed delete-web-app': [['delete-web-app', 'keyed']],
+  'keyed edit-web-relative': [['edit-web-relative', 'keyed']],
+  'exact edit-ts, keyed delete-web-app': [['edit-ts', 'exact'], ['delete-web-app', 'keyed']],
 };
 
 const FLOW_MARK_KEY = 'parameter_flows';
@@ -185,7 +192,8 @@ describe.runIf(process.platform === 'linux')('a keyed sync publishes the project
       const keys = Object.keys(want).sort();
       expect(keys.length, 'UNKNOWN: the fresh index wrote no project_metadata').toBeGreaterThan(0);
       // Control: a keyed sync that resolves neither folder reads neither config, so a snapshot of its own reads lacks them.
-      expect(Object.keys(JSON.parse(want.module_config_snapshot ?? '{}')), 'UNKNOWN: the fresh snapshot lacks the nested configs')
+      log('snapshot-keys', { cell, fresh: Object.keys(JSON.parse(want.module_config_snapshot ?? '{}')).sort(), published: Object.keys(JSON.parse(got.module_config_snapshot ?? '{}')).sort() });
+      if (!/svc-main|web-app|web-relative/.test(cell)) expect(Object.keys(JSON.parse(want.module_config_snapshot ?? '{}')), 'UNKNOWN: the fresh snapshot lacks the nested configs')
         .toEqual(expect.arrayContaining(NESTED_CONFIGS));
       const differing = keys.filter(key => !(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key])));
       log('keys', { cell, keys, differing: Object.fromEntries(differing.map(key => [key, { published: got[key] ?? null, fresh: want[key] }])) });

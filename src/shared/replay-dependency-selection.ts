@@ -235,17 +235,8 @@ function openSchemaSelection(db: SqliteDatabase, {
     },
   };
 
-  // A base producer is live while its raw row is unmasked and the prior overlay
-  // holds no result of its own.
   const rows = { base: 0, overlay: 0 };
-  const priorResult = hasPrior ? db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_POSTINGS}
-    INDEXED BY resolution_dependency_by_producer WHERE producer = ? LIMIT 1`) : undefined;
-  const baseProducer = db.prepare(`SELECT r.file_path,
-    EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path) AS masked
-    FROM base.raw_unresolved_refs r WHERE r.rowid = ?`);
-  const readBase = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
-  const readPrior = hasPrior ? db.prepare(`SELECT producer FROM prior_overlay.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`) : undefined;
-  const liveBase = new Map<number, boolean>();
+  const readers = openPredecessorReaders(db, hasPrior, bundles.withdrawn, liveBaseFrameworkReference, rows);
   // The hierarchy feed reads both predecessor schemas; a producer that the prior
   // overlay re-ran wired the edges of its recorded attempts.
   const baseHierarchy = hierarchyFeed(db, 'base');
@@ -263,26 +254,7 @@ function openSchemaSelection(db: SqliteDatabase, {
       ? priorHierarchy.attemptWiring(producer) : baseHierarchy.basalWiring(producer),
     inputRead: inputReadIn(db, hasPrior ? ['base', 'prior_overlay'] : ['base']),
     postedKeys: postedKeysIn(db, hasPrior ? ['base', 'prior_overlay'] : ['base']),
-    *readers(address) {
-      for (const { producer } of readBase.iterate(...address)) {
-        rows.base++;
-        if (producer <= 0 || bundles.withdrawn.has(producer)) continue;
-        let live = liveBase.get(producer);
-        if (live === undefined) {
-          const owner = baseProducer.get(producer);
-          live = (owner ? !owner.masked : liveBaseFrameworkReference?.(producer) === true) && !priorResult?.get(producer);
-          liveBase.set(producer, live);
-        }
-        if (!live) continue;
-        yield producer;
-      }
-      if (!readPrior) return;
-      for (const { producer } of readPrior.iterate(...address)) {
-        rows.overlay++;
-        if (producer <= 0 || bundles.withdrawn.has(producer)) continue;
-        yield producer;
-      }
-    },
+    readers: address => readers(address),
   };
   return {
     source: {
@@ -300,6 +272,54 @@ function openSchemaSelection(db: SqliteDatabase, {
       },
     },
     detail: { before, after, rows },
+  };
+}
+
+/**
+ * The predecessor's readers of a posting address, as the keyed selection counts them: a base producer while its raw
+ * row is unmasked (with none, a sealed framework reference the stage keeps live) and the prior overlay holds no result
+ * of its own, and each prior overlay producer; never one this sync withdrew. `rows` counts the posting rows read.
+ * A producer below 1 (a framework-detection, go.mod-layout, synthesis or Python root-set read, or an unowned one) is
+ * no reference occurrence: the selection skips it, and `global` yields it for a caller that counts every read.
+ */
+export function openPredecessorReaders(db: SqliteDatabase, hasPrior: boolean, withdrawn: { has(id: number): boolean },
+  liveBaseFrameworkReference?: (id: number) => boolean, rows = { base: 0, overlay: 0 },
+): (address: LookupAddress, global?: boolean) => Generator<ProducerId> {
+  const priorResult = hasPrior ? db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_POSTINGS}
+    INDEXED BY resolution_dependency_by_producer WHERE producer = ? LIMIT 1`) : undefined;
+  const baseProducer = db.prepare(`SELECT r.file_path,
+    EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path) AS masked
+    FROM base.raw_unresolved_refs r WHERE r.rowid = ?`);
+  const readBase = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
+  const readPrior = hasPrior ? db.prepare(`SELECT producer FROM prior_overlay.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`) : undefined;
+  const liveBase = new Map<number, boolean>();
+  return function* readers(address, global = false) {
+    for (const { producer } of readBase.iterate(...address)) {
+      rows.base++;
+      if (producer <= 0) {
+        if (global) yield producer;
+        continue;
+      }
+      if (withdrawn.has(producer)) continue;
+      let live = liveBase.get(producer);
+      if (live === undefined) {
+        const owner = baseProducer.get(producer);
+        live = (owner ? !owner.masked : liveBaseFrameworkReference?.(producer) === true) && !priorResult?.get(producer);
+        liveBase.set(producer, live);
+      }
+      if (!live) continue;
+      yield producer;
+    }
+    if (!readPrior) return;
+    for (const { producer } of readPrior.iterate(...address)) {
+      rows.overlay++;
+      if (producer <= 0) {
+        if (global) yield producer;
+        continue;
+      }
+      if (withdrawn.has(producer)) continue;
+      yield producer;
+    }
   };
 }
 
