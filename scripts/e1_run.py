@@ -46,18 +46,24 @@ def oracle_compare(base, target, base_evidence, target_evidence, changes, select
 
 def select_rows(source, selection, output):
     ids = json.loads(selection.read_bytes())['refIds']
-    remaining = set(ids)
-    require(len(ids) == len(remaining), 'duplicate_replay_selection_ids')
-    selected = 0
-    with source.open() as stream, output.open('w') as rows:
+    requested = set(ids)
+    require(len(ids) == len(requested), 'duplicate_replay_selection_ids')
+    selected = {}
+    with source.open('rb') as stream:
+        offset = 0
         for line in stream:
-            row = json.loads(line)
-            if row['id'] in remaining:
-                rows.write(line)
-                remaining.remove(row['id'])
-                selected += 1
-    require(not remaining, 'oracle_replay_selected_unknown_reference')
-    return selected
+            identifier = json.loads(line)['id']
+            if identifier in requested:
+                require(identifier not in selected, 'duplicate_oracle_replay_reference')
+                selected[identifier] = (offset, len(line))
+            offset += len(line)
+        require(len(selected) == len(requested), 'oracle_replay_selected_unknown_reference')
+        with output.open('xb') as rows:
+            for identifier in sorted(selected):
+                offset, length = selected[identifier]
+                stream.seek(offset)
+                rows.write(stream.read(length))
+    return len(selected)
 
 
 def replay(node, dist, target, evidence, selection):
@@ -125,16 +131,19 @@ def e1_pair(args, repo, base, base_files, base_evidence, base_store, stock_base,
         paths_file.write_text(json.dumps(edit['paths']))
         changed = summary(args.node, base, tree, paths_file, changes_file)
         emit({'stage': 'summary', 'number': edit['number'], **changed['counts']})
-        trials = timed_rounds(args, root, repo, edit, base, base_store, stock_base, stock_files, emit)
+        diagnostic_only = bool(args.diagnostic_pairs)
+        trials = timed_rounds(args, root, repo, edit, base, base_store, stock_base, stock_files, emit,
+                              stock_only=diagnostic_only)
         evidence = root / 'oracle'
         target_files, duration = build(args.cli, tree, evidence, capture=True)
         require(file_difference(base_files, target_files) == [tuple(row) for row in edit['differences']],
                 'oracle_indexed_wrong_paths')
         emit({'stage': 'oracle_capture', 'number': edit['number'],
               **json.loads((evidence / 'refs.ndjson.stats.json').read_bytes())})
-        compare_rounds(args, root, repo, base, tree, evidence, trials, changed, edit['number'], emit)
-        omitted = oracle_compare(base, tree, base_evidence, evidence, changes_file, root / 'omitted.json', omission=True)
-        emit({'stage': 'omission', 'number': edit['number'], **omitted})
+        if not diagnostic_only:
+            compare_rounds(args, root, repo, base, tree, evidence, trials, changed, edit['number'], emit)
+            omitted = oracle_compare(base, tree, base_evidence, evidence, changes_file, root / 'omitted.json', omission=True)
+            emit({'stage': 'omission', 'number': edit['number'], **omitted})
         selection = root / 'selection.json'
         exact = oracle_compare(base, tree, base_evidence, evidence, changes_file, selection)
         emit({'stage': 'soundness', 'number': edit['number'], **exact})
@@ -161,6 +170,13 @@ def run_group(args, emit):
     edits = frozen_cohorts(args.sample, args.older_sample)[args.size]
     emit({'stage': 'selected', 'size': args.size, 'pairNumbers': [e['number'] for e in edits],
           'bases': sorted({e['base'] for e in edits}), 'cachePolicy': 'paired-restores-no-cache-flush'})
+    if args.diagnostic_pairs:
+        requested = set(args.diagnostic_pairs)
+        require(args.size in ('1', '30') and requested <= {edit['number'] for edit in edits},
+                'diagnostic_pairs_not_in_frozen_cohort')
+        emit({'stage': 'diagnostic_repair', 'reason': 'oracle_manifest_reference_id_order',
+              'pairNumbers': args.diagnostic_pairs})
+        edits = [edit for edit in edits if edit['number'] in requested]
     repo = fetch_repository(args.scratch, edits)
     bases = {}
     failed = 0
@@ -177,8 +193,10 @@ def run_group(args, emit):
             emit({'stage': 'instrumented_base', 'base': pin, 'files': len(base_files), 'seconds': duration})
             emit({'stage': 'base_capture', 'base': pin,
                   **json.loads((base_evidence / 'refs.ndjson.stats.json').read_bytes())})
-            base_store = home / 'postings.sqlite'
-            emit({'stage': 'base_postings', 'base': pin, **create_store(base_store, base_evidence / 'refs.ndjson')})
+            base_store = None
+            if not args.diagnostic_pairs:
+                base_store = home / 'postings.sqlite'
+                emit({'stage': 'base_postings', 'base': pin, **create_store(base_store, base_evidence / 'refs.ndjson')})
             stock_files, duration = build(args.stock, stock_base, home / 'stock-base-evidence')
             emit({'stage': 'stock_base', 'base': pin, 'files': len(stock_files), 'seconds': duration})
             bases[pin] = (base, base_files, base_evidence, base_store, stock_base, stock_files)
@@ -202,6 +220,7 @@ def main():
     for flag in ('scratch', 'out', 'sample', 'older-sample', 'node', 'cli', 'dist', 'stock'):
         cli.add_argument('--' + flag, required=True, type=Path)
     cli.add_argument('--size', required=True, choices=COHORTS)
+    cli.add_argument('--diagnostic-pairs', type=lambda value: [int(pair) for pair in value.split(',')], default=[])
     args = cli.parse_args()
     for name, value in vars(args).items():
         if isinstance(value, Path):

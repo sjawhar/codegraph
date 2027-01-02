@@ -56,8 +56,12 @@ if [[ "$CG_E1_MODE" == control ]]; then
   E1_EXPERIMENT_CLI="$engine/bin/codegraph" python3 -B "$engine/lib/scripts/e1_control.py" \
     "$work/run" "$result" "$engine/node" "$engine/lib/dist" --enable-cold >&3
 else
+  extra=()
+  if [[ -n "${CG_E1_DIAGNOSTIC_PAIRS:-}" ]]; then
+    extra+=(--diagnostic-pairs "$CG_E1_DIAGNOSTIC_PAIRS")
+  fi
   python3 -B "$engine/lib/scripts/e1_run.py" --scratch "$work/run" --out "$result" \
     --sample "$work/runner/legion-edits-v1.json" --node "$engine/node" --cli "$engine/bin/codegraph" \
     --older-sample "$work/runner/legion-old-edits-v1.json" \
-    --dist "$engine/lib/dist" --stock "$stock" --size "$CG_E1_MODE" >&3
+    --dist "$engine/lib/dist" --stock "$stock" --size "$CG_E1_MODE" "${extra[@]}" >&3
 fi

@@ -56,12 +56,14 @@ def run_candidate(args, root, repo, edit, base, base_store):
     return tree, postings, result
 
 
-def timed_rounds(args, root, repo, edit, base, base_store, stock_base, stock_files, emit):
+def timed_rounds(args, root, repo, edit, base, base_store, stock_base, stock_files, emit, *, stock_only=False):
     trials = []
     for index in range(3):
         trial = root / f'round-{index + 1}'
         trial.mkdir()
         order = ('stock', 'candidate') if (int(edit['number']) + index) % 2 else ('candidate', 'stock')
+        if stock_only:
+            order = ('stock',)
         point = {'round': index + 1, 'order': list(order)}
         for side in order:
             try:
@@ -74,8 +76,9 @@ def timed_rounds(args, root, repo, edit, base, base_store, stock_base, stock_fil
             except (CommandFailed, ValueError, OSError, subprocess.SubprocessError) as error:
                 reason = error.stage if isinstance(error, CommandFailed) else type(error).__name__
                 point[side] = {'status': 'error', 'reasonCode': reason}
-        emit({'stage': 'matched_timing', 'number': edit['number'], **{key: point[key]
-              for key in ('round', 'order', 'stock', 'candidate')}})
+        stage = 'diagnostic_stock_wall' if stock_only else 'matched_timing'
+        emit({'stage': stage, 'number': edit['number'], **{key: point[key]
+              for key in ('round', 'order', *order)}})
         trials.append(point)
     return trials
 
