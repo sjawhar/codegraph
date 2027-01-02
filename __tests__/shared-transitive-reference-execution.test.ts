@@ -10,6 +10,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { DEPENDENCY_STAGE_EDGES } from '../src/shared/replay-dependency-stage';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
 
 const repo = 'github.com/example/transitive-reference';
@@ -188,6 +189,18 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
     const statement = prepare.call(this, sql);
     if (sql.includes('FROM base.reference_phase_contact')) {
       postingPlans.push(prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('extends', derivedId).map(row => row.detail));
+    }
+    if (sql.startsWith(`INSERT INTO main.${DEPENDENCY_STAGE_EDGES} (`)) {
+      // Bundle replay publishes its edge winners directly to the stage.
+      const writeEdge = statement.run;
+      statement.run = (...params) => {
+        const result = writeEdge.apply(statement, params);
+        const [source, target, kind] = params;
+        if (result.changes === 1 && source === prerequisiteOwner && target === rightId && kind === 'extends') {
+          events.push({ event: 'right prerequisite admitted' });
+        }
+        return result;
+      };
     }
     return statement;
   });
