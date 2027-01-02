@@ -358,10 +358,12 @@ const STATUSES = ['PASS', 'FAIL', 'UNKNOWN', 'ERROR'];
 const harnessDir = __dirname;
 
 // What cases.mjs declares: its boundary names (`export const BOUNDARIES = [...]`),
-// the clauses a case's state folds beside them (`export const CLAUSES = [...]`)
-// and its verdict words, the upper-case string literals it writes as states.
+// the clauses a case's state folds beside them (`export const CLAUSES = [...]`),
+// its verdict words, the upper-case string literals it writes as states, and the
+// number of commands its cli boundary compares (`export const CLI_COMMANDS = 13;`).
 // They are read as text, so that a cases.mjs that does not load still shows
-// what it declares. An unreadable declaration leaves all three empty.
+// what it declares. An unreadable declaration leaves the lists empty and the
+// command count null.
 function caseVocabulary() {
   let source = '';
   try {
@@ -376,7 +378,8 @@ function caseVocabulary() {
   const boundaries = list('BOUNDARIES', /'([a-z][a-z-]*)'/g);
   const clauses = list('CLAUSES', /'([a-z][A-Za-z]*)'/g);
   const words = new Set([...source.matchAll(/'([A-Z][A-Z_]*)'/g)].map(match => match[1]));
-  return { boundaries, clauses, words };
+  const commands = /^export const CLI_COMMANDS = ([1-9][0-9]{0,5});$/m.exec(source);
+  return { boundaries, clauses, words, cliCommands: commands ? Number(commands[1]) : null };
 }
 
 async function harnessVocabulary() {
@@ -390,13 +393,15 @@ async function harnessVocabulary() {
   return { declaredStages, words, cases: { ...caseVocabulary(), judges: await caseJudges() } };
 }
 
-// The judges cases.mjs times a case by (judgeTiming and judgeTimingControl), or
-// null when it does not load or export them. Loading it loads node:sqlite, whose
-// warning, where Node prints one, goes to stderr, which the route keeps private.
+// The judges cases.mjs judges a case by (judgeTiming and judgeTimingControl, which
+// time it, and judgeWork, which judges its replay work), or null when it does not
+// load or export all three. Loading it loads node:sqlite, whose warning, where
+// Node prints one, goes to stderr, which the route keeps private.
 async function caseJudges() {
   try {
-    const { judgeTiming, judgeTimingControl } = await import(pathToFileURL(join(harnessDir, 'cases.mjs')).href);
-    return typeof judgeTiming === 'function' && typeof judgeTimingControl === 'function' ? { judgeTiming, judgeTimingControl } : null;
+    const { judgeTiming, judgeTimingControl, judgeWork } = await import(pathToFileURL(join(harnessDir, 'cases.mjs')).href);
+    return [judgeTiming, judgeTimingControl, judgeWork].every(judge => typeof judge === 'function')
+      ? { judgeTiming, judgeTimingControl, judgeWork } : null;
   } catch {
     return null;
   }
@@ -730,24 +735,98 @@ function timedCopiesReason(record, judges) {
   }
 }
 
-// Ruling 112 (review 6 H1): a boundary's PASS stands only on the comparison
-// evidence cases.mjs runCase writes beside it. A graph boundary has its row
-// counts (rows.mjs compareRows, nodes among them) and its comparator control,
-// which rejected one changed node of the schema the boundary compares (temp for
-// the reopened overlay, else main). The CLI boundary has the count of commands
-// it compared and no mismatch among them.
-function boundaryProved(name, part) {
-  if (name === 'cli') return Number.isSafeInteger(part.commands) && part.commands > 0 && part.mismatches === 0;
-  const { rows, control } = part;
-  return isRecord(rows) && Number.isSafeInteger(rows.nodes) && rows.nodes >= 0 && isRecord(control)
-    && control.rejected === true && control.published === true && control.schema === (name === 'reopened' ? 'temp' : 'main');
+const whole = value => Number.isSafeInteger(value) && value >= 0;
+const nonEmpty = value => Array.isArray(value) && value.length > 0;
+// What rows.mjs compareRows returns to runCase for a graph boundary (published,
+// search populations verified, requireSearchPopulation 'verify-empty'): a count
+// of each logical table, which compareRowStreams refuses to find empty, and a
+// count of each search index, with its population by shard in searchRowsByShard.
+const LOGICAL_TABLES = ['files', 'nodes', 'edges', 'unresolved_refs'];
+const SEARCH_TABLES = ['nodes_fts', 'object_members_fts', 'object_members', 'name_segment_vocab'];
+
+// A search index's count and populations as compareSearchIndexes writes them
+// when the comparison passed: the count is positive and is the fresh index's
+// population (each fresh row matched one published row); each published shard
+// (main, or main and base for the reopened overlay's temp schema) has a whole
+// population, zero only where searchEmptyByShard lists the shard as holding no
+// visible source row; and every published row is in at least one shard, so the
+// shards together hold at least the count.
+function searchProved(rows, table, shards) {
+  const count = rows[table];
+  const populations = rows.searchRowsByShard?.[table] ?? {};
+  const empty = rows.searchEmptyByShard?.[table];
+  if (!positive(count) || populations.fresh !== count) return false;
+  let published = 0;
+  for (const shard of shards) {
+    const population = populations[shard];
+    if (!whole(population) || (population === 0 && !(Array.isArray(empty) && empty.includes(shard)))) return false;
+    published += population;
+  }
+  return published >= count;
 }
+
+// Ruling 112 (reviews 6 and 7, H1): a boundary's PASS stands only on the whole
+// comparison cases.mjs runCase writes beside it. A graph boundary has its row
+// counts (rows.mjs compareRows): each logical table's, positive, and each search
+// index's with its populations (searchProved), and its comparator control,
+// which rejected one changed node of the schema the boundary compares (temp for
+// the reopened overlay, else main). The CLI boundary compared the number of
+// commands cases.mjs declares (CLI_COMMANDS, which runCase asserts its list
+// has) with no mismatch among them; without that declaration nothing proves it.
+function boundaryProved(name, part, cliCommands) {
+  if (name === 'cli') return cliCommands !== null && part.commands === cliCommands && part.mismatches === 0;
+  const { rows, control } = part;
+  const overlay = name === 'reopened';
+  return isRecord(rows) && LOGICAL_TABLES.every(table => positive(rows[table]))
+    && SEARCH_TABLES.every(table => searchProved(rows, table, overlay ? ['main', 'base'] : ['main']))
+    && isRecord(control) && control.rejected === true && control.published === true && control.schema === (overlay ? 'temp' : 'main');
+}
+
+// The evidence cases.mjs judgeWork writes beside its verdict, which a PASS must
+// state as the judge gives it on the replay work the record keeps.
+const WORK_EVIDENCE = ['attempts', 'keyedWork', 'fallback', 'wholePopulation', 'unmeasured', 'unclassified', 'replayWork', 'synthesis'];
+
+// Ruling 112 (review 7, independent finding 3): the work clause's PASS stands
+// only on the companion's replay work, judged again by cases.mjs judgeWork. The
+// record keeps each replay attempt's work (replayWork) and each synthesis
+// receipt (synthesis); a PASS says the replay preload ran with no error or
+// missing export, so the receipts are those with the preload's. judgeWork must
+// PASS them and give the evidence the record states. Without the judge, or over
+// receipts it cannot read, nothing proves it.
+function workProved(work, judges) {
+  try {
+    const receipts = [{ type: 'preload' },
+      ...(Array.isArray(work.replayWork) ? work.replayWork : []).map(replay => ({ type: 'replayOverlay', work: replay })),
+      ...(Array.isArray(work.synthesis) ? work.synthesis : [])];
+    const own = judges.judgeWork(receipts, 0);
+    return own.state === 'PASS' && WORK_EVIDENCE.every(key => sameJson(work[key], own[key]));
+  } catch {
+    return false;
+  }
+}
+
+// Ruling 112 (review 7, independent finding 3): the ruling 191a record clause's
+// PASS stands only on what cases.mjs judgeSyncRecords writes beside it: b1's
+// ledger verdict (timed-run-gate.mjs syncRecordLedger) with no failure and no
+// unknown over one or more timed shared syncs, each judged PASS (an empty
+// enumeration is not a pass), and the ruling 191a item 3 controls, one or more,
+// each rejected.
+const syncRecordProved = ({ failures, unknowns, syncs, controls }) => sameJson(failures, []) && sameJson(unknowns, [])
+  && nonEmpty(syncs) && syncs.every(sync => isRecord(sync) && sync.state === 'PASS')
+  && nonEmpty(controls) && controls.every(control => isRecord(control) && control.rejected === true);
+// The clauses whose PASS the fold proves on the evidence beside it, with the
+// reason an unproved PASS adds. The ratio clause is judged again in the fold.
+const CLAUSE_PROOFS = {
+  work: [workProved, 'case-work-unproved'],
+  syncRecord: [syncRecordProved, 'case-sync-record-unproved'],
+};
 
 // A case's state as cases.mjs runCase folds it: FAIL when its shared sync
 // aborted, else combine over each boundary (BOUNDARIES) and clause (CLAUSES) it
 // declares, a part NOT_RUN counting as UNKNOWN. A part that is absent or has no
 // state is UNKNOWN here, and so is a boundary's PASS without the comparison
-// evidence beside it (boundaryProved). The ratio clause's PASS or FAIL stands only on the
+// evidence beside it (boundaryProved), and a work or ruling 191a record PASS
+// without the evidence beside it (CLAUSE_PROOFS). The ratio clause's PASS or FAIL stands only on the
 // evidence the harness judged it by, judged again by the harness's own judges:
 // its timed pairs by judgeTiming, MEASURED with the medians the record states,
 // and its 1.5x red control by judgeTimingControl from the stock and delayed
@@ -755,7 +834,7 @@ function boundaryProved(name, part) {
 // states. Else it is UNKNOWN. When the pairs' verdict is not the stated one, both
 // count. The control's FAIL and the estimate stay informational, but every timed
 // copy the record states must be the judges' (timedCopiesReason).
-function foldCase(record, { boundaries, clauses, judges }, reasons) {
+function foldCase(record, { boundaries, clauses, judges, cliCommands }, reasons) {
   const stateOf = (part, missing) => {
     if (isRecord(part) && typeof part.state === 'string') return part.state;
     reasons.add(missing);
@@ -782,7 +861,7 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
   const states = boundaries.map((name) => {
     const part = isRecord(record?.boundaries) ? record.boundaries[name] : undefined;
     const state = stateOf(part, 'case-boundary-missing');
-    if (state !== 'PASS' || boundaryProved(name, part)) return state;
+    if (state !== 'PASS' || boundaryProved(name, part, cliCommands)) return state;
     reasons.add('case-boundary-unproved');
     return 'UNKNOWN';
   });
@@ -796,6 +875,12 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
       } else if (judged !== state) {
         reasons.add('case-state-disagrees');
         states.push(judged);
+      }
+    } else if (state === 'PASS' && Object.hasOwn(CLAUSE_PROOFS, name)) {
+      const [proved, unproved] = CLAUSE_PROOFS[name];
+      if (!proved(record[name], judges)) {
+        reasons.add(unproved);
+        state = 'UNKNOWN';
       }
     }
     states.push(state);
@@ -816,11 +901,11 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
 // judges' (timedCopiesReason): a copy that differs or is missing adds the same
 // reason, and a status it states counts too. Where the fold's ratio is not the
 // record's, the fold already adds that reason and counts its own.
-// Without the boundaries, clauses and words cases.mjs declares, nothing here is
-// evidence.
+// Without the boundaries, clauses, words and CLI command count cases.mjs
+// declares, nothing here is evidence.
 function summarizeCases({ files, vocabulary, summary, pick, reasons, statuses, populations }) {
-  const { boundaries: declared, clauses, words } = vocabulary.cases;
-  if (!declared.length || !clauses.length || !words.size) reasons.add('case-vocabulary-unreadable');
+  const { boundaries: declared, clauses, words, cliCommands } = vocabulary.cases;
+  if (!declared.length || !clauses.length || !words.size || cliCommands === null) reasons.add('case-vocabulary-unreadable');
   const status = value => (STATUSES.includes(value) ? value : 'UNKNOWN');
   const list = files.get('cases.json');
   const lines = Array.isArray(list?.cases) ? list.cases : null;

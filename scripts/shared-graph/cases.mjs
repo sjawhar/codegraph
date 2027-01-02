@@ -411,6 +411,12 @@ export function judgeSyncRecords({ gate, engineNamesRecord, verdict, controls = 
 // the index holds.
 export const CLI_QUERY_LIMIT = 1000;
 
+// The number of commands the cli boundary compares on both arms (runCase, which
+// asserts its list has this many), and so the count its PASS records. The route
+// summary (route-canary.cjs) reads this declaration as text and counts a cli
+// PASS only beside this many commands compared.
+export const CLI_COMMANDS = 13;
+
 // The CLI's full-text query for a name (src/db/queries.ts searchNodesFTS): each
 // word of it a prefix phrase, joined by OR. '' when the name holds no word the CLI
 // searches for (only AND, OR, NOT or NEAR): the CLI then runs no full-text query.
@@ -911,6 +917,7 @@ function runCase(ctx, entry, index) {
       const commands = [['files', '--format', 'flat'], ['cycles', '--json'], ['query', name], jsonQuery(symbol),
         ['explore', name], ['context', name], ['node', name, '--file', file], ['node', '--file', file, '--limit', '20'],
         ...['callers', 'callees', 'impact', 'implementations'].map(action => [action, name, '--file', file]), ['affected', file, '--json']];
+      assert.equal(commands.length, CLI_COMMANDS, `UNKNOWN: the cli boundary lists ${commands.length} commands, not the ${CLI_COMMANDS} of CLI_COMMANDS`);
       const streams = join(dir, 'cli');
       mkdirSync(streams);
       let mismatches = 0;

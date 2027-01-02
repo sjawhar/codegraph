@@ -692,15 +692,34 @@ function casesOutput() {
     stock: { ...pair.arms.stock, seconds: stockSeconds } } }), stockCli).ratio;
   const timingControl = { delay, stockSeconds, sharedSeconds: delay, exits: { stock: 0, shared: 0 },
     judged: { state: judged.state, pair: judged.pairs[0] }, rejected: judged.state === 'FAIL' && judged.pairs[0].value >= ratioLimit };
+  // b1's ledger verdict over the case's timed shared syncs (timed-run-gate.mjs syncRecordLedger): one sync for each
+  // timed pair's shared arm and one for the red control's delayed shared sync (runCase), each in judgeSync's shape
+  // (without the record it read) and judged PASS.
+  const syncs = [...samples.map(({ trial }) => `trial-${trial}`), 'timing-control'].map((label, index) => ({ label,
+    invocation: `run/${index + 1}-${label}`, path: `sync-records/${index + 1}-${label}.json`, pid: 4001 + index, edit: true,
+    failures: [], unknowns: [], route: 'keyed', reason: null, visited: 6, population: 40, ratio: 0.15, state: 'PASS' }));
   const syncRecord = judgeSyncRecords({ gate: {}, engineNamesRecord: true,
-    verdict: { state: 'PASS', failures: [], unknowns: [], syncs: [] },
+    verdict: { state: 'PASS', failures: [], unknowns: [], syncs },
     controls: ['a whole-graph evaluation injected', 'one record removed', 'one record corrupted'].map(name => ({ name, rejected: true })) });
+  // Each graph boundary's row counts as rows.mjs compareRows returns them to runCase (published, search populations
+  // verified): each logical table and search index holds rows, each index's fresh population is its count, and each
+  // published shard holds rows: main, or for the reopened overlay main and base, where the overlay's main holds the
+  // edited file's rows and no object member (searchEmptyByShard), and a vocabulary row in both shards counts in each.
+  const rows = { files: 3, nodes: 12, edges: 9, unresolved_refs: 1,
+    searchRowsByShard: { nodes_fts: { fresh: 40, main: 40 }, object_members_fts: { fresh: 2, main: 2 },
+      object_members: { fresh: 1, main: 1 }, name_segment_vocab: { fresh: 20, main: 20 } },
+    nodes_fts: 40, object_members_fts: 2, object_members: 1, name_segment_vocab: 20 };
+  const reopenedRows = { ...rows,
+    searchRowsByShard: { nodes_fts: { fresh: 40, main: 6, base: 34 }, object_members_fts: { fresh: 2, main: 0, base: 2 },
+      object_members: { fresh: 1, main: 0, base: 1 }, name_segment_vocab: { fresh: 20, main: 3, base: 18 } },
+    searchEmptyByShard: { object_members_fts: ['main'], object_members: ['main'] } };
   const record = { index: 1, identity: 'case-1/identity.json', state: 'UNKNOWN', reasons: [],
     // Each boundary's PASS with the comparison evidence cases.mjs runCase writes beside it (ruling 112): a graph
-    // boundary's row counts and its comparator control on the schema it compares, the CLI boundary's commands and mismatches.
+    // boundary's row counts and its comparator control on the schema it compares, the CLI boundary's 13 commands
+    // (cases.mjs CLI_COMMANDS) and no mismatch.
     stage: 'companion-parity', boundaries: Object.fromEntries(caseBoundaries.map(name => [name, name === 'cli'
       ? { state: 'PASS', commands: 13, mismatches: 0 }
-      : { state: 'PASS', rows: { files: 1, nodes: 12, edges: 3, unresolved_refs: 0 },
+      : { state: 'PASS', rows: name === 'reopened' ? reopenedRows : rows,
         control: { schema: name === 'reopened' ? 'temp' : 'main', published: true, rejected: true } }])),
     syncRecord, baseBuildSeconds: 30.5, baseFiles: 14, paths: 1, indexedDifferences: 1,
     work: { seconds: 4.5, ...judgeWork(keyed, 0) }, ...judgeTiming(samples, stockCli), timingControl };
@@ -1078,7 +1097,8 @@ test('a cases summary keeps the states, Seconds timings, ratio values and case c
     const summary = await summaryOf(t, mode, run);
     assert.equal(summary.status, 'PASS', summary.reasons);
     // Expected from the harness output itself: each string at a key `state`, each number at a key ending in
-    // Seconds or at a ratio's `value`, and the number of listed cases.
+    // Seconds or at a ratio's `value`, and the number of listed cases. The ruling 191a record's timed syncs are not
+    // read: the summary keeps that clause's own state (CASE_PART) and drops its `syncs` by name.
     const states = {};
     const numbers = { 'cases.caseCount': run.packed['cases.json'].cases.length };
     const walk = (value, path) => {
@@ -1086,6 +1106,7 @@ test('a cases summary keeps the states, Seconds timings, ratio values and case c
       else if (value !== null && typeof value === 'object') {
         for (const [key, child] of Object.entries(value)) {
           const at = `${path}.${key}`;
+          if (at === 'case-1.syncRecord.syncs') continue;
           if (key === 'state' && typeof child === 'string') states[at] = child;
           else if (typeof child === 'number' && (key.endsWith('Seconds') || (key === 'value' && /\.ratio(?:\.|$)/.test(path)))) {
             numbers[at] = child;
@@ -1211,6 +1232,172 @@ test('a boundary PASS without the comparison evidence cases.mjs writes beside it
     if (got !== JSON.stringify(['UNKNOWN', ['case-boundary-unproved', 'case-state-disagrees']])) problems.push(`${name} ${what}: ${got}`);
   }
   assert.deepEqual(problems, []);
+});
+
+// Ruling 112 (review 7 H1): the evidence beside a boundary's PASS is the whole comparison cases.mjs runCase makes,
+// not a piece of it. The CLI boundary compares the CLI_COMMANDS commands cases.mjs declares, 13, on both arms. A
+// graph boundary has what rows.mjs compareRows returns to runCase: a count of each logical table, none of them zero
+// (compareRowStreams refuses an empty one), and a count of each search index with its population by shard: the fresh
+// index's, which is its count, and each published shard's (main; main and base for the reopened overlay), which
+// together hold at least the count, and none of which holds no row unless it is a reopened shard searchEmptyByShard
+// lists. Each variant keeps the PASS and takes part of that away, or states a population the producer cannot write:
+// UNKNOWN with the reason case-boundary-unproved, and the record's stated PASS disagrees.
+test('a boundary PASS over part of the comparison cases.mjs makes is UNKNOWN (ruling 112, review 7 H1)', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const record = run.packed['case-1.json'];
+  const clean = await summaryOf(t, mode, run);
+  assert.deepEqual([clean.status, clean.reasons], ['PASS', []]);
+  const without = (value, key) => { const { [key]: _, ...rest } = value; return rest; };
+  const cli = record.boundaries.cli;
+  const variants = [['cli', 'one command of 13', { ...cli, commands: 1 }], ['cli', '12 commands of 13', { ...cli, commands: 12 }],
+    ['cli', '14 commands of 13', { ...cli, commands: 14 }]];
+  for (const name of ['raw', 'post-extract', 'resolve-and-link', 'final', 'reopened']) {
+    const part = record.boundaries[name];
+    const { rows } = part;
+    const withRows = changed => ({ ...part, rows: { ...rows, ...changed } });
+    const withPopulation = (table, population, changed = {}) => withRows({ ...changed,
+      searchRowsByShard: { ...rows.searchRowsByShard, [table]: population } });
+    variants.push([name, 'the node count alone', { ...part, rows: { nodes: rows.nodes } }]);
+    for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
+      variants.push([name, `no ${table} row`, withRows({ [table]: 0 })], [name, `no ${table} count`, { ...part, rows: without(rows, table) }]);
+    }
+    variants.push([name, 'no search populations', { ...part, rows: without(rows, 'searchRowsByShard') }]);
+    for (const table of ['nodes_fts', 'object_members_fts', 'object_members', 'name_segment_vocab']) {
+      variants.push([name, `no ${table} count`, { ...part, rows: without(rows, table) }],
+        [name, `no ${table} population`, withRows({ searchRowsByShard: without(rows.searchRowsByShard, table) })]);
+    }
+    if (name === 'reopened') {
+      variants.push([name, 'a fresh nodes_fts population other than its count', withPopulation('nodes_fts', { fresh: 41, main: 6, base: 34 })],
+        [name, 'no base shard population', withPopulation('nodes_fts', { fresh: 40, main: 6 })],
+        [name, 'shard populations below the count', withPopulation('nodes_fts', { fresh: 40, main: 6, base: 33 })],
+        [name, 'a fractional shard population', withPopulation('nodes_fts', { fresh: 40, main: 5.5, base: 34.5 })],
+        [name, 'an empty main shard searchEmptyByShard does not list', withPopulation('nodes_fts', { fresh: 40, main: 0, base: 40 })],
+        [name, 'an index with no row on any side', withPopulation('object_members', { fresh: 0, main: 0, base: 0 },
+          { object_members: 0, searchEmptyByShard: { ...rows.searchEmptyByShard, object_members: ['main', 'base'] } })]);
+    } else {
+      variants.push([name, 'a fresh nodes_fts population other than its count', withPopulation('nodes_fts', { fresh: 41, main: 40 })],
+        [name, 'a main shard population below the count', withPopulation('nodes_fts', { fresh: 40, main: 39 })],
+        [name, 'an empty main shard searchEmptyByShard lists', withPopulation('nodes_fts', { fresh: 40, main: 0 },
+          { searchEmptyByShard: { nodes_fts: ['main'] } })]);
+    }
+  }
+  assert.equal(variants.length, 111);
+  const problems = [];
+  for (const [name, what, part] of variants) {
+    const summary = await summaryOf(t, mode, withPacked(run, 'case-1.json', withPart(record, ['boundary', name], part)));
+    const got = JSON.stringify([summary.status, summary.reasons]);
+    if (got !== JSON.stringify(['UNKNOWN', ['case-boundary-unproved', 'case-state-disagrees']])) problems.push(`${name} ${what}: ${got}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+// Ruling 112 (review 7, independent finding 3): the work and ruling 191a record clauses' PASS stands only on the
+// evidence cases.mjs writes beside it. The work's is judgeWork's verdict on the traced companion sync's receipts, and
+// the summary judges again by judgeWork the replay work and synthesis receipts the record keeps: PASS, with the
+// attempts, keyed work, fallbacks, whole-population passes and unmeasured and unclassified findings the record states.
+// The record clause's is judgeSyncRecords' over b1's ledger verdict (timed-run-gate.mjs syncRecordLedger): no failure
+// and no unknown over one or more timed shared syncs, each judged PASS, and one or more ruling 191a item 3 controls,
+// each rejected. Each variant keeps the PASS and takes a piece of that away, or states one the judge does not give:
+// UNKNOWN with the clause's reason, and the record's stated PASS disagrees.
+test('a work or ruling 191a record PASS without the evidence cases.mjs writes beside it is UNKNOWN (ruling 112)', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const record = run.packed['case-1.json'];
+  const clean = await summaryOf(t, mode, run);
+  assert.deepEqual([clean.status, clean.reasons], ['PASS', []]);
+  const without = (value, key) => { const { [key]: _, ...rest } = value; return rest; };
+  const { work, syncRecord } = record;
+  const variants = [['work', 'a bare PASS', { state: 'PASS' }],
+    ...['attempts', 'keyedWork', 'fallback', 'wholePopulation', 'unmeasured', 'unclassified', 'replayWork', 'synthesis']
+      .map(key => ['work', `no ${key}`, without(work, key)]),
+    ['work', 'no keyed work', { ...work, keyedWork: 0,
+      replayWork: [{ ...work.replayWork[0], dependencyExecution: { route: 'keyed', producerVisits: 0 } }] }],
+    ['work', 'a keyed work count the replay work does not give', { ...work, keyedWork: 4 }],
+    ['work', 'a fallback beside the PASS', { ...work, fallback: ['attempt 1: dependencyExecution fallback (no reason)'] }],
+    ['syncRecord', 'a bare PASS', { state: 'PASS' }],
+    ...['failures', 'unknowns', 'syncs', 'controls'].map(key => ['syncRecord', `no ${key}`, without(syncRecord, key)]),
+    ['syncRecord', 'a failure beside the PASS', { ...syncRecord, failures: ['trial-1: wholeGraphSynthesisCalls'] }],
+    ['syncRecord', 'an unknown beside the PASS', { ...syncRecord, unknowns: ['trial-1: missing'] }],
+    ['syncRecord', 'no timed shared sync', { ...syncRecord, syncs: [] }],
+    ['syncRecord', 'a sync not judged PASS', { ...syncRecord,
+      syncs: [{ ...syncRecord.syncs[0], unknowns: ['missing'], state: 'UNKNOWN' }, ...syncRecord.syncs.slice(1)] }],
+    ['syncRecord', 'no control', { ...syncRecord, controls: [] }],
+    ['syncRecord', 'a control not rejected', { ...syncRecord,
+      controls: [{ ...syncRecord.controls[0], rejected: false }, ...syncRecord.controls.slice(1)] }]];
+  assert.equal(variants.length, 23);
+  const expected = { work: ['UNKNOWN', ['case-state-disagrees', 'case-work-unproved']],
+    syncRecord: ['UNKNOWN', ['case-state-disagrees', 'case-sync-record-unproved']] };
+  const problems = [];
+  for (const [name, what, part] of variants) {
+    const summary = await summaryOf(t, mode, withPacked(run, 'case-1.json', withPart(record, ['clause', name], part)));
+    const got = JSON.stringify([summary.status, summary.reasons]);
+    if (got !== JSON.stringify(expected[name])) problems.push(`${name} ${what}: ${got}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+// The summary reads the CLI boundary's command count from cases.mjs's declaration (`export const CLI_COMMANDS = 13;`),
+// as text, as it reads BOUNDARIES. Without the declaration nothing proves a CLI PASS, whatever count the record states;
+// with another count declared, the record's 13 commands are not the comparison cases.mjs declares.
+test('a cases summary reads the CLI command count from cases.mjs: undeclared or another count is UNKNOWN', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const record = run.packed['case-1.json'];
+  // A copy of the harness scripts, so that its cases.mjs can change.
+  const copy = join(scratch(t), 'scripts');
+  cpSync(__dirname, join(copy, 'shared-graph'), { recursive: true });
+  cpSync(harnessEntry, join(copy, 'test-shared-graph.mjs'));
+  const summaryOfCopy = (name, packed) => {
+    const dir = resultsDir(t, { top: { 'receipt.json': receipt(mode) }, packed, runLog: run.runLog });
+    const out = join(dir, '..', name);
+    const result = spawnSync(process.execPath, [join(copy, 'shared-graph', 'route-canary.cjs'), 'summary', '--mode', mode,
+      '--results', dir, '--out', out], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const summary = JSON.parse(readFileSync(out, 'utf8'));
+    return [summary.status, summary.reasons];
+  };
+  // Control: the unchanged copy passes the harness output.
+  assert.deepEqual(summaryOfCopy('copy.json', run.packed), ['PASS', []]);
+  const casesFile = join(copy, 'shared-graph', 'cases.mjs');
+  const source = readFileSync(casesFile, 'utf8');
+  const declaration = 'export const CLI_COMMANDS = 13;';
+  assert.equal(source.split('\n').filter(line => line === declaration).length, 1, 'UNKNOWN: cases.mjs does not declare 13 CLI commands');
+  writeFileSync(casesFile, source.replace(declaration, 'export const CLI_COMMAND_COUNT = 13;'));
+  const undeclared = ['UNKNOWN', ['case-boundary-unproved', 'case-state-disagrees', 'case-vocabulary-unreadable']];
+  assert.deepEqual(summaryOfCopy('undeclared.json', run.packed), undeclared);
+  const noCount = withPart(record, ['boundary', 'cli'], { ...record.boundaries.cli, commands: null });
+  assert.deepEqual(summaryOfCopy('undeclared-null.json', { ...run.packed, 'case-1.json': noCount }), undeclared);
+  writeFileSync(casesFile, source.replace(declaration, 'export const CLI_COMMANDS = 12;'));
+  assert.deepEqual(summaryOfCopy('twelve.json', run.packed), ['UNKNOWN', ['case-boundary-unproved', 'case-state-disagrees']]);
+});
+
+// The work clause is judged again by cases.mjs's judgeWork: without it, nothing proves a work PASS.
+test('a cases work PASS is UNKNOWN when cases.mjs exports no work judge', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const dir = resultsDir(t, { top: { 'receipt.json': receipt(mode) }, packed: run.packed, runLog: run.runLog });
+  // A copy of the harness scripts, so that its cases.mjs can change.
+  const copy = join(scratch(t), 'scripts');
+  cpSync(__dirname, join(copy, 'shared-graph'), { recursive: true });
+  cpSync(harnessEntry, join(copy, 'test-shared-graph.mjs'));
+  const summaryFrom = (name) => {
+    const out = join(dir, '..', name);
+    const result = spawnSync(process.execPath, [join(copy, 'shared-graph', 'route-canary.cjs'), 'summary', '--mode', mode,
+      '--results', dir, '--out', out], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const summary = JSON.parse(readFileSync(out, 'utf8'));
+    return [summary.status, summary.reasons];
+  };
+  // Control: the unchanged copy passes the harness output.
+  assert.deepEqual(summaryFrom('copy.json'), ['PASS', []]);
+  const casesFile = join(copy, 'shared-graph', 'cases.mjs');
+  const source = readFileSync(casesFile, 'utf8');
+  const unexported = source.replace(/^export function judgeWork\(/m, 'function judgeWork(');
+  assert.notEqual(unexported, source, 'UNKNOWN: cases.mjs exports no judgeWork to withdraw');
+  writeFileSync(casesFile, unexported);
+  // The judges are one set: without judgeWork the timing judges are not read either.
+  assert.deepEqual(summaryFrom('unexported.json'), ['UNKNOWN', ['case-state-disagrees', 'case-timing-unproved', 'case-work-unproved']]);
 });
 
 test('cases.mjs declares each boundary and clause the contract folds into a case', () => {
