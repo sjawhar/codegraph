@@ -730,10 +730,24 @@ function timedCopiesReason(record, judges) {
   }
 }
 
+// Ruling 112 (review 6 H1): a boundary's PASS stands only on the comparison
+// evidence cases.mjs runCase writes beside it. A graph boundary has its row
+// counts (rows.mjs compareRows, nodes among them) and its comparator control,
+// which rejected one changed node of the schema the boundary compares (temp for
+// the reopened overlay, else main). The CLI boundary has the count of commands
+// it compared and no mismatch among them.
+function boundaryProved(name, part) {
+  if (name === 'cli') return Number.isSafeInteger(part.commands) && part.commands > 0 && part.mismatches === 0;
+  const { rows, control } = part;
+  return isRecord(rows) && Number.isSafeInteger(rows.nodes) && rows.nodes >= 0 && isRecord(control)
+    && control.rejected === true && control.published === true && control.schema === (name === 'reopened' ? 'temp' : 'main');
+}
+
 // A case's state as cases.mjs runCase folds it: FAIL when its shared sync
 // aborted, else combine over each boundary (BOUNDARIES) and clause (CLAUSES) it
 // declares, a part NOT_RUN counting as UNKNOWN. A part that is absent or has no
-// state is UNKNOWN here. The ratio clause's PASS or FAIL stands only on the
+// state is UNKNOWN here, and so is a boundary's PASS without the comparison
+// evidence beside it (boundaryProved). The ratio clause's PASS or FAIL stands only on the
 // evidence the harness judged it by, judged again by the harness's own judges:
 // its timed pairs by judgeTiming, MEASURED with the medians the record states,
 // and its 1.5x red control by judgeTimingControl from the stock and delayed
@@ -765,8 +779,13 @@ function foldCase(record, { boundaries, clauses, judges }, reasons) {
   };
   const copies = timedCopiesReason(record, judges);
   if (copies) reasons.add(copies);
-  const states = boundaries.map(name => stateOf(isRecord(record?.boundaries) ? record.boundaries[name] : undefined,
-    'case-boundary-missing'));
+  const states = boundaries.map((name) => {
+    const part = isRecord(record?.boundaries) ? record.boundaries[name] : undefined;
+    const state = stateOf(part, 'case-boundary-missing');
+    if (state !== 'PASS' || boundaryProved(name, part)) return state;
+    reasons.add('case-boundary-unproved');
+    return 'UNKNOWN';
+  });
   for (const name of clauses) {
     let state = stateOf(record?.[name], 'case-clause-missing');
     if (name === 'ratio' && (state === 'PASS' || state === 'FAIL')) {

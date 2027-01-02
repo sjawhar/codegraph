@@ -696,7 +696,12 @@ function casesOutput() {
     verdict: { state: 'PASS', failures: [], unknowns: [], syncs: [] },
     controls: ['a whole-graph evaluation injected', 'one record removed', 'one record corrupted'].map(name => ({ name, rejected: true })) });
   const record = { index: 1, identity: 'case-1/identity.json', state: 'UNKNOWN', reasons: [],
-    stage: 'companion-parity', boundaries: Object.fromEntries(caseBoundaries.map(name => [name, { state: 'PASS', rows: { nodes: 12 } }])),
+    // Each boundary's PASS with the comparison evidence cases.mjs runCase writes beside it (ruling 112): a graph
+    // boundary's row counts and its comparator control on the schema it compares, the CLI boundary's commands and mismatches.
+    stage: 'companion-parity', boundaries: Object.fromEntries(caseBoundaries.map(name => [name, name === 'cli'
+      ? { state: 'PASS', commands: 13, mismatches: 0 }
+      : { state: 'PASS', rows: { files: 1, nodes: 12, edges: 3, unresolved_refs: 0 },
+        control: { schema: name === 'reopened' ? 'temp' : 'main', published: true, rejected: true } }])),
     syncRecord, baseBuildSeconds: 30.5, baseFiles: 14, paths: 1, indexedDifferences: 1,
     work: { seconds: 4.5, ...judgeWork(keyed, 0) }, ...judgeTiming(samples, stockCli), timingControl };
   const parts = [...caseBoundaries.map(name => record.boundaries[name]), record.work, record.ratio, record.syncRecord];
@@ -1173,6 +1178,40 @@ function sharedAlone(record) {
     ratio: { state: 'UNKNOWN', limit: 1.5, reason: 'no stock CLI was given (--stock-cli)' },
   };
 }
+
+// Ruling 112 (review 6 H1): a boundary's PASS counts only with the comparison evidence cases.mjs runCase writes beside
+// it, as the fixture's case has it (casesOutput): a graph boundary's row counts and the comparator control that rejected a
+// changed node of the schema it compares (temp for the reopened overlay, else main), the CLI boundary's count of commands
+// and no mismatch. Each variant keeps the PASS and every other part and takes one piece of that evidence away: the
+// summary is UNKNOWN with the reason case-boundary-unproved, and the record's stated PASS disagrees. The clean fixture
+// is the control that passes.
+test('a boundary PASS without the comparison evidence cases.mjs writes beside it is UNKNOWN (ruling 112, review 6 H1)', async (t) => {
+  const [mode, job] = await casesMode();
+  const run = harnessRun(t, job);
+  const record = run.packed['case-1.json'];
+  const clean = await summaryOf(t, mode, run);
+  assert.deepEqual([clean.status, clean.reasons], ['PASS', []]);
+  const variants = [['cli', 'a bare PASS', { state: 'PASS' }], ['cli', 'no command count', { state: 'PASS', mismatches: 0 }],
+    ['cli', 'no command compared', { state: 'PASS', commands: 0, mismatches: 0 }],
+    ['cli', 'a mismatch', { state: 'PASS', commands: 13, mismatches: 1 }], ['cli', 'no mismatch count', { state: 'PASS', commands: 13 }]];
+  for (const name of ['raw', 'post-extract', 'resolve-and-link', 'final', 'reopened']) {
+    const { rows, control } = record.boundaries[name];
+    variants.push([name, 'a bare PASS', { state: 'PASS' }], [name, 'no rows', { state: 'PASS', control }],
+      [name, 'rows without a whole node count', { state: 'PASS', rows: { ...rows, nodes: '12' }, control }],
+      [name, 'no comparator control', { state: 'PASS', rows }],
+      [name, 'a control that did not reject', { state: 'PASS', rows, control: { ...control, rejected: false } }],
+      [name, 'a control of an unpublished graph', { state: 'PASS', rows, control: { ...control, published: false } }],
+      [name, 'a control on the other schema', { state: 'PASS', rows, control: { ...control, schema: name === 'reopened' ? 'main' : 'temp' } }]);
+  }
+  assert.equal(variants.length, 40);
+  const problems = [];
+  for (const [name, what, part] of variants) {
+    const summary = await summaryOf(t, mode, withPacked(run, 'case-1.json', withPart(record, ['boundary', name], part)));
+    const got = JSON.stringify([summary.status, summary.reasons]);
+    if (got !== JSON.stringify(['UNKNOWN', ['case-boundary-unproved', 'case-state-disagrees']])) problems.push(`${name} ${what}: ${got}`);
+  }
+  assert.deepEqual(problems, []);
+});
 
 test('cases.mjs declares each boundary and clause the contract folds into a case', () => {
   const missing = [...contractBoundaries.filter(name => !caseBoundaries.includes(name)).map(name => `boundary ${name}`),
