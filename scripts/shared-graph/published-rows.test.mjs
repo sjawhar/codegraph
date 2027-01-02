@@ -360,7 +360,7 @@ test('sealed receipt parity follows a hierarchy-visibility contender across a ch
 });
 
 for (const [label, row, pattern] of [
-  ['unknown negative producer', ['input-operation', operation, -5, 0], /invalid producer/],
+  ['negative producer outside the pseudo-producers', ['input-operation', operation, -5, 0], /invalid producer/],
   ['negative producer of a reference posting', ['name', 'missing_new', -1, 1], /invalid producer/],
   ['reference posting without a producer', ['name', 'missing_new', 0, 1], /invalid producer/],
   ['hierarchy-visibility reader without a producer', ['hierarchy-visibility', `${lookup}${unit}d`, 0, 0], /invalid producer/],
@@ -425,6 +425,21 @@ for (const [label, change] of [
       error => rejects(/payload mismatch/)(error) && error.detail.subject === undefined);
   });
 }
+
+// One operation read under producer 0 and two pseudo-producers: the merge must
+// pair the rows by producer, so a one-sided row is counted once.
+test('sealed receipt parity counts each one-sided posting of an operation read under several producers', t => {
+  const fresh = pseudoProducerFixture(t), published = pseudoProducerFixture(t);
+  for (const { db } of [fresh, published]) {
+    changeOne(db, `INSERT INTO resolution_dependency_posting VALUES ('input-operation', ?, -3, 0)`, operation);
+  }
+  const compare = label => () => compareProducerless(fresh, published, label);
+  changeOne(published.db, `DELETE FROM resolution_dependency_posting
+    WHERE kind = 'input-operation' AND key = ? AND producer = -1`, operation);
+  assert.throws(compare('deleted middle producer'), rejects(/: 1 expected-only, 0 actual-only$/));
+  changeOne(published.db, `INSERT INTO resolution_dependency_posting VALUES ('input-operation', ?, -2, 0)`, operation);
+  assert.throws(compare('replaced middle producer'), rejects(/: 1 expected-only, 1 actual-only$/));
+});
 
 for (const [label, row] of [
   ['pseudo-producer -1 on a reference posting', ['name', 'missing_held', -1, 1]],
