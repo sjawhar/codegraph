@@ -8,6 +8,8 @@ import CodeGraph from '../src';
 import { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { readOverlayPublicationRevision, SHARED_OVERLAY_WAL_VERIFICATION } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared, uninitShared } from '../src/shared/init';
@@ -70,7 +72,7 @@ function readPublication(checkout: SharedCheckout, generation: string) {
   } finally { connection.close(); }
 }
 
-async function fixture() {
+async function baseFixture(sources: Record<string, string>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wal-transport-'));
   fixtures.push(directory);
   const root = path.join(directory, 'checkout');
@@ -90,13 +92,19 @@ async function fixture() {
   }));
   git(root, ['init', '-q', '--initial-branch=main']);
   git(root, ['remote', 'add', 'origin', `https://${repository}.git`]);
-  fs.writeFileSync(path.join(root, 'base.go'), 'package fixture\nfunc baseSymbol() {}\n');
-  git(root, ['add', 'base.go']);
+  for (const [file, source] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), source);
+  git(root, ['add', '--', ...Object.keys(sources)]);
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
   const checkout = sharedCheckout(root);
   if (!checkout) throw new Error('Missing shared configuration');
   const { generation } = await buildBase(repository);
   await initShared(checkout);
+  return { checkout, generation, directory };
+}
+
+async function fixture() {
+  const { checkout, generation } = await baseFixture({ 'base.go': 'package fixture\nfunc baseSymbol() {}\n' });
+  const { root } = checkout;
 
   const putSource = (name: string) => fs.writeFileSync(path.join(root, provider), `package fixture\nfunc ${name}() {}\n`);
   const stage = vi.spyOn(replay, 'replayOverlay').mockImplementationOnce(async options => {
@@ -267,3 +275,100 @@ test.runIf(process.platform === 'linux')('a committed WAL receipt survives marke
   expect(await syncShared(checkout)).toBe(generation);
   expect(fs.existsSync(marker)).toBe(false);
 });
+
+test.runIf(process.platform === 'linux')('reports sync success when registration lock cleanup fails after a WAL commit', async () => {
+  const sourceFile = 'changing_provider.py';
+  const source = 'def existing_action():\n    return 1\n';
+  const sources: Record<string, string> = {
+    [sourceFile]: source,
+    'reader.py': 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action()\n',
+    'go.mod': 'module example.com/background\n\ngo 1.22\n',
+  };
+  const background = 4;
+  for (let i = 0; i < background; i++) {
+    sources[`background${i}.go`] = `package background\nfunc background${i}() { unrelatedTarget${i}() }\n`;
+  }
+  const { checkout, generation, directory } = await baseFixture(sources);
+  // Establish a real dependency replay predecessor before editing the Python provider.
+  for (let i = 0; i < background; i++) {
+    fs.writeFileSync(path.join(checkout.root, `established${i}.go`), `package background\nfunc unrelatedTarget${i}() {}\n`);
+  }
+  expect(await syncShared(checkout)).toBe(generation);
+
+  const overlay = fs.realpathSync.native(overlayPath(checkout));
+  const marker = refusalMarkerPath(overlay);
+  const { dev, ino } = fs.statSync(overlay, { bigint: true });
+  const before = openSnapshot(checkout, generation);
+  let revision: number | null;
+  try {
+    expect(before.getDb().pragma('main.journal_mode', { simple: true })).toBe('wal');
+    revision = readOverlayPublicationRevision(before.getDb());
+  } finally { before.close(); }
+  if (revision === null) throw new Error('The WAL predecessor has no publication revision');
+
+  const registrationLock = path.join(checkout.repoDir, 'overlay-registration.lock');
+  const preload = path.join(directory, 'registration-lock-fault.cjs');
+  const evidence = path.join(directory, 'registration-lock-fault.json');
+  const cli = path.resolve(__dirname, '../dist/bin/codegraph.js');
+  const scorer = path.resolve(__dirname, '../dist/db/fts-scorer.js');
+  fs.writeFileSync(preload, `
+require(${JSON.stringify(scorer)}).loadFtsScorer = db => db.enableLoadExtension(false);
+if (process.argv[2] === 'sync') {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { DatabaseSync } = require('node:sqlite');
+  const marker = ${JSON.stringify(marker)};
+  const unlink = fs.unlinkSync;
+  const open = fs.openSync;
+  let removedMarker;
+  fs.unlinkSync = filename => {
+    if (path.basename(filename) !== path.basename(marker) ||
+        fs.realpathSync.native(path.dirname(filename)) !== path.dirname(marker)) return unlink(filename);
+    const record = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    unlink(filename);
+    if (record.pending === true && typeof record.attempt === 'string') removedMarker = record;
+  };
+  fs.openSync = (filename, ...args) => {
+    if (filename !== ${JSON.stringify(registrationLock)} || !removedMarker) return open(filename, ...args);
+    const { attempt, generation } = removedMarker;
+    removedMarker = undefined;
+    const error = Object.assign(new Error('injected EIO opening ' + filename), { code: 'EIO', path: filename, syscall: 'open' });
+    const db = new DatabaseSync(${JSON.stringify(overlay)}, { readOnly: true });
+    try {
+      const metadata = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?');
+      fs.writeFileSync(${JSON.stringify(evidence)}, JSON.stringify({
+        code: error.code, lock: filename, attempt, generation, markerPresent: fs.existsSync(marker),
+        revision: metadata.get(${JSON.stringify(META.publicationRevision)})?.value,
+        receipt: JSON.parse(metadata.get(${JSON.stringify(SHARED_OVERLAY_WAL_VERIFICATION)})?.value ?? 'null'),
+      }));
+    } finally { db.close(); }
+    throw error;
+  };
+}
+`);
+  const run = (...args: string[]) => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, '--require', preload, cli, ...args], {
+    cwd: checkout.root, encoding: 'utf8', timeout: 20_000,
+    env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0' },
+  });
+  const queryProvider = () => {
+    const query = run('query', 'kind:function', '--json', '--limit', '30');
+    expect(query.status, query.error?.message ?? query.stderr).toBe(0);
+    const results = JSON.parse(query.stdout) as Array<{ node: { filePath: string; name: string } }>;
+    return results.filter(({ node }) => node.filePath === sourceFile).map(({ node }) => node.name).sort();
+  };
+
+  expect(queryProvider()).toEqual(['existing_action']);
+  expect(fs.existsSync(marker)).toBe(false);
+  fs.appendFileSync(path.join(checkout.root, sourceFile), '\ndef new_action():\n    return 2\n');
+  const sync = run('sync', '--quiet');
+  expect(fs.existsSync(evidence), sync.error?.message ?? sync.stderr).toBe(true);
+  const fault = JSON.parse(fs.readFileSync(evidence, 'utf8'));
+  expect(fault).toMatchObject({
+    code: 'EIO', lock: registrationLock, generation, markerPresent: false,
+    attempt: expect.any(String), revision: String(revision + 1),
+  });
+  expect(fault.receipt).toEqual([fault.attempt, expect.any(String), expect.any(String), generation]);
+  expect(fs.statSync(overlay, { bigint: true })).toMatchObject({ dev, ino });
+  expect(queryProvider()).toEqual(['existing_action', 'new_action']);
+  expect(sync.status, `The incremental commit is visible after the registration lock returned EIO.\n${sync.stderr}`).toBe(0);
+}, 90_000);

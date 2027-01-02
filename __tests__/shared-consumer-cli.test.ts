@@ -121,12 +121,19 @@ const cleanup = process.env.FIXTURE_OLDER_OVERLAY_CLEANUP;
 if (cleanup) {
   const fs = require('node:fs');
   const path = require('node:path');
-  const { index, overlay, trace, fail } = JSON.parse(cleanup);
+  const { index, overlay, registration, trace, fail } = JSON.parse(cleanup);
   const directory = fs.statSync(index, { bigint: true });
+  const rename = fs.renameSync;
+  let registrationRenamed = false;
+  fs.renameSync = (from, to) => {
+    rename(from, to);
+    // Sync renames the ready registration after creating and clearing the pending marker.
+    if (to === registration) registrationRenamed = true;
+  };
   const fsync = fs.fsyncSync;
   fs.fsyncSync = fd => {
     const held = fs.fstatSync(fd, { bigint: true });
-    if (held.dev === directory.dev && held.ino === directory.ino) {
+    if (registrationRenamed && held.dev === directory.dev && held.ino === directory.ino) {
       fs.appendFileSync(trace, 'fsync\\n');
       if (fail === 'fsync') throw new Error('fixture refused the index directory fsync');
     }
@@ -1594,12 +1601,13 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(next.overlay)).toBe(true);
     expect(files.map(file => fs.readFileSync(file))).toEqual(original);
 
+    const registration = readyRegistration(f.index, next.repoDir);
     const trace = path.join(f.root, 'overlay-cleanup-trace');
     const syncWithFault = (fail: 'fsync' | 'sidecar') => {
       fs.writeFileSync(trace, '');
       const synced = f.run(['sync'], {
         FIXTURE_OLDER_OVERLAY_CLEANUP: JSON.stringify({
-          index: fs.realpathSync(f.index), overlay: previous.overlay, trace, fail,
+          index: fs.realpathSync(f.index), overlay: previous.overlay, registration, trace, fail,
         }),
       });
       expect(synced.status, synced.stderr).toBe(0);
