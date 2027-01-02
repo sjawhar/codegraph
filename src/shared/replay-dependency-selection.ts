@@ -107,10 +107,12 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   hasPrior: boolean, {
     alignTouchedSlots = false, bundles, inputPaths = paths, sourceOrderChanged = false,
     changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [],
+    liveBaseFrameworkReference,
   }: {
     alignTouchedSlots?: boolean; bundles?: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
     postExtractIds?: readonly string[];
+    liveBaseFrameworkReference?: (id: number) => boolean;
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
   } = {}): DependencySelection | undefined {
   if (dependencyReceipt(db, 'base') !== 'sealed' || hasPrior && dependencyReceipt(db, 'prior_overlay') !== 'sealed') return undefined;
@@ -319,7 +321,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
           let live = liveBase.get(producer);
           if (live === undefined) {
             const owner = baseProducer?.get(producer);
-            live = !!owner && !owner.masked && !priorResult?.get(producer);
+            live = (owner ? !owner.masked : liveBaseFrameworkReference?.(producer) === true) && !priorResult?.get(producer);
             liveBase.set(producer, live);
           }
           if (!live) continue;
