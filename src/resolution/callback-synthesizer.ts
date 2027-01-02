@@ -57,7 +57,9 @@ import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges, TIER_PASS } from './tier-synthesizer';
 import { captureCFnPtrSynthesis } from '../shared/scoped-c-fnptr-synthesis';
 import { captureTierSynthesis, type TierSynthesisSeal } from '../shared/scoped-tier-synthesis';
-import { createSynthesisAdmissionCapture, GIN_DISPATCH_RE } from '../shared/scoped-synthesis-admission';
+import {
+  createSynthesisAdmissionCapture, GIN_DISPATCH_RE, LARAVEL_EVENT_DISPATCH, LARAVEL_PHP_EXT,
+} from '../shared/scoped-synthesis-admission';
 import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
 import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import {
@@ -4463,7 +4465,6 @@ async function erlangBehaviourDispatchEdges(queries: QueryBuilder, ctx: Resoluti
 // Only `event(new X)` is matched — queued JOBS dispatch via `::dispatch()` and their `handle()`
 // takes an injected service, never an event type, so jobs are excluded by construction.
 const LARAVEL_DISPATCH_RE = /\bevent\s*\(\s*new\s+\\?([A-Za-z_][\w\\]*)/g;
-const LARAVEL_PHP_EXT = /\.php$/;
 const LARAVEL_FANOUT_CAP = 200;
 // A `$listen` entry: `Event::class => [Listener::class, …]`, key/values as `::class` or strings.
 const LISTEN_ENTRY_RE = /(?:([A-Za-z_\\][\w\\]*)::class|'([^']+)'|"([^"]+)")\s*=>\s*\[([^\]]*)\]/g;
@@ -4561,7 +4562,7 @@ async function laravelEventEdges(ctx: ResolutionContext, onYield: MaybeYield): P
     if ((++scannedFiles & 15) === 0) await onYield();
     if (!LARAVEL_PHP_EXT.test(file)) continue;
     const content = ctx.readFile(file);
-    if (!content || !content.includes('event(')) continue;
+    if (!content || !content.includes(LARAVEL_EVENT_DISPATCH)) continue;
     const safe = stripCommentsForRegex(content, 'php');
     const nodesInFile = ctx.getNodesInFile(file);
     LARAVEL_DISPATCH_RE.lastIndex = 0;
