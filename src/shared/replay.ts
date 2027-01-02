@@ -21,6 +21,7 @@ import { admitReplayReferenceGroup } from './replay-edges';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import { registerSourceReceiptCheck } from './reference-source-receipts';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
+import { replayGoFuncFieldSynthesis } from './go-func-field-replay';
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -164,7 +165,10 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse');
-    if (!options.forceExactReplay) resolver.referenceWitnesses = referenceWitnesses;
+    if (!options.forceExactReplay) {
+      resolver.referenceWitnesses = referenceWitnesses;
+      resolver.goFuncFieldSynthesis = replayGoFuncFieldSynthesis(logicalDb, work.goFuncField);
+    }
     const finishReferences = startSharedPhase('reference-replay');
     let referenceBatchPopulation: number | undefined;
     await resolver.resolveFullIndex(
@@ -197,6 +201,11 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       groupRejectedContactChanged: work.groupRejections.contactChanged,
       groupRejectedBatchChanged: work.groupRejections.batchChanged,
       groupRejectedProbeChanged: work.groupRejections.probeChanged,
+      goFuncFieldReused: Number(work.goFuncField.result === 'reused'),
+      goFuncFieldChecks: work.goFuncField.checks,
+      goFuncFieldEdgeSeeks: work.goFuncField.edgeSeeks,
+      goFuncFieldNodeSeeks: work.goFuncField.nodeSeeks,
+      goFuncFieldProposals: work.goFuncField.proposals,
     });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
     phases?.enter('verify-replay-inputs');

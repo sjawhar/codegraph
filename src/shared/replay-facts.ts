@@ -1,5 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Language } from '../types';
+import type { GoFuncFieldReplayWork } from './go-func-field-replay';
 
 export const EXTRACTION_CONTEXT = 'raw_extraction_context';
 export const PREREQUISITE_REFERENCES = "'imports', 'extends', 'implements'";
@@ -27,13 +28,15 @@ export interface ReplayWork {
   mainEdgesWritten: number;
   sealReferencesVisited: number;
   sealEdgesVisited: number;
+  readonly goFuncField: GoFuncFieldReplayWork;
 }
 
 export function createReplayWork(grouped: boolean, measured = true): ReplayWork {
   return { grouped, measured, groupsAdmitted: 0, groupReferencesAdmitted: 0, rawEdgeGroupsAdmitted: 0,
     rawReferencePopulation: 0, rawReferencesVisited: 0, tempReferencesWritten: 0, mainReferencesWritten: 0,
     edgeInsertAttempts: 0, baseEdgesActivated: 0, mainEdgesWritten: 0, sealReferencesVisited: 0, sealEdgesVisited: 0,
-    groupRejections: { noProof: 0, contactChanged: 0, batchChanged: 0, probeChanged: 0 } };
+    groupRejections: { noProof: 0, contactChanged: 0, batchChanged: 0, probeChanged: 0 },
+    goFuncField: { result: 'not-attempted', checks: 0, edgeSeeks: 0, nodeSeeks: 0, proposals: 0 } };
 }
 
 export function captureExtractionContext(db: SqliteDatabase, signature: (file: string, language: Language) => string): void {
