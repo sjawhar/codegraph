@@ -435,10 +435,10 @@ test('sealed receipt parity counts each one-sided posting of an operation read u
   }
   const compare = label => () => compareProducerless(fresh, published, label);
   changeOne(published.db, `DELETE FROM resolution_dependency_posting
-    WHERE kind = 'input-operation' AND key = ? AND producer = -1`, operation);
-  assert.throws(compare('deleted middle producer'), rejects(/: 1 expected-only, 0 actual-only$/));
+    WHERE kind = 'input-operation' AND key = ? AND producer = -3`, operation);
+  assert.throws(compare('deleted first producer'), rejects(/: 1 expected-only, 0 actual-only$/));
   changeOne(published.db, `INSERT INTO resolution_dependency_posting VALUES ('input-operation', ?, -2, 0)`, operation);
-  assert.throws(compare('replaced middle producer'), rejects(/: 1 expected-only, 1 actual-only$/));
+  assert.throws(compare('replaced first producer'), rejects(/: 1 expected-only, 1 actual-only$/));
 });
 
 for (const [label, row] of [
