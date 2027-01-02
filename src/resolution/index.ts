@@ -4272,8 +4272,17 @@ export class ReferenceResolver {
    * the file cache, so a sync after an edit sees the edit. Empty for a
    * project with no Python.
    */
-  getPythonRootFingerprint(): string {
-    return pythonRootFingerprint(this.diskContext());
+  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+    const context = this.diskContext();
+    if (discoveredPythonFiles) {
+      // Disjoint claims on the same root keep the first reach. Match SQLite's BINARY path order.
+      context.getAllFiles = () => discoveredPythonFiles
+        .filter(file => this.isIndexedFile(file))
+        .map(file => ({ file, bytes: Buffer.from(file, 'utf8') }))
+        .sort((a, b) => a.bytes.compare(b.bytes))
+        .map(({ file }) => file);
+    }
+    return pythonRootFingerprint(context);
   }
 
   /**

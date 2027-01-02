@@ -637,12 +637,23 @@ test.runIf(process.platform === 'linux')('scopes callback synthesis after a one-
 
   write(checkout.root, 'publish.ts', publish.replace('draft-created', 'draft-updated'));
   const synthesize = vi.spyOn(callbackSynthesis, 'synthesizeCallbackEdges');
+  const stampReplayMetadata = CodeGraph.stampReplayMetadata;
+  const stamp = vi.spyOn(CodeGraph, 'stampReplayMetadata').mockImplementation((...args) => {
+    const enumerate = vi.spyOn(args[1], 'getAllFilePaths');
+    try {
+      stampReplayMetadata(...args);
+      expect(enumerate, 'file-path enumeration while stamping replay metadata').not.toHaveBeenCalled();
+    } finally {
+      enumerate.mockRestore();
+    }
+  });
   const measured = await observeSync(checkout).then(result => {
     if (result.outcome.kind === 'refused') throw result.outcome.error;
     expect(synthesize.mock.calls.length, 'full callback synthesis during one-file shared sync').toBe(0);
+    expect(stamp).toHaveBeenCalledTimes(1);
     expect(result.outcome.generation).toBe(generation);
     return result;
-  }).finally(() => synthesize.mockRestore());
+  }).finally(() => { stamp.mockRestore(); synthesize.mockRestore(); });
 
   expect(measured.runs).toHaveLength(1);
   const { result, discoveredChanges } = measured.runs[0]!;
@@ -661,12 +672,142 @@ test.runIf(process.platform === 'linux')('scopes callback synthesis after a one-
   ]);
   const latest = openPublished(checkout, generation);
   try {
+    expect(latest.getDb().prepare("SELECT value FROM project_metadata WHERE key = 'indexed_with_version'").get())
+      .toMatchObject({ value: expect.stringMatching(/\S/) });
     expect(emitterCalls(latest.getDb())).toEqual([
       { ...edited, target: 'onDraftUpdated', event: 'draft-updated', registeredAt: 'listeners.ts:7' },
       audit,
     ]);
     await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+    const pythonRoot = "SELECT value FROM project_metadata WHERE key = 'python_root_fingerprint'";
+    const fresh = createDatabase(getDatabasePath(checkout.root), { readOnly: true }).db;
+    try {
+      const expected = fresh.prepare(pythonRoot).get();
+      expect(expected).toMatchObject({ value: expect.stringMatching(/\S/) });
+      expect(latest.getDb().prepare(pythonRoot).get()).toEqual(expected);
+    } finally { fresh.close(); }
   } finally { latest.close(); }
+}, 90_000);
+
+test.runIf(process.platform === 'linux')('stamps the inherited Python package root before and after deleting its initializer', async () => {
+  const initializer = 'plugins/pkg/__init__.py';
+  const publicationPath = 'publication.ts';
+  const { checkout, generation, directory } = await fixture(0, false, {
+    [initializer]: '',
+    [publicationPath]: 'export const release = 1;\n',
+  }, 'clean');
+  const editedPublication = 'export const release = 2;\n';
+  write(checkout.root, publicationPath, editedPublication);
+  const oracleBefore = path.join(directory, 'before-deletion');
+  git(directory, ['clone', '-q', '--no-hardlinks', checkout.root, oracleBefore]);
+  write(oracleBefore, publicationPath, editedPublication);
+
+  const metadata = `SELECT key, value FROM project_metadata
+    WHERE key IN ('indexed_with_version', 'indexed_with_extraction_version', 'python_root_fingerprint') ORDER BY key`;
+  async function checkPublished(oracleRoot: string, changedPath: string, initializerPresent: boolean) {
+    const measured = await observeSync(checkout);
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    expect(measured.outcome.generation).toBe(generation);
+    expect(measured.runs).toHaveLength(1);
+    const { result, discoveredChanges } = measured.runs[0]!;
+    expect(discoveredChanges).toEqual([changedPath]);
+    expect(result.changedPaths).toEqual([changedPath]);
+    const execution = dependencyExecution(result);
+    expect(execution, execution?.reason).toMatchObject({ route: 'keyed', donorBytes: 0 });
+    expect(result.publication?.kind).toBe('patched');
+
+    const published = openPublished(checkout, generation);
+    try {
+      const db = published.getDb();
+      expect(db.prepare('SELECT path FROM base.files WHERE path = ?').get(readerPath)).toEqual({ path: readerPath });
+      expect(db.prepare('SELECT path FROM files WHERE path = ?').get(readerPath)).toEqual({ path: readerPath });
+      const indexedInit = db.prepare('SELECT path FROM files WHERE path = ?').get(initializer);
+      expect(indexedInit).toEqual(initializerPresent ? { path: initializer } : undefined);
+      await expectFresh(oracleRoot, directory, db, undefined, []);
+      const fresh = createDatabase(getDatabasePath(oracleRoot), { readOnly: true }).db;
+      try {
+        const expected = fresh.prepare(metadata).all();
+        expect(expected).toEqual(['indexed_with_extraction_version', 'indexed_with_version', 'python_root_fingerprint']
+          .map(key => ({ key, value: expect.stringMatching(/\S/) })));
+        expect(db.prepare(metadata).all(), 'published package roots and version metadata').toEqual(expected);
+        return expected.find(row => row.key === 'python_root_fingerprint')!.value;
+      } finally { fresh.close(); }
+    } finally { published.close(); }
+  }
+
+  const withInitializer = await checkPublished(oracleBefore, publicationPath, true);
+  fs.unlinkSync(path.join(checkout.root, initializer));
+  expect(git(checkout.root, ['ls-files', '-z', '--', initializer])).toBe(`${initializer}\0`);
+  const stampReplayMetadata = CodeGraph.stampReplayMetadata;
+  const stamp = vi.spyOn(CodeGraph, 'stampReplayMetadata').mockImplementation((...args) => {
+    const db = args[0].getDb();
+    expect(db.prepare('SELECT path FROM main.files LIMIT 1').get()).toBeUndefined();
+    expect(db.prepare('SELECT path FROM files WHERE path = ?').get(readerPath)).toEqual({ path: readerPath });
+    stampReplayMetadata(...args);
+    expect(args[1].getMetadata('indexed_with_version')).toMatch(/\S/);
+    expect(args[1].getMetadata('indexed_with_extraction_version')).toMatch(/\S/);
+  });
+  const withoutInitializer = await checkPublished(checkout.root, initializer, false).then(value => {
+    expect(stamp).toHaveBeenCalledTimes(1);
+    return value;
+  }).finally(() => stamp.mockRestore());
+  expect(withoutInitializer).not.toBe(withInitializer);
+}, 90_000);
+
+test.runIf(process.platform === 'linux')('stamps competing Python import roots in SQLite path order', async () => {
+  // UTF-8 sorts the BMP service first, while JavaScript's default UTF-16 sort puts the astral service first.
+  const trackedService = 'services/\u{10000}-tracked';
+  const untrackedService = 'services/\uE000-untracked';
+  const trackedModule = `${trackedService}/module.py`;
+  const untrackedModule = `${untrackedService}/module.py`;
+  const config = '[tool.pytest.ini_options]\npythonpath = ["../../common"]\n';
+  const { checkout, generation, directory } = await fixture(0, false, {
+    'publication.ts': 'export const release = 1;\n',
+    'common/shared.py': 'shared = 1\n',
+    [trackedModule]: 'tracked = 1\n',
+    [`${trackedService}/pyproject.toml`]: config,
+  }, 'clean', root => {
+    fs.mkdirSync(path.join(root, untrackedService), { recursive: true });
+    write(root, untrackedModule, 'untracked = 1\n');
+    write(root, `${untrackedService}/pyproject.toml`, config);
+  });
+  const services = ['--', trackedService, untrackedService];
+  expect(git(checkout.root, ['ls-files', '-z', ...services]))
+    .toBe(`${trackedModule}\0${trackedService}/pyproject.toml\0`);
+  expect(git(checkout.root, ['ls-files', '-z', '--others', '--exclude-standard', ...services]))
+    .toBe(`${untrackedModule}\0${untrackedService}/pyproject.toml\0`);
+
+  write(checkout.root, 'publication.ts', 'export const release = 2;\n');
+  const fingerprint = vi.spyOn(ReferenceResolver.prototype, 'getPythonRootFingerprint');
+  const measured = await observeSync(checkout).then(measured => {
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    expect(measured.runs.map(({ result }) => dependencyExecution(result)), 'sync replay routes')
+      .toEqual([expect.objectContaining({ route: 'keyed', donorBytes: 0 })]);
+    expect(fingerprint.mock.calls).toEqual([[[
+      providerPath, 'common/shared.py', readerPath, trackedModule, untrackedModule,
+    ]]]);
+    return measured;
+  }).finally(() => fingerprint.mockRestore());
+  expect(measured.outcome.generation).toBe(generation);
+  expect(measured.runs).toHaveLength(1);
+  const { result, discoveredChanges } = measured.runs[0]!;
+  expect(discoveredChanges).toEqual(['publication.ts']);
+  expect(result.publication?.kind).toBe('patched');
+
+  const published = openPublished(checkout, generation);
+  try {
+    const db = published.getDb();
+    expect(db.prepare('SELECT path FROM files WHERE path IN (?, ?) ORDER BY path COLLATE BINARY')
+      .all(trackedModule, untrackedModule)).toEqual([{ path: untrackedModule }, { path: trackedModule }]);
+    await expectFresh(checkout.root, directory, db, undefined, []);
+    const fresh = createDatabase(getDatabasePath(checkout.root), { readOnly: true }).db;
+    const rootFingerprint = "SELECT value FROM project_metadata WHERE key = 'python_root_fingerprint'";
+    try {
+      const expected = fresh.prepare(rootFingerprint).get();
+      expect(expected).toMatchObject({ value: expect.stringMatching(/\S/) });
+      expect(db.prepare(rootFingerprint).get(), 'published Python root fingerprint').toEqual(expected);
+    } finally { fresh.close(); }
+  } finally { published.close(); }
 }, 90_000);
 
 test.runIf(process.platform === 'linux').each([

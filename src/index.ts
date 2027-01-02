@@ -236,6 +236,7 @@ export class CodeGraph {
     projectRoot: string,
     rebuildLock?: FileLock,
     private readonly sharedStatus?: SharedIndex,
+    resolver?: ReferenceResolver,
   ) {
     this.db = db;
     this.queries = queries;
@@ -244,7 +245,7 @@ export class CodeGraph {
       path.join(getCodeGraphDir(projectRoot), 'codegraph.lock')
     );
     this.hasRebuildLock = rebuildLock !== undefined;
-    this.wireLayers();
+    this.wireLayers(resolver);
   }
 
   /**
@@ -253,7 +254,7 @@ export class CodeGraph {
    * can rebuild them against a fresh connection without duplicating the wiring.
    * The path-based `fileLock` is independent of the DB handle, so it stays put.
    */
-  private wireLayers(): void {
+  private wireLayers(resolver?: ReferenceResolver): void {
     // Down-weight the project name as a query term in search ranking — it names
     // the whole repo, not a symbol, so it has no discriminative value (#720).
     try {
@@ -318,7 +319,7 @@ export class CodeGraph {
     this.queries.setDeprioritizedPathMatcher(deprioritized);
 
     this.builtOrchestrator = null;
-    this.builtResolver = null;
+    this.builtResolver = resolver ?? null;
     if (!this.db.readOnly) {
       void this.orchestrator;
       void this.resolver;
@@ -1056,18 +1057,18 @@ export class CodeGraph {
     extraction: ExtractionOrchestrator,
     resolver: ReferenceResolver,
     discovered: number,
+    pythonCandidates?: readonly string[],
   ): void {
-    const graph = new CodeGraph(db, queries, checkoutRoot);
-    graph.builtResolver = resolver;
-    graph.stampFullExtraction(extraction, queries.getAllFilePaths().length > 0);
+    const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
     queries.setMetadata('index_files_accounted', String(discovered));
   }
 
-  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean): void {
-    this.stampPythonRootFingerprint();
+  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[]): void {
+    this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
