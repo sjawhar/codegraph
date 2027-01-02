@@ -19,6 +19,7 @@ import { syncMemory } from './sync-memory.mjs';
 import { processIoMeter } from './write-meter.mjs';
 import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
 import { runCases } from './cases.mjs';
+import { withReadTimingProbe } from './read-timing-probe.mjs';
 
 const require = createRequire(import.meta.url);
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -465,7 +466,9 @@ async function runPart(deps, ledger) {
   // c-r6 times fresh against shared; it needs no second fresh oracle.
   const arms = readTiming ? [arm('fresh-a'), sharedArm] : [arm('fresh-a'), arm('fresh-b'), sharedArm];
   const snapshots = ['fresh', 'overlay'].map(label => join(scratch, `${label}-phases`));
-  const sharedSync = index(['sync'], sharedArm, 'shared', false, statusOnly || readTiming ? undefined : snapshots[1]);
+  // c-r6 (L9Heap2, scratch): the read-timing sync carries the route, exit, selection, phase and heap probes.
+  const sharedSync = withReadTimingProbe(readTiming, sharedArm, scratch,
+    target => index(['sync'], target, 'shared', false, statusOnly || readTiming ? undefined : snapshots[1]));
   if (stockArm) {
     const diagnostic = run(stockCli, ['sync'], stockArm);
     console.log(`Stock A→B sync: ${diagnostic.seconds.toFixed(3)} s`);
