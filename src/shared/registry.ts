@@ -16,8 +16,8 @@ function overlayRegistrationPath(checkout: Pick<SharedCheckout, 'repoDir' | 'roo
   return path.join(checkout.repoDir, 'overlays', `${checkoutHash(checkout.root)}.json`);
 }
 
-function prepareRegistrationPath(checkout: SharedCheckout, generation: string): string {
-  const key = createHash('sha256').update(`prepare\0${checkout.root}\0${generation}`).digest('hex');
+function reservationPath(checkout: SharedCheckout, generation: string, kind: 'prepare' | 'publication'): string {
+  const key = checkoutHash(`${kind}\0${checkout.root}\0${generation}`);
   return path.join(checkout.repoDir, 'overlays', `${key}.json`);
 }
 
@@ -27,22 +27,20 @@ function writeRegistration(checkout: Pick<SharedCheckout, 'repoDir' | 'root'>, f
   atomicWrite(filename, JSON.stringify({ checkout: checkout.root, generation, engine, lastCommand: Date.now() }));
 }
 
-export function holdPublicationRegistration(checkout: SharedCheckout, generation: string, engineHash: string): {
-  created: boolean;
-  restore: () => void;
-} {
-  const filename = prepareRegistrationPath(checkout, generation);
+export function holdPublicationRegistration(checkout: SharedCheckout, generation: string, engineHash: string): () => void {
+  // Prepare renews and removes its own records independently of the checkout lock.
+  const filename = reservationPath(checkout, generation, 'publication');
   const previous = readRegistration(filename);
   const restore = () => restoreRegistration(filename, previous);
   try {
     writeRegistration(checkout, filename, generation, engineHash);
   } catch (error) {
     try { restore(); } catch (restoreError) {
-      console.warn(`Could not restore prepare reservation ${filename}: ${String(restoreError)}`);
+      console.warn(`Could not restore publication reservation ${filename}: ${String(restoreError)}`);
     }
     throw error;
   }
-  return { created: previous === undefined, restore };
+  return restore;
 }
 
 export function readOverlayRegistration(checkout: SharedCheckout): string | undefined {
@@ -74,11 +72,19 @@ export function unregisterOverlay(checkout: SharedCheckout): void {
 }
 
 export function consumePrepareRegistration(checkout: SharedCheckout, generation: string): void {
-  const filename = prepareRegistrationPath(checkout, generation);
+  removeReservation(checkout, generation, 'prepare');
+}
+
+export function releasePublicationRegistration(checkout: SharedCheckout, generation: string): void {
+  removeReservation(checkout, generation, 'publication');
+}
+
+function removeReservation(checkout: SharedCheckout, generation: string, kind: 'prepare' | 'publication'): void {
+  const filename = reservationPath(checkout, generation, kind);
   try {
     removeRegistration(filename);
   } catch (error) {
-    console.warn(`Could not finish removing prepare reservation ${filename}: ${String(error)}`);
+    console.warn(`Could not finish removing ${kind} reservation ${filename}: ${String(error)}`);
   }
 }
 

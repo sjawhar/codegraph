@@ -13,7 +13,7 @@ import { checkBaseForRelease, checkDonorMetadata, checkLocalBase, checkoutLockPa
   missingBaseState, openSharedIndex, META, newest, overlayPath, readFailure, readManifest, readRefusalMarker,
   refusalMarkerPath, refreshBaseMarks, SharedIndexError } from './store';
 import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
-  restoreOverlayRegistration, unregisterOverlay } from './registry';
+  releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay } from './registry';
 
 export function initShared(checkout: SharedCheckout, options: { base?: string; force?: boolean } = {}): string {
   const overlay = overlayPath(checkout);
@@ -104,7 +104,6 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
     const local = path.dirname(overlay);
     makeGitignoreLocalOnly(checkout.root);
     const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
-    let publicationPin = false;
     let committed = false;
     try {
       const stagedDb = path.join(staged, 'overlay.db');
@@ -126,7 +125,7 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
         }
       } finally { conn.close(); }
       fsyncPath(stagedDb);
-      publicationPin = publishOverlay(checkout, overlay, generation, staged, stagedDb);
+      publishOverlay(checkout, overlay, generation, staged, stagedDb);
       committed = true;
     } finally {
       try {
@@ -139,7 +138,11 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
       }
     }
     cleanReadyOverlay(overlay);
-    if (explicit || publicationPin) consumePrepareRegistration(checkout, generation);
+    releasePublicationRegistration(checkout, generation);
+    if (previousGeneration && previousGeneration !== generation) {
+      releasePublicationRegistration(checkout, previousGeneration);
+    }
+    if (explicit) consumePrepareRegistration(checkout, generation);
   } finally {
     try { releasePrevious?.(); } finally { release(); }
   }
@@ -162,7 +165,7 @@ function restoreOverlayPart(overlay: string, part: string, step: () => void): bo
   }
 }
 
-function publishOverlay(checkout: SharedCheckout, overlay: string, generation: string, staged: string, stagedDb: string): boolean {
+function publishOverlay(checkout: SharedCheckout, overlay: string, generation: string, staged: string, stagedDb: string): void {
   const local = path.dirname(overlay);
   const marker = refusalMarkerPath(overlay);
   const previousDb = path.join(staged, 'previous.db');
@@ -176,12 +179,12 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
   if (hadMarker) fs.copyFileSync(marker, previousMarker);
   checkBaseForRelease(checkout, generation);
   // A process that stops after the swap can leave the old checkout registration in place.
-  const publicationPin = holdPublicationRegistration(checkout, generation, engineHash);
+  const restorePublication = holdPublicationRegistration(checkout, generation, engineHash);
   try {
     checkBaseForRelease(checkout, generation);
     fs.renameSync(stagedDb, overlay);
   } catch (error) {
-    restoreOverlayPart(overlay, 'prepare reservation', publicationPin.restore);
+    restoreOverlayPart(overlay, 'publication reservation', restorePublication);
     throw error;
   }
   try {
@@ -204,11 +207,10 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
     }
     const syncedDirectory = restore('overlay directory state', () => fsyncPath(local));
     if (restoredOverlay && restoredRegistration && syncedDirectory) {
-      restore('prepare reservation', publicationPin.restore);
+      restore('publication reservation', restorePublication);
     }
     throw error;
   }
-  return publicationPin.created;
 }
 
 function sealPreviousOverlay(overlay: string, hadOverlay: boolean): void {
@@ -369,6 +371,7 @@ function syncOpened(checkout: SharedCheckout, overlay: string, { status, connect
     throw error;
   }
   cleanReadyOverlay(overlay);
+  releasePublicationRegistration(checkout, generation);
   if (explicit) consumePrepareRegistration(checkout, generation);
   return generation;
 }
