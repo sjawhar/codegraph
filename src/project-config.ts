@@ -120,6 +120,7 @@ interface CacheEntry {
  * projects in the same process (the daemon / multi-project MCP server) isolated.
  */
 const cache = new Map<string, CacheEntry>();
+const observedConfig = new Map<string, ParsedConfig>();
 
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
@@ -164,6 +165,10 @@ function parseConfig(file: string): ParsedConfig {
   } catch {
     return EMPTY_CONFIG;
   }
+  return parseConfigText(file, raw);
+}
+
+function parseConfigText(file: string, raw: string): ParsedConfig {
 
   let parsed: unknown;
   try {
@@ -360,6 +365,8 @@ function extractInclude(parsed: object, file: string): string[] {
  * read/parse) while a single config file is in force, shared across every field.
  */
 function loadParsedConfig(rootDir: string): ParsedConfig {
+  const observed = observedConfig.get(rootDir);
+  if (observed) return observed;
   const file = path.join(rootDir, PROJECT_CONFIG_FILENAME);
 
   let mtimeMs: number;
@@ -377,6 +384,18 @@ function loadParsedConfig(rootDir: string): ParsedConfig {
   const config = parseConfig(file);
   cache.set(rootDir, { mtimeMs, config });
   return config;
+}
+
+/** Use one already observed project policy throughout a synchronous verification. */
+export function withObservedProjectConfig<T>(rootDir: string, raw: string | null, verify: () => T): T {
+  const previous = observedConfig.get(rootDir);
+  observedConfig.set(rootDir, raw === null ? EMPTY_CONFIG : parseConfigText(path.join(rootDir, PROJECT_CONFIG_FILENAME), raw));
+  try {
+    return verify();
+  } finally {
+    if (previous) observedConfig.set(rootDir, previous);
+    else observedConfig.delete(rootDir);
+  }
 }
 
 /**

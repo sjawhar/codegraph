@@ -223,7 +223,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       let configText: string | null = null;
       try { configText = readRegularFileSync(path.join(source, PROJECT_CONFIG_FILENAME), 'utf8'); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      openInputRecorder(source)?.('text', PROJECT_CONFIG_FILENAME, 'disk', () => digestText(configText));
+      openInputRecorder(source, PROJECT_CONFIG_FILENAME)?.('text', PROJECT_CONFIG_FILENAME, 'disk', () => digestText(configText));
       const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
       try {
         const graph = await CodeGraph.init(source);

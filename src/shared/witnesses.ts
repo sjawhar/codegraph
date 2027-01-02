@@ -39,7 +39,7 @@ export function prepareInputRecording(directory: string, paths: string[]): void 
   fs.writeFileSync(path.join(directory, OBSERVATIONS), '', { flag: 'wx', mode: 0o600 });
 }
 
-export function openInputRecorder(root: string): InputRecorder | undefined {
+export function openInputRecorder(root: string, includeSealedDiskText?: string): InputRecorder | undefined {
   if (process.env[RECORD_SHARED_INPUTS] !== '1') return undefined;
   const directory = getCodeGraphDir(root);
   if (!path.basename(directory).startsWith('.codegraph-build-')) throw new Error('Resolver input recording requires a private base build');
@@ -47,7 +47,8 @@ export function openInputRecorder(root: string): InputRecorder | undefined {
   const log = path.join(directory, OBSERVATIONS);
   const seen = new Map<string, string>();
   return (kind, input, detail, answer) => {
-    if ((kind === 'exists' || kind === 'text' || kind === 'contains') &&
+    const retainDiskText = kind === 'text' && detail === 'disk' && input === includeSealedDiskText;
+    if (!retainDiskText && (kind === 'exists' || kind === 'text' || kind === 'contains') &&
       sealed.has(path.relative(root, kind === 'exists' ? path.resolve(root, input) : path.join(root, input)))) return;
     const key = JSON.stringify([kind, input, detail]);
     const result = typeof answer === 'function' ? answer() : answer;
