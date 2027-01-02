@@ -1026,8 +1026,8 @@ function isTrackedByGit(file: string): boolean {
  * Only a file CodeGraph generated is replaced: anything else, or one a project
  * has committed to share the rule, stays as it is and the caller says why.
  */
-export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreResult {
-  const gitignorePath = path.join(getCodeGraphDir(projectRoot), '.gitignore');
+export function makeGitignoreLocalOnly(projectRoot: string, dataDirectory = getCodeGraphDir(projectRoot)): LocalOnlyGitignoreResult {
+  const gitignorePath = path.join(dataDirectory, '.gitignore');
   let existing: string | null;
   try {
     existing = readRegularFileSync(gitignorePath, 'utf-8').replace(/\r\n/g, '\n');

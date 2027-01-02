@@ -11,7 +11,7 @@ import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry }
 import { firstDifferentInput, snapshot } from './snapshot';
 import { checkBaseForRelease, checkDonorMetadata, checkLocalBase, checkoutLockPath, engineHash, generationDirectory,
   missingBaseState, openSharedIndex, META, newest, overlayPath, readFailure, readManifest, readRefusalMarker,
-  refusalMarkerPath, refreshBaseMarks, SharedIndexError } from './store';
+  recordOverlayOwner, refusalMarkerPath, refreshBaseMarks, SharedIndexError } from './store';
 import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
   restoreOverlayRegistration, unregisterOverlay } from './registry';
 
@@ -32,6 +32,7 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
   }
   const unlock = holdLock(checkoutLockPath(overlay), 'wait-exclusive');
   try {
+    recordOverlayOwner(checkout, overlay);
     const replacing = existsOverlay(overlay);
     let previousGeneration: string | null = null;
     if (replacing) {
@@ -102,7 +103,7 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
     }
     verifyInputs(checkout, generation);
     const local = path.dirname(overlay);
-    makeGitignoreLocalOnly(checkout.root);
+    makeGitignoreLocalOnly(checkout.root, local);
     const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
     let publicationPin = false;
     let committed = false;
