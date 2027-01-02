@@ -802,6 +802,27 @@ function buildContainer(podSpec) {
   return JSON.stringify({ image, command, args });
 }
 
+// Discovery's checks of one object of the manager Job's name, given the manager Job's build container (desired): a worker Job
+// is the route Job's when MultiKueue dispatched it from the manager cluster and it runs that build container; a pod is the
+// worker Job's (workerUid) when that Job is its one controller, by name and UID, and its labels name that Job, and the pod is
+// in builds with a UID and runs that build container. Each returns null, or the words of the check that refused it.
+function workerRefusal(worker, desired) {
+  if (worker.metadata?.labels?.['kueue.x-k8s.io/multikueue-origin'] !== MANAGER) return `was not dispatched by MultiKueue from ${MANAGER}`;
+  if (buildContainer(worker.spec?.template?.spec) !== desired) return 'runs another build container';
+  return null;
+}
+
+function podRefusal(pod, jobName, workerUid, desired) {
+  const labels = pod.metadata?.labels ?? {};
+  const controllers = (pod.metadata?.ownerReferences ?? []).filter((owner) => owner.controller === true);
+  if (!((labels['batch.kubernetes.io/controller-uid'] ?? labels['controller-uid']) === workerUid
+    && (labels['controller-uid'] ?? workerUid) === workerUid
+    && controllers.length === 1 && controllers[0].kind === 'Job' && controllers[0].name === jobName
+    && controllers[0].uid === workerUid)) return 'belongs to another Job';
+  if (!(pod.metadata.namespace === 'builds' && UID.test(pod.metadata.uid ?? '') && buildContainer(pod.spec) === desired)) return 'runs another build container';
+  return null;
+}
+
 // The one pod that runs the manager Job's worker copy. Returns { ready: false } while
 // MultiKueue has not dispatched it or the pod does not exist yet; throws on anything
 // ambiguous or foreign. Review 5 (C, D4): each worker Job UID and pod UID it validated
@@ -827,9 +848,8 @@ function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod
     }
     const worker = found.value;
     if (worker.metadata?.uid === job.uid) continue; // the manager Job itself, through an alias context
-    need(worker.metadata?.labels?.['kueue.x-k8s.io/multikueue-origin'] === MANAGER, step,
-      `Job ${job.name} in context ${context} was not dispatched by MultiKueue from ${MANAGER}`);
-    need(buildContainer(worker.spec?.template?.spec) === desired, step, `Job ${job.name} in context ${context} runs another build container`);
+    const refusal = workerRefusal(worker, desired);
+    need(refusal === null, step, `Job ${job.name} in context ${context} ${refusal}`);
     validated.workers.add(worker.metadata.uid);
     const entry = workers.get(worker.metadata.uid) ?? { worker, contexts: [] };
     entry.contexts.push(context);
@@ -844,14 +864,8 @@ function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod
     const list = kubeJson(exec, context, ['get', 'pods', '-l', `job-name=${job.name}`]);
     need(!list.error, step, `could not list the pods of ${job.name} through context ${context}`);
     for (const pod of list.value.items ?? []) {
-      const labels = pod.metadata?.labels ?? {};
-      const controllers = (pod.metadata?.ownerReferences ?? []).filter((owner) => owner.controller === true);
-      need((labels['batch.kubernetes.io/controller-uid'] ?? labels['controller-uid']) === workerUid
-        && (labels['controller-uid'] ?? workerUid) === workerUid
-        && controllers.length === 1 && controllers[0].kind === 'Job' && controllers[0].name === job.name
-        && controllers[0].uid === workerUid, step, `pod ${pod.metadata?.name} belongs to another Job`);
-      need(pod.metadata.namespace === 'builds' && UID.test(pod.metadata.uid ?? '') && buildContainer(pod.spec) === desired, step,
-        `pod ${pod.metadata.name} runs another build container`);
+      const refusal = podRefusal(pod, job.name, workerUid, desired);
+      need(refusal === null, step, `pod ${pod.metadata?.name} ${refusal}`);
       validated.pods.add(pod.metadata.uid);
       if (!pods.has(pod.metadata.uid)) pods.set(pod.metadata.uid, { pod, context });
     }
@@ -860,6 +874,38 @@ function findWorkerPod({ job, exec, contexts = workerContexts(exec), step = 'pod
   need(pods.size === 1, step, `${pods.size} pods belong to Job ${job.name}`);
   const [{ pod, context }] = pods.values();
   return { ready: true, context, workerJobUid: workerUid, pod: pod.metadata.name, podUid: pod.metadata.uid, unreachable };
+}
+
+// Review 7 M2 (D4): every worker Job and pod of a route Job that discovery's checks accept, through the contexts discovery
+// reads, however many there are, once run has found the pod it watches. manager is the manager Job as a read run just made
+// through the manager context showed it (that read is that context's), and each UID goes into `validated`, as discovery's
+// do. An object a check refuses is not the route Job's and stays out. Returns false when it could not list the route Job's
+// pods: the manager Job shows no single build container, a read through a worker context discovery must read (WORKERS)
+// failed, or a pod list failed. A context discovery may not reach (not in WORKERS) is passed over, as discovery does.
+function routePods({ job, manager, exec, validated }) {
+  const desired = buildContainer(manager?.spec?.template?.spec);
+  if (!desired) return false;
+  let listed = true;
+  for (const context of workerContexts(exec).filter((name) => name !== MANAGER_CONTEXT)) {
+    const found = kubeJson(exec, context, ['get', 'job', job.name]);
+    if (found.error === 'NotFound') continue;
+    if (found.error) {
+      if (WORKERS.includes(context)) listed = false;
+      continue;
+    }
+    const worker = found.value;
+    if (workerRefusal(worker, desired) !== null) continue; // also the manager Job itself, through an alias context
+    validated.workers.add(worker.metadata.uid);
+    const list = kubeJson(exec, context, ['get', 'pods', '-l', `job-name=${job.name}`]);
+    if (list.error) {
+      listed = false;
+      continue;
+    }
+    for (const pod of list.value.items ?? []) {
+      if (podRefusal(pod, job.name, worker.metadata.uid, desired) === null) validated.pods.add(pod.metadata.uid);
+    }
+  }
+  return listed;
 }
 
 // Reads the pod's one INPUT_CERT line and writes its certificate to certFile when
@@ -1305,8 +1351,9 @@ function observeReads(exec) {
 
 // The ends of one route Job: what every read showed of its manager Job (by the Job's UID) and of each worker Job and pod
 // that discovery validated for it (by their UIDs): the ones the watch found once its pod was found and, review 5 (C, D4),
-// the ones an earlier discovery poll validated before MultiKueue replaced them. A failure that any of them showed is the
-// end; else the watch's worker Job and pod give it (null before its pod was found).
+// the ones an earlier discovery poll validated before MultiKueue replaced them, and, review 7 M2, the ones the watch's polls
+// and the canary check's final reads found (routePods). A failure that any of them showed is the end; else the watch's
+// worker Job and pod give it (null before its pod was found).
 function roleEnds(observed, job, watch, validated = { workers: new Set(), pods: new Set() }) {
   const end = (key, field, uids) => {
     const shown = [...new Set(uids)].map((uid) => observed.of(uid)?.[field] ?? null);
@@ -1376,8 +1423,9 @@ function containerState(pod) {
 // follow again goes to <role>-pod.<n>.log and holds the whole log again), and the last successful read of the
 // manager Job, the worker Job and the pod object, each kept in <private>/logs/ (MultiKueue removes the worker
 // Job and its pod when the manager Job ends). Review 4 finding C: its reads, as every status read run makes, fold into
-// run's record per UID (observeReads), so a later read never erases a failure that an earlier one showed.
-function podWatch({ dir, role, step, exec, follow, pause, job, found, start = false }) {
+// run's record per UID (observeReads), so a later read never erases a failure that an earlier one showed. Review 7 M2 (D4):
+// validated is run's record of the route Job's worker Job and pod UIDs (see run).
+function podWatch({ dir, role, step, exec, follow, pause, job, found, start = false, validated = { workers: new Set(), pods: new Set() } }) {
   const logs = path.join(dir, 'logs');
   fs.mkdirSync(logs, { mode: 0o700, recursive: true });
   const marker = END_MARKERS[role];
@@ -1419,6 +1467,13 @@ function podWatch({ dir, role, step, exec, follow, pause, job, found, start = fa
       watch.managerEnd = jobEnd(manager);
     }
     watch.managerGone = answer.status !== 0 && /\(NotFound\)/.test(answer.stderr ?? '');
+    // Review 7 M2 (D4): until the manager Job shows an end, MultiKueue may dispatch the route Job again and the Job controller
+    // may make another pod, each of which runs the build container and may go before the canary check; the reads above and
+    // below name only the watched worker Job and pod. So each poll before that end also finds every worker Job and pod that
+    // discovery's checks accept (routePods) and records their UIDs: the canary check then has a source with no file for each
+    // pod but the watched one, and roleEnds reads their ends. A poll that could not list them (this manager read failed or
+    // found no Job too) leaves the route Job's pods unlisted, which the canary check reports as a source with no file.
+    if (jobEnd(manager) === null && !routePods({ job, manager, exec, validated })) validated.unlisted = true;
     watch.read('worker-job', found.context, ['get', 'job', job.name], found.workerJobUid);
     const pod = watch.read('pod', found.context, ['get', 'pod', found.pod], found.podUid);
     // Follow (again) while the pod exists and its container has started, when no stream holds the end marker:
@@ -1493,15 +1548,23 @@ async function canarySources({
     // Job's UID. A read that failed, or that answered with another Job of that name, is no read of this Job: the
     // source stays UNKNOWN (unreadable), so the canary check is UNKNOWN and the Jobs stay (D4).
     const manager = kubectl(exec, MANAGER_CONTEXT, ['get', 'job', job.name, '-o', 'json']);
-    saveOrUnknown(`${role}-job`, 'k8s-object', parsedJson(manager)?.metadata?.uid === job.uid ? manager.stdout : null);
+    const shown = parsedJson(manager)?.metadata?.uid === job.uid ? parsedJson(manager) : null;
+    saveOrUnknown(`${role}-job`, 'k8s-object', shown === null ? null : manager.stdout);
+    // Review 7 M2 (D4): a route Job whose manager Job still shows no end (the watch ended first: a step failed or ran out of
+    // polls) may have run another pod since the watch's last poll, so these final reads find the route Job's worker Jobs and
+    // pods too, as each poll of the watch does.
+    if (shown !== null && jobEnd(shown) === null && !routePods({ job, manager: shown, exec, validated: validated[role] })) validated[role].unlisted = true;
     eventReads.push([`${role}-job-events`, kubectl(exec, MANAGER_CONTEXT, eventsArgs(job.name))]);
     const pod = pods[role];
-    // Review 6 M2 (D4): a pod that discovery validated for this route Job ran its build container, and MultiKueue may
-    // replace it by another before run selects the pod it watches. No source here holds the stdout of a pod that is
-    // not the watched one (its log or its Cloud Logging entries), so each is a source with no file: UNKNOWN
-    // (unreadable), and the Jobs stay. Its id holds only its place. A replaced worker Job that had no pod ran nothing.
+    // Review 6 M2 and review 7 M2 (D4): a pod that discovery validated for this route Job, before run selected the pod it
+    // watches, or that the watch or these final reads found after (routePods), ran its build container. No source here
+    // holds the stdout of a pod that is not the watched one (its log or its Cloud Logging entries), so each is a source
+    // with no file: UNKNOWN (unreadable), and the Jobs stay. Its id holds only its place. A worker Job with no pod ran nothing.
     const replaced = [...(validated[role]?.pods ?? [])].filter((uid) => uid !== pod?.podUid);
     replaced.forEach((_, i) => saveOrUnknown(`${role}-replaced-pod-${i + 1}-log`, 'pod-log', null, { marker: [END_MARKERS[role]] }));
+    // Review 7 M2 (D4): a watch poll or these final reads that could not list the route Job's pods could not tell whether
+    // another pod ran: its stdout is a source with no file too.
+    if (validated[role]?.unlisted) saveOrUnknown(`${role}-unlisted-pods-log`, 'pod-log', null, { marker: [END_MARKERS[role]] });
     if (!pod) {
       // Review 5: a Job whose pod was never found has every pod and worker Job source UNKNOWN, by name.
       const marker = [END_MARKERS[role]];
@@ -1704,7 +1767,8 @@ async function run({
   const jobs = {};
   const pods = {};
   // Review 5 (C, D4): every worker Job UID and pod UID that discovery (pod-cert's, collect's) validated for each route Job,
-  // on any of its polls.
+  // on any of its polls, and review 7 M2 those the watch's polls and the canary check's final reads found (routePods);
+  // unlisted once one of those could not list the route Job's pods.
   const validated = { harness: { workers: new Set(), pods: new Set() }, collect: { workers: new Set(), pods: new Set() } };
   // A route Job's ends, from every read run made so far of its manager Job and of each worker Job and pod discovery validated
   // for it (by UID).
@@ -1755,7 +1819,7 @@ async function run({
         const answer = podCert({ job: jobs.harness, exec, certFile, validated: validated.harness });
         if (answer.ready) {
           // D9: the harness pod's log stream starts the moment pod-cert finds the pod.
-          pods.harness = podWatch({ dir, role: 'harness', step: 'wait', exec, follow, pause, job: jobs.harness, found: answer, start: true });
+          pods.harness = podWatch({ dir, role: 'harness', step: 'wait', exec, follow, pause, job: jobs.harness, found: answer, start: true, validated: validated.harness });
           return answer;
         }
         await pause(limits.podCert[0]);
@@ -1801,7 +1865,7 @@ async function run({
       // D9: the collect pod's log stream starts the moment collect first finds the pod.
       const onPod = (seen) => {
         if (!pods.collect) {
-          pods.collect = podWatch({ dir, role: 'collect', step: 'collect', exec, follow, pause, job: jobs.collect, found: seen });
+          pods.collect = podWatch({ dir, role: 'collect', step: 'collect', exec, follow, pause, job: jobs.collect, found: seen, validated: validated.collect });
           early.push(['collect-worker-job-events-early', kubectl(exec, seen.context, eventsArgs(jobs.collect.name))]);
         }
         need(seen.podUid === pods.collect.podUid, 'collect', 'the collect pod changed');

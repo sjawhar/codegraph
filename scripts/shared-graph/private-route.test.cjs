@@ -1757,6 +1757,20 @@ async function sealObservations() {
 // manager Job read through the manager context (discovery's next poll begins with it) first finds that worker Job and pod
 // gone and the world's own in their place. world.replacedSeen[role] counts the worker context reads that answered with
 // that first worker Job.
+// Review 7 M2: attempt is a later attempt of a route Job, made after the watch began and gone before the canary check:
+// role 'harness' (default) or 'collect'; kind 'worker' puts a new worker Job (replacedUids[role].worker) and its pod
+// (replacedUids[role].pod) in place of that route Job's worker Job and pod, as MultiKueue's dispatch again would, and kind
+// 'pod' a new pod of the same worker Job in place of its pod. The new pod's log is a line with the run's canary (canary) or
+// without it; its build container exited exit, else it runs. It comes on the harness manager Job poll given, by default
+// the poll after the harness pod ran (with completeDelay 1, before the manager Job turns Complete), or on the collect
+// manager Job's first read after its server exited (with collectSeen 1); the old pod goes with its final log kept. When
+// that manager Job turns Complete, the new worker Job and pod go. world.attempt holds its names and UIDs, the poll it came
+// on, whether it went, and how many of the session's answers showed its pod. foreign (review 7 M2) puts, on the poll after the
+// harness pod ran, objects of the harness Job's name that discovery's checks refuse, each failed, until the end: 'origin' a
+// Job in theorem-us-central1 that another manager dispatched, and a pod of it; 'container' a Job there dispatched from the
+// manager that runs another build container, and a pod of it; 'pod-owner' a pod of another Job among the worker Job's pods;
+// 'pod-container' a pod of the worker Job that runs another build container. world.foreignReads counts the session's
+// answers that showed one of them.
 async function runWorld(storage, {
   dryRunPrints = MULTIKUEUE, harnessPrints = 'result', canaryAnswer = null, harnessReceipt = {},
   events: eventsMode = 'present', eventLeak = false, eventFail = null, workerLeak = false,
@@ -1765,7 +1779,7 @@ async function runWorld(storage, {
   observations = true, summaryAnswer = null, summaryPlant = false, loggingLag = {}, outputGone = false, collectPortTaken = false,
   collectPrints = null, deadline = 10_800, harnessRunsAtSeconds = 0, collectEnd = null, collectCondition = 'Complete',
   collectWorkerCondition = collectCondition, collectPodExit = null, collectSeen = 0, late = {}, phaseOnly = null, collectFlap = {}, readFault = null,
-  replaced = {},
+  replaced = {}, attempt = null, foreign = null,
 } = {}) {
   const holder = collectPortTaken ? await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -1861,6 +1875,55 @@ async function runWorld(storage, {
     delete west.logs[name];
     world.removed.push(name);
   };
+  // attempt: the later attempt comes in place of the route Job's pod (and, kind 'worker', its worker Job); see above.
+  const startAttempt = (role) => {
+    const [name, ownWorkerUid, ownPodName] = role === 'harness' ? [jobName, workerUid, podName] : [collectName, collectWorkerUid, collectPodName];
+    world.finalLogs[ownPodName] = podLog(ownPodName) ?? '';
+    west.pods = west.pods.filter((pod) => pod.metadata.name !== ownPodName);
+    delete west.logs[ownPodName];
+    world.removed.push(ownPodName);
+    const oldWorker = west.jobs.find((job) => job.metadata.uid === ownWorkerUid);
+    const worker = attempt.kind === 'worker' ? structuredClone(oldWorker) : oldWorker;
+    if (attempt.kind === 'worker') {
+      worker.metadata.uid = replacedUids[role].worker;
+      west.jobs = [...west.jobs.filter((job) => job !== oldWorker), worker];
+    }
+    worker.status = { active: 1 };
+    const pod = workerPod({ name: `${name}-a7t3m`, uid: replacedUids[role].pod, owner: worker.metadata.uid, label: worker.metadata.uid });
+    Object.assign(pod.metadata.labels, { 'job-name': name, 'batch.kubernetes.io/job-name': name });
+    pod.metadata.ownerReferences[0].name = name;
+    if (attempt.exit !== undefined) terminate(pod, attempt.exit);
+    west.pods.push(pod);
+    west.logs[pod.metadata.name] = attempt.canary ? `synthetic ${world.canaryValue}\n` : 'synthetic attempt\n';
+    world.attempt = { role, pod: pod.metadata.name, podUid: pod.metadata.uid, workerUid: worker.metadata.uid, poll: world.polls, gone: false, reads: 0 };
+  };
+  const endAttempt = (managerJob, condition) => {
+    managerJob.status = { conditions: [{ type: condition, status: 'True' }] };
+    world.finalLogs[world.attempt.pod] = west.logs[world.attempt.pod];
+    west.jobs = west.jobs.filter((job) => job.metadata.uid !== world.attempt.workerUid);
+    west.pods = west.pods.filter((pod) => pod.metadata.name !== world.attempt.pod);
+    delete west.logs[world.attempt.pod];
+    world.removed.push(world.attempt.pod);
+    world.attempt.gone = true;
+  };
+  // foreign: objects of the harness Job's name that discovery's checks refuse; see above.
+  const foreignUids = { job: 'f0f0f0f0-2d2d-4e3e-8f4f-5a5a5a5a5a5a', pod: 'f0f0f0f0-3e3e-4f4f-8a5a-6b6b6b6b6b6b' };
+  world.foreignReads = 0;
+  const addForeign = () => {
+    const anotherContainer = { ...buildContainer, args: ['another script'] };
+    const origin = foreign === 'origin' ? 'another-manager' : 'theorem-multikueue';
+    const container = ['container', 'pod-container'].includes(foreign) ? anotherContainer : buildContainer;
+    const owner = foreign === 'pod-container' ? workerUid : foreignUids.job;
+    const pod = workerPod({ name: `${jobName}-f0r3n`, uid: foreignUids.pod, owner, label: owner });
+    pod.spec.containers = [container];
+    evict(pod);
+    const cluster = ['origin', 'container'].includes(foreign) ? state.clusters.central : west;
+    if (cluster === state.clusters.central) {
+      cluster.jobs.push({ kind: 'Job', metadata: { name: jobName, namespace: 'builds', uid: foreignUids.job, labels: { 'kueue.x-k8s.io/multikueue-origin': origin } },
+        spec: { template: { spec: { containers: [container] } } }, status: { conditions: [{ type: 'Failed', status: 'True' }] } });
+    }
+    cluster.pods.push(pod);
+  };
   const finish = (stream, status) => {
     if (stream.done) return;
     stream.done = true;
@@ -1935,7 +1998,8 @@ async function runWorld(storage, {
     if (phaseOnly === 'harness') evict(pod);
   };
   const completeHarness = () => {
-    complete(harnessJob, workerUid, podName, managerCondition, late.harness !== undefined);
+    if (world.attempt?.role === 'harness') endAttempt(harnessJob, managerCondition);
+    else complete(harnessJob, workerUid, podName, managerCondition, late.harness !== undefined);
     if (stranger) {
       const strangerJobUid = '99999999-7777-4888-9999-000000000001';
       west.jobs.push({ kind: 'Job', metadata: { name: jobName, namespace: 'builds', uid: strangerJobUid, labels: { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } }, spec: { template: { spec: { containers: [buildContainer] } } } });
@@ -1999,6 +2063,10 @@ async function runWorld(storage, {
     world.flush();
     const shown = fault(command, args, flapped(command, args, answer));
     firstSeen(command, args, shown);
+    if (command === 'kubectl' && shown.status === 0) {
+      if (world.attempt && shown.stdout.includes(world.attempt.podUid)) world.attempt.reads += 1;
+      if (Object.values(foreignUids).some((uid) => shown.stdout.includes(uid))) world.foreignReads += 1;
+    }
     return shown;
   };
   // collectFlap: the first read of the ended collect worker Job or pod, by the session, shows the status given.
@@ -2108,23 +2176,31 @@ async function runWorld(storage, {
       // MultiKueue removes its worker Job and pod; with lag the stream's bytes arrive on the poll after that.
       world.polls += 1;
       world.stagedClock ??= world.clock;
-      if (!world.ran) {
+      if (foreign !== null && world.ran && world.polls === world.ran + 1) addForeign();
+      if (attempt !== null && attempt.role !== 'collect' && !world.attempt && world.polls === (attempt.poll ?? (world.ran ? world.ran + 1 : null))) {
+        startAttempt('harness');
+      } else if (!world.ran) {
         if (world.polls >= harnessRunsOnPoll && world.clock - world.stagedClock >= harnessRunsAtSeconds * 1000) {
           world.ran = world.polls;
           world.ranClock = world.clock;
           runHarnessPod();
           if (removeAtRun) completeHarness();
         }
-      } else if (!world.removed.includes(podName)) {
+      } else if (world.attempt?.role === 'harness' ? !world.attempt.gone : !world.removed.includes(podName)) {
         if (world.polls > world.ran + completeDelay) completeHarness();
       } else {
         world.hold = false;
       }
     }
     // The collect Job completes on the first manager read after its server exited (with collectSeen, that many reads later).
-    if (args[1] === 'theorem-multikueue' && rest === `get job ${collectName} -o json` && world.server?.run.status !== undefined && !world.removed.includes(collectPodName)) {
+    if (args[1] === 'theorem-multikueue' && rest === `get job ${collectName} -o json` && world.server?.run.status !== undefined
+      && (world.attempt?.role === 'collect' ? !world.attempt.gone : !world.removed.includes(collectPodName))) {
       world.collectEndReads += 1;
-      if (world.collectEndReads > collectSeen) complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition, late.collect !== undefined);
+      if (attempt?.role === 'collect' && !world.attempt && world.collectEndReads === 1) startAttempt('collect');
+      if (world.collectEndReads > collectSeen) {
+        if (world.attempt?.role === 'collect') endAttempt(world.collectManager, collectCondition);
+        else complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition, late.collect !== undefined);
+      }
     }
     const logs = /^logs (\S+) (?:-c build|--all-containers=true)$/.exec(rest);
     const firstLog = logs && Object.values(firstWorkers).find((first) => first.pod?.metadata.name === logs[1] && first.given.log === 'canary');
@@ -3477,6 +3553,107 @@ test('a harness pod that discovery validated and MultiKueue then replaced leaves
     'a pending pod': { ...unscanned, logReads: 0 },
     'a pending pod whose log held the canary': { ...unscanned, logReads: 1 },
     'no pod': { ...passed, planted: [], seen: { harness: 2 }, logReads: 0, sources: 32, unknown: [] },
+  });
+}));
+
+// Review 7 M2 (rulings 102/145, D4): after the watch began, MultiKueue may dispatch a route Job again (a new worker Job and its
+// pod) or the Job controller may make a new pod of the worker Job. That pod runs the build container, prints, and goes before
+// the canary check. While the route Job's manager Job shows no end, each watch poll finds every worker Job and pod that
+// discovery's checks show as the route Job's, so such a pod is a source the check could not read: the canary check is
+// UNKNOWN, the run RUN FAIL and the Jobs kept, with or without the canary in its log, for the harness Job and the collect
+// Job alike; a new pod that failed fails the ends too. The control is the same run with no later attempt: it passes with
+// the run's 32 sources and deletes the Jobs.
+test('a route pod that comes after the watch began and goes before the canary check leaves the check UNKNOWN and keeps the Jobs (review 7 M2, D4)', () => withStorage(async (storage) => {
+  const cases = {
+    none: { completeDelay: 1 },
+    'a new worker Job and pod': { completeDelay: 1, attempt: { kind: 'worker' } },
+    'a new worker Job and pod whose log held the canary': { completeDelay: 1, attempt: { kind: 'worker', canary: true } },
+    'a new pod of the worker Job': { completeDelay: 1, attempt: { kind: 'pod' } },
+    'a new pod of the worker Job whose log held the canary': { completeDelay: 1, attempt: { kind: 'pod', canary: true } },
+    'a new pod that was killed': { completeDelay: 1, attempt: { kind: 'worker', exit: 137 } },
+    'a new collect worker Job and pod whose log held the canary': { collectSeen: 1, attempt: { role: 'collect', kind: 'worker', canary: true } },
+  };
+  const outcomes = {};
+  for (const [label, options] of Object.entries(cases)) {
+    const { world, record, result } = await faultRun(storage, options);
+    const attempt = world.attempt;
+    outcomes[label] = { ...result, sources: record.canaryCheck?.sources ?? null, unknown: record.canaryCheck?.unknown ?? null,
+      attempt: attempt === undefined ? null : { came: attempt.poll > 0, gone: attempt.gone, seen: attempt.reads > 0,
+        unfollowed: !world.calls.some((c) => c.kind === 'follow' && c.pod === attempt.pod) && world.loggingReads[attempt.pod] === undefined } };
+  }
+  const attempted = { came: true, gone: true, seen: true, unfollowed: true };
+  const unscanned = (role) => ({ ...passed, check: 'UNKNOWN', run: 'FAIL', kept: true, deleted: false, planted: [], sources: 33,
+    unknown: [{ source: `${role}-replaced-pod-1-log`, reason: 'unreadable' }], attempt: attempted });
+  assert.deepEqual(outcomes, {
+    none: { ...passed, planted: [], sources: 32, unknown: [], attempt: null },
+    'a new worker Job and pod': unscanned('harness'),
+    'a new worker Job and pod whose log held the canary': unscanned('harness'),
+    'a new pod of the worker Job': unscanned('harness'),
+    'a new pod of the worker Job whose log held the canary': unscanned('harness'),
+    'a new pod that was killed': { ...unscanned('harness'), ...keptBy('outcome', ['pod-exit', 'pod-phase'],
+      'ends: the harness pod\'s build container exited 137; the harness pod\'s phase is Failed'), check: 'UNKNOWN' },
+    'a new collect worker Job and pod whose log held the canary': unscanned('collect'),
+  });
+}));
+
+// Review 7 M2 (D4): the canary check's final reads find such a pod too when the watch ended before the manager Job showed an
+// end. Here the wait ran out of polls, and a new worker Job and pod came after the watch's last poll: that pod is a source
+// with no file.
+test('the canary check\'s final reads find a route pod that came after the watch\'s last poll while the manager Job showed no end (review 7 M2, D4)', () => withStorage(async (storage) => {
+  const { world, record } = await runCase(storage, { world: { harnessRunsOnPoll: Infinity, attempt: { kind: 'worker', poll: 4 } }, polls: { wait: [1, 3] } });
+  assert.deepEqual({
+    wait: record.steps.find((s) => s.step === 'wait')?.status, afterWatch: world.attempt.poll > 3, seen: world.attempt.reads > 0,
+    replaced: record.canaryCheck.unknown.filter((u) => u.source.includes('replaced')), check: record.canaryCheck.verdict, run: record.status,
+  }, { wait: 'failed', afterWatch: true, seen: true, replaced: [{ source: 'harness-replaced-pod-1-log', reason: 'unreadable' }], check: 'UNKNOWN', run: 'FAIL' });
+}));
+
+// Review 7 M2 (D4): objects of the harness Job's name that discovery's checks refuse, in the worker clusters while the watch
+// polls before the manager Job ends, each failed: a Job that another manager dispatched, or that runs another build container,
+// and a pod of it; a pod of another Job among the worker Job's pods; a pod of the worker Job that runs another build container.
+// The watch's reads show each of them, and none is the route Job's: no canary source and no end of theirs, so the run passes
+// with the run's 32 sources and deletes the Jobs.
+test('the watch leaves out every object of the route Job\'s name that discovery\'s checks refuse, and the run passes (review 7 M2, D4)', () => withStorage(async (storage) => {
+  const outcomes = {};
+  for (const foreign of ['origin', 'container', 'pod-owner', 'pod-container']) {
+    const { world, record, result } = await faultRun(storage, { completeDelay: 1, foreign });
+    outcomes[foreign] = { ...result, sources: record.canaryCheck?.sources ?? null, seen: world.foreignReads > 0 };
+  }
+  const clean = { ...passed, planted: [], sources: 32, seen: true };
+  assert.deepEqual(outcomes, { origin: clean, container: clean, 'pod-owner': clean, 'pod-container': clean });
+}));
+
+// Review 7 M2 (D4): a watch poll that could not make discovery's reads cannot tell whether a route pod ran then: a worker Job
+// read through a worker context discovery must read (theorem-us-central1, dispatch) that failed, a pod list that failed, a
+// manager Job read that failed, or a manager Job read that shows no single build container to check against. Each leaves the
+// route Job's pods unlisted, a source with no file: the canary check is UNKNOWN, the run RUN FAIL and the Jobs kept. The
+// control is a failed read through another context (dispatch's gke_ alias), which discovery passes over too: the run passes.
+test('a watch poll that could not make discovery\'s reads leaves the canary check UNKNOWN and keeps the Jobs (review 7 M2, D4)', () => withStorage(async (storage) => {
+  const at = (object, shape, more = () => true) => (read) => read.role === 'harness' && read.object === object && read.shape === shape
+    && read.step === 'wait' && more(read);
+  const failed = () => ({ status: 1, stdout: '', stderr: 'Error from server (Forbidden)' });
+  const noContainer = (object) => { object.spec.template.spec.containers = []; };
+  const dispatchAlias = 'gke_theorem-agent-infra_us-west1_dispatch';
+  const cases = {
+    'dispatch worker Job read failed': firstRead(at('worker', 'job', (r) => r.context === 'dispatch'), failed),
+    'pod list failed': firstRead(at('pod', 'list'), failed),
+    'manager Job read failed': firstRead(at('manager', 'job', (r) => r.context === 'theorem-multikueue'), failed),
+    'manager Job read with no build container': firstRead(at('manager', 'job', (r) => r.context === 'theorem-multikueue'), noContainer),
+    'alias worker Job read failed': firstRead(at('worker', 'job', (r) => r.context === dispatchAlias), failed),
+  };
+  const outcomes = {};
+  for (const [label, readFault] of Object.entries(cases)) {
+    const { record, result } = await faultRun(storage, { readFault });
+    outcomes[label] = { ...result, planted: result.planted.map(([step, context, object, shape]) => [step, context, object, shape]),
+      sources: record.canaryCheck?.sources ?? null, unknown: record.canaryCheck?.unknown ?? null };
+  }
+  const unlisted = (context, object, shape) => ({ ...passed, check: 'UNKNOWN', run: 'FAIL', kept: true, deleted: false, planted: [['wait', context, object, shape]],
+    sources: 33, unknown: [{ source: 'harness-unlisted-pods-log', reason: 'unreadable' }] });
+  assert.deepEqual(outcomes, {
+    'dispatch worker Job read failed': unlisted('dispatch', 'worker', 'job'),
+    'pod list failed': unlisted('dispatch', 'pod', 'list'),
+    'manager Job read failed': unlisted('theorem-multikueue', 'manager', 'job'),
+    'manager Job read with no build container': unlisted('theorem-multikueue', 'manager', 'job'),
+    'alias worker Job read failed': { ...passed, planted: [['wait', dispatchAlias, 'worker', 'job']], sources: 32, unknown: [] },
   });
 }));
 

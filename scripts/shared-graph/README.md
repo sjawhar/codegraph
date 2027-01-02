@@ -448,13 +448,17 @@ The steps of `run`, in order:
   label, a reason, a commit, a file, a CLI, a repository or a path. A state or
   boundary that `cases.mjs` does not declare, or a listed case without its
   `case-<n>.json`, makes the summary UNKNOWN.
-- `canary-check`: every route pod's log and Cloud Logging entries, the Job and
-  pod objects and their events, the session receipts and the object names
-  under both prefixes, searched in raw, case, base64, hex and URL-encoded
-  forms. The harness Job's and pod's events are read right after `pod-cert`
-  and again at the check. A source that read nothing it must read is UNKNOWN,
-  never PASS; a prefix that the session cannot list is UNKNOWN, and only a
-  listing made after its delete was proven may be empty.
+- `canary-check`: the log and Cloud Logging entries of each pod the session
+  follows, the Job and pod objects and their events, the session receipts and
+  the object names under both prefixes, searched in raw, case, base64, hex and
+  URL-encoded forms. The harness Job's and pod's events are read right after
+  `pod-cert` and again at the check. A source that read nothing it must read is
+  UNKNOWN, never PASS. So is the log of each other pod of a route Job that the
+  session found (discovery finds them, and so do the watch's polls and the
+  check's own reads while the manager Job shows no end), and the logs of a route
+  Job whose pods one of those polls or reads could not list. A prefix that the
+  session cannot list is UNKNOWN, and only a listing made after its delete was
+  proven may be empty.
 
 With `--delete-jobs`, `run` deletes the Jobs only after a PASS; after a FAIL
 they stay until their TTL removes them. For `c-r3` the pinned tracer
