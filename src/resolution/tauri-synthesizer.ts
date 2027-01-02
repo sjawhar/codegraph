@@ -207,13 +207,37 @@ interface RustFile {
   offsetOfLine: (line: number) => number;
 }
 
-interface ListEntry {
+/**
+ * A lookup a key's partition makes again for one of its sites (INFRA-6812 R9, D6,
+ * PR c4), so an edit that changes the answer meets that key: a file's scan, a name
+ * lookup, a handler-list entry's functions, or an open list's declared functions.
+ */
+export type TauriDep =
+  | { kind: 'file'; file: string }
+  | { kind: 'name'; name: string }
+  | { kind: 'entry'; list: HandlerList; entry: ListEntry }
+  | { kind: 'declared'; name: string; root: string };
+
+/** A `&str` constant: its value (null when two files give two values) and the files that define it. */
+interface RustConstant {
+  value: string | null;
+  files: string[];
+}
+
+type Constants = ReadonlyMap<string, RustConstant>;
+
+/** The reads that answer constant `name`: its name, and each file that defines it. */
+function constantDeps(name: string, constants: Constants): TauriDep[] {
+  return [{ kind: 'name', name }, ...(constants.get(name)?.files ?? []).map((file): TauriDep => ({ kind: 'file', file }))];
+}
+
+export interface ListEntry {
   /** The path as written, with no turbofish: `cmd::save_file`. */
   segments: string[];
   line: number;
 }
 
-interface HandlerList {
+export interface HandlerList {
   file: string;
   line: number;
   entries: ListEntry[];
@@ -221,6 +245,8 @@ interface HandlerList {
   opaque: boolean;
   /** The plugin these commands are registered under, `plugin:<name>|<command>`. */
   plugin: string | null;
+  /** The constant reads that named the plugin. */
+  deps: TauriDep[];
 }
 
 const HANDLER_LIST = /\b(?:generate_handler|collect_commands)\s*!\s*[[({]/g;
@@ -229,7 +255,7 @@ const PLUGIN_HEAD = /\bBuilder\s*(?:::\s*<[^;()]*>\s*)?::\s*(?:new\s*\(\s*(?:"([
 /** Rust's own attributes and the usual tracing ones: none of them makes a function a command. */
 const PLAIN_ATTRIBUTE = /^(?:cfg|cfg_attr|doc|allow|expect|warn|deny|forbid|inline|cold|must_use|deprecated|track_caller|test|ignore|no_mangle|rustfmt|clippy|instrument|tracing|specta|async_trait)\b/;
 
-function readHandlerList(rust: RustFile, constants: ReadonlyMap<string, string | null>, at: number, open: number): HandlerList | null {
+function readHandlerList(rust: RustFile, constants: Constants, at: number, open: number): HandlerList | null {
   const close = closeBracket(rust.code, open);
   if (close < 0) return null;
   const entries: ListEntry[] = [];
@@ -247,20 +273,23 @@ function readHandlerList(rust: RustFile, constants: ReadonlyMap<string, string |
     const named = rust.code.indexOf(segments[segments.length - 1]!, end - item.length);
     entries.push({ segments, line: rust.lineAt(named >= start && named < end ? named : start) });
   }
-  return { file: rust.file, line: rust.lineAt(at), entries, opaque, plugin: pluginOf(rust, constants, at) };
+  const { plugin, constant } = pluginOf(rust, constants, at);
+  return { file: rust.file, line: rust.lineAt(at), entries, opaque, plugin, deps: constant ? constantDeps(constant, constants) : [] };
 }
 
-/** The plugin a handler list sits in: the nearest builder before it, when it names one. */
-function pluginOf(rust: RustFile, constants: ReadonlyMap<string, string | null>, at: number): string | null {
+/** The plugin a handler list sits in: the nearest builder before it, when it names one; and the constant that names it. */
+function pluginOf(rust: RustFile, constants: Constants, at: number): { plugin: string | null; constant: string | null } {
   let plugin: string | null = null;
+  let named: string | null = null;
   PLUGIN_HEAD.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = PLUGIN_HEAD.exec(rust.text)) !== null && m.index < at) {
     const literal = m[1] ?? m[3];
     const constant = m[2] ?? m[4];
-    plugin = literal ?? (constant ? constants.get(constant) ?? null : null);
+    plugin = literal ?? (constant ? constants.get(constant)?.value ?? null : null);
+    named = literal ? null : constant ?? null;
   }
-  return plugin;
+  return { plugin, constant: named };
 }
 
 /** The attributes written on and directly above the line a function starts on. */
