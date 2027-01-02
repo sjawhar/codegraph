@@ -116,6 +116,33 @@ if (killOnOverlay || failRegistration || failRollback || failFsync || failOverla
     }
   };
 }
+const cleanup = process.env.FIXTURE_OLDER_OVERLAY_CLEANUP;
+if (cleanup) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { index, overlay, trace, fail } = JSON.parse(cleanup);
+  const directory = fs.statSync(index, { bigint: true });
+  const fsync = fs.fsyncSync;
+  fs.fsyncSync = fd => {
+    const held = fs.fstatSync(fd, { bigint: true });
+    if (held.dev === directory.dev && held.ino === directory.ino) {
+      fs.appendFileSync(trace, 'fsync\\n');
+      if (fail === 'fsync') throw new Error('fixture refused the index directory fsync');
+    }
+    return fsync(fd);
+  };
+  const unlink = fs.unlinkSync;
+  fs.unlinkSync = file => {
+    const name = path.basename(file);
+    const old = path.basename(overlay);
+    if (name.startsWith(old) && fs.realpathSync.native(path.dirname(file)) === index) {
+      const suffix = name.slice(old.length);
+      fs.appendFileSync(trace, 'unlink:' + suffix + '\\n');
+      if (fail === 'sidecar' && suffix === '-shm') throw new Error('fixture refused a predecessor sidecar unlink');
+    }
+    return unlink(file);
+  };
+}
 const sidecarFault = process.env.FIXTURE_SIDECAR_PARTIAL_WRITE;
 if (sidecarFault) {
   const fs = require('node:fs');
@@ -1197,6 +1224,51 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
     expect(fs.readFileSync(foreign)).toEqual(foreignContents);
     for (const file of oldFiles) expect(fs.existsSync(file), file).toBe(false);
+  }, 60_000);
+
+  test('sync makes an interrupted v3 replacement durable before deleting its predecessor', () => {
+    const f = fixture();
+    const previous = legacyOverlay(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '12345' });
+    const next = prepared(f);
+    expect(next.overlay).not.toBe(previous.overlay);
+    const marker = `${previous.overlay}.refusal`;
+    fs.writeFileSync(marker, 'previous refusal');
+    const files = [...writeLegacyJournal(previous.overlay), marker];
+    const original = files.map(file => fs.readFileSync(file));
+    const stopped = f.run(['init', '--yes', '--force'], { FIXTURE_KILL_ON_OVERLAY_RENAME: next.overlay });
+    expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');
+    expect(fs.existsSync(next.overlay)).toBe(true);
+    expect(files.map(file => fs.readFileSync(file))).toEqual(original);
+
+    const trace = path.join(f.root, 'overlay-cleanup-trace');
+    const syncWithFault = (fail: 'fsync' | 'sidecar') => {
+      fs.writeFileSync(trace, '');
+      const synced = f.run(['sync'], {
+        FIXTURE_OLDER_OVERLAY_CLEANUP: JSON.stringify({
+          index: fs.realpathSync(f.index), overlay: previous.overlay, trace, fail,
+        }),
+      });
+      expect(synced.status, synced.stderr).toBe(0);
+      return { stderr: synced.stderr, events: fs.readFileSync(trace, 'utf8').trim().split('\n') };
+    };
+
+    const unsealed = syncWithFault('fsync');
+    expect(unsealed.events, 'predecessor unlink before a successful index directory fsync').toEqual(['fsync']);
+    expect(unsealed.stderr).toContain('fixture refused the index directory fsync');
+    expect(files.map(file => fs.readFileSync(file))).toEqual(original);
+
+    const partial = syncWithFault('sidecar');
+    expect(partial.stderr).toContain('fixture refused a predecessor sidecar unlink');
+    expect(partial.events).toContain('unlink:-shm');
+    expect(partial.events).not.toContain('unlink:');
+    expect(fs.existsSync(`${previous.overlay}-wal`)).toBe(false);
+    for (const [i, file] of files.entries()) {
+      if (file !== `${previous.overlay}-wal`) expect(fs.readFileSync(file)).toEqual(original[i]);
+    }
+
+    f.success(['sync']);
+    for (const file of files) expect(fs.existsSync(file), file).toBe(false);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
   }, 60_000);
 
   test.each([false, true])('refreshes a stale source list for a local token left by failed initialization (staged=%s)', staged => {
