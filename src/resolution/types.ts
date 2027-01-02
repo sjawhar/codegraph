@@ -5,6 +5,15 @@
  */
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
+import type { InputReader } from './input-reader';
+
+/** A VB.NET project's settings as resolution reads them, lowercased. */
+export interface VbProjectInfo {
+  /** The root namespace every file of the project declares its namespaces inside, as segments. */
+  root: string[];
+  /** The namespaces the project imports into every file (`<Import Include="…" />`). */
+  imports: string[];
+}
 
 /**
  * An unresolved reference from extraction
@@ -93,6 +102,8 @@ export interface ResolutionResult {
  * Context for resolution - provides access to the graph
  */
 export interface ResolutionContext {
+  /** What resolution reads from the project goes through this reader (see ./input-reader). */
+  readonly input: InputReader;
   /** Get all nodes in a file */
   getNodesInFile(filePath: string): Node[];
   /** Whether any node in the file is exported (`getNodesInFile(f).some(n => n.isExported)`), as one indexed probe. */
@@ -296,13 +307,19 @@ export interface ResolutionContext {
   getReExports?(filePath: string, language: Language): ReExport[];
   /**
    * List immediate subdirectories of `relativePath` (relative to the
-   * project root). Returns an empty array when the path doesn't exist
-   * or isn't a directory. Used by framework resolvers that need to
-   * walk build-system metadata (e.g. Cargo workspace globs). Optional
-   * so external context implementations and test fixtures compile
-   * without modification.
+   * project root), in listing order. Returns an empty array when the path
+   * doesn't exist or isn't a directory. Used by framework resolvers that
+   * need to walk build-system metadata (e.g. Cargo workspace globs).
    */
-  listDirectories?(relativePath: string): string[];
+  listDirectories(relativePath: string): string[];
+  /**
+   * The `.csproj` and `.props` files directly in `relativePath`, as
+   * `[name, text]` in listing order, each read when the next is asked for;
+   * one that can't be read is skipped.
+   */
+  readCSharpProjectFiles(relativePath: string): Iterable<readonly [name: string, text: string]>;
+  /** The settings of the first `.vbproj` directly in `relativePath`; none when there is none or it can't be read. */
+  readVbProjectInfo(relativePath: string): VbProjectInfo;
   /**
    * C/C++ include search directories (relative to project root),
    * extracted from compile_commands.json or discovered by heuristic.

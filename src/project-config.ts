@@ -121,6 +121,21 @@ interface CacheEntry {
  */
 const cache = new Map<string, CacheEntry>();
 
+/**
+ * The two reads the loader makes. Reference resolution passes its input
+ * reader, so the reads of its PHP web root go through it; every other caller
+ * reads the disk.
+ */
+export interface ConfigReads {
+  statSync(file: string): fs.Stats;
+  readRegularFileSync(file: string, encoding: 'utf-8'): string;
+}
+
+const DISK: ConfigReads = {
+  statSync: (file) => fs.statSync(file),
+  readRegularFileSync: (file, encoding) => readRegularFileSync(file, encoding),
+};
+
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
 const EMPTY_CONFIG: ParsedConfig = Object.freeze({
@@ -157,10 +172,10 @@ function normalizeExtKey(raw: string): string | null {
  * Every failure mode degrades to the zero-config default — a missing file, bad
  * JSON, or a typo'd value never throws.
  */
-function parseConfig(file: string): ParsedConfig {
+function parseConfig(file: string, reads: ConfigReads): ParsedConfig {
   let raw: string;
   try {
-    raw = readRegularFileSync(file, 'utf-8');
+    raw = reads.readRegularFileSync(file, 'utf-8');
   } catch {
     return EMPTY_CONFIG;
   }
@@ -359,12 +374,12 @@ function extractInclude(parsed: object, file: string): string[] {
  * malformed file yields the zero-config default. One `stat` (and at most one
  * read/parse) while a single config file is in force, shared across every field.
  */
-function loadParsedConfig(rootDir: string): ParsedConfig {
+function loadParsedConfig(rootDir: string, reads: ConfigReads = DISK): ParsedConfig {
   const file = path.join(rootDir, PROJECT_CONFIG_FILENAME);
 
   let mtimeMs: number;
   try {
-    mtimeMs = fs.statSync(file).mtimeMs;
+    mtimeMs = reads.statSync(file).mtimeMs;
   } catch {
     // No config file — drop any stale cache entry and return the default.
     cache.delete(rootDir);
@@ -374,7 +389,7 @@ function loadParsedConfig(rootDir: string): ParsedConfig {
   const entry = cache.get(rootDir);
   if (entry && entry.mtimeMs === mtimeMs) return entry.config;
 
-  const config = parseConfig(file);
+  const config = parseConfig(file, reads);
   cache.set(rootDir, { mtimeMs, config });
   return config;
 }
@@ -445,9 +460,10 @@ export function loadIncludePatterns(rootDir: string): string[] {
  * separators ('' for the root itself), or null when `codegraph.json` sets none
  * (the zero-config default, under which the folder is inferred from the
  * project's includes where they settle it; see resolution/php-web-root.ts).
+ * `reads` is the disk unless the caller passes its own.
  */
-export function loadWebRoot(rootDir: string): string | null {
-  return loadParsedConfig(rootDir).webRoot;
+export function loadWebRoot(rootDir: string, reads?: ConfigReads): string | null {
+  return loadParsedConfig(rootDir, reads).webRoot;
 }
 
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */

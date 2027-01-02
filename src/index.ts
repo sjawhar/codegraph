@@ -1593,7 +1593,7 @@ export class CodeGraph {
             // index does. So does what an import of a workspace package bound
             // through another of its files while the entry its manifest names
             // was missing. (The removal half runs before removed files are deleted.)
-            const importReader = createImportReader(this.projectRoot);
+            const importReader = createImportReader(this.projectRoot, this.resolver.input);
             const added = (result.addedFilePaths ?? []).flatMap((filePath) => {
               const file = this.queries.getFileByPath(filePath);
               return file ? [{ path: filePath, language: file.language }] : [];

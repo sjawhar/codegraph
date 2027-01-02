@@ -5,9 +5,8 @@
  */
 
 import { importsBoundTo } from './import-lookup';
-import * as fs from 'fs';
 import * as path from 'path';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -9818,20 +9817,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+  for (const [, text] of context.readCSharpProjectFiles(dir === '.' ? '' : dir)) {
     for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)) owners.add(m[1]!.split('.').pop()!);
   }
   memo.set(key, owners);
@@ -9884,20 +9870,7 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), root ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+  for (const [entry, text] of context.readCSharpProjectFiles(root ? '' : dir)) {
     if (/\.csproj$/i.test(entry) && !project) {
       project = true;
       for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
@@ -34057,10 +34030,10 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   let methods: Set<string> | null = null;
   try {
     const abs = path.join(context.getProjectRoot(), filePath);
-    if (fs.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
+    if (context.input.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
       methods = new Set();
       const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
-      for (const m of fs.readFileSync(abs, 'utf8').matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
+      for (const m of context.input.readFileSync(abs, 'utf8').matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
     }
   } catch {
     methods = null;

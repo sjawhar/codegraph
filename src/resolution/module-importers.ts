@@ -17,11 +17,11 @@
  * too, as deep as the resolver chases a name through such modules.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 import type { QueryBuilder } from '../db/queries';
 import type { Edge, Language, Node, UnresolvedReference } from '../types';
 import type { ImportMapping, ReExport } from './types';
+import type { InputReader } from './input-reader';
 import { extractImportMappings, extractReExports, pythonModulePath, REEXPORT_MAX_DEPTH } from './import-resolver';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { defaultExportBinding, extractLocalExportAliases } from './alias-binding';
@@ -90,16 +90,18 @@ export interface ImportReader {
    * is a binding (`export default Page;`, exported as `default`).
    */
   exportedAs(file: string, language: Language): ReadonlyMap<string, readonly string[]>;
+  /** What the files are read through. */
+  readonly input: InputReader;
 }
 
-export function createImportReader(rootDir: string): ImportReader {
+export function createImportReader(rootDir: string, input: InputReader): ImportReader {
   const memo = new Map<string, { content: string; mappings: ImportMapping[]; reExports: ReExport[]; starImports: string[]; exported?: Map<string, string[]> }>();
   const read = (file: string, language: Language) => {
     let entry = memo.get(file);
     if (!entry) {
       let content = '';
       try {
-        content = fs.readFileSync(path.join(rootDir, file), 'utf8');
+        content = input.readFileSync(path.join(rootDir, file), 'utf8');
       } catch {
         // Gone or unreadable: it imports nothing.
       }
@@ -138,6 +140,7 @@ export function createImportReader(rootDir: string): ImportReader {
     reExports: (file, language) => read(file, language).reExports,
     starImports: (file, language) => read(file, language).starImports,
     exportedAs: (file, language) => exportsOf(file, language),
+    input,
   };
 }
 
@@ -221,7 +224,7 @@ export function reopenReferencesThroughDeclaredPackages(
     if (!isDeclarationFile(file)) continue;
     let content = '';
     try {
-      content = fs.readFileSync(path.join(rootDir, file), 'utf8');
+      content = reader.input.readFileSync(path.join(rootDir, file), 'utf8');
     } catch {
       continue;
     }

@@ -318,6 +318,8 @@ export function projectData(root, importers) {
   const { loadProjectAliases } = require('../dist/resolution/path-aliases.js');
   const { loadWorkspacePackages } = require('../dist/resolution/workspace-packages.js');
   const { loadCppIncludeDirsHeuristic, loadCppIncludeDirsFromCompileDB } = require('../dist/resolution/import-resolver.js');
+  const { createInputReader } = require('../dist/resolution/input-reader.js');
+  const input = createInputReader(root);
   const files = gitFiles(root);
   const dirs = new Set();
   for (const f of files) for (let d = path.posix.dirname(f); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
@@ -333,7 +335,7 @@ export function projectData(root, importers) {
     }
   }
   const aliasMaps = [];
-  const root0 = loadProjectAliases(root);
+  const root0 = loadProjectAliases(root, input);
   let projectAliases = null;
   if (root0) {
     aliasMaps.push(root0);
@@ -344,7 +346,7 @@ export function projectData(root, importers) {
   const nested = new Map();
   for (const d of dirs) {
     if (['tsconfig.json', 'jsconfig.json'].some((n) => existsSync(path.join(root, d, n)))) {
-      const m = loadProjectAliases(path.join(root, d));
+      const m = loadProjectAliases(path.join(root, d), input);
       if (m) {
         aliasMaps.push(m);
         nested.set(d, aliasMaps.length - 1);
@@ -369,7 +371,7 @@ export function projectData(root, importers) {
     if (hit === null && root0) hit = k++ % 2 === 0 ? projectAliases : copy;
     if (hit !== null) nearestAliases[f] = hit;
   }
-  const ws = loadWorkspacePackages(root);
+  const ws = loadWorkspacePackages(root, input);
   let declaredPackages = [];
   try {
     const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -378,7 +380,7 @@ export function projectData(root, importers) {
     declaredPackages = [];
   }
   let cppIncludeDirs = [];
-  if (files.some((f) => /\.(c|cc|cpp|h|hpp)$/.test(f))) cppIncludeDirs = loadCppIncludeDirsFromCompileDB(root) ?? loadCppIncludeDirsHeuristic(root);
+  if (files.some((f) => /\.(c|cc|cpp|h|hpp)$/.test(f))) cppIncludeDirs = loadCppIncludeDirsFromCompileDB(root, input) ?? loadCppIncludeDirsHeuristic(root, input);
   const goPackages = {};
   if (existsSync(path.join(root, 'go.mod'))) {
     const mod = /^module\s+(\S+)/m.exec(readFileSync(path.join(root, 'go.mod'), 'utf8'))?.[1];
