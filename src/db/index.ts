@@ -564,25 +564,39 @@ export class DatabaseConnection {
    */
   recoverIndexesOffThread(): Promise<void> {
     if (this.deferredIndexDdls.length === 0) return Promise.resolve();
-    this.indexRecovery ??= this.runRecoveryOffThread(this.deferredIndexDdls)
+    this.indexRecovery ??= this.runWriteOffThread(this.deferredIndexDdls, false)
       .then(() => { this.deferredIndexDdls = []; })
       .finally(() => { this.indexRecovery = null; });
     return this.indexRecovery;
   }
 
-  private async runRecoveryOffThread(statements: string[]): Promise<void> {
+  /** Run a required write on this staged database, committing all statements together. */
+  async writeTransactionOffThread(statements: readonly string[]): Promise<void> {
+    if (!this.dbPath || this.dbPath === ':memory:' || this.readOnly || this.db.inTransaction) {
+      throw new Error('Off-thread writes require an idle writable database file');
+    }
+    return this.runWriteOffThread(statements, true);
+  }
+
+  private async runWriteOffThread(statements: readonly string[], atomic: boolean): Promise<void> {
+    const operation = atomic ? 'commit the write transaction' : 'restore the indexes';
     let WorkerCtor: typeof import('node:worker_threads').Worker;
     try {
       WorkerCtor = (await import('node:worker_threads')).Worker;
     } catch {
-      // No worker threads in this runtime: recover here, as open() would have.
-      for (const ddl of statements) this.db.exec(ddl);
+      const write = () => { for (const sql of statements) this.db.exec(sql); };
+      if (atomic) this.db.transaction(write)();
+      else write();
       return;
     }
-    // SQLite's default temp storage, not this connection's MEMORY: the sort
-    // behind a big index spills to disk instead of growing the heap. The
-    // worker collects its garbage before it ends, so it exits with no marking
-    // in flight (worker-teardown.ts), and nothing terminates it.
+    // The seal keeps the staged connection's settings, including the WAL
+    // checkpoint interval. Recovery still spills sorts to disk.
+    const setup = atomic
+      ? ['busy_timeout', 'foreign_keys', 'synchronous', 'cache_size', 'temp_store', 'mmap_size',
+        'journal_size_limit', 'wal_autocheckpoint']
+        .map(name => `PRAGMA ${name} = ${Number(this.db.pragma(name, { simple: true }))}`)
+      : ['PRAGMA busy_timeout = 30000'];
+    // Collect before the worker exits so no concurrent marking is in flight.
     const workerSource = `
       const { workerData, parentPort } = require('node:worker_threads');
       let error = null;
@@ -590,13 +604,15 @@ export class DatabaseConnection {
         const { DatabaseSync } = require('node:sqlite');
         const db = new DatabaseSync(workerData.dbPath);
         try {
-          db.exec('PRAGMA busy_timeout = 30000');
+          for (const sql of workerData.setup) db.exec(sql);
+          if (workerData.atomic) db.exec('BEGIN');
           for (const sql of workerData.statements) db.exec(sql);
+          if (workerData.atomic) db.exec('COMMIT');
         } finally {
           db.close();
         }
       } catch (e) {
-        error = String((e && e.message) || e);
+        error = { message: String((e && e.message) || e), code: e?.code, errcode: e?.errcode, errstr: e?.errstr };
       }
       try {
         const v8 = require('v8');
@@ -609,11 +625,13 @@ export class DatabaseConnection {
     `;
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const worker = new WorkerCtor(workerSource, { eval: true, workerData: { dbPath: this.dbPath, statements } });
-      worker.once('message', (message: { error: string | null }) => {
+      const worker = new WorkerCtor(workerSource, { eval: true, workerData: { dbPath: this.dbPath, setup, statements, atomic } });
+      worker.once('message', (message: { error: { message: string; code?: string; errcode?: number; errstr?: string } | null }) => {
         settled = true;
-        if (message.error) reject(new Error(`Could not restore the indexes of ${this.dbPath}: ${message.error}`));
-        else resolve();
+        if (message.error) {
+          const { message: detail, ...codes } = message.error;
+          reject(Object.assign(new Error(`Could not ${operation} of ${this.dbPath}: ${detail}`), codes));
+        } else resolve();
       });
       worker.once('error', (err) => {
         if (settled) return;
@@ -623,7 +641,7 @@ export class DatabaseConnection {
       worker.once('exit', (code) => {
         if (settled) return;
         settled = true;
-        reject(new Error(`Restoring the indexes of ${this.dbPath} stopped early (worker exit ${code}).`));
+        reject(new Error(`Worker could not ${operation} of ${this.dbPath} (exit ${code}).`));
       });
     });
   }

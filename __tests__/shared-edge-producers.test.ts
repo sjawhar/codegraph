@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { attachImmutableBase } from '../src/shared/attachment';
+import { dependencyReceipt } from '../src/shared/resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup, ResolutionProducers } from '../src/shared/resolution-producers';
 import type { Edge } from '../src/types';
 
@@ -66,6 +67,46 @@ it('seals enough payload to recover each edge attempt after its winner changes',
     fs.rmSync(area, { recursive: true, force: true });
   }
 });
+
+it('rolls back a failed worker seal and retains postings for a successful seal', async () => {
+  const area = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-producer-seal-'));
+  const connection = DatabaseConnection.initialize(path.join(area, 'base.db'));
+  try {
+    const db = connection.getDb();
+    const producers = new ResolutionProducers(db);
+    producers.dependencies.begin(1, 'caller');
+    producers.dependencies.read('source', 'factory.ts', true);
+    producers.dependencies.end(true);
+    db.exec(`CREATE TRIGGER dependency_resolution_deferred_producers_delete
+      AFTER DELETE ON resolution_deferred_producers BEGIN SELECT 1; END;`);
+    const write = (statements: readonly string[]) => connection.writeTransactionOffThread(statements);
+    await expect(producers.seal(write)).rejects.toMatchObject({
+      code: 'ERR_SQLITE_ERROR',
+      message: expect.stringContaining('trigger dependency_resolution_deferred_producers_delete already exists'),
+    });
+    expect(dependencyReceipt(db, 'main')).toBe('damaged');
+    const names = db.prepare(`SELECT name FROM sqlite_schema
+      WHERE name = 'resolution_dependency_by_producer' OR name GLOB 'dependency_resolution_dependency_posting_*'`);
+    expect(names.all()).toEqual([]);
+    const postings = db.prepare('SELECT * FROM resolution_dependency_posting ORDER BY kind, key, producer');
+    expect(postings.all()).toEqual([
+      { kind: 'node', key: 'caller', producer: 1, empty: 0 },
+      { kind: 'source', key: 'factory.ts', producer: 1, empty: 1 },
+    ]);
+
+    db.exec('DROP TRIGGER dependency_resolution_deferred_producers_delete');
+    await producers.dependencies.seal(['resolution_deferred_producers'], write);
+    expect(names.all()).toHaveLength(4);
+    expect(dependencyReceipt(db, 'main')).toBe('sealed');
+    expect(postings.all()).toHaveLength(2);
+    db.exec("DELETE FROM resolution_dependency_posting WHERE kind = 'source'");
+    expect(dependencyReceipt(db, 'main')).toBe('damaged');
+  } finally {
+    connection.close();
+    fs.rmSync(area, { recursive: true, force: true });
+  }
+});
+
 
 it.each([0, 128])('seeks original edge competitors with %i unrelated attempts', (unrelated) => {
   const area = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-edge-seek-'));

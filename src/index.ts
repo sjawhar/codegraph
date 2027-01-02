@@ -893,7 +893,7 @@ export class CodeGraph {
           );
           if (this.resolver.resolutionProducers) {
             const finish = baseProgress?.('producer-seal');
-            this.resolver.resolutionProducers.seal();
+            await this.resolver.resolutionProducers.seal(statements => this.db.writeTransactionOffThread(statements));
             finish?.();
           }
           if (options.captureReferenceWitnesses) {

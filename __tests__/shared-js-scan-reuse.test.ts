@@ -92,6 +92,84 @@ it('scans receiver candidates, bindings, and imported declarations once in each 
   }
 });
 
+it.each(['annotated', 'inferred', 'large', 'many-overloads'])('keeps callers and imported factories cached (%s)', async kind => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-factory-cache-'));
+  const { db } = createDatabase(':memory:');
+  let graph: CodeGraph | undefined;
+  try {
+    const annotation = kind === 'inferred' ? '' : ': Engine';
+    const declarations = kind === 'large' || kind === 'many-overloads'
+      ? Array.from({ length: 60_000 }, (_, index) =>
+        `// function f${String(index).padStart(5, '0')}()\n`.repeat(kind === 'many-overloads' ? 2 : 1)).join('')
+      : '';
+    fs.writeFileSync(path.join(root, 'factory.ts'), [
+      'export class Engine { run(): void {} }',
+      `export function make()${annotation} { return new Engine(); }`,
+    ].join('\n') + '\n' + declarations);
+    const files = Array.from({ length: 16 }, (_, index) => `caller${index}.ts`);
+    for (const file of files) {
+      fs.writeFileSync(path.join(root, file), [
+        "import { make } from './factory';",
+        'export function drive() {',
+        '  const engine = make();',
+        '  engine.run();',
+        '  engine.run();',
+        `} // ${file}`,
+      ].join('\n'));
+    }
+    graph = await CodeGraph.init(root, { index: true });
+    const target = graph.getNodesInFile('factory.ts').find(node => node.name === 'run')!;
+    const callers = files.map(file => graph!.getNodesInFile(file).find(node => node.name === 'drive')!);
+    const witnesses = new ReferenceWitnesses(db, 'capture');
+    const dependencies = new ResolutionDependencyCapture(db);
+    const resolver = new ReferenceResolver(root, graph.queries);
+    resolver.referenceWitnesses = witnesses;
+    const view = observeResolutionContext(resolver.getResolutionContext(), dependencies);
+    const scanned: string[] = [];
+    let factoryScans = 0;
+    const matchAll = String.prototype.matchAll;
+    const spy = vi.spyOn(String.prototype, 'matchAll').mockImplementation(function (this: string, pattern: RegExp) {
+      if (pattern.source === String.raw`\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]` &&
+          this.includes('const engine = make();')) {
+        scanned.push(this.slice(this.lastIndexOf('} // ') + 5));
+      }
+      if (pattern.source === String.raw`(?<![\w$.])function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]` &&
+          this.includes('export function make()')) {
+        factoryScans++;
+      }
+      return matchAll.call(this, pattern);
+    });
+    try {
+      for (const line of [4, 5]) {
+        for (const [index, filePath] of files.entries()) {
+          const fromNodeId = callers[index]!.id;
+          const ref: UnresolvedRef = { filePath, line, column: 2, fromNodeId,
+            language: 'typescript', referenceKind: 'calls', referenceName: 'engine.run' };
+          dependencies.begin(line * files.length + index, fromNodeId);
+          const outcome = witnesses.capture(ref, undefined, view, () => undefined, context => ({
+            result: resolver.resolveOne(ref, context),
+          }));
+          expect(outcome.result?.targetNodeId).toBe(target.id);
+          dependencies.end(true);
+        }
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    dependencies.flush();
+    witnesses.flush();
+    expect(db.prepare('SELECT count(*) AS count FROM reference_witness').get()).toEqual({ count: 32 });
+    expect(db.prepare("SELECT count(*) AS count FROM resolution_dependency_posting WHERE kind = 'source' AND key = 'factory.ts'").get())
+      .toEqual({ count: 32 });
+    expect(scanned).toEqual(files);
+    expect(factoryScans).toBe(1);
+  } finally {
+    db.close();
+    graph?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('reads updated line values from a frozen array with a getter', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-line-getter-'));
   const { db } = createDatabase(':memory:');
@@ -147,8 +225,8 @@ it('reads updated line values from a frozen array with a getter', async () => {
   }
 });
 
-it('keeps witness probes when an import mapping is removed from a sparse list', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-sparse-imports-'));
+it.each(['sparse hole', 'custom iterator'])('keeps import witness probes when the mapping projection has a %s', async shape => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-import-projection-'));
   const { db } = createDatabase(':memory:');
   let graph: CodeGraph | undefined;
   try {
@@ -186,7 +264,17 @@ it('keeps witness probes when an import mapping is removed from a sparse list', 
     };
 
     expect(capture(context, 4)).toBe('factory.ts');
-    delete mappings[0];
+    if (shape === 'sparse hole') {
+      delete mappings[0];
+    } else {
+      class EmptyIteratorArray<T> extends Array<T> {
+        override [Symbol.iterator](): ArrayIterator<T> { return [][Symbol.iterator](); }
+      }
+      Object.defineProperty(mappings, 'constructor', { value: { [Symbol.species]: EmptyIteratorArray } });
+      const names = mappings.map(mapping => mapping.localName);
+      expect(names[0]).toBe('make');
+      expect([...names]).toEqual([]);
+    }
     expect(capture({ ...context }, 5)).toBeUndefined();
     expect(capture(context, 6)).toBeUndefined();
     recorder.flush();
