@@ -59,9 +59,22 @@ function sourceNames(cg: CodeGraph, edges: Edge[]): string[] {
 
 describe('Function-as-value capture (#756)', () => {
   let tmpDir: string | undefined;
-  afterEach(() => {
+  const arm = 'shared slot';
+  const releaseIndex = Promise.withResolvers<void>();
+  let earlierDir: string | undefined;
+  let laterDir: string | undefined;
+  let maintenanceHeld = false;
+  let deadlineFired = false;
+  const started = performance.now();
+  const trace = (event: string, details: Record<string, unknown> = {}) =>
+    console.error(`[fnref ${arm}] ${event} ${JSON.stringify({ ms: Math.round(performance.now() - started), ...details })}`);
+  const exists = (dir: string | undefined) => dir !== undefined && fs.existsSync(dir);
+  afterEach(({ task }) => {
+    const target = tmpDir;
+    trace('afterEach before', { test: task.name, target: target ?? null, exists: exists(target) });
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
     tmpDir = undefined;
+    trace('afterEach after', { test: task.name, target: target ?? null, exists: exists(target) });
   });
 
   it('C: registration sites produce references edges (the #756 scenario)', async () => {
@@ -1325,7 +1338,11 @@ def opaque(pool):
   });
 
   // One index per adversarial case: several seconds on a loaded machine.
-  it('#1820: a module global never binds through a shadow, an unknown value or a deeper chain', async () => {
+  it('#1820: a module global never binds through a shadow, an unknown value or a deeper chain', async ({ signal }) => {
+    signal.addEventListener('abort', () => {
+      deadlineFired = true;
+      trace('predecessor signal aborted', { reason: signal.reason.message, earlierDir, exists: exists(earlierDir) });
+    }, { once: true });
     const header = `from store import Store
 from decoy import Decoy
 conn = None
@@ -1481,18 +1498,41 @@ def init():
         fs.writeFileSync(path.join(tmpDir, file), content);
       }
       const cg = CodeGraph.initSync(tmpDir);
+      earlierDir = tmpDir;
+      trace('predecessor database open', { earlierDir });
+      const { db } = cg as unknown as { db: { runMaintenance(): Promise<void> } };
+      const runMaintenance = db.runMaintenance.bind(db);
+      db.runMaintenance = async () => {
+        await runMaintenance();
+        maintenanceHeld = true;
+        trace('predecessor index awaiting maintenance return', { earlierDir, exists: exists(earlierDir) });
+        await releaseIndex.promise;
+        trace('predecessor index resumed', { earlierDir, exists: exists(earlierDir), laterDir, laterExists: exists(laterDir) });
+      };
       try {
         await cg.indexAll();
         got[name] = cg.getNodesByName('fetch').flatMap(t => cg.getIncomingEdges(t.id)
           .filter(e => e.kind === 'references' && e.metadata?.fnRef === true)
           .map(e => `${cg.getNode(e.source)?.name} -> ${t.qualifiedName}`)).sort();
-      } finally { cg.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); tmpDir = undefined; }
+      } catch (error) {
+        trace('predecessor resumed work error', { error: String(error) });
+        throw error;
+      } finally {
+        cg.close();
+        const target = tmpDir;
+        trace('predecessor finally before removal', { earlierDir, laterDir, target: target ?? null, exists: exists(target) });
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        tmpDir = undefined;
+        trace('predecessor finally after removal', { target, exists: exists(target), earlierExists: exists(earlierDir), laterExists: exists(laterDir) });
+      }
+      if (signal.aborted) return;
     }
     expect(got).toEqual(Object.fromEntries(Object.entries(cases).map(([name, [, want]]) => [name, want])));
   }, 60_000);
 
   it('#1820: a module global re-resolves after its module changes (sync)', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-fnref-global-sync-'));
+    laterDir = tmpDir;
     const settings = 'from store import Store\nfrom decoy import Decoy\nconn = None\n\ndef init():\n    global conn\n    conn = Store()\n';
     const consumer = 'import settings\n\ndef cb(pool):\n    pool.submit(settings.conn.fetch)\n';
     fs.writeFileSync(path.join(tmpDir, 'store.py'), 'class Store:\n    def fetch(self, ids):\n        return ids\n');
@@ -1500,10 +1540,21 @@ def init():
     fs.writeFileSync(path.join(tmpDir, 'settings.py'), settings);
     fs.writeFileSync(path.join(tmpDir, 'consumer.py'), consumer);
     const cg = CodeGraph.initSync(tmpDir);
+    trace('successor database open', { earlierDir, earlierExists: exists(earlierDir), laterDir, laterExists: exists(laterDir) });
     const edges = () => cg.getNodesByName('fetch').flatMap(t => cg.getIncomingEdges(t.id)
       .filter(e => e.metadata?.fnRef === true).map(e => `${cg.getNode(e.source)?.name} -> ${t.qualifiedName}`));
     try {
-      await cg.indexAll();
+      const index = await cg.indexAll({
+        onProgress(progress) {
+          if (progress.phase !== 'parsing' || progress.current !== 0 || progress.total === 0) return;
+          trace('successor scanned and about to parse', {
+            ...progress, laterDir, laterExists: exists(laterDir), deadlineFired, maintenanceHeld,
+          });
+          if (!deadlineFired || !maintenanceHeld) throw new Error('Probe did not observe the predecessor held through its deadline');
+          releaseIndex.resolve();
+        },
+      });
+      trace('successor before first query', { laterDir, laterExists: exists(laterDir), success: index.success, errors: index.errors });
       expect(edges()).toEqual(['cb -> Store::fetch']);
       fs.writeFileSync(path.join(tmpDir, 'settings.py'), settings.replace('conn = Store()', 'conn = Decoy()'));
       fs.writeFileSync(path.join(tmpDir, 'consumer.py'), consumer + '\n# touched\n');
