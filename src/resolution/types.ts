@@ -315,6 +315,8 @@ export interface ResolutionContext {
    * imports from outside ones, and to find the package's files.
    */
   getGoPackageDir?(importPath: string, fromFile?: string): string | null;
+  /** Tracked non-test Go files directly in the project-relative package directory. */
+  getGoPackageFiles?(directory: string): string[];
   /** Whether unread source in this Go package blocks a method-name guess. */
   goUnreadMethod?(typeName: string, methodName: string, packageDir: string): boolean;
   /**

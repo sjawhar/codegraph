@@ -5,6 +5,7 @@ import type { MaybeYield } from '../resolution/cooperative-yield';
 import { GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer';
 import { TIER_PASS } from '../resolution/tier-synthesizer';
 import { IFACE_OVERRIDE_PASS } from '../resolution/interface-override-synthesis';
+import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { VUEX_DISPATCH_PASS } from '../resolution/vuex-dispatch-synthesizer';
 import { JSX_SYNTHESIS_PASS } from './scoped-jsx-synthesis';
 import type { ResolutionContext } from '../resolution/types';
@@ -164,7 +165,8 @@ export async function settleBundleSynthesis(
       const passAdmission = partition.boundary === SYNTHESIS_ADMISSION_BOUNDARY && registry.includes(partition.pass);
       const passiveProvider = !remaining.has(partition.pass) &&
         (partition.pass === IFACE_OVERRIDE_PASS || partition.pass === JSX_SYNTHESIS_PASS ||
-          partition.pass === VUEX_DISPATCH_PASS || (allowPassiveTierMembership && partition.pass === TIER_PASS));
+          partition.pass === VUEX_DISPATCH_PASS || partition.pass === REACT_ROUTER_LINK_PASS ||
+          (allowPassiveTierMembership && partition.pass === TIER_PASS));
       if (!passes.has(partition.pass) && !passAdmission && !passiveProvider) {
         throw new Error('Synthesis provider wrote a partition in a pass it did not settle');
       }

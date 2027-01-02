@@ -186,13 +186,13 @@ export interface HrefDestination {
  * `/search/${…}/page/${…}` while pointing at `/admin/productlist/:pageNumber`
  * names a path it did not take.
  */
-export function destinationsForHref(href: HrefLiteral, table: RouteTable): HrefDestination[] {
+export function destinationsForHref(href: HrefLiteral, table: RouteTable | ((segments: string[]) => Node | null)): HrefDestination[] {
   const out: HrefDestination[] = [];
   const seen = new Set<string>();
   for (const arm of hrefArms(href)) {
     const segs = hrefSegments(arm);
     if (segs === null) continue;
-    const target = matchRoute(segs, table);
+    const target = typeof table === 'function' ? table(segs) : matchRoute(segs, table);
     // An arm naming no route drops out; the arms that DO name one are still
     // places this navigation goes.
     if (!target || seen.has(target.id)) continue;

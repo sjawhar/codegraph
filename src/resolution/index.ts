@@ -159,7 +159,7 @@ const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'g
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
 const KEYED_CONFORMANCE_LANGUAGES: Readonly<Partial<Record<Language, true>>> = {
   typescript: true, javascript: true, tsx: true, jsx: true, java: true, kotlin: true,
-  rust: true, php: true, scala: true, objc: true, pascal: true,
+  rust: true, php: true, scala: true, objc: true, pascal: true, go: true,
 };
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
@@ -1542,6 +1542,8 @@ export class ReferenceResolver {
         this.goPackageDirs.set(key, dir);
         return dir;
       },
+
+      getGoPackageFiles: (directory: string) => this.queries.getGoPackageFilePaths(directory),
 
       getWorkspacePackages: observe => {
         if (this.workspacePackages === undefined) {
@@ -2946,8 +2948,8 @@ export class ReferenceResolver {
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
       const match = this.observeDeferred(ref, () => {
-        // Go's unread package inventory, C# global usings, Dart's library
-        // memos, and Swift's source-only conformances still need broad reads.
+        // C# global usings, Dart library memos and Swift source-only
+        // conformances still need broad reads.
         if (!Object.hasOwn(KEYED_CONFORMANCE_LANGUAGES, ref.language)) {
           this.activeDependencyCapture?.read('scope', 'project');
         }
@@ -4272,8 +4274,12 @@ export class ReferenceResolver {
    * the file cache, so a sync after an edit sees the edit. Empty for a
    * project with no Python.
    */
-  getPythonRootFingerprint(): string {
-    return pythonRootFingerprint(this.diskContext());
+  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+    const context = this.diskContext();
+    if (discoveredPythonFiles) {
+      context.getAllFiles = () => discoveredPythonFiles.filter(file => this.isIndexedFile(file));
+    }
+    return pythonRootFingerprint(context);
   }
 
   /**

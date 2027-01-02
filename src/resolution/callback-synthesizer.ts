@@ -4994,6 +4994,7 @@ export async function synthesizeCallbackEdges(
   if (goSynthesis?.sealProposals && !has(...JS_FAMILY)) {
     tier = await captureTierSynthesis(ctx, yieldToLoop, false);
     await captureOrderedPass(JSX_SYNTHESIS_PASS, capture => reactJsxChildEdges(ctx, yieldToLoop, { active: false, capture }));
+    await captureOrderedPass(REACT_ROUTER_LINK_PASS, capture => reactRouterLinkEdges(ctx, yieldToLoop, capture, false));
     orderedPasses.set(CONST_ALIAS_PASS, { attempts: [], derivedPartitions: [constAliasReady()] });
   }
   if (goSynthesis?.sealProposals && !has('vue', ...JS_FAMILY)) {

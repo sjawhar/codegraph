@@ -642,7 +642,9 @@ export class QueryBuilder {
     getUnresolvedPrerequisitesAfter?: SqliteStatement;
     getUnresolvedDependentsAfter?: SqliteStatement;
     deleteRefsByRowIdsFull?: SqliteStatement;
+    hasIndexedFiles?: SqliteStatement;
     getAllFilePaths?: SqliteStatement;
+    nextFilePath?: SqliteStatement;
     getAllNodeNames?: SqliteStatement;
     getCppIncludeNodes?: SqliteStatement;
     getDominantFile?: SqliteStatement;
@@ -5256,6 +5258,11 @@ export class QueryBuilder {
     }));
   }
 
+  hasIndexedFiles(): boolean {
+    this.stmts.hasIndexedFiles ??= this.db.prepare('SELECT 1 FROM files LIMIT 1');
+    return this.stmts.hasIndexedFiles.get() !== undefined;
+  }
+
   /**
    * Get all tracked file paths (lightweight — no full FileRecord objects)
    */
@@ -5265,6 +5272,27 @@ export class QueryBuilder {
     }
     const rows = this.stmts.getAllFilePaths.all() as Array<{ path: string }>;
     return rows.map((r) => r.path);
+  }
+
+  /** Non-test Go files directly in a package, in the same order as getAllFilePaths. */
+  getGoPackageFilePaths(directory: string): string[] {
+    const prefix = directory === '.' ? '' : `${directory}/`;
+    const seek = this.stmts.nextFilePath ??=
+      this.db.prepare('SELECT path FROM files WHERE path >= ? ORDER BY path LIMIT 1');
+    const files: string[] = [];
+    let start = prefix;
+    while (true) {
+      const file = seek.get(start)?.path as string | undefined;
+      if (file === undefined || !file.startsWith(prefix)) return files;
+      const slash = file.indexOf('/', prefix.length);
+      if (slash >= 0) {
+        // '/' sorts just before '0' in the path index. Skip the child tree.
+        start = `${file.slice(0, slash)}0`;
+      } else {
+        if (file.endsWith('.go') && !file.endsWith('_test.go')) files.push(file);
+        start = `${file}\0`;
+      }
+    }
   }
 
   /**

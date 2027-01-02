@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
@@ -215,6 +216,11 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       membershipChanges.set(file, current.exists);
       add('graph-file', file);
       add('source-order', '');
+      if (file.endsWith('.go')) {
+        // Discovery includes the nearest go.mod of each indexed Go directory.
+        add('go-module-layout', '');
+        if (!file.endsWith('_test.go')) add('go-package-files', path.posix.dirname(file.replace(/\\/g, '/')));
+      }
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
     if (!inputPaths.includes(file)) {

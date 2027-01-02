@@ -12,7 +12,6 @@ import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChild
 import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
-import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
 import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
@@ -54,7 +53,7 @@ import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis
 import { planScopedInterfaceOverride } from './scoped-interface-override';
 import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
 import { planScopedReactRenderSynthesis } from './scoped-react-render-synthesis';
-import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
+import { planScopedReactRouterSynthesis } from './scoped-react-router-synthesis';
 import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
 import { planScopedSynthesisAdmission } from './scoped-synthesis-admission';
 import { planScopedSynthesisMembership } from './scoped-synthesis-membership';
@@ -348,12 +347,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
                 ...provider, cFnPtrActive: inputs.nextLanguages.has('c') || inputs.nextLanguages.has('cpp'),
                 changedFilesFromBase: [...options.added, ...options.changed, ...options.deleted],
               });
-              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
+              const finishRouter = startSharedPhase('scoped-react-router-synthesis');
+              const router = await planScopedReactRouterSynthesis({
+                ...provider, wasActive: hasJsFamily(inputs.previousLanguages), active: jsxActive,
+              });
+              finishRouter(undefined, router.work);
+              requirePatch(!router.incompatibleReceipt, 'incompatible-react-router-synthesis-receipt');
+              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr, router];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
-              if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
-                  await canRetainReactRouterSynthesis(provider)) {
-                settledPasses.add(REACT_ROUTER_LINK_PASS);
-              }
               return {
                 settledPasses: [...settledPasses],
                 derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions],
@@ -473,7 +474,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } : {}),
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
-    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length);
+    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
+      scan.paths.filter(file => file.endsWith('.py')));
     const owners = new Map(bundle?.edgeOwners);
     const settledEdges = new Set(bundle?.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();

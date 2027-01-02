@@ -637,12 +637,23 @@ test.runIf(process.platform === 'linux')('scopes callback synthesis after a one-
 
   write(checkout.root, 'publish.ts', publish.replace('draft-created', 'draft-updated'));
   const synthesize = vi.spyOn(callbackSynthesis, 'synthesizeCallbackEdges');
+  const stampReplayMetadata = CodeGraph.stampReplayMetadata;
+  const stamp = vi.spyOn(CodeGraph, 'stampReplayMetadata').mockImplementation((...args) => {
+    const enumerate = vi.spyOn(args[1], 'getAllFilePaths');
+    try {
+      stampReplayMetadata(...args);
+      expect(enumerate, 'file-path enumeration while stamping replay metadata').not.toHaveBeenCalled();
+    } finally {
+      enumerate.mockRestore();
+    }
+  });
   const measured = await observeSync(checkout).then(result => {
     if (result.outcome.kind === 'refused') throw result.outcome.error;
     expect(synthesize.mock.calls.length, 'full callback synthesis during one-file shared sync').toBe(0);
+    expect(stamp).toHaveBeenCalledTimes(1);
     expect(result.outcome.generation).toBe(generation);
     return result;
-  }).finally(() => synthesize.mockRestore());
+  }).finally(() => { stamp.mockRestore(); synthesize.mockRestore(); });
 
   expect(measured.runs).toHaveLength(1);
   const { result, discoveredChanges } = measured.runs[0]!;
@@ -661,11 +672,20 @@ test.runIf(process.platform === 'linux')('scopes callback synthesis after a one-
   ]);
   const latest = openPublished(checkout, generation);
   try {
+    expect(latest.getDb().prepare("SELECT value FROM project_metadata WHERE key = 'indexed_with_version'").get())
+      .toMatchObject({ value: expect.stringMatching(/\S/) });
     expect(emitterCalls(latest.getDb())).toEqual([
       { ...edited, target: 'onDraftUpdated', event: 'draft-updated', registeredAt: 'listeners.ts:7' },
       audit,
     ]);
     await expectFresh(checkout.root, directory, latest.getDb(), undefined, []);
+    const pythonRoot = "SELECT value FROM project_metadata WHERE key = 'python_root_fingerprint'";
+    const fresh = createDatabase(getDatabasePath(checkout.root), { readOnly: true }).db;
+    try {
+      const expected = fresh.prepare(pythonRoot).get();
+      expect(expected).toMatchObject({ value: expect.stringMatching(/\S/) });
+      expect(latest.getDb().prepare(pythonRoot).get()).toEqual(expected);
+    } finally { fresh.close(); }
   } finally { latest.close(); }
 }, 90_000);
 

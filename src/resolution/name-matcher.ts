@@ -4059,7 +4059,10 @@ function goScopeIndex(filePath: string, context: ResolutionContext): GoScopeInde
   let memo = GO_SCOPE_INDEXES.get(context);
   if (!memo) GO_SCOPE_INDEXES.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    context.observeDependency?.('source', filePath, hit === null);
+    return hit;
+  }
   const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
   const facts = goSourceFacts(lines);
   let index = facts?.index;
@@ -31230,27 +31233,22 @@ function goAliasTarget(typeNode: Node, context: ResolutionContext): { name: stri
   if (typeNode.kind !== 'type_alias') return undefined;
   let memo = GO_ALIAS_TARGETS.get(context);
   if (!memo) GO_ALIAS_TARGETS.set(context, (memo = new Map()));
-  if (memo.has(typeNode.id)) return memo.get(typeNode.id);
-  const lines = context.getFileLines?.(typeNode.filePath) ?? context.readFile(typeNode.filePath)?.split(/\r?\n/) ?? [];
-  // From the alias's name, where the node starts, to the end of its type.
-  const decl = lines
-    .slice(Math.max(0, typeNode.startLine - 1), typeNode.endLine ?? typeNode.startLine)
-    .map((l, i) => (i === 0 ? l.slice(typeNode.startColumn ?? 0) : l).replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, ''))
-    .join(' ');
-  // `Name =` or `Name[T any] =`; a defined type has no `=` there.
-  const head = /^\s*[A-Za-z_]\w*\s*(?:\[[^\]]*\])?\s*=/.exec(decl);
-  // `T`, `*T`, `pkg.T`, each perhaps with type arguments.
-  const m = head && /^\s*(?:\*\s*)?([A-Za-z_]\w*)(?:\s*\.\s*([A-Za-z_]\w*))?\s*(?:\[.*\])?\s*;?\s*$/.exec(decl.slice(head[0].length));
-  let target: { name: string; pkgDir: string } | null | undefined;
-  if (m) {
+  return readDependencyMemo(context, memo, typeNode.id, () => {
+    const lines = context.getFileLines?.(typeNode.filePath) ?? context.readFile(typeNode.filePath)?.split(/\r?\n/) ?? [];
+    // From the alias's name, where the node starts, to the end of its type.
+    const decl = lines
+      .slice(Math.max(0, typeNode.startLine - 1), typeNode.endLine ?? typeNode.startLine)
+      .map((l, i) => (i === 0 ? l.slice(typeNode.startColumn ?? 0) : l).replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, ''))
+      .join(' ');
+    // `Name =` or `Name[T any] =`; a defined type has no `=` there.
+    const head = /^\s*[A-Za-z_]\w*\s*(?:\[[^\]]*\])?\s*=/.exec(decl);
+    // `T`, `*T`, `pkg.T`, each perhaps with type arguments.
+    const m = head && /^\s*(?:\*\s*)?([A-Za-z_]\w*)(?:\s*\.\s*([A-Za-z_]\w*))?\s*(?:\[.*\])?\s*;?\s*$/.exec(decl.slice(head[0].length));
+    if (!m) return head ? null : undefined;
     const pkgDir = m[2] ? goImportPackageDir(m[1]!, typeNode.filePath, context) : goBareTypeDir(m[1]!, typeNode.filePath, context);
     const name = m[2] ?? m[1]!;
-    target = pkgDir == null || (!m[2] && GO_BUILTIN_FIELD_TYPES.has(name)) ? null : { name, pkgDir };
-  } else {
-    target = head ? null : undefined;
-  }
-  memo.set(typeNode.id, target);
-  return target;
+    return pkgDir == null || (!m[2] && GO_BUILTIN_FIELD_TYPES.has(name)) ? null : { name, pkgDir };
+  });
 }
 
 /** The declarations of Go type `typeName` in the package at directory `pkgDir`. */
@@ -31274,30 +31272,29 @@ const GO_EMBEDS = new WeakMap<ResolutionContext, Map<string, Array<{ name: strin
 function goEmbeddedTypes(typeNode: Node, context: ResolutionContext): Array<{ name: string; pkgDir: string }> {
   let memo = GO_EMBEDS.get(context);
   if (!memo) GO_EMBEDS.set(context, (memo = new Map()));
-  const hit = memo.get(typeNode.id);
-  if (hit) return hit;
-  const embedded: Array<{ name: string; pkgDir: string }> = [];
-  const lines = context.getFileLines?.(typeNode.filePath) ?? context.readFile(typeNode.filePath)?.split(/\r?\n/) ?? [];
-  const decl = lines
-    .slice(Math.max(0, typeNode.startLine - 1), typeNode.endLine ?? typeNode.startLine)
-    .map((l) => l.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, ''))
-    .join('\n');
-  const open = decl.indexOf('{');
-  const close = decl.lastIndexOf('}');
-  if (open >= 0 && close > open) {
-    let body = decl.slice(open + 1, close);
-    // Members of a nested anonymous struct are not this type's.
-    while (/\{[^{}]*\}/.test(body)) body = body.replace(/\{[^{}]*\}/g, '');
-    for (const member of body.split(/[\n;]/)) {
-      const m = /^\s*\*?\s*([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?\s*(?:\[[^\]]*\])?\s*(?:`[^`]*`|"[^"]*")?\s*$/.exec(member);
-      if (!m) continue;
-      const pkgDir = m[2] ? goImportPackageDir(m[1]!, typeNode.filePath, context) : goBareTypeDir(m[1]!, typeNode.filePath, context);
-      if (pkgDir == null) continue;
-      embedded.push({ name: m[2] ?? m[1]!, pkgDir });
+  return readDependencyMemo(context, memo, typeNode.id, () => {
+    const embedded: Array<{ name: string; pkgDir: string }> = [];
+    const lines = context.getFileLines?.(typeNode.filePath) ?? context.readFile(typeNode.filePath)?.split(/\r?\n/) ?? [];
+    const decl = lines
+      .slice(Math.max(0, typeNode.startLine - 1), typeNode.endLine ?? typeNode.startLine)
+      .map((l) => l.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, ''))
+      .join('\n');
+    const open = decl.indexOf('{');
+    const close = decl.lastIndexOf('}');
+    if (open >= 0 && close > open) {
+      let body = decl.slice(open + 1, close);
+      // Members of a nested anonymous struct are not this type's.
+      while (/\{[^{}]*\}/.test(body)) body = body.replace(/\{[^{}]*\}/g, '');
+      for (const member of body.split(/[\n;]/)) {
+        const m = /^\s*\*?\s*([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?\s*(?:\[[^\]]*\])?\s*(?:`[^`]*`|"[^"]*")?\s*$/.exec(member);
+        if (!m) continue;
+        const pkgDir = m[2] ? goImportPackageDir(m[1]!, typeNode.filePath, context) : goBareTypeDir(m[1]!, typeNode.filePath, context);
+        if (pkgDir == null) continue;
+        embedded.push({ name: m[2] ?? m[1]!, pkgDir });
+      }
     }
-  }
-  memo.set(typeNode.id, embedded);
-  return embedded;
+    return embedded;
+  });
 }
 
 /**
@@ -31664,7 +31661,10 @@ function goPackageClause(filePath: string, context: ResolutionContext): string |
   let memo = GO_PACKAGE_CLAUSES.get(context);
   if (!memo) GO_PACKAGE_CLAUSES.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    context.observeDependency?.('source', filePath);
+    return hit;
+  }
   const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
   let name: string | null = null;
   let comment = false;
@@ -32047,21 +32047,20 @@ const GO_DOT_IMPORTS = new WeakMap<ResolutionContext, Map<string, GoDotImports>>
 function goDotImports(filePath: string, context: ResolutionContext): GoDotImports {
   let memo = GO_DOT_IMPORTS.get(context);
   if (!memo) GO_DOT_IMPORTS.set(context, (memo = new Map()));
-  let found = memo.get(filePath);
-  if (found) return found;
-  found = { dirs: [], outside: false };
-  for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
-    // The imports come before any other declaration.
-    if (/^(?:func|type|var|const)\b/.test(line)) break;
-    const dot = /^\s*(?:import\s+)?\.\s+"([^"]+)"/.exec(line);
-    if (!dot || !context.getGoPackageDir) continue;
-    const dir = context.getGoPackageDir(dot[1]!, filePath);
-    if (dir) found.dirs.push(dir);
-    // A relative or `/internal/` path is the project's own, mapped or not.
-    else if (!dot[1]!.startsWith('.') && !dot[1]!.includes('/internal/')) found.outside = true;
-  }
-  memo.set(filePath, found);
-  return found;
+  return readDependencyMemo(context, memo, filePath, () => {
+    const found: GoDotImports = { dirs: [], outside: false };
+    for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
+      // The imports come before any other declaration.
+      if (/^(?:func|type|var|const)\b/.test(line)) break;
+      const dot = /^\s*(?:import\s+)?\.\s+"([^"]+)"/.exec(line);
+      if (!dot || !context.getGoPackageDir) continue;
+      const dir = context.getGoPackageDir(dot[1]!, filePath);
+      if (dir) found.dirs.push(dir);
+      // A relative or `/internal/` path is the project's own, mapped or not.
+      else if (!dot[1]!.startsWith('.') && !dot[1]!.includes('/internal/')) found.outside = true;
+    }
+    return found;
+  });
 }
 
 /**
@@ -32387,8 +32386,16 @@ const GO_UNREAD_WITNESSES = new WeakMap<ResolutionContext, Map<string, { digest:
 function goUnreadPackageFiles(dir: string, context: ResolutionContext): string[] {
   let memo = GO_UNREAD_FILES.get(context);
   if (!memo) GO_UNREAD_FILES.set(context, (memo = new Map()));
-  const hit = memo.get(dir);
-  if (hit) return hit;
+  return readDependencyMemo(context, memo, dir, () => {
+    const files = context.getGoPackageFiles?.(dir) ?? goPackageFilesFallback(dir, context);
+    // A file the index read has a node of its own, named after it.
+    return files.filter((f) =>
+      (context.getNodesInFileNamed?.(f, path.posix.basename(f)) ?? context.getNodesInFile(f)).length === 0);
+  });
+}
+
+function goPackageFilesFallback(dir: string, context: ResolutionContext): string[] {
+  context.observeDependency?.('source-order', '');
   let files = GO_PACKAGE_FILES.get(context);
   if (!files) {
     files = new Map();
@@ -32401,11 +32408,7 @@ function goUnreadPackageFiles(dir: string, context: ResolutionContext): string[]
     }
     GO_PACKAGE_FILES.set(context, files);
   }
-  // A file the index read has a node of its own, named after it.
-  const unread = (files.get(dir) ?? []).filter((f) =>
-    (context.getNodesInFileNamed?.(f, path.posix.basename(f)) ?? context.getNodesInFile(f)).length === 0);
-  memo.set(dir, unread);
-  return unread;
+  return files.get(dir) ?? [];
 }
 
 /** How large an unread Go file may be for its method declarations to be read from its text. */
@@ -32419,12 +32422,10 @@ const GO_UNREAD_SCAN_BYTES = 32 * 1024 * 1024;
 function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<string> | null {
   let memo = GO_UNREAD_METHODS.get(context);
   if (!memo) GO_UNREAD_METHODS.set(context, (memo = new Map()));
-  const hit = memo.get(filePath);
-  if (hit !== undefined) return hit;
-  const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES });
-  const methods = text === null ? null : goUnreadDeclarations(text);
-  memo.set(filePath, methods);
-  return methods;
+  return readDependencyMemo(context, memo, filePath, () => {
+    const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES });
+    return text === null ? null : goUnreadDeclarations(text);
+  });
 }
 
 function goUnreadDeclarations(text: string): Set<string> {
@@ -32456,6 +32457,7 @@ export function witnessGoUnreadMethod(
       fact = bytes ? { digest: createHash('sha256').update(bytes).digest('hex'), methods: goUnreadDeclarations(bytes.toString('utf8')) } : null;
       memo.set(file, fact);
     }
+    context.observeDependency?.('source', file, fact === null);
     if (!fact) return undefined;
     checked.push([file, fact.digest]);
     if (fact.methods.has(sought)) return { unread, checked, blocked: true };

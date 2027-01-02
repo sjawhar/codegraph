@@ -94,6 +94,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
         break;
       case 'getAmbientDeclaration': capture.read('ambient', 'declaration-files', empty); break;
       case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
+      case 'getGoPackageFiles': capture.read('go-package-files', first, empty); break;
       case 'getWorkspacePackages': capture.read('workspace-set', '', empty); break;
       case 'getProjectAliases':
       case 'getNearestAliases': capture.read('alias-config', '', empty); break;
