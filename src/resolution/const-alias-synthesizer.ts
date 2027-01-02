@@ -35,6 +35,7 @@ import type { ResolutionContext, UnresolvedRef } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { ambientDeclarationFileIndex } from './ambient-modules';
+import { PACKAGE_INVENTORY_KIND } from './manifest-scope';
 import { stripCommentsForRegex } from './strip-comments';
 import { matchBracket, skipString } from './frameworks/object-literal';
 import { declarationText, initializerAt } from './frameworks/react';
@@ -285,8 +286,11 @@ export interface ConstAliasPartition extends DerivedPartitionUpdate {
   proposals: readonly SynthesisProposal[];
 }
 
-type ConstAliasInventory = 'project-files' | 'nodes-by-kind' | 'project-package-inventory' |
-  'workspace-manifest-inventory' | 'ambient-declaration-inventory';
+/**
+ * The project-wide enumerations a scoped evaluation cannot key. The package, workspace and
+ * declaration-file inventories are keyed reads (trackedConstAliasContext), so only these throw.
+ */
+type ConstAliasInventory = 'project-files' | 'nodes-by-kind';
 
 export class ConstAliasGlobalRead extends Error {
   constructor(readonly inventory: ConstAliasInventory) {
@@ -319,8 +323,18 @@ function trackedConstAliasContext(
   }
   const observe = view.observeDependency!;
   view.observeDependency = (kind, key, empty) => {
-    if (scoped && (kind === 'project-package-inventory' || kind === 'workspace-manifest-inventory')) inventory(kind);
+    // The resolver observes the workspace inventory only while its workspace map is cold, so the
+    // read would depend on which partition filled the map. getWorkspacePackages below posts
+    // `workspace-set` '' for every answer, and a workspace manifest's edit touches that key.
+    if (kind === 'workspace-manifest-inventory') {
+      observe('workspace-set', key, empty);
+      return;
+    }
     observe(kind, key, empty);
+    // A name's inventory answer (inventoryKey) is touched only where a resolver reader posted the
+    // same key. The whole-domain key is touched by every package.json edit and every file added or
+    // deleted (dependency-selection.ts), which is what can move the project's own package names.
+    if (kind === PACKAGE_INVENTORY_KIND && key !== '') observe(PACKAGE_INVENTORY_KIND, '');
     // The import resolver's export-index contact also covers memoized default
     // export text, which it may not reopen for this reader.
     if (kind === 'graph-file') observe('source', key);
@@ -394,10 +408,13 @@ function trackedConstAliasContext(
       inputOperationKey({ op: 'derived', name: 'workspace-fingerprint', path: '.', profile: 'resolver' }), answer === null);
     return answer;
   };
+  // The scan lists the declaration files through getDeclarationFiles, keyed by ('ambient',
+  // 'declaration-files'), which any declaration file's edit, addition or deletion touches; it reads
+  // each one's source through this view. The memo is per evaluator: later partitions replay the reads.
   const ambientView = { ...view, getAllFiles: context.getAllFiles };
   view.getWitnessedAmbientModuleScan = () => {
     reads.read('ambient', 'declaration-files');
-    return scoped ? inventory('ambient-declaration-inventory') : ambientDeclarationFileIndex(ambientView);
+    return ambientDeclarationFileIndex(ambientView);
   };
   return view;
 }
