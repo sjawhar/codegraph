@@ -133,6 +133,34 @@ describe('an old edge between declarations of a replaced file', () => {
     expectKeyedTargetParity(run);
   }, 300_000);
 
+  // Legion PR 11821 (census Job c8797a4a): edge -153057, retire_rules_test.go's test function -> its
+  // file-scope `retirementTestConfigMap`; the edit deletes the file.
+  test('a deleted Go file whose test function reads a file-scope constant: keyed, equal to a fresh index', async () => {
+    const run = await runMemoCase({
+      before: {
+        'sandbox/retire.go': 'package sandbox\n\nfunc Retire(name string) string {\n\treturn name\n}\n',
+        'sandbox/retire_test.go': [
+          'package sandbox',
+          '',
+          'import "testing"',
+          '',
+          'const retirementTestConfigMap = "example-config"',
+          '',
+          'func TestRetire(t *testing.T) {',
+          '\tif Retire(retirementTestConfigMap) != retirementTestConfigMap {',
+          '\t\tt.Fatal("renamed")',
+          '\t}',
+          '}',
+          '',
+        ].join('\n'),
+      },
+      change: { 'sandbox/retire_test.go': null },
+    });
+    expect(run.parent.edges.some(edge => edge.includes('"references"') && edge.includes(':retirementTestConfigMap')),
+      run.parent.edges.join('\n')).toBe(true);
+    expectKeyedTargetParity(run);
+  }, 300_000);
+
   describe('the old edge is a prior overlay\'s', () => {
     const reads = 'const LIMIT = 3;\n\nexport function limit(): number {\n  return LIMIT;\n}\n';
     const before = {
