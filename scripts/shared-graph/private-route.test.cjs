@@ -1751,8 +1751,9 @@ async function sealObservations() {
 // the object as changed.
 // Review 5 (C, replaced UIDs): replaced[role] ('harness' or 'collect') is { worker, pod }: the first worker Job MultiKueue
 // made for that route Job (replacedUids[role].worker) stands in place of the world's own, with status worker ('active',
-// 'failed': a Failed condition, 'target': FailureTarget, 'counted': status.failed 1), and with pod ('evicted' or 'killed')
-// one pod (replacedUids[role].pod) that printed nothing, else none. Once discovery listed that route Job's pods, its next
+// 'failed': a Failed condition, 'target': FailureTarget, 'counted': status.failed 1), and with pod ('evicted', 'killed' or
+// review 6 M2's 'pending', a pod not yet Ready) one pod (replacedUids[role].pod), else none. That pod's log is unreadable,
+// or with log 'canary' it is a line with the run's canary. Once discovery listed that route Job's pods, its next
 // manager Job read through the manager context (discovery's next poll begins with it) first finds that worker Job and pod
 // gone and the world's own in their place. world.replacedSeen[role] counts the worker context reads that answered with
 // that first worker Job.
@@ -1810,13 +1811,16 @@ async function runWorld(storage, {
     if (pod) {
       Object.assign(pod.metadata.labels, { 'job-name': name, 'batch.kubernetes.io/job-name': name });
       pod.metadata.ownerReferences[0].name = name;
-      pod.status = given.pod === 'evicted' ? { phase: 'Failed', reason: 'Evicted', conditions: [{ type: 'Ready', status: 'False' }] }
-        : { phase: 'Failed', conditions: [{ type: 'Ready', status: 'False' }], containerStatuses: [{ name: 'build', restartCount: 0, state: { terminated: { exitCode: 137 } } }] };
+      pod.status = {
+        evicted: { phase: 'Failed', reason: 'Evicted', conditions: [{ type: 'Ready', status: 'False' }] },
+        killed: { phase: 'Failed', conditions: [{ type: 'Ready', status: 'False' }], containerStatuses: [{ name: 'build', restartCount: 0, state: { terminated: { exitCode: 137 } } }] },
+        pending: { phase: 'Pending', conditions: [{ type: 'Ready', status: 'False' }] },
+      }[given.pod];
     }
     west.jobs = [...west.jobs.filter((job) => job !== own.job), worker];
     west.pods = [...west.pods.filter((p) => p !== own.pod), ...(pod ? [pod] : [])];
     world.replacedSeen[role] = 0;
-    firstWorkers[role] = { name, own, worker, pod, listed: false };
+    firstWorkers[role] = { name, own, worker, pod, given, listed: false };
   };
   // Before each call: after a pod list of a route Job with a first worker Job, its next manager Job read through the manager
   // context replaces that worker Job and its pod with the world's own. (A poll reads the manager Job through that context
@@ -2123,6 +2127,11 @@ async function runWorld(storage, {
       if (world.collectEndReads > collectSeen) complete(world.collectManager, collectWorkerUid, collectPodName, collectCondition, late.collect !== undefined);
     }
     const logs = /^logs (\S+) (?:-c build|--all-containers=true)$/.exec(rest);
+    const firstLog = logs && Object.values(firstWorkers).find((first) => first.pod?.metadata.name === logs[1] && first.given.log === 'canary');
+    if (firstLog) {
+      world.firstLogReads = (world.firstLogReads ?? 0) + 1;
+      return ok(`synthetic ${world.canaryValue}\n`);
+    }
     if (logs && [podName, collectPodName].includes(logs[1])) {
       const text = podLog(logs[1]);
       return text === undefined ? { status: 1, stdout: '', stderr: `Error from server (NotFound): pods "${logs[1]}" not found` } : ok(text);
@@ -3433,14 +3442,41 @@ test('a worker Job or pod that an earlier discovery poll validated and saw faile
     'harness failed': harnessWorker,
     'harness target': harnessWorker,
     'harness counted': harnessWorker,
-    'harness pod evicted': { ...keptBy('outcome', ['pod-phase'], 'ends: the harness pod\'s phase is Failed'), planted: [], seen: { harness: 2 } },
+    // Review 6 M2: no source holds the replaced pod's stdout, so the canary check is UNKNOWN too.
+    'harness pod evicted': { ...keptBy('outcome', ['pod-phase'], 'ends: the harness pod\'s phase is Failed'), check: 'UNKNOWN', planted: [], seen: { harness: 2 } },
     'harness pod killed': { ...keptBy('outcome', ['pod-exit', 'pod-phase'], 'ends: the harness pod\'s build container exited 137; the harness pod\'s phase is Failed'),
-      planted: [], seen: { harness: 2 } },
+      check: 'UNKNOWN', planted: [], seen: { harness: 2 } },
     'collect failed': collectWorker,
     'collect target': collectWorker,
     'collect counted': collectWorker,
     stranger: { ...passed, seen: {},
       planted: [['canary', 'dispatch', 'pod', 'pod', 1, otherUid], ['canary', 'dispatch', 'worker', 'job', 1, strangerJobUid]] },
+  });
+}));
+
+// Review 6 M2 (rulings 102/145, D4): a harness pod that discovery validated ran its build container, and MultiKueue may
+// replace it before run selects the pod it watches. No canary source holds that pod's stdout, so it is a source the check
+// could not read: the canary check is UNKNOWN, the run RUN FAIL and the Jobs kept, though the pod showed no failure (the
+// ends pass) and though the log discovery read from it held the run's canary. The control is a replaced worker Job that
+// had no pod: it ran nothing, and the canary check passes with the run's 32 sources.
+test('a harness pod that discovery validated and MultiKueue then replaced leaves the canary check UNKNOWN and keeps the Jobs (review 6 M2, D4)', () => withStorage(async (storage) => {
+  const cases = {
+    'a pending pod': { replaced: { harness: { worker: 'active', pod: 'pending' } } },
+    'a pending pod whose log held the canary': { replaced: { harness: { worker: 'active', pod: 'pending', log: 'canary' } } },
+    'no pod': { replaced: { harness: { worker: 'active' } } },
+  };
+  const outcomes = {};
+  for (const [label, options] of Object.entries(cases)) {
+    const { world, record, result } = await faultRun(storage, options);
+    outcomes[label] = { ...result, seen: world.replacedSeen, logReads: world.firstLogReads ?? 0,
+      sources: record.canaryCheck?.sources ?? null, unknown: record.canaryCheck?.unknown ?? null };
+  }
+  const unscanned = { ...passed, check: 'UNKNOWN', run: 'FAIL', kept: true, deleted: false, planted: [], seen: { harness: 2 },
+    sources: 33, unknown: [{ source: 'harness-replaced-pod-1-log', reason: 'unreadable' }] };
+  assert.deepEqual(outcomes, {
+    'a pending pod': { ...unscanned, logReads: 0 },
+    'a pending pod whose log held the canary': { ...unscanned, logReads: 1 },
+    'no pod': { ...passed, planted: [], seen: { harness: 2 }, logReads: 0, sources: 32, unknown: [] },
   });
 }));
 

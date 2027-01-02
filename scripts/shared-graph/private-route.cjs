@@ -1474,6 +1474,7 @@ const SESSION_RECEIPTS = ['harness-job.json', 'jobs.json', 'input.pem', 'pod-cer
 // The canary check's sources (contract, Session side canary-check), all kept in <private>/canary.
 async function canarySources({
   dir, session, exec, jobs, pods, route, storage, absent = { input: false, output: false }, early = [], logging = [10_000, 12], pause = sleep,
+  validated = {},
 }) {
   const out = path.join(dir, 'canary');
   fs.mkdirSync(out, { mode: 0o700 });
@@ -1495,6 +1496,12 @@ async function canarySources({
     saveOrUnknown(`${role}-job`, 'k8s-object', parsedJson(manager)?.metadata?.uid === job.uid ? manager.stdout : null);
     eventReads.push([`${role}-job-events`, kubectl(exec, MANAGER_CONTEXT, eventsArgs(job.name))]);
     const pod = pods[role];
+    // Review 6 M2 (D4): a pod that discovery validated for this route Job ran its build container, and MultiKueue may
+    // replace it by another before run selects the pod it watches. No source here holds the stdout of a pod that is
+    // not the watched one (its log or its Cloud Logging entries), so each is a source with no file: UNKNOWN
+    // (unreadable), and the Jobs stay. Its id holds only its place. A replaced worker Job that had no pod ran nothing.
+    const replaced = [...(validated[role]?.pods ?? [])].filter((uid) => uid !== pod?.podUid);
+    replaced.forEach((_, i) => saveOrUnknown(`${role}-replaced-pod-${i + 1}-log`, 'pod-log', null, { marker: [END_MARKERS[role]] }));
     if (!pod) {
       // Review 5: a Job whose pod was never found has every pod and worker Job source UNKNOWN, by name.
       const marker = [END_MARKERS[role]];
@@ -1909,7 +1916,7 @@ async function run({
   }
   if (Object.keys(jobs).length > 0) {
     await step('canary-check', async () => {
-      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage, absent, early, logging: limits.logging, pause });
+      const manifest = await canarySources({ dir, session, exec, jobs, pods, route, storage, absent, early, logging: limits.logging, pause, validated });
       const answer = exec(process.execPath, [routeCanary, 'canary-check', '--canary-file', canary, '--sources', manifest, '--out', path.join(session, 'canary-verdict.json')]);
       record.canaryCheck = canaryLines(answer);
       need(record.canaryCheck.verdict === 'PASS', 'canary-check', `the canary check verdict is ${record.canaryCheck.verdict}`);
