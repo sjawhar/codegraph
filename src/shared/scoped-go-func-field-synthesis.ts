@@ -32,6 +32,7 @@ const FACT_CHANNEL = 'channel';
 const COPIED_CHANNEL = 'copied-channel';
 const PAIR = 'proposal-pair';
 const PACKAGE_READ = 'go-package-resolution';
+const GO_MODULE_LAYOUT = 'go-module-layout';
 const SITE_BOUNDARIES = [LITERAL, SELECTOR] as const;
 const PRODUCER_BOUNDARIES = [TYPE, ...SITE_BOUNDARIES] as const;
 const PROBE_ADDRESSES: Partial<Record<GoFuncFieldInputKind, string>> = {
@@ -71,7 +72,9 @@ export interface GoFuncFieldSynthesisInput {
 /** File and producer receipts, with this run's replacements shadowing inherited postings. */
 class GoFuncFieldPartitions {
   readonly updates: DerivedPartitionUpdate[] = [];
-  readonly work = { files: 0, types: 0, literals: 0, selectors: 0, channels: 0, packageReads: 0, postingRows: 0 };
+  readonly work = {
+    files: 0, types: 0, literals: 0, selectors: 0, channels: 0, packageReads: 0, unkeyedPackageReads: 0, postingRows: 0,
+  };
   private readonly replacements = new Map<string, readonly DerivedRead[]>();
   private readonly additions = new Map<string, DerivedRead[]>();
   private readonly fileStates = new Map<string, { indexed: boolean; generated: boolean }>();
@@ -79,7 +82,8 @@ class GoFuncFieldPartitions {
 
   constructor(private readonly queries: QueryBuilder, private readonly context: ResolutionContext,
     private readonly prior?: PriorReads, private readonly capture?: GoFuncFieldCapture,
-    private readonly coldState?: (file: string) => { indexed: boolean; generated: boolean }) {}
+    private readonly coldState?: (file: string) => { indexed: boolean; generated: boolean },
+    private readonly touchedLayout: (layout: string) => boolean = () => false) {}
 
   *priorPartition(boundary: string, partition: string): IterableIterator<DerivedRead> {
     for (const read of this.prior?.byPartition(boundary, PASS, partition) ?? []) {
@@ -154,7 +158,7 @@ class GoFuncFieldPartitions {
         post('file-state', file, !state.indexed);
         return state;
       },
-      packageDir: (path, file) => this.packageDir(path, file),
+      packageDir: (path, file) => this.packageDir(path, file, post),
     });
     const data = await evaluate(createGoFuncFieldEvaluator(inputs), post);
     post(DATA, JSON.stringify(data));
@@ -162,21 +166,51 @@ class GoFuncFieldPartitions {
     return data;
   }
 
-  private readonly packages = new Map<string, string | null>();
+  private readonly packages = new Map<string, { dir: string | null; layout: readonly string[] }>();
 
-  packageDir(path: string, file: string): string | null {
+  /**
+   * The package directory of import `path` from `file`, and the go-module-layout keys the
+   * resolver's answer depends on (goModuleLayoutKeys). A retained answer carries its keys; a
+   * miss asks the resolver and stores both. Every caller posts the keys, so a change that
+   * touches one selects the producer, as a reference reader is selected.
+   */
+  packageDir(path: string, file: string, post?: (kind: string, key: string, empty?: boolean) => void): string | null {
     const key = JSON.stringify([this.packageGeneration, path, goFileDirectory(file)]);
-    const cached = this.packages.get(key);
-    if (cached !== undefined) return cached;
-    const retained = dataAt<string | null>(this.partition(PACKAGE, key));
-    const answer = retained === undefined ? this.context.getGoPackageDir?.(path, file) ?? null : retained;
-    this.packages.set(key, answer);
-    if (retained === undefined) {
-      this.work.packageReads++;
-      this.replace(PACKAGE, key, [{ boundary: PACKAGE, pass: PASS, partition: key, lookupKind: DATA,
-        lookupKey: JSON.stringify(answer), empty: answer === null }]);
+    let answer = this.packages.get(key);
+    if (!answer) {
+      answer = this.retainedPackage(key) ?? this.resolvePackage(key, path, file);
+      this.packages.set(key, answer);
     }
-    return answer;
+    for (const layout of answer.layout) post?.(GO_MODULE_LAYOUT, layout, answer.dir === null);
+    return answer.dir;
+  }
+
+  /** A retained answer with its layout keys, unless one of them is touched (or it has none: an older base). */
+  private retainedPackage(key: string): { dir: string | null; layout: readonly string[] } | undefined {
+    let dir: string | null | undefined;
+    const layout: string[] = [];
+    for (const read of this.partition(PACKAGE, key)) {
+      if (read.lookupKind === DATA) dir = JSON.parse(read.lookupKey) as string | null;
+      else if (read.lookupKind === GO_MODULE_LAYOUT) layout.push(read.lookupKey);
+    }
+    if (dir === undefined || !layout.length || layout.some(this.touchedLayout)) return undefined;
+    return { dir, layout };
+  }
+
+  private resolvePackage(key: string, path: string, file: string): { dir: string | null; layout: readonly string[] } {
+    const layout: string[] = [];
+    const dir = this.context.getGoPackageDir?.(path, file, observed => {
+      if (!layout.includes(observed)) layout.push(observed);
+    }) ?? null;
+    this.work.packageReads++;
+    // A resolver that reports no layout key leaves the answer's dependencies unknown.
+    if (!layout.length) this.work.unkeyedPackageReads++;
+    const empty = dir === null;
+    this.replace(PACKAGE, key, [
+      { boundary: PACKAGE, pass: PASS, partition: key, lookupKind: DATA, lookupKey: JSON.stringify(dir), empty },
+      ...layout.map(lookupKey => ({ boundary: PACKAGE, pass: PASS, partition: key, lookupKind: GO_MODULE_LAYOUT, lookupKey, empty })),
+    ]);
+    return { dir, layout };
   }
 
   async discover(file: string, declarations?: readonly Node[]): Promise<IndexedFile> {
@@ -353,7 +387,9 @@ export async function sealGoFuncFieldSynthesis(queries: QueryBuilder, context: R
 
 export async function planScopedGoFuncFieldSynthesis(input: GoFuncFieldSynthesisInput) {
   const { queries, context, priorReads, onYield, maxPerChannel } = input;
-  const index = new GoFuncFieldPartitions(queries, context, priorReads);
+  const changedLookups = [...input.changedLookups];
+  const touchedLayouts = new Set(changedLookups.filter(({ kind }) => kind === GO_MODULE_LAYOUT).map(({ key }) => key));
+  const index = new GoFuncFieldPartitions(queries, context, priorReads, undefined, undefined, layout => touchedLayouts.has(layout));
   const derivedPartitions = index.updates;
   const settledPasses: string[] = [];
   const globalPasses: string[] = [];
@@ -372,7 +408,7 @@ export async function planScopedGoFuncFieldSynthesis(input: GoFuncFieldSynthesis
   const selected = [owners, literals, selectors];
   const addresses = new Map<string, { kind: string; key: string }>();
   let packageTopologyChanged = false;
-  for (const lookup of input.changedLookups) {
+  for (const lookup of changedLookups) {
     if ((lookup.kind === 'graph-file' || lookup.kind === 'source') && lookup.key.endsWith('.go')) files.add(lookup.key);
     if (lookup.kind === 'source' && /(?:^|\/)go\.mod$/.test(lookup.key)) packageTopologyChanged = true;
     addresses.set(JSON.stringify([lookup.kind, lookup.key]), lookup);
@@ -525,9 +561,9 @@ export async function planScopedGoFuncFieldSynthesis(input: GoFuncFieldSynthesis
     proposals.sort((a, b) => compareSynthesisProposalOrders(a.order!, b.order!));
     registryUpdates.push({ source, target, pass: PASS, proposals });
   }
-  // A cache miss may invoke the resolver's Go module inventory. Keep that
-  // visible to the R9 caller until module discovery itself is keyed.
-  if (index.work.packageReads) globalPasses.push(PASS);
+  // A miss asks the resolver's Go module inventory. Its answer is keyed by the go-module-layout
+  // keys the resolver reports, which the calling producers posted; without them it stays global.
+  if (index.work.unkeyedPackageReads) globalPasses.push(PASS);
   settledPasses.push(PASS);
   return result;
 }

@@ -1681,7 +1681,7 @@ export class ReferenceResolver {
 
       getPhpWebRoot: (fromFile: string) => this.phpWebRootOf(fromFile),
 
-      getGoPackageDir: (importPath: string, fromFile?: string) => {
+      getGoPackageDir: (importPath: string, fromFile?: string, observe?: (layout: string, empty: boolean) => void) => {
         const own = fromFile === undefined ? null : this.nearestGoModule(goDirOf(fromFile));
         const key = `${importPath}\0${own?.rootDir ?? ''}`;
         let hit = this.goPackageDirs.get(key);
@@ -1695,7 +1695,10 @@ export class ReferenceResolver {
           this.goPackageDirs.set(key, hit);
         }
         // Every reader posts the keys, the one that filled the memo or not (ruling 190).
-        for (const layout of hit.layout) this.activeDependencyCapture?.read('go-module-layout', layout, hit.dir === null);
+        for (const layout of hit.layout) {
+          this.activeDependencyCapture?.read('go-module-layout', layout, hit.dir === null);
+          observe?.(layout, hit.dir === null);
+        }
         return hit.dir;
       },
 
