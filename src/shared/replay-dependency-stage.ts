@@ -246,11 +246,25 @@ export function installDependencyStage(
     CREATE TEMP VIEW dependency_raw_refs AS
       SELECT * FROM dependency_extraction_refs
       UNION ALL SELECT id, ${rawFields} FROM ${LIVE_FRAMEWORK_REFERENCES};`);
-  // Raw extraction owns these edges. An incident link outside the file is
-  // removed separately only if the dependency feed selects its producer.
+  // Raw extraction owns every edge it writes between one file's nodes: each `contains`, a same-file value
+  // read (`references`, valueRef) and a Vue template's call of its component's own method (`calls`). A
+  // replaced file's new extraction writes the current set, so every old one is withdrawn, and arbitration
+  // puts back each identity that is still written. An old row is extraction's when it is an unaltered raw
+  // row of the base, or has the identity of a raw row of the base or the prior overlay (as
+  // dependency_raw_edges reads them). Resolution and synthesis rows stay with selection: an incident link
+  // outside the file is removed separately only if the dependency feed selects its producer.
   const withdraw = db.prepare('INSERT OR IGNORE INTO temp.dependency_withdrawn_edge VALUES (?)');
+  const sameEdge = `r.source = e.source AND r.target = e.target AND r.kind = e.kind
+    AND ifnull(r.line, -1) = ifnull(e.line, -1) AND ifnull(r.col, -1) = ifnull(e.col, -1)`;
+  const rawScope = Number(db.prepare('SELECT max_order FROM base.raw_edges_scope').get()?.max_order ?? 0);
+  const extracted = `CASE WHEN e.id < 0 THEN (-e.id <= ${rawScope}
+      AND NOT EXISTS (SELECT 1 FROM base.raw_edges_mask m WHERE m.id = -e.id)
+      AND NOT EXISTS (SELECT 1 FROM base.raw_edges p WHERE p.id = -e.id))
+    OR EXISTS (SELECT 1 FROM base.raw_edges r WHERE ${sameEdge})
+    ELSE EXISTS (SELECT 1 FROM prior_overlay.raw_edges r WHERE ${sameEdge}) END`;
   const rawEdges = db.prepare(`SELECT e.id, e.target FROM dependency_old_edges e
-    WHERE e.source = ? AND e.kind = 'contains' ${outsideSynthesis ? `AND ${outsideSynthesis}` : ''}`);
+    WHERE e.source = ? AND (${extracted}
+      OR e.kind = 'contains' ${outsideSynthesis ? `AND ${outsideSynthesis}` : ''})`);
   const touched = db.prepare('SELECT 1 FROM temp.dependency_touched_node WHERE id = ?');
   for (const { id } of db.prepare('SELECT id FROM temp.dependency_touched_node').iterate()) {
     for (const edge of rawEdges.iterate(id)) {
