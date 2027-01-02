@@ -55,6 +55,10 @@ import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-con
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
+import {
+  E1_OUTPUT, e1Attempt, e1Count, e1Edge, e1Key, e1NameProbe, e1NodeById, e1Value,
+  observeE1Context, openE1Writer, type E1Batch, type E1Writer,
+} from './e1-dependencies';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
@@ -458,6 +462,8 @@ export class ReferenceResolver {
   private projectRoot: string;
   private queries: QueryBuilder;
   private context: ResolutionContext;
+  private e1FullIndex = false;
+  private e1Writer: E1Writer | undefined;
   private frameworks: FrameworkResolver[] = [];
   /** `frameworks` narrowed to those that resolve each reference language (see getResolvingFrameworks). */
   private frameworksByLanguage = new Map<Language, FrameworkResolver[]>();
@@ -612,6 +618,7 @@ export class ReferenceResolver {
     this.methodMatchCache = new LRUCache(limit);
 
     this.context = this.createContext();
+    if (E1_OUTPUT) this.context = observeE1Context(this.context);
   }
 
   /**
@@ -821,10 +828,10 @@ export class ReferenceResolver {
   /** `queries.getNodeById` through the resolver's own id → node cache. */
   private nodeById(id: string): Node | null {
     const cached = this.nodeByIdCache.get(id);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return E1_OUTPUT ? e1NodeById(id, cached) : cached;
     const node = this.queries.getNodeById(id);
     if (node) this.nodeByIdCache.set(id, node);
-    return node;
+    return E1_OUTPUT ? e1NodeById(id, node) : node;
   }
 
   /**
@@ -909,6 +916,7 @@ export class ReferenceResolver {
       if (found !== undefined) break;
       walked.push(dir);
       found = loadGoModule(path.join(this.projectRoot, dir));
+      if (E1_OUTPUT) e1Count(found ? 'go-module:read-found' : 'go-module:read-absent');
       this.recordInput?.('go-module', dir, '', found?.modulePath ?? 'absent');
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
@@ -927,6 +935,7 @@ export class ReferenceResolver {
    */
   private getGoModules(): GoModule[] {
     if (this.goModules) return this.goModules;
+    if (E1_OUTPUT) e1Count('go-module:indexed-files-inventory');
     const dirs = new Set<string>(['']);
     for (const file of this.knownFiles ?? this.queries.getAllFilePaths()) {
       if (file.endsWith('.go')) dirs.add(goDirOf(file));
@@ -1455,7 +1464,13 @@ export class ReferenceResolver {
       getPhpWebRoot: (fromFile: string) => this.phpWebRootOf(fromFile),
 
       getGoPackageDir: (importPath: string, fromFile?: string) => {
-        const own = fromFile === undefined ? null : this.nearestGoModule(goDirOf(fromFile));
+        const scope = fromFile === undefined ? undefined : goDirOf(fromFile);
+        const own = scope === undefined ? null : this.nearestGoModule(scope);
+        if (E1_OUTPUT && scope !== undefined) {
+          e1Value(['go-module-scope', scope], 'nearest-module', own && [
+            own.modulePath, path.relative(this.projectRoot, own.rootDir).split(path.sep).join('/'),
+          ]);
+        }
         const key = `${importPath}\0${own?.rootDir ?? ''}`;
         const hit = this.goPackageDirs.get(key);
         if (hit !== undefined) return hit;
@@ -1603,7 +1618,10 @@ export class ReferenceResolver {
     // In the view outside the class expressions, names only their classes
     // and members carry name nothing (classExpressionFreeContextFor).
     const only = this.classExpressionFreeBases.has(this.context) ? this.classExpressionOnlyNames() : null;
-    const known = (n: string): boolean => this.knownNames!.has(n) && !(only?.has(n) ?? false);
+    const known = (n: string): boolean => {
+      const present = this.knownNames!.has(n) && !(only?.has(n) ?? false);
+      return E1_OUTPUT ? e1NameProbe(n, present) : present;
+    };
 
     // Direct name match
     if (known(name)) return true;
@@ -2401,7 +2419,7 @@ export class ReferenceResolver {
   /**
    * Create edges from resolved references
    */
-  createEdges(resolved: ResolvedRef[]): Edge[] {
+  createEdges(resolved: ResolvedRef[], emit?: (ref: UnresolvedRef, edges: Edge[]) => void): Edge[] {
     return resolved.flatMap((ref) => {
       // `function_ref` (#756) is internal-only: it persists as a `references`
       // edge (the registration site depends on the callback), distinguishable
@@ -2466,7 +2484,7 @@ export class ReferenceResolver {
         { targetNodeId: ref.targetNodeId, metadata: ref.metadata },
         ...(ref.alsoTargets ?? []),
       ];
-      return targets.map((t) => ({
+      const edges: Edge[] = targets.map((t) => ({
         source: ref.original.fromNodeId,
         target: t.targetNodeId,
         kind,
@@ -2495,6 +2513,8 @@ export class ReferenceResolver {
           ...(ref.original.referenceKind === 'function_ref' ? { fnRef: true } : {}),
         },
       }));
+      emit?.(ref.original, edges);
+      return edges;
     });
   }
 
@@ -2648,9 +2668,13 @@ export class ReferenceResolver {
     return result;
   }
 
-  private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
+  private async persistResolutionResult(
+    result: ResolutionResult,
+    maybeYield: MaybeYield,
+    emit?: (ref: UnresolvedRef, edges: Edge[]) => void,
+  ): Promise<number> {
     const PERSIST_CHUNK = 1000;
-    const edges = this.createEdges(result.resolved);
+    const edges = this.createEdges(result.resolved, emit);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -2684,11 +2708,16 @@ export class ReferenceResolver {
     for (const ref of deferred) if (ref.rowId != null) this.deferredRowIds.delete(ref.rowId);
     const matched = new Set(resolved.map((ref) => ref.original));
     const unresolved = deferred.filter((ref) => !matched.has(ref));
+    const writer = this.e1Writer;
     const count = await this.persistResolutionResult({
       resolved,
       unresolved,
       stats: { total: deferred.length, resolved: resolved.length, unresolved: unresolved.length, byMethod: {} },
-    }, createYielder());
+    }, createYielder(), writer && ((ref, edges) => {
+      if (ref.language === 'go' && ref.rowId !== undefined) {
+        for (const edge of edges) writer.deferredEdge(ref.rowId, edge);
+      }
+    }));
     if (count > 0) this.clearCaches();
     return count;
   }
@@ -2747,14 +2776,17 @@ export class ReferenceResolver {
       // inference + resolveMethodOnType conformance walk); `::`-receiver
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
-      const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
-        ? matchMethodCall(ref, this.context)
-        : NEW_RECEIVER_SHAPE.test(ref.referenceName)
-        ? matchNewReceiverCall(ref, this.context)
-        : SCOPED_CHAIN_LANGUAGES.has(ref.language)
-        ? matchScopedCallChain(ref, this.context)
-        : matchDottedCallChain(ref, this.context);
-      const match = this.gateLanguage(chainMatch, ref);
+      const resolve = () => {
+        const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
+          ? matchMethodCall(ref, this.context)
+          : NEW_RECEIVER_SHAPE.test(ref.referenceName)
+          ? matchNewReceiverCall(ref, this.context)
+          : SCOPED_CHAIN_LANGUAGES.has(ref.language)
+          ? matchScopedCallChain(ref, this.context)
+          : matchDottedCallChain(ref, this.context);
+        return this.gateLanguage(chainMatch, ref);
+      };
+      const match = this.e1Writer ? this.e1Writer.revisit(ref, resolve) : resolve();
       if (match) resolved.push(match);
       await maybeYield();
     }
@@ -2776,7 +2808,8 @@ export class ReferenceResolver {
    */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
-    maybeYield: MaybeYield
+    maybeYield: MaybeYield,
+    e1?: E1Batch,
   ): Promise<ResolutionResult> {
     this.warmCaches();
     this.advanceSupertypeGeneration();
@@ -2796,12 +2829,12 @@ export class ReferenceResolver {
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
       };
-      const result = this.resolveOneTimed(ref);
+      const result = this.resolveBatchRef(raw, ref, e1);
       if (result) {
         resolved.push(result);
         byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
       } else {
-        unresolved.push(this.parkable(ref));
+        unresolved.push(ref);
       }
       // Fast-path the per-ref yield check: awaiting the async no-op costs a
       // microtask hop per ref, which dominates at ~10⁵ refs (see MaybeYield).
@@ -2819,6 +2852,19 @@ export class ReferenceResolver {
         byMethod,
       },
     };
+  }
+
+  private resolveBatchRef(raw: UnresolvedReference, ref: UnresolvedRef, capture?: E1Batch): ResolvedRef | null {
+    if (capture && ref.language === 'go') {
+      return e1Attempt(capture, raw, ref, () => {
+        const result = this.resolveOneTimed(ref);
+        if (!result) this.parkable(ref);
+        return result;
+      });
+    }
+    const result = this.resolveOneTimed(ref);
+    if (!result) this.parkable(ref);
+    return result;
   }
 
   /**
@@ -2893,18 +2939,20 @@ export class ReferenceResolver {
     dumpNameMatcherProfile(label);
   }
 
-  resolveListForAdmission(refs: UnresolvedReference[]): {
+  resolveListForAdmission(refs: UnresolvedReference[], observeE1 = false): {
     resolved: ResolvedRef[];
     unresolved: UnresolvedRef[];
     deferredChain: UnresolvedRef[];
     deferredThisMember: UnresolvedRef[];
     byMethod: Record<string, number>;
+    e1?: E1Batch;
   } {
     this.warmCaches();
     this.advanceSupertypeGeneration();
     const resolved: ResolvedRef[] = [];
     const unresolved: UnresolvedRef[] = [];
     const byMethod: Record<string, number> = {};
+    const e1: E1Batch | undefined = observeE1 ? { rows: [], counts: {} } : undefined;
     for (const raw of refs) {
       const ref: UnresolvedRef = {
         fromNodeId: raw.fromNodeId,
@@ -2916,12 +2964,12 @@ export class ReferenceResolver {
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
       };
-      const result = this.resolveOneTimed(ref);
+      const result = this.resolveBatchRef(raw, ref, e1);
       if (result) {
         resolved.push(result);
         byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
       } else {
-        unresolved.push(this.parkable(ref));
+        unresolved.push(ref);
       }
     }
     this.deferredRowIds.clear(); // the admission side now owns both queues
@@ -2931,6 +2979,7 @@ export class ReferenceResolver {
       deferredChain: this.deferredChainRefs.splice(0),
       deferredThisMember: this.deferredThisMemberRefs.splice(0),
       byMethod,
+      ...(e1 ? { e1 } : {}),
     };
   }
 
@@ -2974,22 +3023,30 @@ export class ReferenceResolver {
     const unresolvedCount = this.queries.getUnresolvedReferencesCount();
     onProgress?.({ phase: 'resolving', current: 0, total: unresolvedCount });
     const tResolve = Date.now();
-    await runBatches(
-      (current, total) => onProgress?.({ phase: 'resolving', current, total }),
-      (current, total) => onProgress?.({ phase: 'linking', current, total })
-    );
-    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
-    afterBatchedResolution?.();
+    this.e1FullIndex = Boolean(E1_OUTPUT);
+    try {
+      await runBatches(
+        (current, total) => onProgress?.({ phase: 'resolving', current, total }),
+        (current, total) => onProgress?.({ phase: 'linking', current, total })
+      );
+      if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
+      afterBatchedResolution?.();
 
-    // Deferred lookups need the conformance and inheritance edges written by
-    // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
-    const tChained = Date.now();
-    await this.resolveChainedCallsViaConformance();
-    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
-    const tDeferred = Date.now();
-    await this.resolveDeferredThisMemberRefs();
-    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
-    await this.resolveParameterFlows();
+      // Deferred lookups need the conformance and inheritance edges written by
+      // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
+      const tChained = Date.now();
+      await this.resolveChainedCallsViaConformance();
+      if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
+      const tDeferred = Date.now();
+      await this.resolveDeferredThisMemberRefs();
+      if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+      await this.resolveParameterFlows();
+      this.e1Writer?.finish();
+    } finally {
+      this.e1Writer?.close();
+      this.e1Writer = undefined;
+      this.e1FullIndex = false;
+    }
   }
 
   /**
@@ -3065,6 +3122,11 @@ export class ReferenceResolver {
     await this.warmCachesYielding(maybeYield);
 
     const total = this.queries.getUnresolvedReferencesCount();
+    if (this.e1FullIndex && E1_OUTPUT) {
+      if (!parallel) throw new Error('E1 full-index inventory needs the database path');
+      this.e1Writer = openE1Writer(E1_OUTPUT, parallel.dbPath);
+    }
+    const e1Writer = this.e1Writer;
     let processed = 0;
     const aggregateStats = {
       total: 0,
@@ -3169,7 +3231,7 @@ export class ReferenceResolver {
       if (pool && poolReady && ResolverPool.worthParallel(batch.length)) {
         return {
           mode: 'pool',
-          settled: pool.resolveBatch(batch).then(
+          settled: pool.resolveBatch(batch, Boolean(e1Writer)).then(
             (out) => ({ ok: true as const, out }),
             (err: unknown) => ({ ok: false as const, err })
           ),
@@ -3186,14 +3248,16 @@ export class ReferenceResolver {
     const settleBatch = async (
       inFlight: InFlight,
       batch: UnresolvedReference[]
-    ): Promise<ResolutionResult> => {
+    ): Promise<ResolutionResult & { e1?: E1Batch; fromWorker?: boolean }> => {
       if (inFlight.mode === 'pool') {
         const settled = await inFlight.settled;
         if (settled.ok) {
+          if (e1Writer && !settled.out.e1) throw new Error('E1 capture missing from admitted worker result');
           this.appendDeferredFromWorkers(settled.out.deferredChain, settled.out.deferredThisMember);
           return {
             resolved: settled.out.resolved,
             unresolved: settled.out.unresolved,
+            ...(settled.out.e1 ? { e1: settled.out.e1, fromWorker: true } : {}),
             stats: {
               total: batch.length,
               resolved: settled.out.resolved.length,
@@ -3208,7 +3272,9 @@ export class ReferenceResolver {
         if (pool) await pool.destroy().catch(() => undefined);
         pool = null;
       }
-      return this.resolveBatchYielding(batch, maybeYield);
+      if (!e1Writer) return this.resolveBatchYielding(batch, maybeYield);
+      const e1: E1Batch = { rows: [], counts: {} };
+      return { ...await this.resolveBatchYielding(batch, maybeYield, e1), e1 };
     };
 
     // Bulk edge load: on big runs, drop the non-unique edge indexes for the
@@ -3375,7 +3441,13 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      const edges = this.createEdges(result.resolved);
+      const e1Rows = result.e1 && new Map(result.e1.rows.map((row) => [row.id, row]));
+      const edges = this.createEdges(result.resolved, e1Rows && ((ref, emitted) => {
+        if (ref.language !== 'go') return;
+        const row = ref.rowId === undefined ? undefined : e1Rows.get(ref.rowId);
+        if (!row) throw new Error('E1 Go edge has no admitted reference');
+        row.edges = emitted.map(e1Edge);
+      }));
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
@@ -3428,6 +3500,15 @@ export class ReferenceResolver {
         await maybeYield();
       }
       lp('marks', tLp);
+      if (e1Writer && result.e1) {
+        const captured = new Set(result.e1.rows.map((row) => row.id));
+        const expected = batch.filter((row) => row.language === 'go');
+        if (captured.size !== result.e1.rows.length || expected.length !== captured.size ||
+            expected.some((row) => row.rowId === undefined || !captured.has(row.rowId))) {
+          throw new Error('E1 observed Go reference IDs differ from admitted batch');
+        }
+        e1Writer.accept(result.e1, Boolean(result.fromWorker), (id) => this.deferredRowIds.has(id));
+      }
 
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch persist: ${Date.now() - tPersist}ms`);
 
@@ -5122,7 +5203,12 @@ export class ReferenceResolver {
   /** Is `filePath` (project-relative) one of the files the index holds? */
   private isIndexedFile(filePath: string): boolean {
     const normalized = filePath.replace(/\\/g, '/');
-    return this.knownFiles ? this.knownFiles.has(normalized) : this.queries.getFileByPath(normalized) !== null;
+    const indexed = this.knownFiles ? this.knownFiles.has(normalized) : this.queries.getFileByPath(normalized) !== null;
+    if (E1_OUTPUT) {
+      e1Count('graph:indexed-file');
+      e1Key(['go-file-exists', normalized], !indexed);
+    }
+    return indexed;
   }
 
   /** The repository's own package name, from its root package.json; null without one. */

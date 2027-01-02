@@ -55,6 +55,8 @@ import { jsxCode } from './jsx-code';
 import { isTestPath } from '../search/query-utils';
 import { withoutLongRuns } from '../file-limits';
 import { nodesNamed } from './nodes-around';
+import { startSynthesisCensus, synthesisCensus, synthesisDeclaration, synthesisDigest, synthesisNodeKey } from './e1-synthesis-capture';
+import { GO_OWNERSHIP_TYPE_KINDS, goOwnershipDirectory, type E1GoOwnershipReplay } from './e1-synthesis-ownership';
 
 const REGISTRAR_NAME = /^(on[A-Z]\w*|subscribe|addListener|addEventListener|register|watch|listen|addCallback)$/;
 const DISPATCHER_NAME = /(emit|trigger|notify|dispatch|fire|publish|flush)/i;
@@ -1365,6 +1367,79 @@ async function goImplementsEdges(queries: QueryBuilder, ctx: ResolutionContext, 
     candidates.push(s);
     candidateMethods.set(s.id, have);
   }
+  const census = synthesisCensus('goImplements');
+  if (census) {
+    const ids = new Map([...goImplementers, ...goInterfaces].map(n => [n.id, synthesisNodeKey(n)]));
+    aliases ??= new Set(goImplementers.filter(n => n.kind === 'type_alias' && isGoTrueAlias(n, ctx)).map(n => n.name));
+    const knownAliases = aliases;
+    const ownDigests = new Map<string, string>();
+    const typeDigests = new Map<string, string>();
+    const ownDigest = (id: string): string => {
+      let digest = ownDigests.get(id);
+      if (digest === undefined) {
+        ownMethods(id);
+        const signatures = [...ownSignatures.get(id) ?? []];
+        const aliasWords = new Set<string>();
+        for (const [, declarations] of signatures) for (const signature of declarations) {
+          for (const word of signature?.match(/\w+/g) ?? []) if (knownAliases.has(word)) aliasWords.add(word);
+        }
+        const external = outside.get(id);
+        digest = synthesisDigest([
+          ids.get(id), signatures, typeParameters(id), [...aliasWords].sort(),
+          external?.stdlib.map(methods => [...methods]), external?.opaque,
+        ]);
+        ownDigests.set(id, digest);
+      }
+      return digest;
+    };
+    const typeDigest = (node: Node): string => {
+      let digest = typeDigests.get(node.id);
+      if (digest === undefined) {
+        digest = synthesisDigest([
+          ids.get(node.id), embeds(node.id).map(id => ids.get(id)), embedClosure(node.id).map(ownDigest),
+        ]);
+        typeDigests.set(node.id, digest);
+      }
+      return digest;
+    };
+    const methods = new Map<string, Node[]>();
+    const opaque = new Map<string, Node[]>();
+    for (const candidate of candidates) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      const have = candidateMethods.get(candidate.id)!;
+      for (const [members, keys] of [[methods, have.methods], [opaque, have.opaque]] as const) {
+        for (const key of keys) {
+          const existing = members.get(key);
+          if (existing) existing.push(candidate);
+          else members.set(key, [candidate]);
+        }
+      }
+    }
+    // The seal's interface cohorts include negative results. An implementer
+    // can reach a cohort only if it covers all its names (or all required
+    // opaque embeds for an opaque-only interface). Arity, alias and cap
+    // failures still supply inputs. Posting order keeps the stock rank.
+    for (const iface of goInterfaces) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      const cohort = census.owner(iface);
+      census.add(cohort, ['requirements', typeDigest(iface)]);
+      const want = methodNames(iface.id);
+      const [members, keys] = want.methods.size ? [methods, want.methods] : [opaque, want.opaque];
+      let shortlist: readonly Node[] | undefined;
+      for (const key of keys) {
+        const found = members.get(key) ?? [];
+        if (!shortlist || found.length < shortlist.length) shortlist = found;
+      }
+      for (const candidate of shortlist ?? []) {
+        if ((++scanned255 & 63) === 0) await onYield();
+        const have = candidateMethods.get(candidate.id)!;
+        if (want.methods.size ? covers(have.methods, want.methods) : coversOpaque(have, want)) {
+          census.add(cohort, ['candidate', typeDigest(candidate)]);
+        }
+      }
+    }
+    census.finish();
+  }
 
   for (const iface of goInterfaces) {
     if ((++scanned255 & 63) === 0) await onYield();
@@ -1443,17 +1518,25 @@ async function goImplementsEdges(queries: QueryBuilder, ctx: ResolutionContext, 
  * refresh can replace it alongside implicit `implements`. Skips methods that
  * already have a type parent (the same-file case). (#583, cross-file half)
  */
-async function goCrossFileMethodContainsEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
+async function goCrossFileMethodContainsEdges(
+  queries: QueryBuilder, onYield: MaybeYield, selectedMethods?: readonly Node[],
+): Promise<Edge[]> {
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  const TYPE_KINDS = new Set<NodeKind>(['struct', 'class', 'interface', 'enum', 'type_alias']);
-  const dirOf = (p: string): string => {
-    const i = p.replace(/\\/g, '/').lastIndexOf('/');
-    return i >= 0 ? p.slice(0, i) : '';
-  };
+  const census = synthesisCensus('goMethodContains');
+  const TYPE_KINDS = GO_OWNERSHIP_TYPE_KINDS;
+  const dirOf = goOwnershipDirectory;
+  if (census) {
+    // Shared ownership partitions include declaring types even with no receiver methods.
+    let scannedTypes = 0;
+    for (const owner of queries.iterateNodesByKindIn([...TYPE_KINDS], ['go'])) {
+      if ((++scannedTypes & 63) === 0) await onYield();
+      census.add(JSON.stringify([dirOf(owner.filePath), owner.name]), ['type', synthesisNodeKey(owner)]);
+    }
+  }
 
-  for (const method of queries.iterateNodesByKindIn('method', ['go'])) {
+  for (const method of selectedMethods ?? queries.iterateNodesByKindIn('method', ['go'])) {
     if ((++scanned255 & 63) === 0) await onYield();
     // The receiver type is encoded in the method's qualifiedName as `Recv::name`
     // (extraction sets `${receiverType}::${name}` for receiver methods).
@@ -1463,12 +1546,15 @@ async function goCrossFileMethodContainsEdges(queries: QueryBuilder, onYield: Ma
     if (sep <= 0) continue;
     const receiver = qn.slice(0, sep);
     if (!receiver) continue;
+    const channel = census ? JSON.stringify([dirOf(method.filePath), receiver]) : undefined;
+    if (channel !== undefined) census?.add(channel, ['method', synthesisNodeKey(method)]);
 
     // Already attached to its type (same-file case handled at extraction)?
     const hasTypeParent = queries
       .getIncomingEdges(method.id, ['contains'])
       .some((e) => {
         const src = queries.getNodeById(e.source);
+        if (channel !== undefined) census?.add(channel, ['parent', src && synthesisNodeKey(src)]);
         return src != null && TYPE_KINDS.has(src.kind);
       });
     if (hasTypeParent) continue;
@@ -1481,6 +1567,7 @@ async function goCrossFileMethodContainsEdges(queries: QueryBuilder, onYield: Ma
     const owner = queries
       .getNodesByName(receiver)
       .find((n) => n.language === 'go' && TYPE_KINDS.has(n.kind) && dirOf(n.filePath) === dir);
+    if (channel !== undefined) census?.add(channel, ['receiver', owner ? synthesisNodeKey(owner) : null]);
     if (!owner) continue;
 
     const key = `${owner.id}>${method.id}`;
@@ -1489,6 +1576,7 @@ async function goCrossFileMethodContainsEdges(queries: QueryBuilder, onYield: Ma
     edges.push({ source: owner.id, target: method.id, kind: 'contains', line: method.startLine,
       metadata: { synthesizedBy: 'go-method-contains' } });
   }
+  census?.finish();
   return edges;
 }
 
@@ -1681,6 +1769,13 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
+  const census = synthesisCensus('ifaceEdges');
+  // The shared settler closes over earlier and later contenders for a pair.
+  // Stock's capped loops cannot expose all of those contender reads. An
+  // unchanged channel can only join that closure if it has a supertype.
+  census?.bound('iface-unobserved-contender-closure');
+  const ownerKeys = census ? new Map<string, string>() : undefined;
+  const methodDigests = census ? new Map<string, string>() : undefined;
   // Memoized: a popular base interface's method list is otherwise re-fetched
   // once per implementer (dubbo-style hub interfaces have hundreds), and the
   // memo only ever serves reads. Same rows, same order — byte-identical.
@@ -1754,8 +1849,15 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
     // (one edge query) before materializing its methods: most classes in a
     // typical graph extend/implement nothing and skip in one hop.
     const sups = queries.getOutgoingEdges(cls.id, ['implements', 'extends']);
+    const channel = census?.owner(cls);
+    if (census && ownerKeys && channel !== undefined) {
+      ownerKeys.set(cls.id, channel);
+      census.add(channel, ['owner', synthesisDeclaration(cls)]);
+      if (sups.length > 0) census.possibleDependency(channel);
+    }
     if (sups.length === 0) continue;
     const implMethods = methodsOf(cls.id).filter((n) => IFACE_OVERRIDE_LANGS.has(n.language));
+    if (channel !== undefined) census?.add(channel, ['methods', implMethods.map(synthesisDeclaration)]);
     // A Go struct that satisfies an interface (a synthesized edge) may do so
     // with promoted methods alone. Its declared `implements` edges are the
     // interfaces it embeds, which provide whatever it lacks themselves.
@@ -1763,6 +1865,9 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
     if (implMethods.length === 0 && !(goStruct && sups.some((s) => s.provenance === 'heuristic'))) continue;
     for (const sup of sups) {
       const base = queries.getNodeById(sup.target);
+      if (channel !== undefined) census?.add(channel, [
+        'supertype', sup.kind, sup.provenance ?? null, base && synthesisDeclaration(base), sup.target === cls.id,
+      ]);
       if (!base || !IFACE_OVERRIDE_LANGS.has(base.language) || base.id === cls.id) continue;
       // Go has no inheritance: a Go type's supertype edge to a struct or a
       // defined type is an embedding (`type Engine struct { RouterGroup }`),
@@ -1790,7 +1895,16 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
       }
       let added = 0;
       const unmatched: Node[] = [];
-      for (const bm of baseMethodsOf(base)) {
+      const baseMethods = baseMethodsOf(base);
+      if (census && methodDigests && channel !== undefined) {
+        let digest = methodDigests.get(base.id);
+        if (digest === undefined) {
+          digest = synthesisDigest(baseMethods.map(synthesisDeclaration));
+          methodDigests.set(base.id, digest);
+        }
+        census.add(channel, ['base-methods', digest]);
+      }
+      for (const bm of baseMethods) {
         if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
         const impls = implsByKey.get(keyOf(bm));
         if (!impls) {
@@ -1798,7 +1912,11 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
           continue;
         }
         const overloaded = impls.length > 1 || declaredNamed(base, bm.name) > 1;
-        for (const m of overloaded ? overridesOf(bm, impls) : impls) {
+        const overrides = overloaded ? overridesOf(bm, impls) : impls;
+        if (overloaded && channel !== undefined) census?.add(channel, [
+          'overload-filter', synthesisDeclaration(bm), overrides.map(synthesisDeclaration),
+        ]);
+        for (const m of overrides) {
           if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
           if (bm.id === m.id) continue;
           // A JS/TS static method overrides only a static one, and an
@@ -1834,6 +1952,10 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
     for (const bm of methods) {
       if (budget <= 0) break;
       const promotion = goPromotion(cls.id, goMethodKey(bm));
+      const channel = ownerKeys?.get(cls.id);
+      if (channel !== undefined) census?.add(channel, [
+        'promotion-read', synthesisNodeKey(bm), promotion?.methods.map(synthesisDeclaration) ?? [],
+      ]);
       if (!promotion) continue;
       for (const m of promotion.methods) {
         if (budget <= 0) break;
@@ -1857,6 +1979,7 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
       }
     }
   }
+  census?.finish();
   return edges;
 }
 
@@ -1889,6 +2012,7 @@ async function goGrpcStubImplEdges(queries: QueryBuilder, onYield: MaybeYield): 
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
+  const census = synthesisCensus('goGrpcEdges');
 
   const STUB_RE = /^Unimplemented.*Server$/;
   // gRPC internal-helper methods that appear on every Unimplemented*Server;
@@ -1941,6 +2065,13 @@ async function goGrpcStubImplEdges(queries: QueryBuilder, onYield: MaybeYield): 
       if (!stubMethodNames.every((n) => candNames.has(n))) continue;
 
       const candMethods = methodNodesByStruct.get(cand.id) ?? [];
+      if (census) {
+        // The shared channel is the implementer. Record the name-only join
+        // inputs before deduplication or the per-(stub, implementer) cap.
+        census.add(census.owner(cand), [
+          synthesisNodeKey(stub), stubMethods.map(synthesisNodeKey), candMethods.map(synthesisNodeKey),
+        ]);
+      }
       let added = 0;
       for (const sm of stubMethods) {
         if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
@@ -1967,6 +2098,7 @@ async function goGrpcStubImplEdges(queries: QueryBuilder, onYield: MaybeYield): 
       }
     }
   }
+  census?.finish();
   return edges;
 }
 
@@ -3555,15 +3687,22 @@ function goHandlerIdent(expr: string): string | null {
 async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
   let scannedFiles = 0;
+  const census = synthesisCensus('ginEdges');
   // 1. Find the chain dispatcher(s): a Go method that invokes a `handlers` slice by index.
   const dispatchers: Node[] = [];
   for (const n of queries.iterateNodesByKindIn('method', ['go'])) {
     if ((++scanned255 & 63) === 0) await onYield();
     const content = ctx.readFile(n.filePath);
     const src = content && sliceLines(content, n.startLine, n.endLine);
-    if (src && GIN_DISPATCH_RE.test(src)) dispatchers.push(n);
+    if (src && GIN_DISPATCH_RE.test(src)) {
+      dispatchers.push(n);
+      census?.add('chain', ['dispatcher', synthesisNodeKey(n), synthesisDigest(src)]);
+    }
   }
-  if (dispatchers.length === 0) return [];                              // not a gin repo — bail
+  if (dispatchers.length === 0) {
+    census?.finish();
+    return []; // not a gin repo
+  }
 
   // 2. Collect handler identifiers registered via gin registration calls
   //    (.Use / .GET / … / .Handle). String args (paths/methods) and inline
@@ -3574,6 +3713,7 @@ async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionCon
     if (!file.endsWith('.go')) continue;
     const content = ctx.readFile(file);
     if (!content || (!content.includes('.Use(') && !/\.(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any|Handle)\(/.test(content))) continue;
+    census?.add('chain', ['registration-file', file, synthesisDigest(content)]);
     const safe = stripCommentsForRegex(content, 'go');
     GIN_REG_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -3587,6 +3727,16 @@ async function ginMiddlewareChainEdges(queries: QueryBuilder, ctx: ResolutionCon
         if (name && !registered.has(name)) registered.set(name, `${file}:${line}`);
       }
     }
+  }
+  if (census) {
+    for (const name of registered.keys()) {
+      const handler = ctx.getNodesByName(name).find(
+        (n) => (n.kind === 'function' || n.kind === 'method') && n.language === 'go'
+      );
+      census.add('chain', ['handler-lookup', name, handler ? synthesisNodeKey(handler) : null]);
+      if ((++scanned255 & 63) === 0) await onYield();
+    }
+    census.finish();
   }
   if (registered.size === 0) return [];
 
@@ -5489,7 +5639,8 @@ export async function synthesizeCallbackEdges(
   backpressure?: () => Promise<void> | null,
   // Main-thread work to run while the pool computes the passes (the main
   // thread otherwise only waits there) — e.g. building a deferred index.
-  whilePoolBusy?: () => void
+  whilePoolBusy?: () => void,
+  ownershipReplay?: E1GoOwnershipReplay,
 ): Promise<number> {
   // Each sub-pass below is a whole-graph scan, and there are ~30 of them, all
   // running synchronously on the indexer's main thread. Their AGGREGATE can run
@@ -5499,6 +5650,10 @@ export async function synthesizeCallbackEdges(
   // that itself hangs (a real wedge) never reaches the next yield, so the
   // watchdog still catches that. See ./cooperative-yield.
   const yieldToLoop = createYielder();
+  if (ownershipReplay && (ownershipReplay.queries !== queries || pool || process.env.CODEGRAPH_E1_SYNTHESIS_CAPTURE)) {
+    throw new Error('E1 ownership replay requires its prepared private stage and a separate fresh census');
+  }
+  const census = startSynthesisCensus();
 
   // Synthesis runs AFTER the resolution progress bar reaches 100%, so without
   // its own progress the UI freezes at "Resolving refs 100%" for the whole
@@ -5561,7 +5716,11 @@ export async function synthesizeCallbackEdges(
     if (bp) await bp;
   };
 
-  const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop) : NONE;
+  const goMethodContains = has('go')
+    ? await goCrossFileMethodContainsEdges(queries, yieldToLoop, ownershipReplay?.methods)
+    : NONE;
+  if (has('go')) census?.completed('goMethodContains');
+  else census?.gatedOut('goMethodContains');
   for (let i = 0; i < goMethodContains.length; i += 2000) {
     queries.insertEdges(goMethodContains.slice(i, i + 2000));
     await yieldToLoop();
@@ -5574,6 +5733,8 @@ export async function synthesizeCallbackEdges(
   // Go has none statically. (Other languages already have static implements
   // edges from extraction, so they don't need this pre-pass.)
   const goImpl = has('go') ? await goImplementsEdges(queries, ctx, yieldToLoop) : NONE;
+  if (has('go')) census?.completed('goImplements');
+  else census?.gatedOut('goImplements');
   for (let i = 0; i < goImpl.length; i += 2000) {
     queries.insertEdges(goImpl.slice(i, i + 2000));
     await yieldToLoop();
@@ -5601,6 +5762,7 @@ export async function synthesizeCallbackEdges(
     const pass = SYNTH_PASSES[i]!;
     const t0 = Date.now();
     passEdges[i] = await pass.run(queries, ctx, yieldToLoop, subProgress);
+    census?.completed(pass.name);
     await yieldToLoop();
     markPass(pass.name, Date.now() - t0);
   };
@@ -5608,7 +5770,10 @@ export async function synthesizeCallbackEdges(
   const gatedIn: number[] = [];
   for (let i = 0; i < SYNTH_PASSES.length; i++) {
     if (SYNTH_PASSES[i]!.gate(has)) gatedIn.push(i);
-    else markPass(SYNTH_PASSES[i]!.name, 0);
+    else {
+      census?.gatedOut(SYNTH_PASSES[i]!.name);
+      markPass(SYNTH_PASSES[i]!.name, 0);
+    }
   }
 
   // Above this node count, a pass that OOM-killed its worker must NOT be
@@ -5651,6 +5816,7 @@ export async function synthesizeCallbackEdges(
       try {
         const out = await pool.runSynthPass(pass.name);
         passEdges[i] = out.edges;
+        census?.completed(pass.name);
         markPass(pass.name, out.ms);
       } catch (err) {
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
@@ -5723,5 +5889,6 @@ export async function synthesizeCallbackEdges(
   }
   queries.replaceSynthesisInputs(inputs ?? await collectInputs());
   __mark('insertMergedEdges');
-  return merged.length + goImpl.length + goMethodContains.length;
+  census?.finish();
+  return merged.length + goImpl.length + goMethodContains.length + (ownershipReplay?.retainedEdges ?? 0);
 }

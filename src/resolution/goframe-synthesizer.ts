@@ -27,6 +27,7 @@ import type { Edge, Node } from '../types';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { GOFRAME_ROUTE_MARKER } from './frameworks/goframe';
+import { synthesisCensus, synthesisDeclaration } from './e1-synthesis-capture';
 
 const FANOUT_CAP = 2000; // backstop only; real apps are 1 route → 1 method.
 
@@ -76,6 +77,7 @@ function selectHandler(candidates: Node[], routeFile: string): Node | null {
 
 export async function goframeRouteEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
+  const census = synthesisCensus('goframeEdges');
   // Route nodes the goframe extractor created, keyed by their package-qualified
   // request type (`cash.ListReq`). `wanted` holds every key a handler signature
   // could match — the qualified form plus its bare type fallback.
@@ -95,7 +97,10 @@ export async function goframeRouteEdges(ctx: ResolutionContext, onYield: MaybeYi
     const dot = joinKey.lastIndexOf('.');
     if (dot >= 0) wanted.add(joinKey.slice(dot + 1)); // bare fallback
   }
-  if (routesByReqType.size === 0) return [];
+  if (routesByReqType.size === 0) {
+    census?.finish();
+    return [];
+  }
 
   // Handler candidates: Go methods whose signature takes a wanted request type by
   // pointer, indexed by every matching (qualified + bare) form so a route can
@@ -117,6 +122,11 @@ export async function goframeRouteEdges(ctx: ResolutionContext, onYield: MaybeYi
   let added = 0;
   for (const [joinKey, routes] of routesByReqType) {
     const bare = joinKey.includes('.') ? joinKey.slice(joinKey.lastIndexOf('.') + 1) : joinKey;
+    census?.add(bare, [
+      joinKey, routes.map(synthesisDeclaration),
+      handlersByKey.get(joinKey)?.map(synthesisDeclaration) ?? [],
+      joinKey === bare ? [] : handlersByKey.get(bare)?.map(synthesisDeclaration) ?? [],
+    ]);
     // Precise package-qualified match first; bare type only as a fallback (covers
     // a same-package handler or an aliased import where the bare name is unique).
     const candidates = handlersByKey.get(joinKey) ?? handlersByKey.get(bare);
@@ -144,5 +154,10 @@ export async function goframeRouteEdges(ctx: ResolutionContext, onYield: MaybeYi
       added++;
     }
   }
+  // The shared evaluator caps each bare request type. Stock shares the cap
+  // across routes. The census is still useful, but projection needs bounds if
+  // the stock cap binds.
+  if (added === FANOUT_CAP) census?.bound('stock-goframe-global-cap');
+  census?.finish();
   return edges;
 }

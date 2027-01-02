@@ -54,6 +54,7 @@ import type { MaybeYield } from './cooperative-yield';
 import { enclosingFn } from './synth-utils';
 import { escapeRegExp } from '../utils';
 import { blankGoCode, goLocalDeclarationAt, GO_TYPE_KINDS } from './name-matcher';
+import { synthesisCensus, synthesisDigest, synthesisNodeKey } from './e1-synthesis-capture';
 
 /** One field of a Go struct, in declaration order. */
 interface GoField {
@@ -273,6 +274,7 @@ export async function goFuncFieldEdges(
   onYield: MaybeYield,
   maxPerChannel: number,
 ): Promise<Edge[]> {
+  const census = synthesisCensus('goFuncFieldEdges');
   // ---- Source -----------------------------------------------------------------
   const maskedMemo = new Map<string, MaskedFile | null>();
   const maskedFile = (file: string, raw?: string | null): MaskedFile | null => {
@@ -439,7 +441,10 @@ export async function goFuncFieldEdges(
       funcFieldNames.add(fld.name);
     }
   }
-  if (funcFieldNames.size === 0) return [];
+  if (funcFieldNames.size === 0) {
+    census?.finish();
+    return [];
+  }
 
   const resolveMemo = new Map<string, ResolvedType>();
   /** What a type written in `file` names: a project struct or interface; a defined type or alias is followed. */
@@ -644,6 +649,7 @@ export async function goFuncFieldEdges(
 
   const direct = new Map<string, FieldValue[]>(); // channel → functions put in it
   const copies = new Map<string, Array<{ from: string; label: string }>>(); // channel → channels copied into it
+  const directFacts = census ? new Map<string, string[]>() : undefined;
   /** Note what a value put in `into`'s field `field` is. */
   const record = (into: GoStructType, field: string, outcome: ValueOutcome, file: string, line: number): void => {
     if (!outcome) return;
@@ -654,10 +660,18 @@ export async function goFuncFieldEdges(
       // `refreshf: opts.RefreshF` reads `Options.RefreshF`; another package's is `rest.Config.WrapTransport`.
       const { holder } = outcome;
       const label = `${holder.dir === into.dir ? '' : `${holder.pkg}.`}${holder.name}.${outcome.field}`;
+      census?.add(channel, ['copy', from, label, file]);
       const list = copies.get(channel) ?? [];
       if (!list.some((c) => c.from === from)) list.push({ from, label });
       copies.set(channel, list);
       return;
+    }
+    if (census && directFacts) {
+      const fact = [synthesisNodeKey(outcome.target), file];
+      census.add(channel, ['direct', ...fact]);
+      const facts = directFacts.get(channel);
+      if (facts) facts.push(synthesisDigest(fact));
+      else directFacts.set(channel, [synthesisDigest(fact)]);
     }
     const list = direct.get(channel) ?? [];
     const value: FieldValue = { target: outcome.target, site: `${file}:${line}`, test: file.endsWith('_test.go') };
@@ -772,6 +786,26 @@ export async function goFuncFieldEdges(
       const line = lineAt(f, at);
       record(holder, field, valueOf(fn, fn, f, value, at, line), file, line);
     }
+  }
+  if (census && directFacts) {
+    // The shared channel domain is the union of direct, copy and dispatch
+    // facts. A destination reads its sources' direct facts exactly one hop.
+    const directDigests = new Map<string, string>();
+    for (const [channel, facts] of directFacts) directDigests.set(channel, synthesisDigest(facts));
+    for (const [channel, sources] of copies) {
+      for (const { from } of sources) census.add(channel, ['copied-input', from, directDigests.get(from) ?? null]);
+      const ordered = [
+        ...direct.get(channel) ?? [],
+        ...sources.flatMap(({ from, label }) => (direct.get(from) ?? []).map(value => ({ ...value, via: label }))),
+      ].sort(wiringOrder);
+      census.add(channel, ['wiring-order', ordered.map(value => [
+        synthesisNodeKey(value.target), value.site.slice(0, value.site.lastIndexOf(':')), value.via ?? null,
+      ])]);
+    }
+    for (const dispatch of dispatches) {
+      census.add(dispatch.channel, ['dispatch', synthesisNodeKey(dispatch.fn), dispatch.field]);
+    }
+    census.finish();
   }
 
   // ---- Edges -------------------------------------------------------------------

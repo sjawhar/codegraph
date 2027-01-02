@@ -18,6 +18,7 @@ import type { ProjectScans } from './project-scans';
 import type { ResolvedRef, UnresolvedRef } from './types';
 import { memoryBudgetBytes } from './memory-budget';
 import { terminateOnceStarted, workerStarted } from '../worker-teardown';
+import { mergeE1Counts, type E1Batch } from './e1-dependencies';
 
 /** One synthesis pass's output: its edge list + worker-measured wall clock. */
 export interface SynthPassResult {
@@ -31,6 +32,7 @@ export interface ChunkResult {
   deferredChain: UnresolvedRef[];
   deferredThisMember: UnresolvedRef[];
   byMethod: Record<string, number>;
+  e1?: E1Batch;
 }
 
 interface PoolWorker {
@@ -292,6 +294,7 @@ export class ResolverPool {
             deferredChain: msg.deferredChain!,
             deferredThisMember: msg.deferredThisMember!,
             byMethod: msg.byMethod!,
+            ...(msg.e1 ? { e1: msg.e1 } : {}),
           });
         } else if (msg.type === 'synth-result' && msg.id !== undefined) {
           pw.busy--;
@@ -368,7 +371,7 @@ export class ResolverPool {
    * Resolve `refs` across the pool. Chunks preserve input order; the returned
    * arrays are the in-order concatenation of the chunk results.
    */
-  async resolveBatch(refs: UnresolvedReference[]): Promise<ChunkResult> {
+  async resolveBatch(refs: UnresolvedReference[], observeE1 = false): Promise<ChunkResult> {
     if (this.failed) throw this.failed;
     const chunkPromises: Promise<ChunkResult>[] = [];
     for (let i = 0; i < refs.length; i += CHUNK_SIZE) {
@@ -388,18 +391,24 @@ export class ResolverPool {
       chunkPromises.push(
         new Promise<ChunkResult>((resolve, reject) => {
           this.waiters.set(id, { resolve, reject });
-          pw.worker.postMessage({ type: 'resolve', id, refs: chunk });
+          pw.worker.postMessage({ type: 'resolve', id, refs: chunk, ...(observeE1 ? { observeE1 } : {}) });
         })
       );
     }
     const chunks = await Promise.all(chunkPromises);
     const out: ChunkResult = { resolved: [], unresolved: [], deferredChain: [], deferredThisMember: [], byMethod: {} };
+    if (observeE1) out.e1 = { rows: [], counts: {} };
     for (const c of chunks) {
       out.resolved.push(...c.resolved);
       out.unresolved.push(...c.unresolved);
       out.deferredChain.push(...c.deferredChain);
       out.deferredThisMember.push(...c.deferredThisMember);
       for (const [k, v] of Object.entries(c.byMethod)) out.byMethod[k] = (out.byMethod[k] || 0) + v;
+      if (out.e1) {
+        if (!c.e1) throw new Error('E1 capture missing from resolver worker chunk');
+        out.e1.rows.push(...c.e1.rows);
+        mergeE1Counts(out.e1.counts, c.e1.counts);
+      }
     }
     return out;
   }

@@ -32,6 +32,10 @@ import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWor
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
+import {
+  E1_OUTPUT, e1Count, e1Escape, e1Folder, e1InPackage, e1Key, e1MemoAnswer,
+  e1PackageFileInventory, e1RememberReads, e1ReplayReads, e1SourceAs, e1Value,
+} from './e1-dependencies';
 /**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
@@ -3728,6 +3732,10 @@ export function goRefQualification(ref: UnresolvedRef, context: ResolutionContex
   if (!memo) GO_QUALIFIERS.set(context, (memo = new Map()));
   const key = `${ref.filePath}\0${ref.line}\0${ref.column}\0${ref.referenceName}`;
   const hit = memo.get(key);
+  if (E1_OUTPUT && hit !== undefined) {
+    e1Key(['go-imports', ref.filePath.replace(/\\/g, '/')]);
+    e1Key(['go-body', ref.filePath.replace(/\\/g, '/')]);
+  }
   if (hit !== undefined) return hit;
   let written: string | undefined;
   const dot = ref.referenceName.indexOf('.');
@@ -4057,9 +4065,15 @@ function goScopeIndex(filePath: string, context: ResolutionContext): GoScopeInde
   let memo = GO_SCOPE_INDEXES.get(context);
   if (!memo) GO_SCOPE_INDEXES.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
-  if (hit !== undefined) return hit;
-  const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
+  if (hit !== undefined) {
+    if (E1_OUTPUT) e1MemoAnswer('goScopeIndex', true, ['go-body', filePath.replace(/\\/g, '/')], hit === null);
+    return hit;
+  }
+  const lines = E1_OUTPUT
+    ? e1SourceAs(filePath, () => context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/))
+    : context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
   const index = lines ? readGoScopes(blankGoCode(lines.join('\n'))) : null;
+  if (E1_OUTPUT) e1MemoAnswer('goScopeIndex', false, ['go-body', filePath.replace(/\\/g, '/')], index === null);
   // Refs arrive file by file; a few files' worth is all a pass revisits.
   if (memo.size >= 64) memo.delete(memo.keys().next().value!);
   memo.set(filePath, index);
@@ -31197,6 +31211,7 @@ function resolveGoMethodInPackage(
   depth: number,
 ): ResolvedRef | null | undefined {
   const own = matches.filter((m) => goPackageDir(m.filePath) === pkgDir);
+  if (E1_OUTPUT) e1Key(['go-member', pkgDir === '.' ? '' : pkgDir, typeName, methodName], own.length === 0);
   if (own.length > 0) {
     if (ref.referenceKind === 'function_ref' && own.length !== 1) return null;
     return { original: ref, targetNodeId: preferCallSiteFile(own, ref.filePath)[0]!.id, confidence, resolvedBy };
@@ -31248,7 +31263,19 @@ function goAliasTarget(typeNode: Node, context: ResolutionContext): { name: stri
   if (typeNode.kind !== 'type_alias') return undefined;
   let memo = GO_ALIAS_TARGETS.get(context);
   if (!memo) GO_ALIAS_TARGETS.set(context, (memo = new Map()));
-  if (memo.has(typeNode.id)) return memo.get(typeNode.id);
+  if (memo.has(typeNode.id)) {
+    if (E1_OUTPUT) e1ReplayReads(memo, typeNode.id);
+    return memo.get(typeNode.id);
+  }
+  const target = E1_OUTPUT
+    ? e1RememberReads(memo, typeNode.id, () => readGoAliasTarget(typeNode, context))
+    : readGoAliasTarget(typeNode, context);
+  memo.set(typeNode.id, target);
+  return target;
+}
+
+function readGoAliasTarget(typeNode: Node, context: ResolutionContext): { name: string; pkgDir: string } | null | undefined {
+  if (E1_OUTPUT) e1Escape(typeNode.filePath);
   const lines = context.getFileLines?.(typeNode.filePath) ?? context.readFile(typeNode.filePath)?.split(/\r?\n/) ?? [];
   // From the alias's name, where the node starts, to the end of its type.
   const decl = lines
@@ -31267,15 +31294,15 @@ function goAliasTarget(typeNode: Node, context: ResolutionContext): { name: stri
   } else {
     target = head ? null : undefined;
   }
-  memo.set(typeNode.id, target);
   return target;
 }
 
 /** The declarations of Go type `typeName` in the package at directory `pkgDir`. */
 function goPackageTypes(typeName: string, pkgDir: string, context: ResolutionContext): Node[] {
-  return context.getNodesByName(typeName).filter(
+  const read = () => context.getNodesByName(typeName).filter(
     (n) => n.language === 'go' && GO_TYPE_KINDS.has(n.kind) && goPackageDir(n.filePath) === pkgDir
   );
+  return E1_OUTPUT ? e1InPackage(pkgDir, typeName, read) : read();
 }
 
 const GO_EMBEDS = new WeakMap<ResolutionContext, Map<string, Array<{ name: string; pkgDir: string }>>>();
@@ -31293,7 +31320,19 @@ function goEmbeddedTypes(typeNode: Node, context: ResolutionContext): Array<{ na
   let memo = GO_EMBEDS.get(context);
   if (!memo) GO_EMBEDS.set(context, (memo = new Map()));
   const hit = memo.get(typeNode.id);
-  if (hit) return hit;
+  if (hit) {
+    if (E1_OUTPUT) e1ReplayReads(memo, typeNode.id);
+    return hit;
+  }
+  const embedded = E1_OUTPUT
+    ? e1RememberReads(memo, typeNode.id, () => readGoEmbeddedTypes(typeNode, context))
+    : readGoEmbeddedTypes(typeNode, context);
+  memo.set(typeNode.id, embedded);
+  return embedded;
+}
+
+function readGoEmbeddedTypes(typeNode: Node, context: ResolutionContext): Array<{ name: string; pkgDir: string }> {
+  if (E1_OUTPUT) e1Escape(typeNode.filePath);
   const embedded: Array<{ name: string; pkgDir: string }> = [];
   const lines = context.getFileLines?.(typeNode.filePath) ?? context.readFile(typeNode.filePath)?.split(/\r?\n/) ?? [];
   const decl = lines
@@ -31314,7 +31353,6 @@ function goEmbeddedTypes(typeNode: Node, context: ResolutionContext): Array<{ na
       embedded.push({ name: m[2] ?? m[1]!, pkgDir });
     }
   }
-  memo.set(typeNode.id, embedded);
   return embedded;
 }
 
@@ -31582,8 +31620,9 @@ function matchGoStdlibNamedLocalCall(
  */
 function matchGoPackageValueCall(receiver: string, method: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   const dir = goPackageDir(ref.filePath);
-  const decls = context.getNodesByName(receiver).filter((n) =>
+  const read = () => context.getNodesByName(receiver).filter((n) =>
     n.language === 'go' && (n.kind === 'variable' || n.kind === 'constant') && goPackageDir(n.filePath) === dir);
+  const decls = E1_OUTPUT ? e1InPackage(dir, receiver, read) : read();
   if (decls.length === 0) return undefined;
   if (context.getImportMappings(ref.filePath, 'go').some((m) => m.localName === receiver)) return undefined;
   if (goLocalDecl(receiver, ref, context)) return undefined;
@@ -31633,6 +31672,17 @@ type GoPackageValueType = { written: string; file: string } | null;
  * constant — or can't be read.
  */
 function goPackageValueType(n: Node, context: ResolutionContext): GoPackageValueType | undefined {
+  if (!E1_OUTPUT) return readGoPackageValueType(n, context);
+  // Stock reads the value spec on every call. It has a line cache, but no
+  // value-type memo to hit. Record this lookup and keep its nested queries.
+  const value = e1SourceAs(n.filePath, () => readGoPackageValueType(n, context));
+  const key = ['go-package-value-type', e1Folder(n.filePath), n.name];
+  e1MemoAnswer('goPackageValueType', false, key, value == null);
+  e1Value(key, 'goPackageValueType', value);
+  return value;
+}
+
+function readGoPackageValueType(n: Node, context: ResolutionContext): GoPackageValueType | undefined {
   const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/);
   if (!lines) return undefined;
   for (let i = n.startLine - 1; i >= 0 && i > n.startLine - 200; i--) {
@@ -31682,8 +31732,10 @@ function goPackageClause(filePath: string, context: ResolutionContext): string |
   let memo = GO_PACKAGE_CLAUSES.get(context);
   if (!memo) GO_PACKAGE_CLAUSES.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
+  if (E1_OUTPUT) e1Key(['go-header', filePath.replace(/\\/g, '/')], hit === null);
   if (hit !== undefined) return hit;
-  const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
+  const readLines = () => context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
+  const lines = E1_OUTPUT ? e1SourceAs(filePath, readLines) : readLines();
   let name: string | null = null;
   let comment = false;
   for (const line of lines.slice(0, 500)) {
@@ -31827,6 +31879,7 @@ const GO_BUILD_CONSTRAINTS = new WeakMap<ResolutionContext, Map<string, GoBuildC
 function goFileConstraint(filePath: string, context: ResolutionContext): GoBuildConstraint | null {
   let memo = GO_BUILD_CONSTRAINTS.get(context);
   if (!memo) GO_BUILD_CONSTRAINTS.set(context, (memo = new Map()));
+  if (E1_OUTPUT) e1Key(['go-header', filePath.replace(/\\/g, '/')]);
   if (memo.has(filePath)) return memo.get(filePath)!;
   const parts: GoBuildConstraint[] = [];
   // go/build ignores what comes before the name's first `_`, so `linux.go` names no system.
@@ -31843,7 +31896,9 @@ function goFileConstraint(filePath: string, context: ResolutionContext): GoBuild
   // The constraint comes before the package clause, after only blank lines and line comments.
   let goBuild: string | undefined;
   const plusBuild: string[] = [];
-  for (const line of (context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []).slice(0, 200)) {
+  const readLines = () => context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
+  const lines = E1_OUTPUT ? e1SourceAs(filePath, readLines) : readLines();
+  for (const line of lines.slice(0, 200)) {
     // (Past a byte-order mark.)
     const text = (line.charCodeAt(0) === 0xfeff ? line.slice(1) : line).trim();
     if (text === '') continue;
@@ -31886,12 +31941,18 @@ export function preferGoBuildTwin(result: ResolvedRef | null, ref: UnresolvedRef
   let memo = GO_BUILD_TWINS.get(context);
   if (!memo) GO_BUILD_TWINS.set(context, (memo = new Map()));
   let twins = memo.get(target.id);
-  if (!twins) {
+  if (twins) {
+    if (E1_OUTPUT) e1ReplayReads(memo, target.id);
+  } else {
     const dir = goPackageDir(target.filePath);
-    const clause = goPackageClause(target.filePath, context);
-    twins = context.getNodesByName(target.name).filter((n) =>
-      n.language === 'go' && n.kind === target.kind && n.qualifiedName === target.qualifiedName &&
-      goPackageDir(n.filePath) === dir && goPackageClause(n.filePath, context) === clause);
+    const read = () => {
+      const clause = goPackageClause(target.filePath, context);
+      const candidates = () => context.getNodesByName(target.name).filter((n) =>
+        n.language === 'go' && n.kind === target.kind && n.qualifiedName === target.qualifiedName &&
+        goPackageDir(n.filePath) === dir && goPackageClause(n.filePath, context) === clause);
+      return E1_OUTPUT ? e1InPackage(dir, target.name, candidates) : candidates();
+    };
+    twins = E1_OUTPUT ? e1RememberReads(memo, target.id, read) : read();
     memo.set(target.id, twins);
   }
   if (twins.length < 2) return result;
@@ -31914,6 +31975,7 @@ function goAssertionBindings(filePath: string, context: ResolutionContext): Set<
   let memo = GO_ASSERTION_BINDINGS.get(context);
   if (!memo) GO_ASSERTION_BINDINGS.set(context, (memo = new Map()));
   let names = memo.get(filePath);
+  if (E1_OUTPUT && names) e1Escape(filePath);
   if (names) return names;
   names = new Set();
   for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
@@ -32058,10 +32120,27 @@ const GO_DOT_IMPORTS = new WeakMap<ResolutionContext, Map<string, GoDotImports>>
 function goDotImports(filePath: string, context: ResolutionContext): GoDotImports {
   let memo = GO_DOT_IMPORTS.get(context);
   if (!memo) GO_DOT_IMPORTS.set(context, (memo = new Map()));
-  let found = memo.get(filePath);
-  if (found) return found;
-  found = { dirs: [], outside: false };
-  for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
+  const found = memo.get(filePath);
+  if (found) {
+    if (E1_OUTPUT) {
+      e1MemoAnswer('goDotImports', true, ['go-imports', filePath.replace(/\\/g, '/')], found.dirs.length === 0 && !found.outside);
+      e1ReplayReads(memo, filePath);
+    }
+    return found;
+  }
+  const read = () => readGoDotImports(filePath, context);
+  const imports = E1_OUTPUT ? e1RememberReads(memo, filePath, read) : read();
+  if (E1_OUTPUT) {
+    e1MemoAnswer('goDotImports', false, ['go-imports', filePath.replace(/\\/g, '/')], imports.dirs.length === 0 && !imports.outside);
+  }
+  memo.set(filePath, imports);
+  return imports;
+}
+
+function readGoDotImports(filePath: string, context: ResolutionContext): GoDotImports {
+  const found: GoDotImports = { dirs: [], outside: false };
+  const readLines = () => context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
+  for (const line of E1_OUTPUT ? e1SourceAs(filePath, readLines) : readLines()) {
     // The imports come before any other declaration.
     if (/^(?:func|type|var|const)\b/.test(line)) break;
     const dot = /^\s*(?:import\s+)?\.\s+"([^"]+)"/.exec(line);
@@ -32071,7 +32150,6 @@ function goDotImports(filePath: string, context: ResolutionContext): GoDotImport
     // A relative or `/internal/` path is the project's own, mapped or not.
     else if (!dot[1]!.startsWith('.') && !dot[1]!.includes('/internal/')) found.outside = true;
   }
-  memo.set(filePath, found);
   return found;
 }
 
@@ -32094,9 +32172,11 @@ function goBareTypeDir(name: string, filePath: string, context: ResolutionContex
   const dir = dots.dirs.find((d) => goPackageTypes(name, d, context).length > 0);
   if (dir !== undefined) return dir;
   if (!dots.outside || !/^[A-Z]\w*$/.test(name)) return own;
+  if (E1_OUTPUT) e1Key(['go-body', filePath.replace(/\\/g, '/')]);
   if (!dots.types) {
     dots.types = new Set();
-    for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
+    const readLines = () => context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
+    for (const line of E1_OUTPUT ? e1SourceAs(filePath, readLines) : readLines()) {
       for (const m of line.replace(/\/\/.*$/, '').matchAll(/(?:^|[^\w.])type\s+([A-Za-z_]\w*)/g)) dots.types.add(m[1]!);
     }
   }
@@ -32396,12 +32476,17 @@ const GO_UNREAD_METHODS = new WeakMap<ResolutionContext, Map<string, Set<string>
 function goUnreadPackageFiles(dir: string, context: ResolutionContext): string[] {
   let memo = GO_UNREAD_FILES.get(context);
   if (!memo) GO_UNREAD_FILES.set(context, (memo = new Map()));
+  if (E1_OUTPUT) e1Key(['go-package-folder', dir === '.' ? '' : dir]);
   const hit = memo.get(dir);
-  if (hit) return hit;
+  if (hit) {
+    if (E1_OUTPUT) e1ReplayReads(memo, dir);
+    return hit;
+  }
   let files = GO_PACKAGE_FILES.get(context);
   if (!files) {
     files = new Map();
-    for (const f of context.getAllFiles()) {
+    const paths = E1_OUTPUT ? e1PackageFileInventory(() => context.getAllFiles()) : context.getAllFiles();
+    for (const f of paths) {
       if (!f.endsWith('.go') || f.endsWith('_test.go')) continue;
       const d = goPackageDir(f);
       const list = files.get(d);
@@ -32411,8 +32496,10 @@ function goUnreadPackageFiles(dir: string, context: ResolutionContext): string[]
     GO_PACKAGE_FILES.set(context, files);
   }
   // A file the index read has a node of its own, named after it.
-  const unread = (files.get(dir) ?? []).filter((f) =>
+  const ownFiles = files.get(dir) ?? [];
+  const read = () => ownFiles.filter((f) =>
     (context.getNodesInFileNamed?.(f, path.posix.basename(f)) ?? context.getNodesInFile(f)).length === 0);
+  const unread = E1_OUTPUT ? e1RememberReads(memo, dir, read) : read();
   memo.set(dir, unread);
   return unread;
 }
@@ -32426,9 +32513,11 @@ const GO_UNREAD_SCAN_BYTES = 32 * 1024 * 1024;
  * too large to read, or can't be.
  */
 function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<string> | null {
+  if (E1_OUTPUT) e1Escape(filePath);
   let memo = GO_UNREAD_METHODS.get(context);
   if (!memo) GO_UNREAD_METHODS.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
+  if (E1_OUTPUT) e1Count(hit === undefined ? 'direct:go-unread-methods-probe' : 'direct:go-unread-methods-memo');
   if (hit !== undefined) return hit;
   let methods: Set<string> | null = null;
   try {
@@ -32848,9 +32937,10 @@ function goPackageVarTypeText(
   if (depth > GO_VALUE_DEPTH) return undefined;
   const clause = imported ? undefined : goPackageClause(fromFile, context);
   const testFile = (f: string): boolean => /_test\.go$/.test(f);
-  const vars = context.getNodesByName(name).filter((n) =>
+  const read = () => context.getNodesByName(name).filter((n) =>
     n.language === 'go' && (n.kind === 'variable' || n.kind === 'constant') && goPackageDir(n.filePath) === dir &&
     (imported ? !testFile(n.filePath) : goPackageClause(n.filePath, context) === clause && (testFile(fromFile) || !testFile(n.filePath))));
+  const vars = E1_OUTPUT ? e1InPackage(dir, name, read) : read();
   let found: GoTyped;
   for (const v of vars) {
     const t = goPackageVarSpecType(v, name, context, depth + 1);
@@ -33017,7 +33107,19 @@ function goTypeSpec(node: Node, context: ResolutionContext): GoTypeSpec | null {
   let memo = GO_TYPE_SPECS.get(context);
   if (!memo) GO_TYPE_SPECS.set(context, (memo = new Map()));
   const hit = memo.get(node.id);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    if (E1_OUTPUT) e1MemoAnswer('goTypeSpec', true, ['go-type', e1Folder(node.filePath), node.name], hit === null);
+    return hit;
+  }
+  const spec = E1_OUTPUT
+    ? e1SourceAs(node.filePath, () => readGoTypeSpec(node, context))
+    : readGoTypeSpec(node, context);
+  if (E1_OUTPUT) e1MemoAnswer('goTypeSpec', false, ['go-type', e1Folder(node.filePath), node.name], spec === null);
+  memo.set(node.id, spec);
+  return spec;
+}
+
+function readGoTypeSpec(node: Node, context: ResolutionContext): GoTypeSpec | null {
   const lines = context.getFileLines?.(node.filePath) ?? context.readFile(node.filePath)?.split(/\r?\n/) ?? [];
   const code = blankGoCode(lines.slice(node.startLine - 1, Math.max(node.startLine, node.endLine)).join('\n'));
   let spec: GoTypeSpec | null = null;
@@ -33043,7 +33145,6 @@ function goTypeSpec(node: Node, context: ResolutionContext): GoTypeSpec | null {
     const underlying = code.slice(i, goStatementEnd(code, i)).trim();
     if (underlying) spec = { alias, params, underlying };
   }
-  memo.set(node.id, spec);
   return spec;
 }
 
@@ -33056,7 +33157,10 @@ function goStructMembers(node: Node, context: ResolutionContext): GoStructMember
   let memo = GO_STRUCT_MEMBERS.get(context);
   if (!memo) GO_STRUCT_MEMBERS.set(context, (memo = new Map()));
   const hit = memo.get(node.id);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    if (E1_OUTPUT) e1MemoAnswer('goStructMembers', true, ['go-type', e1Folder(node.filePath), node.name], hit === null);
+    return hit;
+  }
   let members: GoStructMembers | null = null;
   const spec = goTypeSpec(node, context);
   const open = spec ? /^struct\s*\{/.exec(spec.underlying) : null;
@@ -33078,6 +33182,7 @@ function goStructMembers(node: Node, context: ResolutionContext): GoStructMember
     }
   }
   memo.set(node.id, members);
+  if (E1_OUTPUT) e1MemoAnswer('goStructMembers', false, ['go-type', e1Folder(node.filePath), node.name], members === null);
   return members;
 }
 
@@ -33102,34 +33207,38 @@ function goTypeParamsAt(index: GoScopeIndex, filePath: string, at: number, conte
   if (!fn) return undefined;
   let memo = GO_FUNC_TYPE_PARAMS.get(context);
   if (!memo) GO_FUNC_TYPE_PARAMS.set(context, (memo = new Map()));
-  let params = memo.get(fn.id);
-  if (!params) {
-    params = new Map();
-    const lineStart = index.lineStarts[fn.startLine - 1] ?? 0;
-    // Through the end line: a one-line function's head is its only line.
-    const head = index.code.slice(lineStart, index.lineStarts[Math.min(fn.endLine, fn.startLine + 40)] ?? index.code.length);
-    // `func Name[T any](`, or `func (s *Set[T, U]) Name(`, whose type
-    // arguments name its type's parameters, constrained where the type is.
-    const generic = /^\s*func\s*(?:\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(\[)|[A-Za-z_]\w*\s*(\[))/.exec(head);
-    if (generic) {
-      const open = generic.index + generic[0].length - 1;
-      const close = goClosingBracket(head, open);
-      const inner = close > open ? head.slice(open + 1, close) : '';
-      if (generic[1] === undefined) {
-        params = goTypeParamList(inner);
-      } else {
-        const declared = goPackageTypes(generic[1], goPackageDir(filePath), context)
-          .map((n) => goTypeSpec(n, context)?.params).find((p) => p !== undefined && p.size > 0);
-        const constraints = declared ? [...declared.values()] : [];
-        goSplitTopLevel(inner, ',').forEach((p, k) => {
-          const ident = /^\s*([A-Za-z_]\w*)\s*$/.exec(p);
-          if (ident) params!.set(ident[1]!, constraints[k] ?? '');
-        });
-      }
-    }
-    memo.set(fn.id, params);
+  const cached = memo.get(fn.id);
+  if (cached) {
+    if (E1_OUTPUT) e1ReplayReads(memo, fn.id);
+    return cached.size > 0 ? cached : undefined;
   }
+  const read = () => readGoTypeParamsAt(index, filePath, fn, context);
+  const params = E1_OUTPUT ? e1RememberReads(memo, fn.id, read) : read();
+  memo.set(fn.id, params);
   return params.size > 0 ? params : undefined;
+}
+
+function readGoTypeParamsAt(index: GoScopeIndex, filePath: string, fn: Node, context: ResolutionContext): Map<string, string> {
+  const params = new Map<string, string>();
+  const lineStart = index.lineStarts[fn.startLine - 1] ?? 0;
+  // Through the end line: a one-line function's head is its only line.
+  const head = index.code.slice(lineStart, index.lineStarts[Math.min(fn.endLine, fn.startLine + 40)] ?? index.code.length);
+  // `func Name[T any](`, or `func (s *Set[T, U]) Name(`, whose type
+  // arguments name its type's parameters, constrained where the type is.
+  const generic = /^\s*func\s*(?:\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(\[)|[A-Za-z_]\w*\s*(\[))/.exec(head);
+  if (!generic) return params;
+  const open = generic.index + generic[0].length - 1;
+  const close = goClosingBracket(head, open);
+  const inner = close > open ? head.slice(open + 1, close) : '';
+  if (generic[1] === undefined) return goTypeParamList(inner);
+  const declared = goPackageTypes(generic[1], goPackageDir(filePath), context)
+    .map((n) => goTypeSpec(n, context)?.params).find((p) => p !== undefined && p.size > 0);
+  const constraints = declared ? [...declared.values()] : [];
+  goSplitTopLevel(inner, ',').forEach((p, k) => {
+    const ident = /^\s*([A-Za-z_]\w*)\s*$/.exec(p);
+    if (ident) params.set(ident[1]!, constraints[k] ?? '');
+  });
+  return params;
 }
 
 /**

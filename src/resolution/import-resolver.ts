@@ -11,6 +11,7 @@ import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
+import { E1_OUTPUT, e1InPackage } from './e1-dependencies';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
 import { resolveWorkspaceImport, workspaceImportTargets, type WorkspaceImportTargets } from './workspace-packages';
@@ -4675,21 +4676,14 @@ function findGoPackageMember(
 ): ResolvedRef | null {
   const pkgDir = context.getGoPackageDir?.(imp.source, ref.filePath);
   if (pkgDir == null) return null;
-  for (const node of context.getNodesByName(memberName)) {
-    if (node.language !== 'go') continue;
-    // A method is no member of its package: `pkg.Infof` is the package's
-    // function, never a method `(*Logger).Infof` declared beside it.
-    if (!node.isExported || node.kind === 'method') continue;
-    if (path.posix.dirname(node.filePath.replace(/\\/g, '/')) === pkgDir) {
-      return {
-        original: ref,
-        targetNodeId: node.id,
-        confidence: 0.9,
-        resolvedBy: 'import',
-      };
-    }
-  }
-  return null;
+  const find = () => context.getNodesByName(memberName).find((node) =>
+    node.language === 'go' && node.isExported && node.kind !== 'method' &&
+    path.posix.dirname(node.filePath.replace(/\\/g, '/')) === pkgDir
+  );
+  // A method is no member of its package: `pkg.Infof` is the package's
+  // function, never a method `(*Logger).Infof` declared beside it.
+  const node = E1_OUTPUT ? e1InPackage(pkgDir, memberName, find) : find();
+  return node ? { original: ref, targetNodeId: node.id, confidence: 0.9, resolvedBy: 'import' } : null;
 }
 
 /** Recursive depth cap for re-export chain following. Real codebases
