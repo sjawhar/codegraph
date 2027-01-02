@@ -174,8 +174,13 @@ export function verifySourceReads(root: string, admitted: ReadonlyMap<string, st
     const expected = admitted.get(file);
     if (expected === undefined && indexed === undefined) return false;
     const absolute = path.join(root, file);
-    const stat = fs.lstatSync(absolute);
-    const target = stat.isSymbolicLink() ? fs.readlinkSync(absolute, { encoding: 'buffer' }) : undefined;
+    let target: Buffer | undefined;
+    try {
+      if (fs.lstatSync(absolute).isSymbolicLink()) target = fs.readlinkSync(absolute, { encoding: 'buffer' });
+    } catch (error) {
+      // A deleted file reads as null, and the snapshot holds its missing digest (hashEntry).
+      if (!isMissingPathError(error)) throw error;
+    }
     const flags = indexed === undefined ? [true, false] : [indexed];
     if (!flags.some((inScope) => expected === (bytes === null
       ? snapshotFileDigest(root, file, inScope, expectedSize)
