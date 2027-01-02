@@ -379,6 +379,76 @@ for (const [label, row, pattern] of [
   });
 }
 
+// The keyed route proves some resolver input reads itself, with no reference
+// occurrence, and posts them under a pseudo-producer
+// (src/shared/resolution-dependencies.ts): -1 framework detection, -2 go.mod
+// layout, -3 synthesis inputs, -4 the Python root set. Only input-operation
+// postings carry one, and one operation may also be read unowned (producer 0).
+const pseudoProducers = [-1, -2, -3, -4];
+const pseudoOperation = producer => JSON.stringify(['readText', `pseudo${-producer}.json`, 'resolver']);
+
+function pseudoProducerFixture(t) {
+  const fixture = producerlessFixture(t);
+  const put = fixture.db.prepare(`INSERT INTO resolution_dependency_posting VALUES ('input-operation', ?, ?, 0)`);
+  for (const producer of pseudoProducers) put.run(pseudoOperation(producer), producer);
+  put.run(operation, -1);
+  return fixture;
+}
+
+const changeOne = (db, sql, ...args) => assert.equal(db.prepare(sql).run(...args).changes, 1, sql);
+
+test('sealed receipt parity accepts and compares input-operation postings under each pseudo-producer', t => {
+  const fresh = pseudoProducerFixture(t), published = pseudoProducerFixture(t);
+  const counts = compareProducerless(fresh, published, 'pseudo-producer postings');
+  assert.equal(counts.resolution_dependency_posting, 3);
+  assert.equal(counts[producerless], 3 + pseudoProducers.length + 1);
+});
+
+for (const [label, change] of [
+  ['planted pseudo-producer posting', db => changeOne(db, `INSERT INTO resolution_dependency_posting VALUES
+    ('input-operation', ?, -1, 0)`, JSON.stringify(['readText', 'planted.json', 'resolver']))],
+  ['missing pseudo-producer posting', db => changeOne(db, `DELETE FROM resolution_dependency_posting
+    WHERE kind = 'input-operation' AND producer = -3`)],
+  ['changed pseudo-producer posting key', db => changeOne(db, `UPDATE resolution_dependency_posting SET key = ?
+    WHERE kind = 'input-operation' AND key = ? AND producer = -1`, pseudoOperation(-5), pseudoOperation(-1))],
+  ['pseudo-producer posting marked empty', db => changeOne(db, `UPDATE resolution_dependency_posting SET empty = 1
+    WHERE kind = 'input-operation' AND key = ? AND producer = -1`, pseudoOperation(-1))],
+  ['posting moved to another pseudo-producer', db => changeOne(db, `UPDATE resolution_dependency_posting SET producer = -2
+    WHERE kind = 'input-operation' AND key = ? AND producer = -1`, pseudoOperation(-1))],
+  ['pseudo-producer posting read unowned instead', db => changeOne(db, `UPDATE resolution_dependency_posting SET producer = 0
+    WHERE kind = 'input-operation' AND key = ? AND producer = -4`, pseudoOperation(-4))],
+]) {
+  test(`sealed receipt parity rejects a ${label} in one base as a payload mismatch`, t => {
+    const fresh = pseudoProducerFixture(t), published = pseudoProducerFixture(t);
+    change(published.db);
+    assert.throws(() => compareProducerless(fresh, published, label),
+      error => rejects(/payload mismatch/)(error) && error.detail.subject === undefined);
+  });
+}
+
+for (const [label, row] of [
+  ['pseudo-producer -1 on a reference posting', ['name', 'missing_held', -1, 1]],
+  ['pseudo-producer -2 on a derived membership', ['derived-lookup', '5:final7:emitter7:channel1:x1:a', -2, 1]],
+  ['pseudo-producer -3 on a hierarchy-visibility reader', ['hierarchy-visibility', `${lookup}${unit}d`, -3, 0]],
+  ['pseudo-producer -4 on a node posting', ['node', 'a', -4, 0]],
+  ['fractional negative producer of an input operation', ['input-operation', pseudoOperation(-1), -1.5, 0]],
+]) {
+  test(`sealed receipt parity rejects a ${label} in one base as an invalid producer`, t => {
+    const fresh = pseudoProducerFixture(t), published = pseudoProducerFixture(t);
+    published.db.prepare('INSERT INTO resolution_dependency_posting VALUES (?, ?, ?, ?)').run(...row);
+    assert.throws(() => compareProducerless(fresh, published, label),
+      error => rejects(/invalid producer/)(error) && error.detail.subject === 'producer');
+  });
+}
+
+test('sealed receipt controls each fail the comparison of two bases with pseudo-producer postings', t => {
+  const fresh = pseudoProducerFixture(t), published = pseudoProducerFixture(t);
+  const { dir, path } = sealedFile(t, published);
+  assert.deepEqual(checkSealedReceiptControls(fresh.db, path, [fresh.manifest, published.manifest], dir), [
+    'planted producer-0 input-operation posting', 'changed producer-0 hierarchy-visibility marker',
+    'planted pseudo-producer input-operation posting', 'planted unknown negative producer']);
+});
+
 test('sealed receipt parity distinguishes empty from unread dependency evidence', t => {
   const fresh = sealedFixture(t), published = sealedFixture(t);
   for (const { db } of [fresh, published]) {
