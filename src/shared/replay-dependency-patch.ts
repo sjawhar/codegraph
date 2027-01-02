@@ -138,6 +138,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         AND name IN ('dependency_mask_edge_insert', 'dependency_mask_edge_update', 'dependency_mask_edge_delete')`).all();
     requirePatch(edgeMaskGuards.length === 3, 'damaged-prior-dependency-receipt');
     verifiedPriorExtractionPath = previousOverlayPath;
+    // Exact replay can still check each retained extraction proof independently.
+    requirePatch(db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema
+      WHERE type = 'table' AND name = 'raw_files'`).get(), 'unproved-predecessor-raw-files');
     // A sealed suffix can supply positions, but the staged feed must also
     // expose and mask those occurrences before it can resolve their readers.
     requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
