@@ -300,6 +300,9 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path) AS masked
     FROM base.raw_unresolved_refs r WHERE r.rowid = ?`) : undefined;
   const liveBase = new Map<number, boolean>();
+  const trace = process.env.CODEGRAPH_TRACE_SYNC_PROVENANCE === '1'
+    ? [] as Array<{ schema: string; address: readonly [string, string]; producer: number; disposition: string }>
+    : undefined;
   const seek = (schema: 'base' | 'prior_overlay') => {
     const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
     let rows = 0;
@@ -314,7 +317,10 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
             operationReaders.set(operation, null);
           }
         }
-        if (producer <= 0 || bundles?.withdrawn.has(producer)) continue;
+        if (producer <= 0 || bundles?.withdrawn.has(producer)) {
+          trace?.push({ schema, address, producer, disposition: producer <= 0 ? 'unowned' : 'withdrawn' });
+          continue;
+        }
         if (schema === 'base' && bundles) {
           let live = liveBase.get(producer);
           if (live === undefined) {
@@ -322,15 +328,23 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
             live = !!owner && !owner.masked && !priorResult?.get(producer);
             liveBase.set(producer, live);
           }
-          if (!live) continue;
+          if (!live) {
+            trace?.push({ schema, address, producer, disposition: 'masked-or-shadowed' });
+            continue;
+          }
         }
         producers.add(producer);
+        trace?.push({ schema, address, producer, disposition: 'selected' });
       }
     }
     return rows;
   };
   const basePostings = seek('base');
   const overlayPostings = hasPrior ? seek('prior_overlay') : 0;
+  if (trace) console.error('[sync-provenance] ' + JSON.stringify({
+    step: 'selection', paths, inputPaths, hasPrior, sourceOrderChanged,
+    changedContacts: [...contacts.values()], producers: [...producers], postings: trace,
+  }));
   let unprovedOperation = false;
   for (const [operation, reason] of operationReaders) {
     if (reason === null) continue;

@@ -223,6 +223,13 @@ export class ResolutionDependencyCapture {
     if (!reads) return;
     if (kind === INPUT_OPERATION_POSTING_KIND) this.inputMemo?.keys.add(key);
     const address = `${kind}\0${key}`;
+    if (process.env.CODEGRAPH_TRACE_SYNC_PROVENANCE === '1' && !reads.has(address) &&
+        (kind === 'scope' || kind === 'source-order' || kind === 'project-package-inventory')) {
+      console.error('[sync-provenance] ' + JSON.stringify({
+        step: 'broad-read', kind, key, producer: this.active?.producer,
+        stack: new Error().stack?.split('\n').slice(2, 10),
+      }));
+    }
     if (empty || !reads.has(address)) reads.set(address, [kind, key, empty]);
   }
 

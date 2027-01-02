@@ -1887,6 +1887,13 @@ export class ReferenceResolver {
   }
 
   resolveOne(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    if (process.env.CODEGRAPH_TRACE_SYNC_PROVENANCE === '1' && ref.referenceKind === 'calls') {
+      console.error('[sync-provenance] ' + JSON.stringify({
+        step: 'resolve-one', root: this.projectRoot, id: ref.rowId, path: ref.filePath, name: ref.referenceName,
+        witnessed: this.referenceWitnesses?.mode, exactDependency: this.referenceDependencies?.exact(),
+        selectedView: !!selectedView, stack: new Error().stack?.split('\n').slice(2, 10),
+      }));
+    }
     if (selectedView) {
       const context = this.observeDependencyView(selectedView);
       this.lastResolved = { ref, context };

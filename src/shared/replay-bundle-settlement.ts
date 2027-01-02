@@ -60,7 +60,9 @@ export function prepareBundleSettlement(
   const coords = hooks.order ?? bundleCoordinates(db, bundles, sourcePositions, batchSize);
   const getRef = db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM temp.dependency_raw_refs WHERE id = ?`);
   const exact = new Map<number, RawReference>(bundles.inserted.map(row => [row.id, row]));
-  for (const id of [...selection.producers, ...(hooks.initialVisibilityReaders ?? [])]) {
+  const visibilityReaders = [...(hooks.initialVisibilityReaders ?? [])];
+  const trace = process.env.CODEGRAPH_TRACE_SYNC_PROVENANCE === '1';
+  for (const id of [...selection.producers, ...visibilityReaders]) {
     const row = getRef.get(id) as RawReference | undefined;
     requirePatch(row, 'missing-live-dependency-producer');
     exact.set(id, row);
@@ -70,6 +72,12 @@ export function prepareBundleSettlement(
     return { row, phase, batch: coordinate.batch, rawOrdinal: coordinate.rawOrdinal };
   };
   const ranked = [...exact.values()].map(rank);
+  if (trace) console.error('[sync-provenance] ' + JSON.stringify({
+    step: 'bundle-feed', replacementPaths: bundles.changes.map(change => change.path),
+    inserted: bundles.inserted.map(row => row.id), visibilityReaders,
+    ranked: ranked.map(({ row, phase, batch, rawOrdinal }) =>
+      ({ id: row.id, path: row.file_path, name: row.reference_name, phase, batch, rawOrdinal })),
+  }));
   const superseded = new Set([...bundles.withdrawn, ...exact.keys()]);
   stage.withdrawReferences(superseded);
   const arbitration = openReferenceEdgeArbitration(db, superseded, id => coords.coordinate(id).coordinate.rawOrdinal,
@@ -147,6 +155,9 @@ export function prepareBundleSettlement(
         if (exact.has(id) || superseded.has(id)) continue;
         const row = getRef.get(id) as RawReference | undefined;
         requirePatch(row, 'missing-live-visibility-reader');
+        if (trace) console.error('[sync-provenance] ' + JSON.stringify({
+          step: 'visibility-reschedule', id, path: row.file_path, name: row.reference_name, phase, batch,
+        }));
         feed.add(rank(row));
         exact.set(id, row);
         superseded.add(id);
