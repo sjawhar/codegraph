@@ -129,15 +129,15 @@ import { routes } from './routes';
 export const table = createBrowserRouter(routes);
 `);
     const mutated = await compare(['api/app.ts', 'ui/router.tsx', 'table-app/routes.tsx', 'table-app/router.tsx'], true);
-    const fallbackDb = createDatabase(mutated.stageDbPath, { readOnly: true }).db;
+    const mutatedDb = createDatabase(mutated.stageDbPath, { readOnly: true }).db;
     try {
-      attachBase(fallbackDb, baseDbPath);
-      expect(fallbackDb.prepare(`SELECT id FROM nodes WHERE kind = 'route' AND name = '/table-new'`).get()?.id)
+      attachBase(mutatedDb, baseDbPath);
+      expect(mutatedDb.prepare(`SELECT id FROM nodes WHERE kind = 'route' AND name = '/table-new'`).get()?.id)
         .toContain(':table:');
-    } finally { fallbackDb.close(); }
+    } finally { mutatedDb.close(); }
     expect(regular.replayWork.groupReferencesAdmitted).toBe(1);
-    expect(mutated.replayWork.groupReferencesAdmitted).toBe(0);
-    expect(mutated.referenceWrites.omitted).toBe(0);
+    expect(mutated.replayWork.groupReferencesAdmitted).toBe(regular.replayWork.groupReferencesAdmitted);
+    expect(mutated.referenceWrites.omitted).toBeGreaterThan(0);
     expect(witness).toBeDefined();
     const dispatched = ['express', 'react', 'react-router'];
     const probes = JSON.parse(String(witness!.probes)) as Array<[string, string]>;

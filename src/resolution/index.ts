@@ -707,7 +707,7 @@ export class ReferenceResolver {
    * Caches are cleared before/after so the post-extract pass sees fresh DB
    * state and downstream queries see the updated names.
    */
-  runPostExtract(beforeReferenceMutation?: () => void): number {
+  runPostExtract(beforeReferenceMutation?: () => void, appendReferences?: (refs: UnresolvedReference[]) => void): number {
     let updated = 0;
     this.clearCaches();
     for (const fw of this.frameworks) {
@@ -727,7 +727,7 @@ export class ReferenceResolver {
     for (const fw of this.frameworks) {
       if (!fw.crossFileNodes) continue;
       try {
-        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context), beforeReferenceMutation);
+        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context), beforeReferenceMutation, appendReferences);
       } catch (err) {
         logDebug(`Framework '${fw.name}' crossFileNodes failed`, {
           error: err instanceof Error ? err.message : String(err),
@@ -747,7 +747,8 @@ export class ReferenceResolver {
    * so they rebind elsewhere or park as failed. Unchanged nodes are not
    * touched, so their edges survive. Returns the number of nodes changed.
    */
-  private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void): number {
+  private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void,
+    appendReferences?: (refs: UnresolvedReference[]) => void): number {
     const wanted = new Map<string, Node>();
     for (const node of result.nodes) if (result.owns(node)) wanted.set(node.id, node);
     const existing = new Map<string, Node>();
@@ -774,10 +775,12 @@ export class ReferenceResolver {
       }
     }
     if (added.length > 0) {
-      beforeReferenceMutation?.();
+      if (!appendReferences) beforeReferenceMutation?.();
       this.queries.insertNodes(added);
       const ids = new Set(added.map((n) => n.id));
-      this.queries.insertUnresolvedRefsBatch(result.references.filter((r) => ids.has(r.fromNodeId)));
+      const refs = result.references.filter((r) => ids.has(r.fromNodeId));
+      if (appendReferences) appendReferences(refs);
+      else this.queries.insertUnresolvedRefsBatch(refs);
       changed += added.length;
     }
     return changed;
@@ -3035,7 +3038,16 @@ export class ReferenceResolver {
       frameworks.every((framework, index) => supportsFrameworkNoop(framework) && framework.name === args[index + 1]);
   }
 
-  private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined, witnesses: ReferenceWitnesses): ReferenceOutcome {
+  private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined,
+    witnesses: ReferenceWitnesses, appended: boolean): ReferenceOutcome {
+    const resolve = (selectedView?: ResolutionContext): ReferenceOutcome => {
+      const result = this.resolveOneTimed(ref, selectedView);
+      return { result, nameTail: result ? undefined : this.parkable(ref).nameTail };
+    };
+    if (appended) {
+      witnesses.stats.resolved++;
+      return resolve();
+    }
     const base = this.context;
     const name = ref.referenceName;
     // The builtin checks can use a file binding cache or read the global
@@ -3055,10 +3067,6 @@ export class ReferenceResolver {
     const classView = expressionLanguage ? this.classExpressionFreeContextFor(ref, base) : null;
     const effective = classView ?? base;
     const hiddenOnly = classView ? this.classExpressionOnlyNames() : null;
-    const resolve = (selectedView?: ResolutionContext): ReferenceOutcome => {
-      const result = this.resolveOneTimed(ref, selectedView);
-      return { result, nameTail: result ? undefined : this.parkable(ref).nameTail };
-    };
     // Version 5 can supply individual bare-call witnesses under the same
     // scope. Builtins and excluded graph views still take the exact path.
     const reuseScope = ref.language !== 'python' || witnesses.canReusePython ||
@@ -3161,7 +3169,8 @@ export class ReferenceResolver {
    */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
-    maybeYield: MaybeYield
+    maybeYield: MaybeYield,
+    postExtractStart = Number.POSITIVE_INFINITY,
   ): Promise<ResolutionResult> {
     this.warmCaches();
     this.advanceSupertypeGeneration();
@@ -3182,7 +3191,8 @@ export class ReferenceResolver {
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
       };
-      const outcome = this.referenceWitnesses && this.resolveWitnessed(ref, raw.candidates, this.referenceWitnesses);
+      const outcome = this.referenceWitnesses && this.resolveWitnessed(ref, raw.candidates, this.referenceWitnesses,
+        (raw.rowId ?? 0) >= postExtractStart);
       const result = outcome ? outcome.result : this.resolveOneTimed(ref);
       if (result) {
         resolved.push(result);
@@ -3357,28 +3367,33 @@ export class ReferenceResolver {
     ) => Promise<ResolutionResult>,
     afterBatchedResolution?: () => void,
     phases?: SharedPhaseObserver,
-    prepareReferences?: (canStream: boolean) => ReplayReferenceFeed | undefined,
+    prepareReferences?: (canStream: boolean, appended: readonly UnresolvedReference[]) => ReplayReferenceFeed | undefined,
   ): Promise<void> {
     phases?.enter('post-extract');
     // Some framework detectors need the indexed files (for example the Swift
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
-    // Express only renames route nodes. React's cross-file reconciliation can
-    // write pending refs, so spill before that mutation. Both hooks read source
-    // and graph nodes, not the pending table; unknown hooks start physical.
+    // These hooks read source and graph nodes. Only React's table reconciliation
+    // appends pending inputs; a node deletion can also remove raw pending rows.
     let canStream = prepareReferences !== undefined && !this.frameworks.some((framework) =>
-      framework.name !== 'react' && (framework.crossFileNodes || framework.postExtract && framework.name !== 'express'));
-    if (!canStream) prepareReferences?.(false);
+      (framework.crossFileNodes && framework !== reactResolver) ||
+      (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
+    const appended: UnresolvedReference[] = [];
+    if (!canStream) prepareReferences?.(false, appended);
     const fallback: { failure?: { error: unknown } } = {};
-    this.runPostExtract(canStream ? () => {
+    const spillBeforeDelete = () => {
       if (!canStream) return;
       canStream = false;
-      try { prepareReferences?.(false); }
+      try { prepareReferences?.(false, appended); }
       catch (error) { fallback.failure = { error }; throw error; }
+    };
+    this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? (refs) => {
+      if (canStream) for (const ref of refs) appended.push(ref);
+      else this.queries.insertUnresolvedRefsBatch(refs);
     } : undefined);
     if (fallback.failure) throw fallback.failure.error;
-    const feed = canStream ? prepareReferences?.(true) : undefined;
+    const feed = canStream ? prepareReferences?.(true, appended) : undefined;
     phases?.checkpoint('post-extract');
     phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
@@ -3637,7 +3652,7 @@ export class ReferenceResolver {
         if (pool) await pool.destroy().catch(() => undefined);
         pool = null;
       }
-      return this.resolveBatchYielding(batch, maybeYield);
+      return this.resolveBatchYielding(batch, maybeYield, referenceFeed?.postExtractStart);
     };
 
     // Bulk edge load: on big runs, drop the non-unique edge indexes for the
