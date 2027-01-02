@@ -7,6 +7,7 @@ import {
 } from '../resolution/const-alias-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import { compareSynthesisPaths } from '../resolution/event-emitter-synthesizer';
+import { PACKAGE_INVENTORY_KIND } from '../resolution/manifest-scope';
 import type { ResolutionContext } from '../resolution/types';
 import type { Node } from '../types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -48,12 +49,19 @@ interface ScopedConstAliasSynthesis {
   work: ScopedConstAliasWork;
 }
 
+/**
+ * The lookup kinds an alias partition reads. `workspace-manifest-inventory` is read by a predecessor
+ * built before the evaluator posted `workspace-set` '' in its place.
+ */
 const ALIAS_LOOKUPS: Readonly<Record<string, true>> = {
   source: true, 'path-exists': true, 'alias-config': true, 'declared-package': true, 'workspace-set': true,
   'source-order': true, ambient: true, 'export-name': true, 'import-name': true, 'file-name': true,
   'graph-file': true, node: true, name: true, qualified: true, extends: true, outgoing: true,
-  [INPUT_OPERATION_POSTING_KIND]: true,
+  [PACKAGE_INVENTORY_KIND]: true, 'workspace-manifest-inventory': true, [INPUT_OPERATION_POSTING_KIND]: true,
 };
+
+/** The manifests the resolver's workspace map is read from (dependency-selection.ts WORKSPACE_MANIFEST). */
+const WORKSPACE_MANIFEST = /(?:^|\/)(?:package\.json|oh-package\.json5|pnpm-workspace\.yaml)$/;
 
 function readBinding(row: DerivedRead): ConstAliasBinding {
   const binding: unknown = JSON.parse(row.lookupKey);
@@ -95,9 +103,13 @@ export async function planScopedConstAliasSynthesis(input: ScopedConstAliasInput
     if (/\.jsonc?$/i.test(file)) changed('alias-config', '');
     if (/(?:^|\/)package\.json$/.test(file)) {
       changed('declared-package', '');
-      changed('workspace-set', '');
+      // The project's own package names are read from every package.json at or above an indexed file.
+      changed(PACKAGE_INVENTORY_KIND, '');
     }
-    if (file === 'pnpm-workspace.yaml') changed('workspace-set', '');
+    if (WORKSPACE_MANIFEST.test(file)) {
+      changed('workspace-set', '');
+      changed('workspace-manifest-inventory', '');
+    }
   }
   for (const file of input.changedFiles) changeFile(file);
   for (const { kind, key } of input.changedLookups) {
