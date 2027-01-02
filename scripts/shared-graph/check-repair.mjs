@@ -152,9 +152,9 @@ function xdgMode000(cell, options) {
   return { fixture: fixture.root, streams: fixture.streams };
 }
 
-// C: decision 65's named order cases. order-baseline.cjs and
-// decision-65-pinned.json are Task 3's fixture driver and pinned answers,
-// copied byte for byte (sha256 054175e6…84dcd6e and 393842a6…6c4b94).
+// Class C runs the named order cases in order-baseline.cjs with a managed store.
+// The pinned answers in decision-65-pinned.json are copied byte for byte
+// (sha256 393842a6…6c4b94).
 // The subject must give one answer on the fresh, synced and shared arms, equal
 // to the pinned fork answer. The baseline must match the pinned offer answer
 // and fail the same arm check, or the check could not have failed.

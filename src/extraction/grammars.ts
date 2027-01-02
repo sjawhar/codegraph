@@ -261,7 +261,7 @@ export function isSourceFile(filePath: string, overrides?: Record<string, Langua
  * What marks a Shopify theme's root, beside its `templates/` and `sections/`:
  * the `layout/theme.liquid` every theme must have, or its settings schema.
  */
-const SHOPIFY_THEME_MARKERS = ['layout/theme.liquid', 'config/settings_schema.json'];
+export const SHOPIFY_THEME_MARKERS = ['layout/theme.liquid', 'config/settings_schema.json'] as const;
 
 /** The folders a Shopify theme is made of. */
 const SHOPIFY_THEME_FOLDERS = /^(assets|blocks|config|layout|locales|sections|snippets|templates)$/i;

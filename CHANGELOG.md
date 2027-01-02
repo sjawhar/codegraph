@@ -21,6 +21,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - With `CODEGRAPH_SHARED_CONFIG` set, clones and worktrees can share a read-only CodeGraph index and store their own graph changes.
+- Build a shared base at a specific commit with `codegraph base build --commit` and advance it with `codegraph base update`, which reuses extraction for unchanged files.
+- Use `codegraph base gc` to reclaim space from unused shared bases while active readers keep their generations.
 - Fork releases include an `ENGINE` file so you can inspect the default settings and format versions for shared indexes.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.

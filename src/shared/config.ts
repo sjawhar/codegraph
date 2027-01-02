@@ -4,15 +4,15 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { runConsumerCommand } from './consumer-command';
 import { engineHash } from './engine-id';
-import { holdLock, missing } from './files';
+import { holdLock, missing, ownedEntry } from './files';
 
 type BucketPair = Record<string, string>;
 
 export interface SharedRepository {
   repo: string;
+  repositoryId?: number;
   defaultBranch: string;
   sourceClone?: string;
-  repositoryId?: number;
 }
 
 export interface SharedConfig {
@@ -56,12 +56,16 @@ export function normalizeOrigin(origin: string): string | null {
   return validRepo(repo) ? repo : null;
 }
 
-function validRepo(repo: string): boolean {
+export function validRepo(repo: string): boolean {
   return /^[a-z0-9][a-z0-9.-]*\/[\w.-]+\/[\w.-]+$/.test(repo) &&
     repo.split('/').every((segment) => segment !== '.' && segment !== '..');
 }
 
-function absoluteSetting(value: string): string {
+export function validRepositoryId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+export function absoluteSetting(value: string): string {
   const resolved = value.startsWith('~/') ? path.join(homedir(), value.slice(2)) : value;
   if (!path.isAbsolute(resolved)) throw new Error('CodeGraph shared paths must be absolute');
   return path.normalize(resolved);
@@ -89,7 +93,7 @@ function readRepositories(input: unknown, filename: string, managed = false): Sh
     seen.add(entry.repo);
     const { repo, defaultBranch, sourceClone, repositoryId } = entry;
     if (repositoryId === undefined ? managed
-      : !Number.isSafeInteger(repositoryId) || repositoryId <= 0 || ids.has(repositoryId)) {
+      : !validRepositoryId(repositoryId) || ids.has(repositoryId)) {
       throw new Error(`Invalid or repeated repository ID in ${filename}`);
     }
     if (repositoryId !== undefined) ids.add(repositoryId);
@@ -137,16 +141,17 @@ export function consumerConfigPath(): string | undefined {
   return filename ? path.resolve(filename) : undefined;
 }
 
-function readConfigFile(filename: string, pair?: BucketPair): SharedConfig | null {
+function readConfigFile(filename: string, pair?: BucketPair, keepUntagged = false): SharedConfig | null {
   const input = readJson(filename) as Partial<SharedConfig> | null | undefined;
   if (input === undefined) return null;
   const buckets = readBuckets(input?.buckets);
-  if (pair && !sameBuckets(pair, buckets)) return null;
+  if (pair && buckets && !sameBuckets(pair, buckets)) return null;
   if (!input || !Array.isArray(input.repositories)) throw new Error(`Expected repositories array in ${filename}`);
   if ((input.buckets !== undefined && !buckets) ||
       ((buckets || input.listRevision !== undefined) && !validRevision(input.listRevision))) {
     throw new Error(`Invalid bucket pair or list revision in ${filename}`);
   }
+  if (pair && !buckets && !keepUntagged) return null;
   const store = process.env.CODEGRAPH_SHARED_DIR || input.store;
   if (typeof store !== 'string') throw new Error(`Expected store path in ${filename}`);
   return {
@@ -179,6 +184,38 @@ function newestHeldConfig(filename: string, installed: SharedConfig | null, pair
   return { store, repositories, listRevision: image.revision, buckets };
 }
 
+export function resolveSharedStore(storeOverride = process.env.CODEGRAPH_SHARED_DIR): { store: string; fetchLockRoot: string } {
+  const managedConfig = process.env.CODEGRAPH_SHARED_CONFIG;
+  if (!managedConfig) {
+    const store = storeOverride || readSharedConfig()?.store;
+    if (!store) throw new Error('No CodeGraph shared store is configured');
+    const root = absoluteSetting(store);
+    return { store: root, fetchLockRoot: root };
+  }
+
+  try {
+    const configFile = absoluteSetting(managedConfig);
+    ownedEntry(configFile);
+    const root = path.dirname(configFile);
+    const config = readSharedConfig();
+    if (!config) throw new Error('No CodeGraph shared store is configured');
+    const configuredStore = config.store;
+    const store = storeOverride ? absoluteSetting(storeOverride) : configuredStore;
+    // An explicit local source list can name a standalone store. Managed lists
+    // and inherited fetch locks must both use the consumer's engine-store layout.
+    if (!config.buckets && process.env.CODEGRAPH_FETCH_LOCK_FD === undefined &&
+        !/^[a-f0-9]{64}$/.test(path.basename(configuredStore))) return { store, fetchLockRoot: store };
+    for (const engineStore of [configuredStore, store]) {
+      if (path.dirname(engineStore) !== root || !/^[a-f0-9]{64}$/.test(path.basename(engineStore))) {
+        throw new Error(`Expected ${engineStore} to be an engine store directly under ${root}`);
+      }
+    }
+    return { store, fetchLockRoot: root };
+  } catch (cause) {
+    throw new Error(`Cannot resolve the shared store root from ${managedConfig}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+}
+
 export function checkoutOrigin(root: string): string | null {
   const values = git(root, ['config', '--null', '--get-all', 'remote.origin.url']).split('\0');
   const url = values[0];
@@ -199,9 +236,13 @@ export function sharedCheckout(location: string, options: {
   const filename = consumerConfigPath();
   if (!filename) return null;
   const pair = configuredBuckets();
-  let config = readConfigFile(filename, pair);
+  const installed = readConfigFile(filename, pair, options.newestHeld);
+  let config = pair && !installed?.buckets ? null : installed;
   if (options.newestHeld) config = newestHeldConfig(filename, config, pair);
-  if (!config?.repositories.length && !options.refresh && !options.checkUnlistedOverlay) return null;
+  // An untagged installed list can still show that a checkout was listed.
+  // A verified list for the configured pair supersedes that evidence, at any revision.
+  const unverified = options.newestHeld && !config ? installed?.repositories : undefined;
+  if (!config?.repositories.length && !unverified?.length && !options.refresh && !options.checkUnlistedOverlay) return null;
   let root: string;
   try {
     root = realpathSync(git(location, ['rev-parse', '--show-toplevel']).trimEnd());
@@ -229,7 +270,12 @@ export function sharedCheckout(location: string, options: {
       return config?.repositories.find(entry => entry.repo === origin);
     }, options.rebuildLegacy);
   }
-  if (!repository) return null;
+  if (!repository) {
+    if (unverified?.some(entry => entry.repo === origin)) {
+      throw new Error('base-missing: Cannot verify source list bucket provenance. Run "codegraph-bases prepare" for this checkout.');
+    }
+    return null;
+  }
   const store = currentStore();
   return { root, store, repository, repoDir: path.join(store, repository.repo), consumerRoot };
 }

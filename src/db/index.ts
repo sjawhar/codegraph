@@ -412,6 +412,7 @@ export class DatabaseConnection {
           db.exec('BEGIN');
           db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
         }
+        checkBase?.();
         connection.differenceCount = attachBase(db, basePath);
         connection.baseLease = () => {
           try { release(); } finally { releaseOverlay?.(); }

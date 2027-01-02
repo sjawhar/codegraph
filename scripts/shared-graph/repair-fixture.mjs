@@ -43,7 +43,6 @@ export class Fixture {
     return {
       PATH: process.env.PATH, HOME: this.home, TMPDIR: process.env.TMPDIR ?? '/tmp',
       XDG_CONFIG_HOME: fresh ? this.freshXdg : this.sharedXdg,
-      ...(fresh ? {} : { CODEGRAPH_SHARED_CONFIG: this.config }),
       CODEGRAPH_SHARED_DIR: '', CODEGRAPH_DIR: '.codegraph', CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_DAEMON: '1',
       NO_COLOR: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...this.extraEnv, ...extra,
     };

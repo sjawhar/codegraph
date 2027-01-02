@@ -97,7 +97,8 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
         frameworkNames && frameworkNames.length > 0
           ? frameworks().getApplicableFrameworks(
               frameworks().getAllFrameworkResolvers().filter((r) => frameworkNames.includes(r.name)),
-              language
+              language,
+              filePath,
             ).some((fw) => !!fw.extract)
           : false;
       if (!frameworksNeedDecode && !(language === 'cpp' && mayDefineCppMacroMethods(content!))) {

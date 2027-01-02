@@ -37,29 +37,41 @@ function fixture(files: Record<string, string> = {}) {
 function sharedFixture(files: Record<string, string> | ((baseSource: string) => Record<string, string>)) {
   const { root, write } = fixture();
   const sourceClone = path.join(root, 'repository');
-  const store = path.join(root, 'store');
+  const config = path.join(root, 'config');
+  const store = path.join(config, 'codegraph', 'a'.repeat(64));
   const checkout = path.join(root, 'checkout');
   const fresh = path.join(root, 'fresh');
   const freshAfter = path.join(root, 'fresh-after');
   const repo = 'github.com/example/input-witness';
   const repository = { repo, defaultBranch: 'main', sourceClone };
   const repoDir = path.join(store, repo);
+  const bases = path.join(repoDir, 'bases');
+  const baseStage = path.join(bases, '.building-PHP001');
+  const baseSource = path.join(baseStage, 'source');
   fs.mkdirSync(sourceClone);
   git(sourceClone, ['init', '--initial-branch=main']);
   git(sourceClone, ['remote', 'add', 'origin', `https://${repo}.git`]);
   write('repository/.gitignore', '/node_modules/\n/.codegraph/\n');
-  const tracked = typeof files === 'function' ? files(path.join(repoDir, 'source')) : files;
+  const tracked = typeof files === 'function' ? files(baseSource) : files;
   for (const [relative, content] of Object.entries(tracked)) write(`repository/${relative}`, content);
   git(sourceClone, ['add', '.']);
   git(sourceClone, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Fixture']);
   for (const worktree of [checkout, fresh, freshAfter]) git(sourceClone, ['worktree', 'add', '--detach', worktree, 'HEAD']);
-  const config = path.join(root, 'config');
   write('config/codegraph/shared.json', JSON.stringify({ store, repositories: [repository] }));
   vi.stubEnv('XDG_CONFIG_HOME', config);
   vi.stubEnv('CODEGRAPH_SHARED_CONFIG', path.join(config, 'codegraph', 'shared.json'));
   vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  if (typeof files === 'function') {
+    // Only the literal-include fixture needs to know its private build root before committing.
+    const makeTemp = fs.mkdtempSync.bind(fs);
+    vi.spyOn(fs, 'mkdtempSync').mockImplementation((prefix, options) => {
+      if (prefix !== path.join(bases, '.building-')) return makeTemp(prefix, options);
+      fs.mkdirSync(baseStage, { mode: 0o700 });
+      return baseStage;
+    });
+  }
   const shared: SharedCheckout = { root: checkout, store, repository, repoDir };
-  return { root, write, fresh, freshAfter, shared };
+  return { root, write, fresh, freshAfter, shared, baseSource };
 }
 
 async function freshCallees(root: string, fromFile: string, callerName: string): Promise<string[]> {
@@ -327,13 +339,13 @@ it.runIf(process.platform !== 'win32').each(['{"exclude":["hidden/"],"webRoot":"
       ...(original === null ? {} : { 'codegraph.json': original }),
       'main.ts': 'export function visible() { return 1; }\n',
     });
-    const configFile = path.join(shared.repoDir, 'source', 'codegraph.json');
     const snapshot = snapshotOps.snapshot;
     let captures = 0;
-    vi.spyOn(snapshotOps, 'snapshot').mockImplementation((root, priorTextRead) => {
+    vi.spyOn(snapshotOps, 'snapshot').mockImplementation((root, source, priorTextRead) => {
+      const configFile = path.join(root, 'codegraph.json');
       captures++;
       if (captures === 1) fs.writeFileSync(configFile, changed);
-      const captured = snapshot(root, priorTextRead);
+      const captured = snapshot(root, source, priorTextRead);
       if (captures === 2) {
         if (original === null) fs.unlinkSync(configFile);
         else fs.writeFileSync(configFile, original);
@@ -346,8 +358,8 @@ it.runIf(process.platform !== 'win32').each(['{"exclude":["hidden/"],"webRoot":"
   });
 
 it.runIf(process.platform !== 'win32')('refuses attachment when a literal PHP include only resolves inside the base root', async () => {
-  const { fresh, shared } = sharedFixture(baseSource => ({
-    'main.php': `<?php require '${path.join(baseSource, 'lib.php')}';`,
+  const { fresh, shared, baseSource } = sharedFixture(root => ({
+    'main.php': `<?php require '${path.join(root, 'lib.php')}';`,
     'lib.php': '<?php function included() {}',
   }));
   const manifest = await buildBase(shared.repository.repo);
@@ -364,7 +376,7 @@ it.runIf(process.platform !== 'win32')('refuses attachment when a literal PHP in
     const callers = graph.getNodesInFile('main.php').map(node => node.id);
     expect(graph.getOutgoingEdgesFrom(callers, ['imports'])).toEqual([]);
   } finally { graph.close(); }
-  const literal = path.join(shared.repoDir, 'source', 'lib.php');
+  const literal = path.join(baseSource, 'lib.php');
   const witness = manifest.resolutionInputs.find(({ op }) => op.op === 'kind' && op.path === literal);
   expect(witness).toBeDefined();
   expect(replayInput(shared.root, witness!)).toBe(false);

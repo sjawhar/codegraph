@@ -5,7 +5,8 @@ import { DatabaseConnection } from '../db';
 import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { DIRECTORY_TOKEN_NAME, readDirectoryToken } from '../db/fts-scorer';
 import { getCodeGraphDir } from '../directory';
-import type { SharedCheckout } from './config';
+import { validRepositoryId, type SharedCheckout } from './config';
+import { BaseInvariantError } from './base-invariants';
 import { atomicWrite, fileIdentity, fsyncPath, holdLock, openOwnedDirectory, ownedEntry, missing, type HeldFileLock } from './files';
 import { SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
@@ -13,7 +14,8 @@ import type { InputFile } from './snapshot';
 import { runConsumerCommand } from './consumer-command';
 import { engine, engineHash, engineId } from './engine-id';
 import { checkDirectoryAlias, checkoutHash, checkoutIdentity, createCheckoutWitness, createDirectoryIdentity,
-  directoryIdentity, ensureCheckoutIdentity, readOverlayRegistration, registerOverlay, relocateOverlayRegistration, withOverlayRegistrationLock,
+  directoryIdentity, ensureCheckoutIdentity, hasInterruptedOverlayPublication, readOverlayRegistration, registerOverlay,
+  relocateOverlayRegistration, withOverlayRegistrationLock,
   type DirectoryBinding, type DirectoryObservation } from './registry';
 
 export { engine, engineHash, engineId };
@@ -28,6 +30,9 @@ export interface BaseManifest {
   tree: string;
   engine: typeof engine;
   extractionInputs: InputFile[];
+  extractionContextDigest?: string;
+  emptyScope?: true;
+  reparsedRetainedFiles?: number;
   resolutionInputs: InputWitness[];
   files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
 }
@@ -60,7 +65,7 @@ export class SharedIndexError extends Error {
   }
 }
 
-function generationName(value: unknown): value is string {
+export function generationName(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 }
 
@@ -71,28 +76,49 @@ export function generationDirectory(repoDir: string, generation: string): string
 
 export function newest(repoDir: string): string | null {
   const filename = path.join(repoDir, 'newest');
-  try { ownedEntry(filename); } catch (error) { if (missing(error)) return null; throw error; }
-  const generation = fs.readFileSync(filename, 'utf8').trimEnd();
+  let generation: string;
+  try {
+    ownedEntry(filename);
+    generation = fs.readFileSync(filename, 'utf8').trimEnd();
+  } catch (error) { if (missing(error)) return null; throw error; }
   if (!generationName(generation)) throw new SharedIndexError('incompatible', 'Invalid newest generation pointer');
   return generation;
 }
 
-export function readManifest(repoDir: string, generation: string): BaseManifest {
+export function hasWithdrawalTombstone(repoDir: string, generation: string): boolean {
+  if (!generationName(generation)) throw new SharedIndexError('incompatible', 'Invalid base generation identifier');
+  try {
+    ownedEntry(path.join(repoDir, 'withdrawn', generation));
+    return true;
+  } catch (error) { if (missing(error)) return false; throw error; }
+}
+
+export function readManifest(repoDir: string, generation: string, purpose: 'read' | 'update-parent' = 'read'): BaseManifest {
   const dir = generationDirectory(repoDir, generation);
+  checkWithdrawalMarker(path.join(repoDir, 'withdrawn', generation), generation);
+  checkWithdrawalMarker(path.join(dir, 'withdrawn'), generation);
   ownedEntry(dir, true);
   const filename = path.join(dir, 'manifest.json');
   ownedEntry(filename);
   const value: BaseManifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
-  if (value.generation !== generation || JSON.stringify(value.engine) !== engineId ||
-    (value.repositoryId !== undefined &&
-      (!Number.isSafeInteger(value.repositoryId) || value.repositoryId <= 0)) ||
+  if (!value || value.generation !== generation ||
+    (value.repositoryId !== undefined && !validRepositoryId(value.repositoryId)) ||
     !Array.isArray(value.extractionInputs) ||
     !value.extractionInputs.every((entry, index, inputs) =>
       Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && entry[0].length > 0 &&
       (index === 0 || inputs[index - 1]![0] < entry[0]) &&
       typeof entry[1] === 'string' && /^[\da-f]{64}$/.test(entry[1])) ||
-    !Array.isArray(value.files) || !value.files.length ||
+    !Array.isArray(value.files) || (value.files.length === 0 ? value.emptyScope !== true : value.emptyScope !== undefined) ||
     !Array.isArray(value.resolutionInputs) || !value.resolutionInputs.every(isInputWitness)) {
+    throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
+  }
+  if (JSON.stringify(value.engine) !== engineId) {
+    const settings = value.engine?.settings;
+    if (purpose === 'update-parent' && typeof settings?.CODEGRAPH_PARSE_TIMEOUT_MS === 'number' &&
+        typeof settings.CODEGRAPH_VALUE_REFS === 'boolean' &&
+        JSON.stringify({ ...value.engine, settings: engine.settings }) === engineId) {
+      throw new BaseInvariantError('extraction_context', 'Parser options differ from the parent base');
+    }
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;
@@ -183,15 +209,18 @@ export interface LockedOverlay {
   release: () => void;
 }
 
-interface HeldSiblingCheckout {
+interface HeldCheckout {
   fd: number;
-  indexIdentity: string;
+  indexIdentity?: string;
+}
+
+interface HeldSiblingCheckout extends HeldCheckout {
   verifyDirectory: () => void;
 }
 
 export function lockOverlay(
   location: OverlayLocation, mode: OverlayLockMode,
-  { create = false, siblingOf }: { create?: boolean; siblingOf?: HeldSiblingCheckout } = {},
+  { create, siblingOf }: { create?: HeldCheckout; siblingOf?: HeldSiblingCheckout } = {},
 ): LockedOverlay | undefined {
   const { root, entry, directory, insideCheckout } = location;
   let fd: number;
@@ -218,6 +247,9 @@ export function lockOverlay(
       release();
       return undefined;
     }
+    if (create && fileIdentity(fs.fstatSync(fd, { bigint: true })) !== create.indexIdentity) {
+      refuseOverlayOwnership({ location });
+    }
     rootFd = openOwnedDirectory(root);
     const anchor = `/proc/self/fd/${fd}`;
     const filename = path.join(anchor, overlayName);
@@ -238,15 +270,16 @@ export function lockOverlay(
       if (heldRoot.dev !== currentRoot?.dev || heldRoot.ino !== currentRoot.ino || !currentRoot.isDirectory()) {
         unsafeOverlayDirectory(root, 'the checkout root changed while opening the overlay');
       }
-      if (siblingOf) {
-        const originalRoot = fs.fstatSync(siblingOf.fd, { bigint: true });
+      const checkout = siblingOf ?? create;
+      if (checkout) {
+        const originalRoot = fs.fstatSync(checkout.fd, { bigint: true });
         if (heldRoot.dev !== originalRoot.dev || heldRoot.ino !== originalRoot.ino) {
-          unsafeOverlayDirectory(root, 'the checkout root changed while opening the sibling overlay');
+          unsafeOverlayDirectory(root, 'the checkout root changed while opening the overlay');
         }
-        siblingOf.verifyDirectory();
+        siblingOf?.verifyDirectory();
       }
     };
-    if (siblingOf) verifyDirectory();
+    if (siblingOf || create) verifyDirectory();
     try {
       unlock = holdLock(lock, mode, { existing: true, verifyEntry: true });
     } catch (error) {
@@ -502,18 +535,20 @@ function lockSiblingOverlay(
   }
 }
 
+interface AuthenticatedSibling {
+  identity: DirectoryObservation;
+  verify: () => void;
+  release: () => void;
+}
+
 function authenticatedCheckoutIdentity(
-  checkout: SharedCheckout, overlay: LockedOverlay, checkoutFd: number,
-): { identity: DirectoryObservation; verify: () => void; release: () => void } | undefined {
+  checkout: SharedCheckout, target: OverlayLocation, siblingOf: HeldSiblingCheckout,
+): AuthenticatedSibling | undefined {
   const { root } = checkout;
-  const token = readDirectoryToken(checkoutFd);
+  const token = readDirectoryToken(siblingOf.fd);
   if (!token) return undefined;
-  const anchor = `/proc/self/fd/${checkoutFd}`;
-  const siblingOf = {
-    fd: checkoutFd,
-    indexIdentity: fileIdentity(fs.statSync(path.dirname(overlay.filename), { bigint: true })),
-    verifyDirectory: overlay.verifyDirectory,
-  };
+  const anchor = `/proc/self/fd/${siblingOf.fd}`;
+  let inaccessible: { entry: string; code: string } | undefined;
   for (const child of fs.readdirSync(anchor, { withFileTypes: true })) {
     if (child.name === '.git' || (!child.isDirectory() && !child.isSymbolicLink())) continue;
     const entry = path.join(root, child.name);
@@ -526,12 +561,13 @@ function authenticatedCheckoutIdentity(
       const code = (error as NodeJS.ErrnoException).code;
       if (missing(error) || code === 'ENOTDIR') continue;
       if (code === 'EACCES' || code === 'EPERM') {
-        unsafeOverlayDirectory(entry, `checkout ownership is unknown: cannot inspect the sibling owner record (${code})`);
+        inaccessible ??= { entry, code };
+        continue;
       }
       throw error;
     }
-    if (directory === root || directory === overlay.location.directory) continue;
-    overlay.verifyDirectory();
+    if (directory === root || directory === target.directory) continue;
+    siblingOf.verifyDirectory();
     const location = { root, entry, directory, insideCheckout: isInCheckout(directory, root) };
     let sibling = lockSiblingOverlay(location, 'try-shared', siblingOf);
     if (!sibling) continue;
@@ -548,7 +584,7 @@ function authenticatedCheckoutIdentity(
             `${binding.index.device}:${binding.index.inode}`) refuseOverlayOwnership({ location });
         updateOverlayBinding(checkout, sibling, binding.id);
       }
-      overlay.verifyDirectory();
+      siblingOf.verifyDirectory();
       const authenticatedSibling = sibling;
       const verify = () => {
         if (readOverlayBinding(checkout, authenticatedSibling)?.id !== binding.id) refuseOverlayOwnership(authenticatedSibling);
@@ -559,37 +595,101 @@ function authenticatedCheckoutIdentity(
       if (!retained) sibling?.release();
     }
   }
+  if (inaccessible) {
+    const { entry, code } = inaccessible;
+    unsafeOverlayDirectory(entry, `checkout ownership is unknown: cannot inspect the sibling owner record (${code})`);
+  }
   return undefined;
+}
+
+export interface OverlayOwnerAdmission extends HeldSiblingCheckout {
+  sibling?: AuthenticatedSibling;
+  release: () => void;
+}
+
+function unboundOverlayIdentity(location: OverlayLocation): string | undefined {
+  let fd: number;
+  try {
+    fd = openOwnedDirectory(location.directory);
+  } catch (error) {
+    if (missing(error) && location.entry === location.directory) return undefined;
+    throw error;
+  }
+  try {
+    const anchor = `/proc/self/fd/${fd}`;
+    if (fs.lstatSync(path.join(anchor, 'shared-init.lock'), { throwIfNoEntry: false }) || hasSharedIndexEntries(anchor)) {
+      refuseOverlayOwnership({ location });
+    }
+    return fileIdentity(fs.fstatSync(fd, { bigint: true }));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function classifyNewOverlayOwner(
+  checkout: SharedCheckout, location: OverlayLocation, overlay?: LockedOverlay,
+): OverlayOwnerAdmission {
+  if (!location.insideCheckout) refuseOverlayOwnership({ location });
+  const lock = overlay?.lockCheckoutIdentity() ??
+    holdLock(location.root, 'try-exclusive', { directory: true, verifyEntry: true });
+  try {
+    ownedEntry(location.root, true);
+    const indexIdentity = overlay
+      ? fileIdentity(fs.statSync(path.dirname(overlay.filename), { bigint: true }))
+      : unboundOverlayIdentity(location);
+    const verifyCheckout = () => {
+      lock.revalidate();
+      overlay?.verifyDirectory();
+    };
+    const verifyDirectory = () => {
+      verifyCheckout();
+      if (overlay) return;
+      const current = overlayLocation(checkout);
+      if (current.entry !== location.entry || current.directory !== location.directory ||
+          current.insideCheckout !== location.insideCheckout || unboundOverlayIdentity(current) !== indexIdentity) {
+        refuseOverlayOwnership({ location });
+      }
+    };
+    verifyDirectory();
+    const held = { fd: lock.fd, indexIdentity, verifyDirectory: verifyCheckout };
+    const sibling = authenticatedCheckoutIdentity(checkout, location, held);
+    try {
+      verifyDirectory();
+    } catch (error) {
+      sibling?.release();
+      throw error;
+    }
+    return {
+      ...held, verifyDirectory, sibling,
+      release: () => { try { sibling?.release(); } finally { lock(); } },
+    };
+  } catch (error) {
+    lock();
+    throw error;
+  }
 }
 
 export interface OverlayOwner {
   id: string;
   record?: string;
   verify?: () => void;
-  release?: () => void;
 }
 
 export function newOverlayOwner(
-  checkout: SharedCheckout, overlay: LockedOverlay, checkoutFd: number, predecessor?: string,
+  checkout: SharedCheckout, overlay: LockedOverlay, admission: OverlayOwnerAdmission, predecessor?: string,
 ): OverlayOwner {
-  if (!overlay.location.insideCheckout) refuseOverlayOwnership(overlay);
   overlay.verifyDirectory();
-  const sibling = authenticatedCheckoutIdentity(checkout, overlay, checkoutFd);
-  try {
-    ensureCheckoutIdentity(checkout.root);
-    overlay.verifyDirectory();
-    const binding: OverlayBinding = {
-      id: checkoutHash(randomUUID()),
-      checkout: sibling?.identity ?? createCheckoutWitness(checkout.root, checkoutFd, overlay.verifyDirectory),
-      index: overlay.createDirectoryIdentity(),
-      predecessor,
-    };
-    overlay.verifyDirectory();
-    return { id: binding.id, record: `v5 ${JSON.stringify(binding)}\n`, verify: sibling?.verify, release: sibling?.release };
-  } catch (error) {
-    sibling?.release();
-    throw error;
-  }
+  const { fd, sibling } = admission;
+  ensureCheckoutIdentity(checkout.root);
+  overlay.verifyDirectory();
+  const binding: OverlayBinding = {
+    id: checkoutHash(randomUUID()),
+    checkout: sibling?.identity ?? createCheckoutWitness(checkout.root, fd, overlay.verifyDirectory),
+    index: overlay.createDirectoryIdentity(),
+    predecessor,
+  };
+  overlay.verifyDirectory();
+  return { id: binding.id, record: `v5 ${JSON.stringify(binding)}\n`, verify: sibling?.verify };
 }
 
 export class OverlayOwnershipError extends SharedIndexError {}
@@ -939,8 +1039,16 @@ export function openLockedSharedIndex(
     const marker = readRefusalMarker(filename);
     validate();
     if (marker && marker.generation !== generation) {
-      status.state = 'incompatible';
-      return { status, connection: null };
+      // A reader must wait for a writer to reconcile the old refusal. The
+      // authenticated ready record and publication reservation prove a rename
+      // interrupted after the new database became visible.
+      const recoverable = purpose === 'verify' && (overlay.mode === 'wait-exclusive' || overlay.mode === 'try-exclusive') &&
+        withOverlayRegistrationLock(checkout, validate, () => hasInterruptedOverlayPublication(
+          checkout, verifiedOwner, generation, marker.generation, engineHash, overlay.location.directory));
+      if (!recoverable) {
+        status.state = 'incompatible';
+        return { status, connection: null };
+      }
     }
     const refusal = marker?.reason ?? saved.get(META.refusal);
     if (purpose === 'read' && refusal !== undefined) {

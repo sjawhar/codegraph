@@ -86,6 +86,7 @@ import { engine, engineHash } from '../shared/engine-id';
 import { lockExploreSidecar } from '../shared/explore-sidecar';
 import { fsyncPath } from '../shared/files';
 import { isPerCheckoutGraph } from '../shared/read-provenance';
+import { BaseInvariantError } from '../shared/base-invariants';
 import type { SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
 
@@ -274,7 +275,7 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
     // The detached daemon re-invokes `serve --mcp` internally — not a user action.
     if (process.env.CODEGRAPH_DAEMON_INTERNAL) return;
     const name = actionCommand.name();
-    if (name === 'telemetry') return; // managing telemetry is not usage
+    if (name === 'telemetry' || (actionCommand.parent?.name() === 'base' && (name === 'build' || name === 'update'))) return;
     const telemetry = getTelemetry();
     if (process.env.CODEGRAPH_SHARED_CONFIG && actionCommand.parent?.name() !== 'base' &&
         !Object.hasOwn(NON_PROJECT_COMMANDS, name) && (name !== 'install' || actionCommand.opts().init)) {
@@ -290,6 +291,11 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
     /* telemetry must never break the CLI */
   }
 });
+
+function recordCliUsage(name: string): void {
+  try { getTelemetry().recordUsage('cli_command', name, true); } catch { /* best-effort telemetry */ }
+}
+
 
 // =============================================================================
 // Helper Functions
@@ -1220,27 +1226,69 @@ program
     await runInit(path.resolve(pathArg || process.cwd()), options);
   });
 
-const baseCommand = program.command('base').description('Manage shared repository bases');
-baseCommand
-  .command('engine-id').description('Print the engine identity for the current settings')
-  .action(() => {
-    console.log(JSON.stringify({ engine, hash: engineHash }));
-  });
-baseCommand
-  .command('build').description('Build the first immutable index for a configured repository')
+const base = program.command('base').description('Manage shared repository bases');
+base.command('engine-id').description('Print the engine identity for the current settings')
+  .action(() => { console.log(JSON.stringify({ engine, hash: engineHash })); });
+
+function reportBaseFailure(action: string, failure: unknown): void {
+  if (failure instanceof BaseInvariantError) {
+    console.log(JSON.stringify({ invariant: failure.invariant }));
+    console.error(failure.message);
+    process.exitCode = 4;
+  } else {
+    error(`Base ${action} failed: ${failure instanceof Error ? failure.message : String(failure)}`);
+    process.exitCode = 1;
+  }
+}
+
+base.command('build').description('Build an immutable index for a configured repository')
   .requiredOption('--repo <repo>', 'Configured forge host/owner/name')
-  .action(async ({ repo }: { repo: string }) => {
+  .option('--commit <sha>', 'Build this exact Git commit')
+  .option('--generation <uuid>', 'Use this generation ID')
+  .action(async ({ repo, commit, generation }: { repo: string; commit?: string; generation?: string }) => {
+    // Base builders load the extraction engine. Keep it off ordinary CLI reads.
     try {
       const { buildBase } = await import('../shared/build');
-      await buildBase(repo, async (manifest, checkout) => {
+      await buildBase(repo, { commit, generation }, async (manifest, checkout) => {
         const reply = new GraphReply({ checkout, generation: manifest.generation });
-        reply.success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
+        if (commit !== undefined || generation !== undefined) reply.log(JSON.stringify(manifest));
+        else reply.success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
         await reply.release();
       });
-    } catch (err) {
-      error(`Base build failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exitCode = 1;
-    }
+      recordCliUsage('build');
+    } catch (failure) { reportBaseFailure('build', failure); }
+  });
+
+base.command('update').description('Build a new base using a locally installed parent generation')
+  .requiredOption('--repo <repo>', 'Configured forge host/owner/name')
+  .requiredOption('--parent <generation>', 'Parent generation ID')
+  .option('--generation <uuid>', 'Use this generation ID')
+  .action(async ({ repo, parent, generation }: { repo: string; parent: string; generation?: string }) => {
+    try {
+      const { processWriteBytes, updateBase } = await import('../shared/build');
+      const before = processWriteBytes();
+      try {
+        await updateBase(repo, parent, generation, async (manifest, checkout) => {
+          const reply = new GraphReply({ checkout, generation: manifest.generation });
+          reply.log(JSON.stringify(manifest));
+          await reply.release();
+        });
+      } finally {
+        const after = processWriteBytes();
+        const writeBytes = before !== null && after !== null && after >= before ? after - before : null;
+        console.error(JSON.stringify({ write_bytes: writeBytes }));
+      }
+      recordCliUsage('update');
+    } catch (failure) { reportBaseFailure('update', failure); }
+  });
+
+base.command('gc').description('Delete unused base generations from the local store')
+  .requiredOption('--repo <repo>', 'Forge host/owner/name')
+  .action(async ({ repo }: { repo: string }) => {
+    try {
+      const { gcBases } = await import('../shared/gc');
+      gcBases(repo);
+    } catch (failure) { reportBaseFailure('gc', failure); }
   });
 
 /**

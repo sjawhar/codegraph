@@ -39,6 +39,24 @@ export function openOwnedDirectory(directory: string): number {
   }
 }
 
+export function holdRepositoryFetchLock(root: string, repo: string, inherited?: string): () => void {
+  const filename = path.join(root, repo, 'fetch.lock');
+  if (inherited === undefined) {
+    ownedDirectory(path.dirname(filename));
+    return holdLock(filename, 'exclusive');
+  }
+  if (inherited !== '3') throw new Error('Invalid inherited repository fetch lock descriptor');
+  const current = ownedEntry(filename);
+  const descriptor = fs.fstatSync(3);
+  if (descriptor.dev !== current.dev || descriptor.ino !== current.ino) {
+    throw new Error(`Inherited descriptor is not the repository fetch lock: ${filename}`);
+  }
+  const lock = spawnSync('flock', ['-xn', '3'], { stdio: ['ignore', 'ignore', 'pipe', 3], windowsHide: true });
+  if (lock.status !== 0) throw new Error(`Could not use the inherited repository fetch lock: ${filename}`, { cause: lock.error });
+  // Closing the inherited descriptor leaves the caller's lock held.
+  return () => fs.closeSync(3);
+}
+
 export interface HeldFileLock {
   (): void;
   readonly fd: number;
@@ -76,7 +94,13 @@ export function holdLock(
       const indexes = options.legacy ? 'Legacy CodeGraph indexes on Linux' : 'Shared indexes';
       throw new Error(`${indexes} require the flock command`, { cause: lock.error });
     }
-    if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
+    if (lock.status !== 0) {
+      const error = new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
+      if (mode === 'try-exclusive' && lock.status === 1 && !lock.stderr?.length) {
+        throw Object.assign(error, { code: 'EWOULDBLOCK' });
+      }
+      throw error;
+    }
     const revalidate = (): void => {
       const entry = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
       if (!entry || fileIdentity(info) !== fileIdentity(entry) ||
@@ -88,6 +112,14 @@ export function holdLock(
     return Object.assign(() => fs.closeSync(fd), { fd, revalidate });
   } catch (error) {
     fs.closeSync(fd);
+    throw error;
+  }
+}
+
+export function tryHoldExistingLease(filename: string): HeldFileLock | undefined {
+  try { return holdLock(filename, 'try-exclusive', { existing: true, verifyEntry: true }); }
+  catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'EWOULDBLOCK') return undefined;
     throw error;
   }
 }

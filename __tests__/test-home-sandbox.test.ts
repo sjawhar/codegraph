@@ -55,6 +55,15 @@ describe('test home sandbox', () => {
     expect(childHome).toBe(sandboxHome());
   });
 
+  it('clears an inherited shared source bucket pair for tests and their child processes', () => {
+    expect(process.env.CODEGRAPH_BASES_BUCKETS).toBeUndefined();
+    const childPair = execFileSync(process.execPath, ['-p', 'process.env.CODEGRAPH_BASES_BUCKETS ?? "unset"'], {
+      encoding: 'utf-8',
+      windowsHide: true,
+    }).trim();
+    expect(childPair).toBe('unset');
+  });
+
   it("git's global config is the seeded sandbox file", () => {
     const gitConfig = process.env.GIT_CONFIG_GLOBAL ?? '';
     expect(under(gitConfig, sandboxHome())).toBe(true);

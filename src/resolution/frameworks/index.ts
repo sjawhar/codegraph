@@ -140,10 +140,12 @@ export function detectFrameworks(context: ResolutionContext): FrameworkResolver[
  */
 export function getApplicableFrameworks(
   detected: FrameworkResolver[],
-  language: Language
+  language: Language,
+  filePath?: string,
 ): FrameworkResolver[] {
   return detected.filter(
-    (fw) => !fw.languages || fw.languages.includes(language)
+    (fw) => (!fw.languages || fw.languages.includes(language)) &&
+      (filePath === undefined || fw.extractsFile?.(filePath) !== false)
   );
 }
 

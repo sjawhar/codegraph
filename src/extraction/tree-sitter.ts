@@ -11112,7 +11112,8 @@ export function extractFromSource(
     const allResolvers = getAllFrameworkResolvers();
     const applicable = getApplicableFrameworks(
       allResolvers.filter((r) => frameworkNames.includes(r.name)),
-      detectedLanguage
+      detectedLanguage,
+      filePath,
     );
     for (const fw of applicable) {
       if (!fw.extract) continue;

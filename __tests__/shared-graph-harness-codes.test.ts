@@ -373,7 +373,8 @@ describe('shared-graph harness checks on a real fixture, with scrambled messages
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-harness-codes-')));
     const source = path.join(root, 'source');
     const checkout = path.join(root, 'checkout');
-    const store = path.join(root, 'store');
+    const sharedXdg = path.join(root, 'shared-config');
+    const store = path.join(sharedXdg, 'codegraph', 'a'.repeat(64));
     const scratch = path.join(root, 'scratch');
     fs.mkdirSync(scratch);
     const arm = (label: string, shared = false): NodeJS.ProcessEnv => {
@@ -385,8 +386,8 @@ describe('shared-graph harness checks on a real fixture, with scrambled messages
       for (const name of ['CODEGRAPH_SHARED_CONFIG', 'CODEGRAPH_SHARED_DIR', 'CODEGRAPH_TRACE_PARSE',
         'CODEGRAPH_SCRAMBLE_CHECK_MESSAGE', 'NODE_OPTIONS']) delete env[name];
       if (shared) {
-        // Provide both config locations so the fixture exercises the same opt-in as the harness.
-        const dir = path.join(home, '.config', 'codegraph');
+        const dir = path.join(sharedXdg, 'codegraph');
+        env.XDG_CONFIG_HOME = sharedXdg;
         fs.mkdirSync(dir, { recursive: true });
         env.CODEGRAPH_SHARED_CONFIG = path.join(dir, 'shared.json');
         fs.writeFileSync(env.CODEGRAPH_SHARED_CONFIG, JSON.stringify({

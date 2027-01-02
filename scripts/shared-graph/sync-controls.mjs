@@ -226,7 +226,7 @@ async function withStoppedWriter(fixture, pair, spec, whilePaused) {
       if (existsSync(ready)) readyRecord = json(readFileSync(ready, 'utf8'));
       if (readyRecord == null) await delay(10);
     }
-    const childPid = spec.rename ? readyRecord : readyRecord?.pid;
+    const childPid = readyRecord?.pid;
     if (closed || !Number.isInteger(childPid) || childPid !== child.pid) {
       throw new Unknown(`writer did not pause at ${window ?? 'pending write'}/${route ?? '-'}/${at ?? (spec.rename ? 'rename' : '-')}` +
         (spawnError ? ` (${spawnError.message})` : ''), fixture);
@@ -277,6 +277,9 @@ function verifyPause(fixture, pair, spec, ready, windows, pid) {
         (ready.publish ?? undefined) !== publish || ready.at !== at)) ||
       (Number.isInteger(at) && (typeof ready.op !== 'string' || !Number.isInteger(ready.ordinal) || ready.ordinal < at))) {
     throw new Unknown(`writer ${pid} did not reach the expected ${window}/${route ?? '-'}/${publish ?? '-'} receipt`, fixture);
+  }
+  if (spec.rename && ready.to !== pair.overlay) {
+    throw new Unknown(`writer ${pid} paused before renaming a different overlay: ${ready.to}`, fixture);
   }
   if (at === 'backup' && (ready.op !== 'sqlite.backup' || ready.path !== pair.overlay ||
       !Number.isInteger(ready.remainingPages) || !Number.isInteger(ready.totalPages) ||

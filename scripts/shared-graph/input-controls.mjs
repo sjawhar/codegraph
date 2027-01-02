@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
   appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CheckFailure, isCheckFailure } from './check-failure.mjs';
 import { Fixture, REPO, Unknown } from './repair-fixture.mjs';
@@ -16,10 +17,9 @@ const faultsPreload = fileURLToPath(new URL('./faults.cjs', import.meta.url));
 
 class InputFixture extends Fixture {
   constructor(scratch, name, files, cli) {
-    super(scratch, name, files, { cli });
+    super(realpathSync(scratch), name, files, { cli });
     this.name = name;
     this.repoDir = join(this.store, REPO);
-    this.baseSource = join(this.repoDir, 'source');
     this.evidence = {};
   }
 
@@ -104,6 +104,32 @@ class InputFixture extends Fixture {
     this.see(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(this.generation), 'base build did not publish a generation');
     this.manifestPath = join(this.repoDir, 'bases', this.generation, 'manifest.json');
     this.evidence.manifest = this.manifestPath;
+    return result;
+  }
+
+  buildStaged({ files = {}, order, snapshot, workerFile, extra = {} } = {}) {
+    const bases = join(this.repoDir, 'bases');
+    const receipt = join(this.root, 'base-stage.jsonl');
+    const commit = this.git(this.source, ['rev-parse', 'HEAD']).trim();
+    const token = randomUUID();
+    this.evidence.baseStage = receipt;
+    const result = this.build({ extra: {
+      ...extra,
+      NODE_OPTIONS: [extra.NODE_OPTIONS, `--require ${JSON.stringify(inputPreload)}`].filter(Boolean).join(' '),
+      CODEGRAPH_INPUT_CONTROL_STAGE: JSON.stringify({
+        fixture: this.root, receipt, commit, token, files, order, snapshot, workerFile,
+      }),
+    } });
+    const records = jsonLines(this, receipt);
+    const [stage] = records;
+    this.see(records.length === 1 && stage?.token === token && stage.commit === commit &&
+      Number.isSafeInteger(stage.pid) && stage.pid === result.pid && typeof stage.root === 'string' &&
+      basename(stage.root) === 'source' && dirname(dirname(stage.root)) === bases &&
+      /^\.building-[a-zA-Z0-9]{6}$/.test(basename(dirname(stage.root))) &&
+      typeof stage.buildState === 'string' && dirname(stage.buildState) === stage.root &&
+      /^\.codegraph-build-[a-zA-Z0-9]{6}$/.test(basename(stage.buildState)),
+    'base build did not report exactly one private source and index directory for this fixture');
+    return stage;
   }
 
   attach(options) {
@@ -193,20 +219,23 @@ class InputFixture extends Fixture {
   }
 
   order(cwd, label, order) {
-    const directory = join(realpathSync(cwd), 'src');
+    const directory = cwd === null ? undefined : join(realpathSync(cwd), 'src');
     const receipt = join(this.root, `${label}.order.jsonl`);
     this.evidence[`${label}-order`] = receipt;
+    const config = { order, receipt };
     const extra = {
       NODE_OPTIONS: `--require ${JSON.stringify(inputPreload)}`,
-      CODEGRAPH_INPUT_CONTROL_ORDER: JSON.stringify({ directory, order, receipt }),
+      CODEGRAPH_INPUT_CONTROL_ORDER: JSON.stringify({ ...config, directory }),
     };
-    const verify = () => {
+    const verify = (stage) => {
+      const expectedDirectory = directory ?? join(stage.root, 'src');
       const records = jsonLines(this, receipt);
-      this.see(records.length > 0 && records.every((row) => row.directory === directory &&
-        Number.isSafeInteger(row.pid) && Number.isSafeInteger(row.threadId) && isDeepStrictEqual(row.names, order)),
+      this.see(records.length > 0 && records.every((row) => row.directory === expectedDirectory &&
+        Number.isSafeInteger(row.pid) && Number.isSafeInteger(row.threadId) && isDeepStrictEqual(row.names, order) &&
+        (!stage || row.pid === stage.pid)),
       `${label} did not record the requested project listing order`);
     };
-    return { extra, verify };
+    return { config, extra, verify };
   }
 
   sampleDerived(cwd, label, sealed, extra) {
@@ -359,12 +388,11 @@ function workspaceExportsOrder(scratch, cli) {
   fixture.see(before !== after && isDeepStrictEqual(JSON.parse(before), JSON.parse(after)),
     'the workspace manifests did not differ only in export declaration order');
   fixture.ignore(member);
-  const base = fixture.worktree(fixture.baseSource);
-  for (const cwd of [base, fixture.checkout, fixture.fresh]) {
+  for (const cwd of [fixture.checkout, fixture.fresh]) {
     putFiles(cwd, { [member]: before });
     fixture.clean(cwd, member);
   }
-  fixture.build();
+  fixture.buildStaged({ files: { [member]: before } });
   fixture.attach();
   fixture.initFresh(fixture.fresh, 'fresh-before');
   const wide = [['choose', 'members/pkg/wide/a.js']];
@@ -408,14 +436,13 @@ function cargoChange(scratch, cli, name, files, input, before, after, expectedBe
   const fixture = new InputFixture(scratch, name, files, cli);
   fixture.ignore(input);
   if (before !== undefined) {
-    const base = fixture.worktree(fixture.baseSource);
-    for (const cwd of [base, fixture.checkout, fixture.fresh]) {
+    for (const cwd of [fixture.checkout, fixture.fresh]) {
       putFiles(cwd, { [input]: before });
       fixture.clean(cwd, input);
     }
   }
   const freshAfter = fixture.worktree(join(fixture.root, 'fresh-after'));
-  fixture.build();
+  fixture.buildStaged({ files: before === undefined ? {} : { [input]: before } });
   fixture.attach();
   fixture.initFresh(fixture.fresh, 'fresh-before');
   const fresh = fixture.expectedCalls(fixture.fresh, 'fresh-before', probe, expectedBefore);
@@ -430,7 +457,7 @@ function cargoChange(scratch, cli, name, files, input, before, after, expectedBe
   fixture.refuse(input, [probe], ['input derived .']);
   const operation = { op: 'derived', name: 'cargo-aliases', path: '.', profile: 'resolver' };
   const sealed = fixture.witness(fixture.manifestWitnesses(), operation);
-  const original = fixture.sampleDerived(fixture.baseSource, 'cargo-input-before', sealed);
+  const original = fixture.sampleDerived(fixture.fresh, 'cargo-input-before', sealed);
   const changed = fixture.sampleDerived(fixture.checkout, 'cargo-input-after', sealed);
   const originalWitness = fixture.witness(original?.records, operation);
   const changedWitness = fixture.witness(changed?.records, operation);
@@ -537,18 +564,17 @@ const csharpOperation = { op: 'derived', name: 'csharp-project-usings', path: 's
 
 function csharpListOrder(scratch, cli) {
   const fixture = new InputFixture(scratch, 'csharp-list-order', csharpFiles, cli);
-  const base = fixture.worktree(fixture.baseSource);
   const freshBefore = fixture.worktree(join(fixture.root, 'fresh-before'));
   fixture.ignore(...Object.keys(csharpProjects));
-  for (const cwd of [base, fixture.checkout, fixture.fresh, freshBefore]) {
+  for (const cwd of [fixture.checkout, fixture.fresh, freshBefore]) {
     putFiles(cwd, csharpProjects);
     fixture.clean(cwd, ...Object.keys(csharpProjects));
   }
   const forward = ['Directory.Build.props', 'Fixture.csproj'];
   const reverse = [...forward].reverse();
-  const baseOrder = fixture.order(base, 'base-build', forward);
-  fixture.build({ extra: baseOrder.extra });
-  baseOrder.verify();
+  const baseOrder = fixture.order(null, 'base-build', forward);
+  const stage = fixture.buildStaged({ files: csharpProjects, order: baseOrder.config });
+  baseOrder.verify(stage);
   fixture.attach();
   const freshOrder = fixture.order(freshBefore, 'fresh-before', forward);
   fixture.initFresh(freshBefore, 'fresh-before', freshOrder.extra);
@@ -649,43 +675,62 @@ function nextAppManifest(scratch, cli) {
 
 const auditSeed = 'audit-seed.untracked';
 
-function auditBuild(scratch, cli, name, writeSnapshot, seeded = false) {
+function auditBuild(scratch, cli, name, seeded = false) {
   const fixture = new InputFixture(scratch, name, csharpFiles, cli);
-  const base = fixture.worktree(fixture.baseSource);
-  fixture.ignore(...Object.keys(csharpProjects), auditSeed);
-  putFiles(base, csharpProjects);
-  if (seeded) putFiles(base, { [auditSeed]: 'An ignored file with no resolver witness.\n' });
-  fixture.clean(base, ...Object.keys(csharpProjects), ...(seeded ? [auditSeed] : []));
+  const filesToSeed = {
+    ...csharpProjects,
+    ...(seeded ? { [auditSeed]: 'An ignored file with no resolver witness.\n' } : {}),
+  };
   const snapshot = join(fixture.root, 'snapshot.json');
   const inventory = join(fixture.root, 'inventory');
   const trace = join(fixture.root, 'input-trace.jsonl');
-  const workerRead = seeded ? join(base, auditSeed) : join(fixture.root, 'worker-probe.txt');
-  if (!seeded) writeFileSync(workerRead, 'The inventory must observe this worker read outside the checkout.\n');
-  fixture.evidence.audit = { root: base, snapshot, inventory, trace, workerRead };
-  fixture.see(writeSnapshot(base, snapshot) === Object.keys(csharpFiles).length + 1, 'the audit snapshot did not cover the tracked fixture');
+  const outsideProbe = join(fixture.root, 'worker-probe.txt');
+  if (!seeded) writeFileSync(outsideProbe, 'The inventory must observe this worker read outside the checkout.\n');
   mkdirSync(inventory);
-  fixture.build({ extra: {
-    NODE_OPTIONS: [faultsPreload, inputPreload].map((path) => `--require ${JSON.stringify(path)}`).join(' '),
+  const stage = fixture.buildStaged({ files: filesToSeed, snapshot, workerFile: seeded ? auditSeed : undefined, extra: {
+    NODE_OPTIONS: `--require ${JSON.stringify(faultsPreload)}`,
     CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'inventory', dir: inventory }),
     CODEGRAPH_INPUT_TRACE: trace,
     CODEGRAPH_PARSE_WORKERS: '1',
-    CODEGRAPH_INPUT_CONTROL_WORKER_READ: workerRead,
+    ...(!seeded ? { CODEGRAPH_INPUT_CONTROL_WORKER_READ: outsideProbe } : {}),
   } });
+  const workerRead = seeded ? join(stage.root, auditSeed) : outsideProbe;
+  fixture.evidence.audit = { root: stage.root, buildState: stage.buildState, snapshot, inventory, trace, workerRead };
+  let captured;
+  try {
+    captured = JSON.parse(readFileSync(snapshot, 'utf8'));
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
+    throw new Unknown('missing or unreadable private source snapshot', fixture);
+  }
+  const tracked = [...Object.keys(csharpFiles), '.gitignore'].sort();
+  fixture.see(captured?.root === stage.root && isDeepStrictEqual(Object.keys(captured.files ?? {}).sort(), tracked),
+    'the audit snapshot did not cover the exact tracked fixture in the private source');
+  fixture.see(/^[a-f0-9]{64}$/.test(captured.gitInfoExcludeSha256 ?? ''),
+    'the audit snapshot did not capture the private fixture exclude bytes');
   const files = readdirSync(inventory).filter((name) => /^faults\.\d+\.jsonl$/.test(name)).sort();
   const inventoryFiles = files.map((file) => join(inventory, file));
   fixture.evidence.audit.inventoryFiles = inventoryFiles;
   const records = inventoryFiles.flatMap((file) => jsonLines(fixture, file));
-  fixture.see(records.some((row) => row.kind === 'call' && row.thread > 0 && row.path === workerRead &&
+  const sparseInput = join(stage.root, '.git', 'info', 'sparse-checkout');
+  const sparseReads = records.filter(row => row.kind === 'call' && row.path === sparseInput);
+  fixture.see(sparseReads.length > 0, 'the audit inventory did not observe the private sparse-checkout metadata probe');
+  if (!sparseReads.every(row => row.pid === stage.pid && row.thread === 0 &&
+    row.op === 'openSync' && row.threw === true && row.errorCode === 'ENOENT')) {
+    fixture.fail('UNRECORDED_READ', 'private-sparse-input', '.git/info/sparse-checkout',
+      'the private fixture unexpectedly read sparse-checkout metadata');
+  }
+  fixture.see(records.some((row) => row.kind === 'call' && row.pid === stage.pid && row.thread > 0 && row.path === workerRead &&
     row.op === 'readFileSync' && row.threw === false), 'the inventory did not see the identified read in an archive worker');
   return {
     fixture,
-    root: base,
-    snapshot: JSON.parse(readFileSync(snapshot, 'utf8')),
+    root: stage.root,
+    snapshot: { ...captured, files: { ...captured.files, '.git/info/exclude': captured.gitInfoExcludeSha256 } },
     inventory: records,
     trace: jsonLines(fixture, trace),
     manifest: fixture.manifestWitnesses(),
-    // This generation's private working database and witness spool are outputs.
-    exclude: ['.codegraph', `.codegraph-build-${fixture.generation}`],
+    // The observed private working database and witness spool are outputs.
+    exclude: ['.codegraph', basename(stage.buildState)],
   };
 }
 
@@ -694,7 +739,7 @@ async function readAudit(scratch, cli) {
   if (typeof auditReads !== 'function' || typeof writeSnapshot !== 'function') {
     throw new Unknown('the strict audit and snapshot interfaces were unavailable');
   }
-  const { fixture, ...clean } = auditBuild(scratch, cli, 'read-audit', writeSnapshot);
+  const { fixture, ...clean } = auditBuild(scratch, cli, 'read-audit');
   const derived = fixture.witness(clean.manifest, csharpOperation);
   const parent = clean.trace.find((row) => row.recorded === true && row.op === 'derived' &&
     row.name === csharpOperation.name && row.path === csharpOperation.path && row.profile === csharpOperation.profile &&
@@ -727,11 +772,18 @@ async function readAudit(scratch, cli) {
     ...clean, inventory: clean.inventory.filter((row) => row.path === join(clean.root, propsFile)), manifest: withoutDerived,
   }, propsFile);
 
-  const { fixture: seededFixture, ...seeded } = auditBuild(scratch, cli, 'read-audit-seeded', writeSnapshot, true);
+  const { fixture: seededFixture, ...seeded } = auditBuild(scratch, cli, 'read-audit-seeded', true);
   fixture.streams.push(...seededFixture.streams.map((row) => ({ ...row, label: `seeded-${row.label}` })));
   fixture.evidence.seededBuild = seededFixture.evidence;
   const seededReads = seeded.inventory.filter((row) => row.path === join(seeded.root, auditSeed) && row.thread > 0);
   requireRejected('seeded-worker', { ...seeded, inventory: seededReads }, auditSeed);
+
+  const exclude = '.git/info/exclude';
+  requireRejected('changed-exclude-bytes', {
+    ...clean,
+    inventory: clean.inventory.filter((row) => row.path === join(clean.root, exclude)),
+    snapshot: { ...clean.snapshot, files: { ...clean.snapshot.files, [exclude]: '0'.repeat(64) } },
+  }, exclude);
 
   const allow = [
     { path: '.', op: 'realpath', reason: 'Validate the canonical checkout root' },
@@ -739,6 +791,7 @@ async function readAudit(scratch, cli) {
       path: '.git', op, reason: 'Inspect Git worktree metadata outside the indexed graph',
     })),
     { path: '.gitmodules', op: 'exists', reason: 'Check Git submodule metadata for the fixture’s tracked-source snapshot' },
+    { path: '.git/info/sparse-checkout', op: 'open', reason: 'Verify the missing sparse-checkout metadata of the full private fixture' },
   ];
   fixture.evidence.audit.allow = allow;
   fixture.evidence.audit.exclude = clean.exclude;
