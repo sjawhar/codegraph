@@ -395,6 +395,16 @@ test('a git call fails the way execFileSync fails', () => {
   assert.deepEqual(injected.argv, ['git', '--version']);
 });
 
+// Waits until a paused child has written its `ready` file, or has exited without it. The wait ends on
+// either event and has no time budget: a loaded runner may take more than five seconds to start the
+// child (the self-test Job fuid7-canary did), and that is no fault of the pause. A child that
+// hangs before it pauses is left to the run's own deadline.
+async function untilReady(ready, exited) {
+  let ended = false;
+  exited.then(() => { ended = true; });
+  while (!existsSync(ready) && !ended) await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
 // A failed assertion while a child is paused must not leave it blocked until
 // its pause times out: release it and stop it.
 function releaseOnExit(child, release) {
@@ -411,7 +421,7 @@ async function paused(dir, plan) {
     let stderr = '';
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
-    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    await untilReady(ready, exited);
     assert(existsSync(ready), `pause never became ready: ${stderr}`);
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(child.exitCode, null, 'the paused child did not wait for release');
@@ -457,7 +467,7 @@ test('pause at a backup progress step leaves pages remaining', async () => {
     let stderr = '';
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
-    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    await untilReady(ready, exited);
     assert(existsSync(ready), stderr);
     const state = JSON.parse(readFileSync(ready, 'utf8'));
     assert(state.remainingPages > 0 && state.totalPages > state.remainingPages, JSON.stringify(state));
@@ -484,7 +494,7 @@ test('the existing publication hooks keep their shape', async () => {
   });
   try {
     const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
-    for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    await untilReady(ready, exited);
     assert.equal(readFileSync(ready, 'utf8'), String(child.pid));
     assert(!existsSync(join(dir, 'overlay-x.db')), 'rename ran before release');
     writeFileSync(release, '');
